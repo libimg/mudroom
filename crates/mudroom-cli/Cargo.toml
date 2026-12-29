@@ -1,0 +1,28 @@
+[package]
+name = "mudroom-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Thin command-line interface over the Mudroom engine crates"
+
+[[bin]]
+name = "mudroom"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mudroom-core.workspace = true
+mudroom-transport.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+tempfile.workspace = true
+tiny_http.workspace = true
+
+[lints]
+workspace = true

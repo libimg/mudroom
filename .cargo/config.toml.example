@@ -1,0 +1,8 @@
+# Copy this file to `.cargo/config.toml` (gitignored) for local co-development
+# against a sibling `libimg` checkout instead of the pinned git revision in
+# `Cargo.toml`.
+
+[patch."https://github.com/libimg/libimg"]
+libimg-core = { path = "../libimg/crates/libimg-core" }
+libimg-io = { path = "../libimg/crates/libimg-io" }
+libimg-codec = { path = "../libimg/crates/libimg-codec" }
