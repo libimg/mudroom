@@ -1176,11 +1176,7 @@ fn execute_file(
 
     let commit_results: Vec<(usize, DestTransferOutcome, u32)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(staged_sinks.len());
-        for (slot, (dest_idx, sink)) in staged_indices
-            .into_iter()
-            .zip(staged_sinks.into_iter())
-            .enumerate()
-        {
+        for (slot, (dest_idx, sink)) in staged_indices.into_iter().zip(staged_sinks).enumerate() {
             let dest_uri = req.destinations[dest_idx].uri().clone();
             let dest_uri_for_panic = dest_uri.clone();
             let attempt = prior_attempts[dest_idx].saturating_add(1);
@@ -1512,7 +1508,7 @@ fn abort_staged_with_ctx(
 ) -> Result<(), TransferError> {
     let retryable = ctx.err.is_retryable();
     let msg = ctx.err.to_string();
-    for (idx, sink) in staged_indices.into_iter().zip(staged_sinks.into_iter()) {
+    for (idx, sink) in staged_indices.into_iter().zip(staged_sinks) {
         sink.abort();
         let dest_uri = ctx.req.destinations[idx].uri().clone();
         let attempt = ctx.prior_attempts[idx].saturating_add(1);
