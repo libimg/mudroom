@@ -443,12 +443,33 @@ fn cli_bench_quick_json_smoke() {
         .collect();
     assert_eq!(
         names,
-        vec!["small_1to1", "large_1to1", "large_1to2", "http_1to1"]
+        vec![
+            "small_1to1",
+            "large_1to1",
+            "large_1to2",
+            "preset_quiet",
+            "preset_balanced",
+            "preset_ludicrous",
+            "throttle",
+            "http_1to1",
+            "http_striped",
+        ]
     );
-    for c in v["cases"].as_array().unwrap() {
+    let cases = v["cases"].as_array().unwrap();
+    for c in cases {
         assert!(c["mb_per_s"].as_f64().unwrap() > 0.0);
         assert!(c["files_per_s"].as_f64().unwrap() > 0.0);
+        assert!(c["slab_reuses"].is_u64());
+        assert!(c["fast_copy_hits"].is_u64());
+        assert!(c["peak_in_use_bytes"].is_u64());
+        assert!(c["rate_waits"].is_u64());
     }
+    let find = |n: &str| cases.iter().find(|c| c["name"] == n).unwrap();
+    assert_eq!(find("small_1to1")["fast_copy_hits"], 64);
+    assert!(find("small_1to1")["slab_reuses"].as_u64().unwrap() > 0);
+    assert_eq!(find("throttle")["target_mbps"], 50);
+    assert!(find("throttle")["throttle_err_pct"].is_f64());
+    assert_eq!(find("http_striped")["striped_reads"], 1);
     assert_eq!(
         fs::read_dir(dir.path()).unwrap().count(),
         0,
@@ -460,4 +481,127 @@ fn cli_bench_quick_json_smoke() {
         .output()
         .unwrap();
     assert!(!zero.status.success());
+}
+
+#[test]
+fn cli_wave3_tuning_flags_across_subcommands() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let dst1 = dir.path().join("dst1");
+    let dst2 = dir.path().join("dst2");
+    let dst3 = dir.path().join("dst3");
+    let dst4 = dir.path().join("dst4");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.bin"), vec![0x5au8; 8192]).unwrap();
+
+    let cp = mudroom_bin()
+        .args(["copy", "--json"])
+        .args([&src, &dst1])
+        .args([
+            "--preset",
+            "quiet",
+            "--max-ram",
+            "256M",
+            "--chunk-size",
+            "4MiB",
+            "--max-mbps",
+            "50MB/s",
+            "--max-iops",
+            "500",
+            "--fast-copy",
+            "auto",
+            "--stripe-threshold",
+            "8MiB",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cp.stderr)
+    );
+    let v: Value = serde_json::from_slice(&cp.stdout).unwrap();
+    assert_eq!(v["files_succeeded"], 1);
+    assert_eq!(v["stats"]["streamed_reads"], 1);
+    assert_eq!(v["stats"]["kernel_copies"], 0);
+
+    // --fast-copy always fails explicitly on 1->2 fanout.
+    let bad_fc = mudroom_bin()
+        .args(["copy", "--fast-copy", "always"])
+        .args([&src, &dst2, &dst3])
+        .output()
+        .unwrap();
+    assert!(!bad_fc.status.success());
+
+    // watch accepts all tuning flags.
+    let wt = mudroom_bin()
+        .args(["watch", "--json"])
+        .args([&src, &dst4])
+        .args([
+            "--preset",
+            "balanced",
+            "--max-ram",
+            "16MiB",
+            "--max-mbps",
+            "100",
+            "--max-iops",
+            "1000",
+            "--fast-copy",
+            "never",
+            "--stripe-threshold",
+            "4MiB",
+            "--quiescence-ms",
+            "20",
+            "--max-events",
+            "1",
+            "--timeout-ms",
+            "3000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        wt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wt.stderr)
+    );
+    assert!(dst4.join("a.bin").exists());
+
+    // move with --fast-copy always on 1->1 same-FS uses kernel copy.
+    let mv = mudroom_bin()
+        .args(["move", "--json"])
+        .args([&src, &dst2])
+        .args([
+            "--preset",
+            "ludicrous",
+            "--max-ram",
+            "16M",
+            "--fast-copy",
+            "always",
+            "--stripe-threshold",
+            "4MiB",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mv.stderr)
+    );
+    let mv_v: Value = serde_json::from_slice(&mv.stdout).unwrap();
+    assert_eq!(mv_v["stats"]["kernel_copies"], 1);
+    assert!(!src.join("a.bin").exists());
+    assert!(dst2.join("a.bin").exists());
+
+    // bench accepts tuning flags & rejects malformed human values.
+    for args in [
+        vec!["bench", "--max-ram", "bogus"],
+        vec!["bench", "--max-mbps", "500KB/s"],
+        vec!["bench", "--fast-copy", "maybe"],
+        vec!["bench", "--preset", "warp"],
+        vec!["bench", "--stripe-threshold", "0"],
+        vec!["bench", "--max-iops", "0"],
+    ] {
+        let out = mudroom_bin().args(&args).output().unwrap();
+        assert!(!out.status.success(), "should fail: {args:?}");
+    }
 }

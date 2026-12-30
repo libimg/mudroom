@@ -36,6 +36,42 @@ enum Cmd {
     Bench(BenchArgs),
 }
 #[derive(Args)]
+struct TuneArgs {
+    #[arg(long)]
+    preset: Option<ResourcePreset>,
+    #[arg(long)]
+    threads: Option<usize>,
+    #[arg(long, value_parser = parse_bytes)]
+    chunk_size: Option<u64>,
+    #[arg(long, value_parser = parse_bytes)]
+    max_ram: Option<u64>,
+    #[arg(long, value_parser = parse_rate_mbps)]
+    max_mbps: Option<u64>,
+    #[arg(long)]
+    max_iops: Option<u64>,
+    #[arg(long)]
+    fast_copy: Option<FastCopyMode>,
+    #[arg(long, value_parser = parse_bytes)]
+    stripe_threshold: Option<u64>,
+}
+impl TuneArgs {
+    fn apply(&self, t: &mut TransportConfig) -> Result<()> {
+        if let Some(p) = self.preset {
+            *t = p.config();
+        }
+        t.threads = self.threads.or(t.threads);
+        if let Some(cs) = self.chunk_size {
+            t.chunk_size = usize::try_from(cs).context("chunk_size overflow")?;
+        }
+        t.max_ram_bytes = self.max_ram.unwrap_or(t.max_ram_bytes);
+        t.max_mbps = self.max_mbps.or(t.max_mbps);
+        t.max_iops = self.max_iops.or(t.max_iops);
+        t.fast_copy = self.fast_copy.unwrap_or(t.fast_copy);
+        t.stripe_threshold_bytes = self.stripe_threshold.unwrap_or(t.stripe_threshold_bytes);
+        Ok(())
+    }
+}
+#[derive(Args)]
 struct Common {
     src: String,
     #[arg(required = true)]
@@ -50,10 +86,8 @@ struct Common {
     ignore: Vec<String>,
     #[arg(long)]
     collision: Option<CollisionPolicy>,
-    #[arg(long)]
-    threads: Option<usize>,
-    #[arg(long)]
-    chunk_size: Option<usize>,
+    #[command(flatten)]
+    tune: TuneArgs,
     #[arg(long, num_args = 0..=1, default_missing_value = "1", require_equals = true, conflicts_with = "concurrency")]
     sequential: Option<usize>,
     #[arg(long)]
@@ -126,10 +160,8 @@ struct BenchArgs {
     iterations: usize,
     #[arg(long)]
     quick: bool,
-    #[arg(long)]
-    threads: Option<usize>,
-    #[arg(long)]
-    chunk_size: Option<usize>,
+    #[command(flatten)]
+    tune: TuneArgs,
 }
 
 struct Session {
@@ -156,8 +188,7 @@ impl Session {
         }
         cfg.transform.ignore.extend(c.ignore.iter().cloned());
         cfg.transform.collision = c.collision.unwrap_or(cfg.transform.collision);
-        cfg.transport.threads = c.threads.or(cfg.transport.threads);
-        cfg.transport.chunk_size = c.chunk_size.unwrap_or(cfg.transport.chunk_size);
+        c.tune.apply(&mut cfg.transport)?;
         let sc = c.sequential.map(|n| n.clamp(1, 2)).or(c.concurrency);
         cfg.transport.source_concurrency = sc.or(cfg.transport.source_concurrency);
         cfg.validate()?;
@@ -393,12 +424,8 @@ fn cmd_status(a: StatusArgs, j: bool) -> Result<()> {
     })
 }
 fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
-    let def = TransportConfig::default();
-    let transport = TransportConfig {
-        threads: a.threads,
-        chunk_size: a.chunk_size.unwrap_or(def.chunk_size),
-        ..def
-    };
+    let mut transport = TransportConfig::default();
+    a.tune.apply(&mut transport)?;
     let r = run_bench(&BenchConfig {
         work_dir: a.work_dir,
         iterations: a.iterations,
@@ -406,12 +433,25 @@ fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
         transport,
     })?;
     emit(j, &r, || {
-        let (th, cs, it) = (r.threads, r.chunk_size, r.iterations);
-        println!("threads={th} chunk={cs} iters={it}");
+        let (pr, th, cs, rm, it) = (
+            r.preset,
+            r.threads,
+            r.chunk_size,
+            r.max_ram_bytes,
+            r.iterations,
+        );
+        println!("preset={pr:?} threads={th} chunk={cs} max_ram={rm} iters={it}");
         for b in &r.cases {
             let (nm, f, by) = (&b.name, b.files, b.bytes);
             let (ms, mb, fps) = (b.median_ms, b.mb_per_s, b.files_per_s);
-            println!("  {nm:<11} {f:>5}f {by:>10}B {ms:>7.2}ms {mb:>7.1} MB/s {fps:>7.0} f/s");
+            let (ru, fc, st) = (b.stats.slab_reuses, b.fast_copy_hits, b.stats.striped_reads);
+            let err = match (b.target_mbps, b.throttle_err_pct) {
+                (Some(t), Some(e)) => format!(" target={t} ({e:+.1}%)"),
+                _ => String::new(),
+            };
+            println!(
+                "  {nm:<16} {f:>5}f {by:>10}B {ms:>7.2}ms {mb:>7.1} MB/s {fps:>7.0} f/s reuse={ru} fc={fc} stripe={st}{err}"
+            );
         }
     })
 }

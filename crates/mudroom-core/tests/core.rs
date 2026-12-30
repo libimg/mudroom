@@ -435,3 +435,200 @@ fn deterministic_plan_batch_and_auto_suffix() {
     );
     assert_eq!(plan.items[0].source_entry.key, "a/IMG.jpg");
 }
+
+#[test]
+fn human_byte_and_rate_parsers_strict() {
+    for (raw, exp) in [
+        ("1", 1),
+        ("1024", 1024),
+        ("1024B", 1024),
+        ("1K", 1 << 10),
+        ("1Ki", 1 << 10),
+        (" 64K ", 64 << 10),
+        ("4MiB", 4 << 20),
+        ("2 MiB", 2 << 20),
+        ("256M", 256 << 20),
+        ("256m", 256 << 20),
+        ("1G", 1 << 30),
+        ("1GiB", 1 << 30),
+        ("1T", 1 << 40),
+        ("1TiB", 1 << 40),
+        ("1KB", 1_000),
+        ("50MB", 50_000_000),
+        ("1GB", 1_000_000_000),
+        ("1TB", 1_000_000_000_000),
+    ] {
+        assert_eq!(parse_bytes(raw).unwrap(), exp, "{raw}");
+    }
+    for bad in [
+        "",
+        "0",
+        "0M",
+        "M",
+        "-1M",
+        "+1M",
+        "1.5M",
+        "2  MiB",
+        "2\tMiB",
+        "256X",
+        "50MB/s",
+        "999999999999999T",
+        "NaN",
+    ] {
+        assert!(parse_bytes(bad).is_err(), "should reject {bad:?}");
+    }
+
+    for (raw, exp) in [
+        ("1", 1),
+        ("50", 50),
+        ("50MB/s", 50),
+        ("50mb/S", 50),
+        (" 100MB/s ", 100),
+        ("1GB/s", 1_000),
+        ("2000KB/s", 2),
+        ("50MiB/s", 52),
+        ("50M/s", 52),
+    ] {
+        assert_eq!(parse_rate_mbps(raw).unwrap(), exp, "{raw}");
+    }
+    for bad in [
+        "",
+        "0",
+        "0MB/s",
+        "500KB/s",
+        "999999B/s",
+        "50/s",
+        "50MB",
+        "50M",
+        "-5",
+        "+5",
+        "1.5MB/s",
+        "50MB /s",
+        "50XB/s",
+        "18446744073710",
+        "99999999999999999999",
+    ] {
+        assert!(parse_rate_mbps(bad).is_err(), "should reject {bad:?}");
+    }
+}
+
+#[test]
+fn resource_presets_toml_overlay_and_validation() {
+    assert_eq!(
+        "Quiet".parse::<ResourcePreset>().unwrap(),
+        ResourcePreset::Quiet
+    );
+    assert_eq!(
+        "balanced".parse::<ResourcePreset>().unwrap(),
+        ResourcePreset::Balanced
+    );
+    assert_eq!(
+        "LUDICROUS".parse::<ResourcePreset>().unwrap(),
+        ResourcePreset::Ludicrous
+    );
+    assert!("turbo".parse::<ResourcePreset>().is_err());
+    assert_eq!("auto".parse::<FastCopyMode>().unwrap(), FastCopyMode::Auto);
+    assert_eq!(
+        "Always".parse::<FastCopyMode>().unwrap(),
+        FastCopyMode::Always
+    );
+    assert_eq!(
+        "never".parse::<FastCopyMode>().unwrap(),
+        FastCopyMode::Never
+    );
+    assert!("maybe".parse::<FastCopyMode>().is_err());
+    assert_eq!(
+        TransportConfig::default(),
+        ResourcePreset::Balanced.config()
+    );
+
+    for preset in [
+        ResourcePreset::Quiet,
+        ResourcePreset::Balanced,
+        ResourcePreset::Ludicrous,
+    ] {
+        let cfg = MudroomConfig {
+            transport: preset.config(),
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(MudroomConfig::from_toml_str(&text).unwrap(), cfg);
+    }
+
+    let cfg = MudroomConfig::from_toml_str(
+        r#"
+[transport]
+preset = "quiet"
+chunk_size = "512K"
+max_ram_bytes = "64M"
+max_mbps = "50MB/s"
+max_iops = 200
+stripe_threshold_bytes = "4MiB"
+fast_copy = "never"
+"#,
+    )
+    .unwrap();
+    let t = &cfg.transport;
+    assert_eq!(t.preset, ResourcePreset::Quiet);
+    assert_eq!(t.threads, Some(2));
+    assert_eq!(t.in_flight_chunks, 2);
+    assert_eq!(t.source_concurrency, Some(2));
+    assert_eq!(t.chunk_size, 512 << 10);
+    assert_eq!(t.max_ram_bytes, 64 << 20);
+    assert_eq!(t.max_mbps, Some(50));
+    assert_eq!(t.max_iops, Some(200));
+    assert_eq!(t.stripe_threshold_bytes, 4 << 20);
+    assert_eq!(t.fast_copy, FastCopyMode::Never);
+
+    for bad in [
+        "[transport]\nchunk_size = \"1MiB\"\nmax_ram_bytes = \"1MiB\"",
+        "[transport]\nchunk_size = \"128MiB\"\nmax_ram_bytes = \"1GiB\"",
+        "[transport]\nmax_mbps = 0",
+        "[transport]\nmax_mbps = \"500KB/s\"",
+        "[transport]\nmax_iops = 0",
+        "[transport]\nstripe_threshold_bytes = 0",
+        "[transport]\nmax_ram_bytes = -1",
+        "[transport]\nmax_ram_bytes = \"bogus\"",
+        "[transport]\nfast_copy = \"nope\"",
+        "[transport]\nunknown_knob = 1",
+    ] {
+        assert!(MudroomConfig::from_toml_str(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn batch_report_tallies_transfer_methods_and_cancelled_not_retryable() {
+    let mk = |method, bytes_read| FileTransferReport {
+        source_key: "f.bin".into(),
+        bytes_read,
+        method: Some(method),
+        ..Default::default()
+    };
+    let rep = BatchTransferReport::from_files(vec![
+        mk(TransferMethod::Stream, 10),
+        mk(TransferMethod::Striped, 20),
+        mk(TransferMethod::KernelCopy, 30),
+        mk(TransferMethod::KernelCopy, 40),
+        mk(TransferMethod::BufferedFallback, 50),
+        FileTransferReport {
+            source_key: "skip.tmp".into(),
+            ignored: true,
+            ..Default::default()
+        },
+        FileTransferReport {
+            source_key: "bad.bin".into(),
+            error: Some("boom".into()),
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(
+        (rep.files_succeeded, rep.files_failed, rep.files_ignored),
+        (5, 1, 1)
+    );
+    assert_eq!(rep.total_bytes_read, 150);
+    assert_eq!(rep.stats.streamed_reads, 1);
+    assert_eq!(rep.stats.striped_reads, 1);
+    assert_eq!(rep.stats.kernel_copies, 2);
+    assert_eq!(rep.stats.buffered_fallbacks, 1);
+    assert!(!TransferError::Cancelled("stop".into()).is_retryable());
+}

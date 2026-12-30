@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::{io::Read, sync::Arc};
 
 use libimg_io::{ByteSink, ByteSource};
@@ -31,8 +32,10 @@ pub enum RangeFallbackPolicy {
 
 /// Two-phase [`ByteSink`] whose uncommitted drop discards staging data without publishing.
 pub trait StagedSink: ByteSink {
-    fn as_byte_sink(&mut self) -> &mut dyn ByteSink;
     fn bytes_written(&self) -> u64;
+    fn local_stage(&mut self) -> Option<(&Path, &mut u64)> {
+        None
+    }
     fn commit(
         self: Box<Self>,
         key: &RelPath,
@@ -52,6 +55,12 @@ pub trait SourceEndpoint: Send + Sync {
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>>;
     fn open_stream(&self, key: &RelPath) -> Result<OpenedStream>;
     fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>>;
+    fn open_random_checked(&self, k: &RelPath, _et: Option<&str>) -> Result<Arc<dyn ByteSource>> {
+        self.open_random(k)
+    }
+    fn local_path(&self, _key: &RelPath) -> Option<PathBuf> {
+        None
+    }
     fn remove(&self, _key: &RelPath) -> Result<()> {
         Err(TransferError::Unsupported(format!("remove {}", self.uri())))
     }

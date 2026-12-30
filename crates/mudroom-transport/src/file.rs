@@ -176,6 +176,9 @@ impl SourceEndpoint for FileEndpoint {
             FileSource::open(&p).map_err(|e| img_err("open", e))?,
         ))
     }
+    fn local_path(&self, key: &RelPath) -> Option<PathBuf> {
+        self.resolve_jailed(key).ok()
+    }
     fn remove(&self, key: &RelPath) -> Result<()> {
         let p = self.resolve_jailed(key)?;
         fs::remove_file(&p).map_err(|e| io_err(format!("remove {p:?}"), e))
@@ -223,11 +226,11 @@ impl ByteSink for FileSink {
     }
 }
 impl StagedSink for FileSink {
-    fn as_byte_sink(&mut self) -> &mut dyn ByteSink {
-        self
-    }
     fn bytes_written(&self) -> u64 {
         self.stage.written
+    }
+    fn local_stage(&mut self) -> Option<(&Path, &mut u64)> {
+        Some((self.stage.tmp.path(), &mut self.stage.written))
     }
     fn commit(
         self: Box<Self>,

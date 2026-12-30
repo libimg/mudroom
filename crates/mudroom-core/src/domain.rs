@@ -34,6 +34,21 @@ macro_rules! str_newtype {
     };
 }
 
+macro_rules! serde_from_str {
+    ($($ty:ty => $label:literal),+ $(,)?) => {$(
+        impl std::str::FromStr for $ty {
+            type Err = $crate::TransferError;
+            fn from_str(s: &str) -> $crate::Result<Self> {
+                let n = s.to_ascii_lowercase().replace('-', "_");
+                let d = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&n);
+                let bad = |_| $crate::TransferError::InvalidConfig(format!("bad {} '{s}'", $label));
+                <Self as serde::Deserialize>::deserialize(d).map_err(bad)
+            }
+        }
+    )+};
+}
+pub(crate) use serde_from_str;
+
 /// 32-byte `blake3` content digest serialized as 64-char lowercase hex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -43,9 +58,8 @@ impl AssetId {
         Self(blake3::Hash::from_bytes(b))
     }
     pub fn from_hex(s: &str) -> Result<Self> {
-        let h = blake3::Hash::from_hex(s);
-        h.map(Self)
-            .map_err(|e| TransferError::InvalidConfig(format!("blake3: {e}")))
+        let bad = |e| TransferError::InvalidConfig(format!("blake3: {e}"));
+        blake3::Hash::from_hex(s).map(Self).map_err(bad)
     }
     pub fn to_hex(self) -> String {
         self.0.to_hex().to_string()
@@ -84,7 +98,7 @@ impl EndpointUri {
         }
         let mut url = Url::parse(input).map_err(|e| bad(&format!("{input}: {e}")))?;
         let s = url.scheme();
-        if !matches!(s, "file" | "http" | "https" | "smb" | "s3" | "sftp") {
+        if s.parse::<EndpointScheme>().is_err() {
             return Err(TransferError::UnsupportedScheme(s.to_owned()));
         }
         if url.password().is_some() {
@@ -109,14 +123,7 @@ impl EndpointUri {
         Ok(Self(url))
     }
     pub fn scheme(&self) -> EndpointScheme {
-        match self.0.scheme() {
-            "file" => EndpointScheme::File,
-            "http" => EndpointScheme::Http,
-            "https" => EndpointScheme::Https,
-            "smb" => EndpointScheme::Smb,
-            "s3" => EndpointScheme::S3,
-            _ => EndpointScheme::Sftp,
-        }
+        self.0.scheme().parse().expect("validated scheme")
     }
     pub fn as_str(&self) -> &str {
         self.0.as_str()
@@ -138,11 +145,8 @@ impl EndpointUri {
     pub fn http_origin(&self) -> Option<(EndpointScheme, String, u16)> {
         let sc = self.scheme();
         let host = sc.is_http().then(|| self.0.host_str())??;
-        Some((
-            sc,
-            host.to_ascii_lowercase(),
-            self.0.port_or_known_default()?,
-        ))
+        let port = self.0.port_or_known_default()?;
+        Some((sc, host.to_ascii_lowercase(), port))
     }
     pub fn split_last_segment(&self) -> Result<(Self, RelPath)> {
         let it = self.0.path_segments().into_iter().flatten();
@@ -184,9 +188,8 @@ pub(crate) fn has_drive_prefix(s: &str) -> bool {
 pub fn validate_single_segment(seg: &str) -> Result<()> {
     let bad = seg.is_empty() || matches!(seg, "." | "..") || seg.contains(['/', '\\']);
     if bad || seg.chars().any(char::is_control) || has_drive_prefix(seg) {
-        return Err(TransferError::PathTraversal(format!(
-            "unsafe segment '{seg}'"
-        )));
+        let m = format!("unsafe segment '{seg}'");
+        return Err(TransferError::PathTraversal(m));
     }
     Ok(())
 }
@@ -198,9 +201,6 @@ pub struct RelPath(String);
 impl RelPath {
     pub fn parse(input: &str) -> Result<Self> {
         let bad = || TransferError::PathTraversal(format!("unsafe path '{input}'"));
-        if input.is_empty() || input.starts_with('/') || input.ends_with('/') {
-            return Err(bad());
-        }
         let ok = input.split('/').all(|s| validate_single_segment(s).is_ok());
         ok.then(|| Self(input.to_owned())).ok_or_else(bad)
     }
@@ -218,9 +218,8 @@ impl RelPath {
     }
     pub fn stem_and_ext(&self) -> (&str, &str) {
         let n = self.file_name();
-        let sp = n.rsplit_once('.');
-        sp.filter(|(s, e)| !s.is_empty() && !e.is_empty())
-            .unwrap_or((n, ""))
+        let ok = |(s, e): &(&str, &str)| !s.is_empty() && !e.is_empty();
+        n.rsplit_once('.').filter(ok).unwrap_or((n, ""))
     }
     pub fn with_numeric_suffix(&self, n: u32) -> Result<Self> {
         let ((stem, ext), p) = (self.stem_and_ext(), self.parent_dir());
@@ -255,8 +254,7 @@ impl EntryMeta {
         (self.size_bytes, self.mtime_ns, self.etag.clone())
     }
     pub fn has_fingerprint(&self) -> bool {
-        let a = self.size_bytes.is_some() || self.mtime_ns.is_some();
-        a || self.etag.is_some() || self.blake3.is_some()
+        self.fingerprint() != (None, None, None) || self.blake3.is_some()
     }
 }
 
@@ -280,10 +278,8 @@ pub struct CaptureMeta {
 impl CaptureMeta {
     pub fn camera_label(&self) -> Option<&str> {
         let it = [self.camera_model.as_deref(), self.camera_make.as_deref()];
-        it.into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|s| !s.is_empty())
+        let mut it = it.into_iter().flatten().map(str::trim);
+        it.find(|s| !s.is_empty())
     }
     pub fn resolved_date(&self) -> Option<NaiveDate> {
         let t = self.capture_time.as_deref();
@@ -313,18 +309,6 @@ pub enum CollisionPolicy {
     Overwrite,
     Fail,
 }
-impl FromStr for CollisionPolicy {
-    type Err = TransferError;
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "skip-if-same-hash" | "skip_if_same_hash" => Ok(Self::SkipIfSameHash),
-            "auto-suffix" | "auto_suffix" => Ok(Self::AutoSuffix),
-            "overwrite" => Ok(Self::Overwrite),
-            "fail" => Ok(Self::Fail),
-            _ => Err(TransferError::InvalidConfig(format!("bad collision '{s}'"))),
-        }
-    }
-}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferMode {
@@ -351,17 +335,8 @@ impl TransferStatus {
         matches!(self, Self::Committed | Self::Skipped)
     }
 }
-impl FromStr for TransferStatus {
-    type Err = TransferError;
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "committed" => Ok(Self::Committed),
-            "skipped" => Ok(Self::Skipped),
-            "failed" => Ok(Self::Failed),
-            _ => Err(TransferError::InvalidConfig(format!("bad status '{s}'"))),
-        }
-    }
-}
+serde_from_str!(EndpointScheme => "scheme", TransferStatus => "status");
+serde_from_str!(CollisionPolicy => "collision");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedDest {
@@ -421,6 +396,28 @@ pub struct DestTransferOutcome {
     pub retryable: bool,
     pub error: Option<String>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferMethod {
+    Stream,
+    Striped,
+    KernelCopy,
+    BufferedFallback,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportStats {
+    pub slab_reuses: u64,
+    pub peak_in_use_bytes: u64,
+    pub total_allocated_bytes: u64,
+    pub bytes_granted: u64,
+    pub ops_granted: u64,
+    pub rate_waits: u64,
+    pub rate_wait_ns: u64,
+    pub kernel_copies: u64,
+    pub buffered_fallbacks: u64,
+    pub striped_reads: u64,
+    pub streamed_reads: u64,
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTransferReport {
     pub source_key: String,
@@ -429,6 +426,7 @@ pub struct FileTransferReport {
     pub source_removed: bool,
     pub ignored: bool,
     pub header_probed: bool,
+    pub method: Option<TransferMethod>,
     pub destinations: Vec<DestTransferOutcome>,
     pub error: Option<String>,
 }
@@ -444,22 +442,28 @@ pub struct BatchTransferReport {
     pub files_failed: usize,
     pub files_ignored: usize,
     pub total_bytes_read: u64,
+    pub stats: TransportStats,
 }
 impl BatchTransferReport {
     pub fn from_files(files: Vec<FileTransferReport>) -> Self {
-        let files_ignored = files.iter().filter(|f| f.ignored).count();
-        let files_succeeded = files.iter().filter(|f| !f.ignored && f.is_ok()).count();
-        let files_failed = files.len() - files_ignored - files_succeeded;
-        let total_bytes_read = files
-            .iter()
-            .fold(0u64, |a, f| a.saturating_add(f.bytes_read));
-        Self {
-            files,
-            files_succeeded,
-            files_failed,
-            files_ignored,
-            total_bytes_read,
+        let mut r = Self::default();
+        for f in &files {
+            match (f.ignored, f.is_ok()) {
+                (true, _) => r.files_ignored += 1,
+                (false, true) => r.files_succeeded += 1,
+                (false, false) => r.files_failed += 1,
+            }
+            r.total_bytes_read = r.total_bytes_read.saturating_add(f.bytes_read);
+            match f.method {
+                Some(TransferMethod::Stream) => r.stats.streamed_reads += 1,
+                Some(TransferMethod::Striped) => r.stats.striped_reads += 1,
+                Some(TransferMethod::KernelCopy) => r.stats.kernel_copies += 1,
+                Some(TransferMethod::BufferedFallback) => r.stats.buffered_fallbacks += 1,
+                None => {}
+            }
         }
+        r.files = files;
+        r
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +509,8 @@ pub enum TransferError {
     Watcher(String),
     #[error("operation not supported: {0}")]
     Unsupported(String),
+    #[error("transfer cancelled: {0}")]
+    Cancelled(String),
 }
 impl TransferError {
     pub const fn is_retryable(&self) -> bool {

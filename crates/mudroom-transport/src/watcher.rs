@@ -14,7 +14,7 @@ use mudroom_core::{
 use notify::event::RemoveKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use crate::{FileEndpoint, ListingResult, SeenStore, SourceEndpoint, io_err};
+use crate::{CancellationToken, FileEndpoint, ListingResult, SeenStore, SourceEndpoint, io_err};
 
 #[derive(Debug, Clone)]
 pub struct PendingCandidate {
@@ -52,12 +52,11 @@ impl QuiescenceGate {
         }
     }
     pub fn drain_ready(&mut self, now: Instant, win: Duration) -> Vec<PendingCandidate> {
-        let mut keys = Vec::new();
-        for (k, c) in &self.0 {
-            if now.saturating_duration_since(c.last_changed) >= win {
-                keys.push(k.clone());
-            }
-        }
+        let ready = |(_, c): &(&String, &PendingCandidate)| {
+            now.saturating_duration_since(c.last_changed) >= win
+        };
+        let it = self.0.iter().filter(ready);
+        let keys: Vec<_> = it.map(|(k, _)| k.clone()).collect();
         keys.into_iter().filter_map(|k| self.0.remove(&k)).collect()
     }
 }
@@ -134,13 +133,13 @@ fn init_watch(
     uri: EndpointUri,
     cfg: WatchConfig,
     store: SeenStore,
-) -> Result<(CoreState, WatcherHandle, Arc<AtomicBool>)> {
+) -> Result<(CoreState, WatcherHandle, CancellationToken)> {
     let bad = cfg.poll_interval.is_zero() || cfg.check_interval.is_zero();
     if bad || cfg.channel_capacity == 0 {
         return Err(TransferError::InvalidConfig("watch cfg must be > 0".into()));
     }
     let ((ev_tx, events), (err_tx, errors)) = (bounded(cfg.channel_capacity), bounded(32));
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = CancellationToken::new();
     let core = CoreState {
         uri: uri.clone(),
         store: store.clone(),
@@ -154,7 +153,7 @@ fn init_watch(
         store,
         events,
         errors,
-        stop: Arc::clone(&stop),
+        stop: stop.clone(),
         handle: None,
     };
     Ok((core, h, stop))
@@ -165,7 +164,7 @@ pub struct WatcherHandle {
     store: SeenStore,
     events: Receiver<WatchEvent>,
     errors: Receiver<TransferError>,
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
     handle: Option<JoinHandle<()>>,
 }
 impl WatcherHandle {
@@ -187,7 +186,7 @@ impl WatcherHandle {
 }
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.cancel();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -257,7 +256,7 @@ impl CoreState {
             self.emit_removed(k);
         }
     }
-    fn emit_ready(&mut self, now: Instant, win: Duration, stop: &AtomicBool) -> bool {
+    fn emit_ready(&mut self, now: Instant, win: Duration, stop: &CancellationToken) -> bool {
         for c in self.gate.drain_ready(now, win) {
             let key = c.entry.key.clone();
             let mut ev = WatchEvent {
@@ -266,7 +265,7 @@ impl CoreState {
                 entry: c.entry,
             };
             loop {
-                if stop.load(Ordering::Acquire) {
+                if stop.is_cancelled() {
                     return false;
                 }
                 match self.ev_tx.send_timeout(ev, Duration::from_millis(50)) {
@@ -364,12 +363,12 @@ fn run_local(
     rx: Receiver<notify::Result<notify::Event>>,
     mut st: LocalState,
     cfg: WatchConfig,
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
 ) {
     if cfg.emit_initial {
         st.scan(false);
     }
-    while !stop.load(Ordering::Acquire) {
+    while !stop.is_cancelled() {
         let wait = cfg.check_interval.max(if st.core.gate.is_empty() {
             Duration::from_millis(50)
         } else {
@@ -409,11 +408,11 @@ fn run_remote(
     src: Arc<dyn SourceEndpoint>,
     cfg: WatchConfig,
     mut core: CoreState,
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
 ) {
     let mut saved = core.store.get_source_etag(&core.uri).ok().flatten();
     let (mut cur_etag, mut snap, mut first) = (saved.clone(), Vec::new(), true);
-    while !stop.load(Ordering::Acquire) {
+    while !stop.is_cancelled() {
         let (res, now, mut ok) = (src.list(cur_etag.as_deref()), Instant::now(), false);
         match res {
             Ok(ListingResult::NotModified) => (ok, first) = (true, false),
@@ -446,14 +445,7 @@ fn run_remote(
         {
             saved.clone_from(&cur_etag);
         }
-        let end = Instant::now() + cfg.poll_interval;
-        while !stop.load(Ordering::Acquire) {
-            let rem = end.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            thread::sleep(rem.min(Duration::from_millis(25)));
-        }
+        stop.wait_timeout(cfg.poll_interval);
     }
 }
 

@@ -167,10 +167,6 @@ impl ByteSink for InstrumentedSink {
 }
 
 impl StagedSink for InstrumentedSink {
-    fn as_byte_sink(&mut self) -> &mut dyn ByteSink {
-        self
-    }
-
     fn bytes_written(&self) -> u64 {
         self.inner.bytes_written()
     }

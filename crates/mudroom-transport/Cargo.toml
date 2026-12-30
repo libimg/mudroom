@@ -18,7 +18,6 @@ libimg-core.workspace = true
 libimg-io.workspace = true
 mudroom-core.workspace = true
 notify.workspace = true
-rayon.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

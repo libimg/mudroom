@@ -1,25 +1,30 @@
-use std::collections::HashMap;
-use std::io::Read;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::{collections::HashMap, fs, fs::File, io::Read, path::Path, thread};
+use std::{panic::AssertUnwindSafe, panic::catch_unwind, sync::Arc, sync::Mutex};
 
-use libimg_core::{ImgError, ResourceBudget};
+use libimg_core::{ImgError, ImgResult, ResourceBudget};
 use libimg_io::{
-    ByteSink, ByteSource, HeaderRing, MultiSink, TeeErrorPolicy, TeeFanout, TeeOptions,
+    ByteRange, ByteSink, ByteSource, CancellationToken, CopyMethod, HeaderRing, HeaderTeeAction,
+    HeaderTeeConfig, HeaderTeeOutcome, IoBudget, MAX_SLAB_COUNT, MAX_TRANSPORT_WORKERS, MultiSink,
+    RateLimiter, RateLimiterStats, SlabHandle, SlabPool, SlabPoolStats, SlabPriority,
+    StripedOptions, StripedReader, TeeErrorPolicy, TeeFanout, TeeOptions, TransportContext,
+    copy_file_fast, stream_header_then_tee,
 };
 use mudroom_core::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     CommitOutcome, DestEndpoint, FileEndpoint, ListingResult, SeenStore, SourceEndpoint,
-    StagedSink, hash_bytes, img_err, is_img_retryable, lock, now_unix_ns, probe_header_bytes,
+    StagedSink, hash_bytes, img_err, io_err, is_img_retryable, lock, now_unix_ns,
+    probe_header_bytes,
 };
 
-const RAYON_MIN: usize = 128 * 1024;
 const JOURNAL_BATCH: usize = 64;
+const MAX_DEFAULT_SLABS: usize = 64;
 type RecBuf = Mutex<Vec<TransferRecord>>;
+type SinkErrs = HashMap<usize, ImgError>;
+type PumpOut = (u64, SinkErrs, TransferMethod);
+type Sink = Box<dyn StagedSink>;
 
 pub struct TransferRequest {
     pub source: Arc<dyn SourceEndpoint>,
@@ -50,43 +55,22 @@ pub struct RemotePreviewReport {
     pub capture: CaptureMeta,
 }
 
-/// Per-endpoint semaphore reserving one extra slot (`limit + 1`) so foreground ops preempt bulk.
-struct Gate {
-    limit: usize,
-    state: Mutex<(usize, usize)>,
-    cv: Condvar,
-}
-struct Permit(Arc<Gate>);
-impl Drop for Permit {
-    fn drop(&mut self) {
-        lock(&self.0.state).0 -= 1;
-        self.0.cv.notify_all();
-    }
-}
-impl Gate {
-    fn acquire(self: &Arc<Self>, fg: bool) -> Permit {
-        let mut s = lock(&self.state);
-        s.1 += usize::from(fg);
-        while if fg {
-            s.0 > self.limit
-        } else {
-            s.1 > 0 || s.0 >= self.limit
-        } {
-            s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
-        }
-        s.1 -= usize::from(fg);
-        s.0 += 1;
-        Permit(Arc::clone(self))
-    }
+enum OpenSrc {
+    Local(std::path::PathBuf),
+    Striped(Arc<dyn ByteSource>, u64),
+    Stream(Box<dyn Read + Send>),
 }
 
 pub struct TransportEngine {
     cfg: TransportConfig,
     budget: ResourceBudget,
     threads: usize,
-    cpu: rayon::ThreadPool,
+    pool: SlabPool,
+    limiter: RateLimiter,
+    cancel: CancellationToken,
     store: Option<SeenStore>,
-    gates: Mutex<HashMap<(bool, EndpointUri), Arc<Gate>>>,
+    /// Per-endpoint 1-byte `SlabPool(limit + 1, 1)` reserving one foreground permit slot.
+    gates: Mutex<HashMap<(bool, EndpointUri), SlabPool>>,
 }
 
 impl TransportEngine {
@@ -94,60 +78,106 @@ impl TransportEngine {
         cfg.validate()?;
         let budget = ResourceBudget {
             max_bytes_read: i64::MAX as u64,
+            max_range_requests: i64::MAX as u64,
             ..Default::default()
         };
         let avail = thread::available_parallelism().map_or(4, |n| n.get());
-        let cap = avail.min(MAX_DEFAULT_THREADS);
-        let threads = cfg.threads.unwrap_or(cap);
-        let cpu = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("mudroom-cpu-{i}"))
-            .build()
-            .map_err(|e| TransferError::Io(format!("cpu pool: {e}"), false))?;
-        let gates = Mutex::new(HashMap::new());
+        let threads = cfg
+            .threads
+            .unwrap_or_else(|| avail.min(MAX_DEFAULT_THREADS));
+        let cap = (cfg.max_ram_bytes / cfg.chunk_size as u64).min(MAX_SLAB_COUNT as u64) as usize;
+        let want = (threads.min(16) * (cfg.in_flight_chunks + 1) + 4).min(MAX_DEFAULT_SLABS);
+        let total = cap.min(want).max(2);
+        let reserved = (total / 4).clamp(1, 4).min(total - 1);
+        let pb = ResourceBudget {
+            max_live_bytes: cfg.max_ram_bytes,
+            max_total_bytes: cfg.max_ram_bytes,
+            ..budget
+        };
+        let pool = SlabPool::with_budget(cfg.chunk_size, total, reserved, &pb);
+        let pool = pool.map_err(|e| img_err("slab pool", e))?;
+        let bps = cfg.max_mbps.map(|m| m * BYTES_PER_MB);
+        let burst = |r: u64| (r / 100).max(1);
+        let io_budget = IoBudget {
+            max_bytes_per_sec: bps,
+            burst_bytes: bps.map(burst),
+            max_iops: cfg.max_iops,
+            burst_iops: cfg.max_iops.map(burst),
+            max_workers: Some(threads.min(MAX_TRANSPORT_WORKERS)),
+            max_in_flight: Some(cfg.in_flight_chunks),
+        };
+        let limiter = RateLimiter::new(io_budget).map_err(|e| img_err("limiter", e))?;
         Ok(Self {
             cfg,
             budget,
             threads,
-            cpu,
+            pool,
+            limiter,
+            cancel: CancellationToken::new(),
             store,
-            gates,
+            gates: Mutex::new(HashMap::new()),
         })
     }
     pub const fn threads(&self) -> usize {
         self.threads
     }
-    fn gate(&self, is_dest: bool, uri: &EndpointUri, lim: usize) -> Arc<Gate> {
-        let mut m = lock(&self.gates);
-        let mk = || {
-            Arc::new(Gate {
-                limit: lim.clamp(1, MAX_CONCURRENCY),
-                state: Mutex::new((0, 0)),
-                cv: Condvar::new(),
-            })
+    pub fn slab_stats(&self) -> SlabPoolStats {
+        self.pool.stats()
+    }
+    pub fn rate_stats(&self) -> RateLimiterStats {
+        self.limiter.stats()
+    }
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+    fn check_cancel(&self, ctx: &str) -> Result<()> {
+        self.cancel.check(ctx).map_err(|e| img_err(ctx, e))
+    }
+    fn ctx(&self, priority: SlabPriority) -> TransportContext<'_> {
+        TransportContext {
+            pool: Some(&self.pool),
+            priority,
+            limiter: Some(&self.limiter),
+            meter: None,
+            cancel: Some(&self.cancel),
+        }
+    }
+    fn tee_opts(&self) -> TeeOptions {
+        TeeOptions {
+            chunk_bytes: self.cfg.chunk_size,
+            fanout: TeeFanout::Parallel,
+            in_flight_chunks: self.cfg.in_flight_chunks,
+            error_policy: TeeErrorPolicy::BestEffort,
+        }
+    }
+    fn permit(&self, d: bool, u: &EndpointUri, l: usize, p: SlabPriority) -> Result<SlabHandle> {
+        let g = {
+            let mut m = lock(&self.gates);
+            let n = l.clamp(1, MAX_CONCURRENCY);
+            let mk = || SlabPool::new(1, n + 1, 1).expect("valid gate bounds");
+            m.entry((d, u.clone())).or_insert_with(mk).clone()
         };
-        Arc::clone(m.entry((is_dest, uri.clone())).or_insert_with(mk))
+        g.acquire_cancellable(p, &self.cancel)
+            .map_err(|e| img_err("gate", e))
     }
     fn src_limit(&self, src: &dyn SourceEndpoint) -> usize {
         let sc = self.cfg.source_concurrency;
-        let n = sc.unwrap_or_else(|| src.concurrency());
-        n.clamp(1, MAX_CONCURRENCY)
+        sc.unwrap_or_else(|| src.concurrency())
+            .clamp(1, MAX_CONCURRENCY)
     }
-    fn read_header(&self, r: &mut dyn Read) -> Result<(HeaderRing, CaptureMeta)> {
+    fn probe_reader(&self, r: &mut dyn Read) -> Result<CaptureMeta> {
         let (sz, b) = (self.cfg.header_probe_bytes, &self.budget);
         let mut ring = HeaderRing::with_budget(sz, b).map_err(|e| img_err("ring", e))?;
         ring.fill_from_reader(r, b).map_err(|e| img_err("hdr", e))?;
-        let cap = self.cpu.install(|| probe_header_bytes(ring.as_slice(), b));
-        Ok((ring, cap))
+        Ok(probe_header_bytes(ring.as_slice(), b))
     }
     pub fn open_random(
         &self,
         src: Arc<dyn SourceEndpoint>,
         key: RelPath,
     ) -> Result<Arc<dyn ByteSource>> {
-        let _p = self
-            .gate(false, src.uri(), self.src_limit(&*src))
-            .acquire(true);
+        let lim = self.src_limit(&*src);
+        let _p = self.permit(false, src.uri(), lim, SlabPriority::Priority)?;
         src.open_random(&key)
     }
     pub fn preview_remote(
@@ -161,8 +191,9 @@ impl TransportEngine {
         let want = size_bytes.map_or(probe, |l| probe.min(l.min(usize::MAX as u64) as usize));
         let (mut buf, mut read, mut reqs) = (vec![0u8; want], 0usize, 0u64);
         while read < want {
-            let r = raw.read_at(read as u64, &mut buf[read..]);
-            let n = r.map_err(|e| img_err("preview", e))?;
+            self.check_cancel("preview")?;
+            let n = raw.read_at(read as u64, &mut buf[read..]);
+            let n = n.map_err(|e| img_err("preview", e))?;
             reqs += 1;
             if n == 0 {
                 break;
@@ -170,7 +201,6 @@ impl TransportEngine {
             read += n;
         }
         buf.truncate(read);
-        let capture = self.cpu.install(|| probe_header_bytes(&buf, &self.budget));
         Ok(RemotePreviewReport {
             uri: src.uri().clone(),
             key,
@@ -179,7 +209,7 @@ impl TransportEngine {
             probe_bytes_read: read,
             range_requests: reqs,
             header_blake3_8: hash_bytes(&buf).short_hex_8(),
-            capture,
+            capture: probe_header_bytes(&buf, &self.budget),
         })
     }
     pub fn plan(
@@ -199,7 +229,7 @@ impl TransportEngine {
                 && !tx.is_ignored(&k)
                 && tx.needs_header_probe_for(&k)
             {
-                cap = Some(self.read_header(&mut src.open_stream(&k)?.reader)?.1);
+                cap = Some(self.probe_reader(&mut src.open_stream(&k)?.reader)?);
             }
             todo.push((e, cap));
         }
@@ -209,8 +239,7 @@ impl TransportEngine {
             && let Some(st) = &self.store
         {
             for it in std::mem::take(&mut plan.items) {
-                let e = &it.source_entry;
-                let mut done = true;
+                let (e, mut done) = (&it.source_entry, true);
                 for d in dests {
                     let r = st.get_transfer(src.uri(), &e.key, d)?;
                     done &= r.is_some_and(|r| r.is_completed_for(e));
@@ -229,39 +258,37 @@ impl TransportEngine {
         Ok(plan)
     }
     pub fn transfer_one(&self, req: TransferRequest) -> Result<FileTransferReport> {
-        self.run_one(req, true, None)
+        self.run_one(req, SlabPriority::Priority, None)
     }
     pub fn transfer_batch(&self, req: BatchTransferRequest) -> Result<BatchTransferReport> {
+        self.check_cancel("batch")?;
         require_dests(&req.destinations)?;
-        let mut entries = match req.entries {
-            Some(v) => v,
-            None => list_entries(&*req.source)?,
-        };
+        let mut entries = req.entries.map_or_else(|| list_entries(&*req.source), Ok)?;
         entries.sort_by(|a, b| a.key.cmp(&b.key));
         if entries.is_empty() {
             return Ok(BatchTransferReport::default());
         }
-        let mut seq = req.transform.config().seq_start;
-        let mut items = Vec::with_capacity(entries.len());
+        let (mut seq, mut items) = (req.transform.config().seq_start, Vec::new());
         for e in entries {
-            let s = seq;
-            if RelPath::parse(&e.key).is_ok_and(|k| !req.transform.is_ignored(&k)) {
-                seq = seq.saturating_add(1);
-            }
-            items.push((e, s));
+            let inc = RelPath::parse(&e.key).is_ok_and(|k| !req.transform.is_ignored(&k));
+            items.push((e, seq));
+            seq = seq.saturating_add(u64::from(inc));
         }
-        let lim = self.src_limit(&*req.source);
-        let workers = self.threads.min(items.len()).min(lim).max(1);
+        let (s0, r0) = (self.pool.stats(), self.limiter.stats());
+        let workers = self
+            .threads
+            .min(items.len())
+            .min(self.src_limit(&*req.source));
         let (next, buf) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
         let results = Mutex::new(vec![None; items.len()]);
         let bbuf = (req.mode == TransferMode::Copy).then_some(&buf);
         let work = || {
-            loop {
+            while !self.cancel.is_cancelled() {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((entry, sequence)) = items.get(i).cloned() else {
                     break;
                 };
-                let key = entry.key.clone();
+                let source_key = entry.key.clone();
                 let one = TransferRequest {
                     source: Arc::clone(&req.source),
                     destinations: req.destinations.clone(),
@@ -271,17 +298,16 @@ impl TransportEngine {
                     sequence,
                     resume: req.resume,
                 };
-                let rep = self
-                    .run_one(one, false, bbuf)
-                    .unwrap_or_else(|e| FileTransferReport {
-                        source_key: key,
-                        error: Some(e.to_string()),
-                        ..Default::default()
-                    });
+                let r = self.run_one(one, SlabPriority::Bulk, bbuf);
+                let rep = r.unwrap_or_else(|e| FileTransferReport {
+                    source_key,
+                    error: Some(e.to_string()),
+                    ..Default::default()
+                });
                 lock(&results)[i] = Some(rep);
             }
         };
-        if workers == 1 {
+        if workers <= 1 {
             work();
         } else {
             thread::scope(|sc| (0..workers).for_each(|_| drop(sc.spawn(work))));
@@ -289,10 +315,18 @@ impl TransportEngine {
         if let Some(st) = &self.store {
             st.upsert_transfers(&std::mem::take(&mut *lock(&buf)))?;
         }
+        self.check_cancel("batch")?;
         let files = results.into_inner().unwrap_or_else(|p| p.into_inner());
-        Ok(BatchTransferReport::from_files(
-            files.into_iter().flatten().collect(),
-        ))
+        let mut rep = BatchTransferReport::from_files(files.into_iter().flatten().collect());
+        let (s1, r1, st) = (self.pool.stats(), self.limiter.stats(), &mut rep.stats);
+        st.slab_reuses = slab_reuses(&s1).saturating_sub(slab_reuses(&s0));
+        st.peak_in_use_bytes = (s1.peak_in_use as u64).saturating_mul(s1.slab_bytes as u64);
+        st.total_allocated_bytes = s1.total_allocated_bytes;
+        st.bytes_granted = r1.bytes_granted.saturating_sub(r0.bytes_granted);
+        st.ops_granted = r1.ops_granted.saturating_sub(r0.ops_granted);
+        st.rate_waits = r1.waits.saturating_sub(r0.waits);
+        st.rate_wait_ns = r1.wait_ns.saturating_sub(r0.wait_ns);
+        Ok(rep)
     }
     fn save(&self, recs: Vec<TransferRecord>, buf: Option<&RecBuf>) -> Result<()> {
         let Some(st) = &self.store else { return Ok(()) };
@@ -305,16 +339,97 @@ impl TransportEngine {
         drop(g);
         flush.map_or(Ok(()), |v| st.upsert_transfers(&v))
     }
+    fn pump_reader(
+        &self,
+        r: &mut dyn Read,
+        sinks: &mut [Sink],
+        ctx: &TransportContext<'_>,
+        h: &mut blake3::Hasher,
+    ) -> Result<PumpOut> {
+        let mut refs: Vec<_> = sinks.iter_mut().map(|s| s as &mut dyn ByteSink).collect();
+        let mut on_c = |c: &[u8]| {
+            h.update(c);
+            Ok(())
+        };
+        let tee = MultiSink::new(self.tee_opts());
+        let p =
+            tee.pump_reader_with_transport(None, r, &mut refs, &self.budget, ctx, Some(&mut on_c));
+        let rep = p.map_err(|e| img_err("stream", e))?;
+        let errs = rep.sink_errors.into_iter().map(|f| (f.index, f.error));
+        Ok((rep.total_bytes, errs.collect(), TransferMethod::Stream))
+    }
+    fn try_fast_copy(
+        &self,
+        src: &Path,
+        sink: &mut dyn StagedSink,
+        ctx: &TransportContext<'_>,
+        h: &mut blake3::Hasher,
+    ) -> Result<Option<PumpOut>> {
+        let Some((dst, written)) = sink.local_stage() else {
+            return Ok(None);
+        };
+        if !same_dev(src, dst) {
+            return Ok(None);
+        }
+        let rep = copy_file_fast(src, dst, &self.budget, ctx).map_err(|e| img_err("copy", e))?;
+        *written = rep.bytes_copied;
+        let method = match (rep.method, self.cfg.fast_copy) {
+            (CopyMethod::KernelCopy, _) => TransferMethod::KernelCopy,
+            (CopyMethod::BufferedFallback, FastCopyMode::Always) => {
+                return Err(TransferError::Unsupported("fast copy fell back".into()));
+            }
+            (CopyMethod::BufferedFallback, _) => TransferMethod::BufferedFallback,
+        };
+        let mut f = File::open(dst).map_err(|e| io_err("open staged", e))?;
+        let mut hctx = *ctx;
+        hctx.limiter = None;
+        let hashed = self.pump_reader(&mut f, &mut [], &hctx, h)?.0;
+        if hashed != rep.bytes_copied {
+            let m = format!("{} != {hashed}", rep.bytes_copied);
+            return Err(TransferError::SizeMismatch(m));
+        }
+        let errs = sink.finish().err().into_iter().map(|e| (0, e)).collect();
+        Ok(Some((rep.bytes_copied, errs, method)))
+    }
+    fn pump_striped(
+        &self,
+        raw: &dyn ByteSource,
+        (len, exp, workers): (u64, Option<u64>, usize),
+        sinks: &mut [Sink],
+        ctx: &TransportContext<'_>,
+        h: &mut blake3::Hasher,
+    ) -> Result<PumpOut> {
+        if let Some(e) = exp.filter(|&x| x != len) {
+            return Err(TransferError::SizeMismatch(format!("{e} != {len}")));
+        }
+        let opts = StripedOptions {
+            stripe_bytes: self.cfg.chunk_size,
+            workers: Some(workers.clamp(1, MAX_TRANSPORT_WORKERS)),
+            ..StripedOptions::from_io_budget(&self.limiter.budget())
+        };
+        let range = ByteRange::new(0, len).map_err(|e| img_err("range", e))?;
+        let mut errs = HashMap::new();
+        let on_c = |_, c: &[u8]| {
+            h.update(c);
+            for_live(sinks, &mut errs, |s| s.write_chunk(c));
+            Ok(())
+        };
+        let sr = StripedReader::new(opts).stream_range(raw, range, &self.budget, ctx, on_c);
+        let sr = sr.map_err(|e| img_err("stripe", e))?;
+        for_live(sinks, &mut errs, |s| s.finish());
+        Ok((sr.bytes_read, errs, TransferMethod::Striped))
+    }
     fn run_one(
         &self,
         req: TransferRequest,
-        fg: bool,
+        prio: SlabPriority,
         buf: Option<&RecBuf>,
     ) -> Result<FileTransferReport> {
+        self.check_cancel("transfer")?;
         require_dests(&req.destinations)?;
         let src_key = RelPath::parse(&req.entry.key)?;
         if req.transform.is_ignored(&src_key) {
-            return Ok(ignored_report(req.entry.key));
+            return Ok(empty_rep(req.entry.key, true, false, Vec::new()));
         }
         let (src_uri, n) = (req.source.uri().clone(), req.destinations.len());
         let (mut outs, mut att, mut active) = (vec![None; n], vec![0u32; n], Vec::new());
@@ -327,8 +442,12 @@ impl TransportEngine {
                 let done = req.resume && r.is_completed_for(&req.entry);
                 if done && resume_dest_ok(req.mode, &**d, &req.entry, &r)? {
                     rhash = rhash.or(r.blake3);
-                    let dk = r.outcome.dest_key.clone();
-                    outs[i] = Some(ok_out(d.uri(), dk, TransferStatus::Skipped, 0));
+                    outs[i] = Some(ok_out(
+                        d.uri(),
+                        r.outcome.dest_key,
+                        TransferStatus::Skipped,
+                        0,
+                    ));
                     continue;
                 }
             }
@@ -345,104 +464,164 @@ impl TransportEngine {
                 ..Default::default()
             });
         }
-
-        let sp = self
-            .gate(false, &src_uri, self.src_limit(&*req.source))
-            .acquire(fg);
-        let opened = req.source.open_stream(&src_key)?;
-        if let (Some(exp), Some(got)) = (&req.entry.etag, &opened.meta.etag)
-            && exp != got
-        {
-            return Err(TransferError::EtagChanged(format!(
-                "{src_key}: {exp} -> {got}"
-            )));
+        let always = self.cfg.fast_copy == FastCopyMode::Always;
+        let throttled = self.limiter.is_rate_limited();
+        let unsup = |m: &str| TransferError::Unsupported(m.into());
+        if always && (active.len() != 1 || throttled) {
+            return Err(unsup("fast copy requires unthrottled 1->1 transfer"));
         }
-        let (mut reader, entry) = (opened.reader, merge_meta(&req.entry, opened.meta));
-        let header_probed = req.transform.needs_header_probe_for(&src_key);
-        let (hdr, cap) = match header_probed {
-            true => {
-                let (r, c) = self.read_header(&mut reader)?;
-                (Some(r), Some(c))
+
+        let slim = self.src_limit(&*req.source);
+        let sp = self.permit(false, &src_uri, slim, prio)?;
+        let probed = req.transform.needs_header_probe_for(&src_key);
+        let (ctx, mut hasher) = (self.ctx(prio), blake3::Hasher::new());
+        let (mut recs, mut dp, mut sidx) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut init_opt, mut cap) = (None, None);
+        let mut stage = |e: &EntryMeta, c: Option<&CaptureMeta>| -> Result<Vec<Sink>> {
+            let Some(init) = req.transform.resolve(e, c, req.sequence, e.blake3)? else {
+                return Ok(Vec::new());
+            };
+            let hint = if init.hash_pending && init.path.parent_dir().contains(PENDING_BLAKE3_8) {
+                RelPath::parse(init.path.file_name())?
+            } else {
+                init.path.clone()
+            };
+            // Acquire destination permits in canonical URI order to prevent deadlock.
+            let mut order = active.clone();
+            order.sort_by(|&a, &b| req.destinations[a].uri().cmp(req.destinations[b].uri()));
+            order.dedup_by(|&mut a, &mut b| req.destinations[a].uri() == req.destinations[b].uri());
+            for i in order {
+                let d = &req.destinations[i];
+                dp.push(self.permit(true, d.uri(), d.concurrency(), prio)?);
             }
-            false => (None, None),
-        };
-        let res = req
-            .transform
-            .resolve(&entry, cap.as_ref(), req.sequence, entry.blake3)?;
-        let Some(init) = res else {
-            return Ok(ignored_report(entry.key));
-        };
-        let hint = if init.hash_pending && init.path.parent_dir().contains(PENDING_BLAKE3_8) {
-            RelPath::parse(init.path.file_name())?
-        } else {
-            init.path.clone()
-        };
-
-        // Acquire destination permits in canonical URI order to prevent deadlock.
-        let mut order = active.clone();
-        order.sort_by(|&a, &b| req.destinations[a].uri().cmp(req.destinations[b].uri()));
-        order.dedup_by(|&mut a, &mut b| req.destinations[a].uri() == req.destinations[b].uri());
-        let acq = |&i: &usize| {
-            let d = &req.destinations[i];
-            self.gate(true, d.uri(), d.concurrency()).acquire(fg)
-        };
-        let _dp: Vec<_> = order.iter().map(acq).collect();
-
-        let (mut staged, mut recs) = (Vec::new(), Vec::new());
-        for i in active {
-            let d = &req.destinations[i];
-            match d.open_staged(&hint) {
-                Ok(s) => staged.push((i, s)),
-                Err(e) => {
-                    let o = fail_out(d.uri(), &init.path, e.is_retryable(), e.to_string());
-                    recs.push(mk_rec(&src_uri, &entry, &o, None, att[i].saturating_add(1)));
-                    outs[i] = Some(o);
+            let mut sinks = Vec::new();
+            for &i in &active {
+                let d = &req.destinations[i];
+                match d.open_staged(&hint) {
+                    Ok(s) => {
+                        sidx.push(i);
+                        sinks.push(s);
+                    }
+                    Err(err) => {
+                        let o = fail_out(d.uri(), &init.path, err.is_retryable(), err.to_string());
+                        recs.push(mk_rec(&src_uri, e, &o, None, att[i].saturating_add(1)));
+                        outs[i] = Some(o);
+                    }
                 }
             }
-        }
-        if staged.is_empty() {
-            self.save(recs, buf)?;
-            return Ok(FileTransferReport {
-                source_key: entry.key,
-                header_probed,
-                destinations: outs.into_iter().flatten().collect(),
-                ..Default::default()
-            });
-        }
+            init_opt = Some(init);
+            Ok(sinks)
+        };
 
-        let tee = MultiSink::new(TeeOptions {
-            chunk_bytes: self.cfg.chunk_size,
-            fanout: TeeFanout::Parallel,
-            in_flight_chunks: self.cfg.in_flight_chunks,
-            error_policy: TeeErrorPolicy::BestEffort,
-        });
-        let mut hasher = blake3::Hasher::new();
-        let pump = {
-            let mut refs: Vec<&mut dyn ByteSink> = Vec::with_capacity(staged.len());
-            for (_, s) in &mut staged {
-                refs.push(s.as_byte_sink());
-            }
+        let (entry, mut sinks, pumped) = if probed && !always {
+            let (mut r, entry) = open_checked(&req, &src_key)?;
+            let hcfg = HeaderTeeConfig {
+                header_bytes: self.cfg.header_probe_bytes,
+                tee: self.tee_opts(),
+                transport: ctx,
+            };
+            let mut cb_err = None;
+            let on_h = |pfx: &[u8]| {
+                cap = Some(probe_header_bytes(pfx, &self.budget));
+                match stage(&entry, cap.as_ref()) {
+                    Ok(sinks) if !sinks.is_empty() => Ok(HeaderTeeAction::Tee {
+                        sinks,
+                        range_taps: Vec::new(),
+                    }),
+                    Ok(_) => Ok(HeaderTeeAction::Skip),
+                    Err(e) => {
+                        cb_err = Some(e);
+                        Ok(HeaderTeeAction::Skip)
+                    }
+                }
+            };
             let mut on_c = |c: &[u8]| {
-                if c.len() >= RAYON_MIN {
-                    self.cpu.install(|| hasher.update_rayon(c));
-                } else {
-                    hasher.update(c);
-                }
+                hasher.update(c);
                 Ok(())
             };
-            tee.pump_reader(
-                hdr.as_ref(),
-                &mut reader,
-                &mut refs,
-                &self.budget,
-                Some(&mut on_c),
-            )
+            let out = stream_header_then_tee(&mut r, &hcfg, &self.budget, on_h, Some(&mut on_c));
+            if let Some(e) = cb_err {
+                return Err(e);
+            }
+            match out {
+                Ok(HeaderTeeOutcome::Skipped { .. }) => {
+                    let ig = init_opt.is_none();
+                    self.save(recs, buf)?;
+                    return Ok(empty_rep(entry.key, ig, !ig, outs));
+                }
+                Ok(HeaderTeeOutcome::Streamed { sinks, report }) => {
+                    let errs = report.sink_errors.into_iter().map(|f| (f.index, f.error));
+                    let p = Ok((report.total_bytes, errs.collect(), TransferMethod::Stream));
+                    (entry, sinks, p)
+                }
+                Err(e) => (entry, Vec::new(), Err(img_err("stream", e))),
+            }
+        } else {
+            let can_fast = self.cfg.fast_copy != FastCopyMode::Never && !throttled;
+            let want_fast = can_fast && active.len() == 1;
+            let can_stripe = src_uri.scheme().is_http() || active.len() == 1;
+            let do_stripe = |sz: Option<u64>| {
+                can_stripe && sz.is_some_and(|s| s >= self.cfg.stripe_threshold_bytes)
+            };
+            let (entry, src) = if want_fast && let Some(p) = req.source.local_path(&src_key) {
+                let nf = || TransferError::NotFound(src_key.to_string());
+                let m = req.source.stat(&src_key)?.ok_or_else(nf)?;
+                if probed {
+                    let mut f = File::open(&p).map_err(|e| io_err("open", e))?;
+                    cap = Some(self.probe_reader(&mut f)?);
+                }
+                (merge_meta(&req.entry, m), OpenSrc::Local(p))
+            } else if always {
+                if src_uri.scheme() == EndpointScheme::File {
+                    req.source.stat(&src_key)?;
+                }
+                return Err(unsup("fast copy requires local file source"));
+            } else {
+                open_src(&req, &src_key, do_stripe(req.entry.size_bytes))?
+            };
+            let mut sinks = stage(&entry, cap.as_ref())?;
+            if sinks.is_empty() {
+                let ig = init_opt.is_none();
+                self.save(recs, buf)?;
+                return Ok(empty_rep(entry.key, ig, !ig && probed, outs));
+            }
+            let (exp, sw) = (entry.size_bytes, slim.min(self.threads));
+            let fast = match &src {
+                OpenSrc::Local(lp) => self.try_fast_copy(lp, &mut *sinks[0], &ctx, &mut hasher),
+                _ => Ok(None),
+            };
+            let p = match fast {
+                Ok(Some(v)) => Ok(v),
+                Err(e) => Err(e),
+                Ok(None) if always => Err(unsup("fast copy requires same-FS local dest")),
+                Ok(None) => {
+                    let s = match src {
+                        OpenSrc::Local(_) => {
+                            open_src(&req, &src_key, do_stripe(exp)).map(|(_, s)| s)
+                        }
+                        other => Ok(other),
+                    };
+                    s.and_then(|s| match s {
+                        OpenSrc::Striped(raw, l) => {
+                            self.pump_striped(&*raw, (l, exp, sw), &mut sinks, &ctx, &mut hasher)
+                        }
+                        OpenSrc::Stream(mut r) => {
+                            self.pump_reader(&mut r, &mut sinks, &ctx, &mut hasher)
+                        }
+                        OpenSrc::Local(_) => unreachable!(),
+                    })
+                }
+            };
+            (entry, sinks, p)
         };
-        drop((reader, sp));
+        drop(sp);
 
+        let Some(init) = init_opt else {
+            return Err(pumped.unwrap_err());
+        };
         let digest = AssetId(hasher.finalize());
-        let verified = pump.map_err(|e| img_err("stream", e)).and_then(|rep| {
-            verify_stream(&src_key, &entry, rep.total_bytes, digest)?;
+        let verified = pumped.and_then(|(total, errs, method)| {
+            verify_stream(&src_key, &entry, total, digest)?;
             let fk = if init.hash_pending {
                 let r = req
                     .transform
@@ -451,13 +630,13 @@ impl TransportEngine {
             } else {
                 init.path.clone()
             };
-            Ok((rep, fk))
+            Ok((total, errs, method, fk))
         });
-        let (rep, fk) = match verified {
+        let (total, errs, method, fk) = match verified {
             Ok(v) => v,
             Err(e) => {
-                for (i, s) in staged {
-                    s.abort();
+                sinks.drain(..).for_each(StagedSink::abort);
+                for i in sidx {
                     let u = req.destinations[i].uri();
                     let o = fail_out(u, &init.path, e.is_retryable(), e.to_string());
                     recs.push(mk_rec(&src_uri, &entry, &o, None, att[i].saturating_add(1)));
@@ -467,13 +646,9 @@ impl TransportEngine {
             }
         };
 
-        let errs: HashMap<_, _> = rep
-            .sink_errors
-            .into_iter()
-            .map(|f| (f.index, f.error))
-            .collect();
-        let (col, total) = (req.transform.config().collision, rep.total_bytes);
-        let fin = |(slot, (i, s)): (usize, (usize, Box<dyn StagedSink>))| {
+        let col = req.transform.config().collision;
+        let staged: Vec<_> = sidx.into_iter().zip(sinks).collect();
+        let fin = |(slot, (i, s)): (usize, (usize, Sink))| {
             let u = req.destinations[i].uri();
             (
                 i,
@@ -490,13 +665,8 @@ impl TransportEngine {
             })
         };
         for (i, o) in done {
-            recs.push(mk_rec(
-                &src_uri,
-                &entry,
-                &o,
-                Some(digest),
-                att[i].saturating_add(1),
-            ));
+            let a = att[i].saturating_add(1);
+            recs.push(mk_rec(&src_uri, &entry, &o, Some(digest), a));
             outs[i] = Some(o);
         }
         self.save(recs, buf)?;
@@ -508,13 +678,69 @@ impl TransportEngine {
             blake3: Some(digest),
             source_removed,
             ignored: false,
-            header_probed,
+            header_probed: probed,
+            method: Some(method),
             destinations,
             error: None,
         })
     }
 }
 
+fn slab_reuses(s: &SlabPoolStats) -> u64 {
+    let acq = s.acquires_bulk.saturating_add(s.acquires_priority);
+    acq.saturating_sub(s.peak_in_use as u64)
+}
+fn same_dev(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+fn open_checked(req: &TransferRequest, key: &RelPath) -> Result<(Box<dyn Read + Send>, EntryMeta)> {
+    let o = req.source.open_stream(key)?;
+    if let (Some(exp), Some(got)) = (&req.entry.etag, &o.meta.etag)
+        && exp != got
+    {
+        return Err(TransferError::EtagChanged(format!("{key}: {exp} -> {got}")));
+    }
+    Ok((o.reader, merge_meta(&req.entry, o.meta)))
+}
+fn for_live(sinks: &mut [Sink], errs: &mut SinkErrs, f: impl Fn(&mut Sink) -> ImgResult<()>) {
+    for (i, s) in sinks.iter_mut().enumerate() {
+        if !errs.contains_key(&i)
+            && let Err(e) = f(s)
+        {
+            errs.insert(i, e);
+        }
+    }
+}
+fn open_src(r: &TransferRequest, key: &RelPath, stripe: bool) -> Result<(EntryMeta, OpenSrc)> {
+    if stripe {
+        let et = r.entry.etag.as_deref();
+        match r.source.open_random_checked(key, et) {
+            Ok(raw) if raw.is_seekable() && raw.len().is_some() => {
+                let (len, mut e) = (raw.len().unwrap(), r.entry.clone());
+                if e.mtime_ns.is_none()
+                    && r.source.local_path(key).is_some()
+                    && let Some(m) = r.source.stat(key)?
+                {
+                    e = merge_meta(&e, m);
+                }
+                return Ok((e, OpenSrc::Striped(raw, len)));
+            }
+            Ok(_) | Err(TransferError::RangeUnsupported(_) | TransferError::Unsupported(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let (rd, e) = open_checked(r, key)?;
+    Ok((e, OpenSrc::Stream(rd)))
+}
 fn require_dests(d: &[Arc<dyn DestEndpoint>]) -> Result<()> {
     if d.is_empty() {
         return Err(TransferError::InvalidConfig("need >= 1 destination".into()));
@@ -549,7 +775,7 @@ fn verify_stream(key: &RelPath, e: &EntryMeta, total: u64, digest: AssetId) -> R
 }
 fn commit_one(
     uri: &EndpointUri,
-    sink: Box<dyn StagedSink>,
+    sink: Sink,
     err: Option<&ImgError>,
     key: &RelPath,
     total: u64,
@@ -572,18 +798,16 @@ fn commit_one(
     }
 }
 fn resume_dest_ok(
-    mode: TransferMode,
+    m: TransferMode,
     d: &dyn DestEndpoint,
     e: &EntryMeta,
     r: &TransferRecord,
 ) -> Result<bool> {
-    if mode != TransferMode::Move {
+    if m != TransferMode::Move {
         return Ok(true);
     }
-    let Some(dk) = &r.outcome.dest_key else {
-        return Ok(false);
-    };
-    let Some(dm) = d.stat(dk)? else {
+    let dk = r.outcome.dest_key.as_ref();
+    let Some(dm) = dk.map(|k| d.stat(k)).transpose()?.flatten() else {
         return Ok(false);
     };
     let sz_bad = matches!((e.size_bytes, dm.size_bytes), (Some(a), Some(b)) if a != b);
@@ -600,8 +824,7 @@ fn maybe_remove(
     if req.mode != TransferMode::Move || !all_ok || matches_dest(src_uri, src_key, outs) {
         return Ok(false);
     }
-    req.source.remove(src_key)?;
-    Ok(true)
+    req.source.remove(src_key).map(|()| true)
 }
 fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOutcome]) -> bool {
     let src_j = src_uri.join_key(src_key).ok();
@@ -610,7 +833,7 @@ fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOu
         FileEndpoint::from_uri(u).ok()?.resolve_jailed(k).ok()
     };
     let src_p = file_of(src_uri, src_key);
-    let src_c = src_p.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
+    let src_c = src_p.as_ref().and_then(|p| fs::canonicalize(p).ok());
     for o in outs.iter().filter(|o| o.status.is_done()) {
         let Some(dk) = &o.dest_key else { return true };
         if let Ok(dj) = o.dest_uri.join_key(dk)
@@ -619,7 +842,7 @@ fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOu
             return true;
         }
         if let (Some(sp), Some(dp)) = (&src_p, file_of(&o.dest_uri, dk)) {
-            let dc = std::fs::canonicalize(&dp).ok();
+            let dc = fs::canonicalize(&dp).ok();
             if sp == &dp || (src_c.is_some() && src_c == dc) {
                 return true;
             }
@@ -642,10 +865,17 @@ fn fail_out(u: &EndpointUri, k: &RelPath, retryable: bool, msg: String) -> DestT
     (o.retryable, o.error) = (retryable, Some(msg));
     o
 }
-fn ignored_report(source_key: String) -> FileTransferReport {
+fn empty_rep(
+    source_key: String,
+    ignored: bool,
+    header_probed: bool,
+    outs: Vec<Option<DestTransferOutcome>>,
+) -> FileTransferReport {
     FileTransferReport {
         source_key,
-        ignored: true,
+        ignored,
+        header_probed,
+        destinations: outs.into_iter().flatten().collect(),
         ..Default::default()
     }
 }

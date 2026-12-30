@@ -18,8 +18,8 @@ use ureq::http::{HeaderMap, Request, Response, request::Builder};
 use ureq::{Agent, Body, SendBody};
 
 use crate::{
-    CommitOutcome, DestEndpoint, ListingResult, OpenedStream, RangeFallbackPolicy, STAGING_PREFIX,
-    SourceEndpoint, StagedSink, TempStage, hash_reader, io_err, to_img_io,
+    CommitOutcome, DestEndpoint, ETAG_CHANGED, ListingResult, OpenedStream, RangeFallbackPolicy,
+    STAGING_PREFIX, SourceEndpoint, StagedSink, TempStage, hash_reader, io_err, to_img_io,
 };
 
 pub const HEADER_BLAKE3: &str = "X-Mudroom-Blake3";
@@ -221,6 +221,60 @@ impl HttpEndpoint {
             }
         }
     }
+    fn open_range(
+        &self,
+        key: &RelPath,
+        exp: Option<&str>,
+        fb: bool,
+    ) -> Result<Arc<dyn ByteSource>> {
+        let url = self.uri.join_key(key)?;
+        let head = self.send("HEAD", &url, &[])?;
+        check_ok(head.status().as_u16(), &url, "HEAD")?;
+        let mut len = content_len(head.headers());
+        let mut etag = hdr(head.headers(), "etag").map(str::to_owned);
+        let ar = hdr(head.headers(), "accept-ranges").map(|s| s.trim().to_ascii_lowercase());
+        drop(head);
+        let chk = |got: Option<&str>| match (exp, got) {
+            (Some(e), Some(g)) if e != g => {
+                Err(TransferError::EtagChanged(format!("{key}: {e} -> {g}")))
+            }
+            _ => Ok(()),
+        };
+        chk(etag.as_deref())?;
+        let empty = || Ok(Arc::new(MemorySource::from(Vec::new())) as Arc<dyn ByteSource>);
+        if len == Some(0) {
+            return empty();
+        }
+        let ok = match ar.as_deref() {
+            Some(v) if v.split(',').any(|t| t.trim() == "bytes") => true,
+            Some("none") => false,
+            _ => {
+                let mut p = self.send("GET", &url, &[("Range", "bytes=0-0")])?;
+                let cr = hdr(p.headers(), "content-range").and_then(parse_content_range);
+                match (p.status().as_u16(), cr) {
+                    (206, Some(ContentRange::Bytes(0, 0, tot))) => {
+                        let pet = hdr(p.headers(), "etag").map(str::to_owned);
+                        chk(pet.as_deref())?;
+                        len = tot.or_else(|| len.filter(|_| pet.is_none() || pet == etag));
+                        etag = pet.or(etag);
+                        let _ = p.body_mut().as_reader().read(&mut [0u8; 1]);
+                        true
+                    }
+                    (416, Some(ContentRange::Unsatisfied(0))) => return empty(),
+                    _ => false,
+                }
+            }
+        };
+        if ok {
+            let etag = etag.or_else(|| exp.map(str::to_owned));
+            let ep = self.clone();
+            return Ok(Arc::new(HttpRange { ep, url, len, etag }));
+        }
+        match (fb, self.cfg.range_fallback) {
+            (true, RangeFallbackPolicy::BufferFull(max)) => self.buffer_full(&url, len, max),
+            _ => Err(TransferError::RangeUnsupported(url)),
+        }
+    }
 }
 
 impl SourceEndpoint for HttpEndpoint {
@@ -283,44 +337,10 @@ impl SourceEndpoint for HttpEndpoint {
         Ok(OpenedStream { reader, meta })
     }
     fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>> {
-        let url = self.uri.join_key(key)?;
-        let head = self.send("HEAD", &url, &[])?;
-        check_ok(head.status().as_u16(), &url, "HEAD")?;
-        let mut len = content_len(head.headers());
-        let mut etag = hdr(head.headers(), "etag").map(str::to_owned);
-        let ar = hdr(head.headers(), "accept-ranges").map(|s| s.trim().to_ascii_lowercase());
-        drop(head);
-        let empty = || Ok(Arc::new(MemorySource::from(Vec::new())) as Arc<dyn ByteSource>);
-        if len == Some(0) {
-            return empty();
-        }
-        let ok = match ar.as_deref() {
-            Some(v) if v.split(',').any(|t| t.trim() == "bytes") => true,
-            Some("none") => false,
-            _ => {
-                let mut p = self.send("GET", &url, &[("Range", "bytes=0-0")])?;
-                let cr = hdr(p.headers(), "content-range").and_then(parse_content_range);
-                match (p.status().as_u16(), cr) {
-                    (206, Some(ContentRange::Bytes(0, 0, tot))) => {
-                        let pet = hdr(p.headers(), "etag").map(str::to_owned);
-                        len = tot.or_else(|| len.filter(|_| pet.is_none() || pet == etag));
-                        etag = pet.or(etag);
-                        let _ = p.body_mut().as_reader().read(&mut [0u8; 1]);
-                        true
-                    }
-                    (416, Some(ContentRange::Unsatisfied(0))) => return empty(),
-                    _ => false,
-                }
-            }
-        };
-        if ok {
-            let ep = self.clone();
-            return Ok(Arc::new(HttpRange { ep, url, len, etag }));
-        }
-        match self.cfg.range_fallback {
-            RangeFallbackPolicy::Fail => Err(TransferError::RangeUnsupported(url)),
-            RangeFallbackPolicy::BufferFull(max) => self.buffer_full(&url, len, max),
-        }
+        self.open_range(key, None, true)
+    }
+    fn open_random_checked(&self, key: &RelPath, et: Option<&str>) -> Result<Arc<dyn ByteSource>> {
+        self.open_range(key, et, false)
     }
     fn remove(&self, key: &RelPath) -> Result<()> {
         let url = self.uri.join_key(key)?;
@@ -384,7 +404,7 @@ impl ByteSource for HttpRange {
         let st = resp.status().as_u16();
         let cr = hdr(resp.headers(), "content-range").and_then(parse_content_range);
         if st == 412 {
-            return Err(err(format!("ETag changed (412) for {}", self.url)));
+            return Err(err(format!("{ETAG_CHANGED} (412) for {}", self.url)));
         }
         if st == 416 && matches!(cr, Some(ContentRange::Unsatisfied(t)) if off >= t) {
             return Ok(0);
@@ -395,7 +415,7 @@ impl ByteSource for HttpRange {
         if let (Some(exp), Some(got)) = (&self.etag, hdr(resp.headers(), "etag"))
             && exp != got
         {
-            return Err(err(format!("ETag changed ({exp} -> {got})")));
+            return Err(err(format!("{ETAG_CHANGED} ({exp} -> {got})")));
         }
         let Some(ContentRange::Bytes(s, ce, _)) = cr else {
             return Err(err("missing/invalid Content-Range".into()));
@@ -423,9 +443,6 @@ impl ByteSink for HttpSink {
     }
 }
 impl StagedSink for HttpSink {
-    fn as_byte_sink(&mut self) -> &mut dyn ByteSink {
-        self
-    }
     fn bytes_written(&self) -> u64 {
         self.1.written
     }

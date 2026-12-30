@@ -135,15 +135,13 @@ fn has_var(parts: &[Part], names: &[&str]) -> bool {
 }
 
 fn compile_steps(steps: &[TransformStep]) -> Result<Vec<Step>> {
-    let mut out = Vec::with_capacity(steps.len());
-    for s in steps {
-        let re = match &s.transform {
-            TextTransform::RegexReplace { pattern, .. } => Some(Regex::new(pattern).map_err(terr)?),
-            _ => None,
-        };
-        out.push((s.clone(), re));
-    }
-    Ok(out)
+    let mk = |s: &TransformStep| match &s.transform {
+        TextTransform::RegexReplace { pattern, .. } => {
+            Ok((s.clone(), Some(Regex::new(pattern).map_err(terr)?)))
+        }
+        _ => Ok((s.clone(), None)),
+    };
+    steps.iter().map(mk).collect()
 }
 
 fn apply_steps(mut val: String, target: TransformTarget, steps: &[Step]) -> String {
@@ -228,8 +226,8 @@ impl PathTransform {
         &self.config
     }
     pub fn needs_header_probe(&self) -> bool {
-        has_var(&self.default_tpl, EXIF_VARS)
-            || self.routes.iter().any(|r| has_var(&r.2, EXIF_VARS))
+        let rt = self.routes.iter().any(|r| has_var(&r.2, EXIF_VARS));
+        has_var(&self.default_tpl, EXIF_VARS) || rt
     }
     pub fn needs_header_probe_for(&self, key: &RelPath) -> bool {
         has_var(self.select(key).1, EXIF_VARS)
@@ -287,11 +285,7 @@ impl PathTransform {
             let drop_s = std::mem::take(&mut skip_slash);
             let Part::Var(v) = part else {
                 let Part::Lit(s) = part else { unreachable!() };
-                let s = if drop_s {
-                    s.strip_prefix('/').unwrap_or(s)
-                } else {
-                    s
-                };
+                let s = drop_s.then(|| s.strip_prefix('/')).flatten().unwrap_or(s);
                 out.push_str(s);
                 continue;
             };
@@ -306,9 +300,7 @@ impl PathTransform {
                 "src_dir" => out.push_str(&src_dir),
                 "stem" => out.push_str(&stem),
                 "ext" | "ext_lower" if ext.is_empty() => {
-                    if out.ends_with('.') {
-                        out.pop();
-                    }
+                    out.truncate(out.strip_suffix('.').map_or(out.len(), str::len));
                 }
                 "ext" => out.push_str(ext),
                 "ext_lower" => out.push_str(&ext.to_ascii_lowercase()),
@@ -344,14 +336,11 @@ impl PathTransform {
                 skipped.push(PlannedSkip { key, reason });
                 continue;
             };
-            let dk = match (taken.contains(&res.path), self.config.collision) {
-                (true, CollisionPolicy::AutoSuffix) => {
-                    next_suffix(&res.path, |p| taken.contains(p))?
-                }
-                (true, CollisionPolicy::Fail) => {
-                    return Err(TransferError::Collision(res.path.to_string()));
-                }
-                _ => res.path.clone(),
+            let (p, col) = (res.path, self.config.collision);
+            let dk = match (taken.contains(&p), col) {
+                (true, CollisionPolicy::AutoSuffix) => next_suffix(&p, |c| taken.contains(c))?,
+                (true, CollisionPolicy::Fail) => return Err(TransferError::Collision(p.into())),
+                _ => p,
             };
             taken.insert(dk.clone());
             let mk = |ep: &EndpointUri| PlannedDest {

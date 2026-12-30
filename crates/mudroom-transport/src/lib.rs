@@ -29,9 +29,13 @@ pub use engine::{BatchTransferRequest, RemotePreviewReport, TransferRequest, Tra
 pub use file::FileEndpoint;
 pub use http::{HttpConfig, HttpEndpoint, HttpUploadMode};
 pub use journal::SeenStore;
+pub use libimg_io::{
+    CancellationToken, CopyMethod, CopyReport, RateLimiterStats, SlabPoolStats, SlabPriority,
+};
 pub use watcher::{QuiescenceGate, WatchConfig, Watcher, WatcherHandle};
 
 pub const STAGING_PREFIX: &str = ".mudroom-part-";
+pub(crate) const ETAG_CHANGED: &str = "ETag changed";
 
 pub fn open_source(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn SourceEndpoint>> {
     match uri.scheme() {
@@ -120,7 +124,17 @@ pub(crate) fn is_img_retryable(e: &ImgError) -> bool {
     matches!(io_kind, TimedOut | Interrupted | UnexpectedEof | Other)
 }
 pub(crate) fn img_err(ctx: &str, e: ImgError) -> TransferError {
-    TransferError::Io(format!("{ctx}: {e}"), is_img_retryable(&e))
+    match e {
+        ImgError::Cancelled { reason } => TransferError::Cancelled(reason),
+        ImgError::IoError { message, .. } if message.starts_with(ETAG_CHANGED) => {
+            TransferError::EtagChanged(message)
+        }
+        ImgError::IoError {
+            io_kind: IoErrorKind::NotFound,
+            ..
+        } => TransferError::NotFound(format!("{ctx}: {e}")),
+        other => TransferError::Io(format!("{ctx}: {other}"), is_img_retryable(&other)),
+    }
 }
 pub(crate) fn to_img_io(io_kind: IoErrorKind, message: String, offset: Option<u64>) -> ImgError {
     ImgError::IoError {
