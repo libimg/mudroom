@@ -1,0 +1,437 @@
+use chrono::NaiveDate;
+use mudroom_core::*;
+
+#[test]
+fn asset_id_round_trip() {
+    let mut bytes = [0u8; 32];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let id = AssetId::from_bytes(bytes);
+    let hex = id.to_hex();
+    assert_eq!(hex.len(), 64);
+    assert_eq!(id.short_hex_8(), "00010203");
+    assert_eq!(AssetId::from_hex(&hex.to_ascii_uppercase()).unwrap(), id);
+    assert!(AssetId::from_hex("deadbeef").is_err());
+    assert!(AssetId::from_hex(&"z".repeat(64)).is_err());
+}
+
+#[test]
+fn endpoint_uri_validation_and_normalization() {
+    let a = EndpointUri::parse("file:///tmp/photos/").unwrap();
+    let b = EndpointUri::parse("file:///tmp/photos").unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.file_path_str().unwrap(), "/tmp/photos");
+
+    let http = EndpointUri::parse("https://example.com/bucket/").unwrap();
+    let key = RelPath::parse("2026/my photo.jpg").unwrap();
+    assert_eq!(
+        http.join_key(&key).unwrap(),
+        "https://example.com/bucket/2026/my%20photo.jpg"
+    );
+    let full = EndpointUri::parse("https://example.com/bucket/2026/my%20photo.jpg?v=1").unwrap();
+    let (base, leaf) = full.split_last_segment().unwrap();
+    assert_eq!(base.as_str(), "https://example.com/bucket/2026?v=1");
+    assert_eq!(leaf.as_str(), "my photo.jpg");
+    assert_eq!(base.join_key(&leaf).unwrap(), full.as_str());
+    assert_eq!(
+        full.http_origin(),
+        Some((EndpointScheme::Https, "example.com".to_owned(), 443))
+    );
+    assert_eq!(a.http_origin(), None);
+    assert!(
+        EndpointUri::parse("https://example.com/bucket/a%2Fb.jpg")
+            .unwrap()
+            .split_last_segment()
+            .is_err()
+    );
+
+    assert!(EndpointUri::parse("https://user:secret@example.com/x").is_err());
+    assert!(EndpointUri::parse("file://evil.host/share").is_err());
+    assert!(EndpointUri::parse("file:///tmp/%00bad").is_err());
+    assert!(EndpointUri::parse("ftp://example.com/x").is_err());
+    assert_eq!(
+        EndpointUri::parse("s3://my-bucket/prefix")
+            .unwrap()
+            .scheme(),
+        EndpointScheme::S3
+    );
+}
+
+#[test]
+fn rel_path_jail_rejects_escapes() {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../etc/passwd",
+        "a/../../etc/passwd",
+        "a/./b",
+        "a//b",
+        "/abs/path",
+        "//server/share",
+        "\\\\server\\share",
+        "a\\b",
+        "..\\etc\\passwd",
+        "C:foo",
+        "C:/Windows/System32",
+        "dir/C:foo",
+        "foo\0bar",
+        "foo\nbar",
+        "trailing/",
+    ] {
+        assert!(
+            RelPath::parse(bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    let ok = RelPath::parse("DCIM/100RICOH/R0001234.DNG").unwrap();
+    assert_eq!(ok.parent_dir(), "DCIM/100RICOH");
+    assert_eq!(ok.file_name(), "R0001234.DNG");
+    assert_eq!(ok.stem_and_ext(), ("R0001234", "DNG"));
+    assert_eq!(
+        ok.with_numeric_suffix(2).unwrap().as_str(),
+        "DCIM/100RICOH/R0001234_2.DNG"
+    );
+
+    let dot = RelPath::parse(".hidden").unwrap();
+    assert_eq!(dot.stem_and_ext(), (".hidden", ""));
+    assert_eq!(dot.with_numeric_suffix(1).unwrap().as_str(), ".hidden_1");
+}
+
+#[test]
+fn capture_date_parsing() {
+    assert_eq!(
+        parse_capture_date("2026:12:29 15:30:00"),
+        NaiveDate::from_ymd_opt(2026, 12, 29)
+    );
+    assert_eq!(
+        parse_capture_date("2026-02-28T10:00:00Z"),
+        NaiveDate::from_ymd_opt(2026, 2, 28)
+    );
+    assert_eq!(parse_capture_date("2026-02-30"), None);
+    assert_eq!(
+        date_from_unix_ns(0),
+        NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
+    );
+}
+
+#[test]
+fn transfer_record_is_completed_for_requires_fingerprint_and_checks_blake3() {
+    let h1 = AssetId::from_bytes([1; 32]);
+    let h2 = AssetId::from_bytes([2; 32]);
+    let mut rec = TransferRecord {
+        source_uri: EndpointUri::parse("https://example.com/src").unwrap(),
+        source: EntryMeta::new("a.jpg"),
+        outcome: DestTransferOutcome {
+            dest_uri: EndpointUri::parse("file:///dst").unwrap(),
+            dest_key: Some(RelPath::parse("a.jpg").unwrap()),
+            status: TransferStatus::Committed,
+            bytes_written: 10,
+            retryable: false,
+            error: None,
+        },
+        blake3: Some(h1),
+        attempts: 1,
+        updated_at_ns: 0,
+    };
+
+    let mut entry = EntryMeta::new("a.jpg");
+    assert!(!rec.is_completed_for(&entry));
+
+    entry.blake3 = Some(h1);
+    assert!(rec.is_completed_for(&entry));
+    entry.blake3 = Some(h2);
+    assert!(!rec.is_completed_for(&entry));
+
+    rec.source.size_bytes = Some(10);
+    rec.source.etag = Some("\"v1\"".to_owned());
+    entry.size_bytes = Some(10);
+    entry.etag = Some("\"v1\"".to_owned());
+    assert!(!rec.is_completed_for(&entry));
+    entry.blake3 = None;
+    assert!(rec.is_completed_for(&entry));
+}
+
+#[test]
+fn mudroom_config_toml_round_trip_and_strict_validation() {
+    let cfg = MudroomConfig::default();
+    let text = toml::to_string_pretty(&cfg).unwrap();
+    let parsed = MudroomConfig::from_toml_str(&text).unwrap();
+    assert_eq!(parsed, cfg);
+
+    assert!(MudroomConfig::from_toml_str("schema_version = 99").is_err());
+    assert!(MudroomConfig::from_toml_str("unknown_key = true").is_err());
+    assert!(MudroomConfig::from_toml_str("[transport]\nin_flight_chunks = 0").is_err());
+    assert!(MudroomConfig::from_toml_str("[transport]\nthreads = 0").is_err());
+    assert!(MudroomConfig::from_toml_str("[transport]\nchunk_size = 0").is_err());
+    assert!(MudroomConfig::from_toml_str("[transport]\nsource_concurrency = 0").is_err());
+    assert!(MudroomConfig::from_toml_str("[transport]\nsource_concurrency = 33").is_err());
+    assert!(MudroomConfig::from_toml_str("[watch]\npoll_interval_ms = 0").is_err());
+}
+
+#[test]
+fn renders_all_placeholders_and_transforms() {
+    let cfg = PathTransformConfig {
+        template: "{yyyy}/{mm}/{dd}/{camera}/{src_dir}/{stem}_{seq:04}_{blake3_8}.{ext_lower}"
+            .to_owned(),
+        transforms: vec![
+            TransformStep::new(TransformTarget::Camera, TextTransform::Slugify),
+            TransformStep::new(
+                TransformTarget::SrcDir,
+                TextTransform::StripPrefix {
+                    prefix: "DCIM".to_owned(),
+                },
+            ),
+            TransformStep::new(TransformTarget::SrcDir, TextTransform::Lower),
+            TransformStep::new(
+                TransformTarget::Stem,
+                TextTransform::RegexReplace {
+                    pattern: "^IMG_".to_owned(),
+                    replacement: "shot_".to_owned(),
+                },
+            ),
+            TransformStep::new(TransformTarget::Stem, TextTransform::Upper),
+        ],
+        ..Default::default()
+    };
+    let tx = PathTransform::compile(cfg).unwrap();
+    let entry = EntryMeta {
+        key: "DCIM/100RICOH/IMG_42.DNG".to_owned(),
+        size_bytes: Some(1024),
+        blake3: Some(AssetId::from_bytes([0xab; 32])),
+        ..Default::default()
+    };
+    let capture = CaptureMeta {
+        camera_model: Some("RICOH GR IIIx".to_owned()),
+        capture_time: Some("2026:12:29 09:15:00".to_owned()),
+        ..Default::default()
+    };
+    let r = tx
+        .resolve(&entry, Some(&capture), 7, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.path.as_str(),
+        "2026/12/29/ricoh-gr-iiix/100ricoh/SHOT_42_0007_abababab.dng"
+    );
+    assert!(!r.hash_pending);
+}
+
+#[test]
+fn root_file_and_extensionless_file_render_cleanly() {
+    let tx = PathTransform::from_template(DEFAULT_TEMPLATE).unwrap();
+    let out = tx
+        .resolve(&EntryMeta::new("README"), None, 0, None)
+        .unwrap();
+    assert_eq!(
+        out,
+        Some(ResolvedPath {
+            path: RelPath::parse("README").unwrap(),
+            hash_pending: false,
+            matched_route: None,
+        })
+    );
+    let mid = PathTransform::from_template("a/{src_dir}/{stem}.{ext}").unwrap();
+    assert_eq!(
+        mid.resolve(&EntryMeta::new("x.jpg"), None, 0, None)
+            .unwrap()
+            .unwrap()
+            .path
+            .as_str(),
+        "a/x.jpg"
+    );
+}
+
+#[test]
+fn routing_ignore_globs_and_needs_header_probe() {
+    assert!(
+        !PathTransform::from_template(DEFAULT_TEMPLATE)
+            .unwrap()
+            .needs_header_probe()
+    );
+    assert!(
+        !PathTransform::from_template("{stem}_{seq:03}_{blake3_8}.{ext_lower}")
+            .unwrap()
+            .needs_header_probe()
+    );
+    for tpl in [
+        "{yyyy}/{stem}",
+        "{mm}/{stem}",
+        "{dd}/{stem}",
+        "{camera}/{stem}",
+    ] {
+        assert!(
+            PathTransform::from_template(tpl)
+                .unwrap()
+                .needs_header_probe(),
+            "{tpl}"
+        );
+    }
+
+    let cfg = PathTransformConfig {
+        template: "other/{stem}.{ext}".to_owned(),
+        ignore: vec!["*.tmp".into(), ".DS_Store".into(), "THM/**".into()],
+        routes: vec![
+            RouteRule {
+                extensions: vec!["dng".into(), ".ARW".into()],
+                template: "raw/{stem}.{ext_lower}".into(),
+                ..Default::default()
+            },
+            RouteRule {
+                pattern: Some("*.xmp".into()),
+                template: "sidecars/{stem}.{ext_lower}".into(),
+                ..Default::default()
+            },
+            RouteRule {
+                extensions: vec!["jpg".into()],
+                template: "{yyyy}/{camera}/{stem}.{ext_lower}".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let tx = PathTransform::compile(cfg).unwrap();
+    assert!(tx.needs_header_probe());
+    assert!(!tx.needs_header_probe_for(&RelPath::parse("a/P1.DNG").unwrap()));
+    assert!(!tx.needs_header_probe_for(&RelPath::parse("a/P1.bin").unwrap()));
+    assert!(tx.needs_header_probe_for(&RelPath::parse("a/P1.JPG").unwrap()));
+
+    assert_eq!(
+        tx.resolve(&EntryMeta::new("a/.DS_Store"), None, 0, None)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.resolve(&EntryMeta::new("THM/x.jpg"), None, 0, None)
+            .unwrap(),
+        None
+    );
+    let raw = tx
+        .resolve(&EntryMeta::new("a/P1.DNG"), None, 0, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (raw.path.as_str(), raw.matched_route),
+        ("raw/P1.dng", Some(0))
+    );
+    let xmp = tx
+        .resolve(&EntryMeta::new("a/P1.xmp"), None, 0, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (xmp.path.as_str(), xmp.matched_route),
+        ("sidecars/P1.xmp", Some(1))
+    );
+}
+
+#[test]
+fn traversal_jail_rejects_malicious_keys_camera_templates_and_regex() {
+    let tx = PathTransform::compile(PathTransformConfig {
+        template: "{camera}/{stem}.{ext}".to_owned(),
+        transforms: vec![TransformStep::new(
+            TransformTarget::Camera,
+            TextTransform::Slugify,
+        )],
+        ..Default::default()
+    })
+    .unwrap();
+
+    for bad_key in [
+        "../../etc/passwd",
+        "/abs/path",
+        "img\0.jpg",
+        "C:\\Windows\\win.ini",
+        "//unc/share/a.jpg",
+        "dir/../secret.jpg",
+    ] {
+        let err = tx
+            .resolve(&EntryMeta::new(bad_key), None, 0, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, TransferError::PathTraversal(_)),
+            "{bad_key:?} -> {err:?}"
+        );
+    }
+
+    for bad_cam in [
+        "../../etc/passwd",
+        "/abs/path",
+        "Canon\0EOS",
+        "..",
+        "C:evil",
+        "a\\b",
+    ] {
+        let cap = CaptureMeta {
+            camera_model: Some(bad_cam.to_owned()),
+            ..Default::default()
+        };
+        let err = tx
+            .resolve(&EntryMeta::new("ok.jpg"), Some(&cap), 1, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, TransferError::PathTraversal(_)),
+            "{bad_cam:?} -> {err:?}"
+        );
+    }
+
+    for bad_tpl in [
+        "../{stem}",
+        "/abs/{stem}",
+        "C:/{stem}",
+        "{stem}\\{ext}",
+        "{stem}\0",
+    ] {
+        assert!(PathTransform::from_template(bad_tpl).is_err());
+    }
+
+    let evil_re = PathTransform::compile(PathTransformConfig {
+        template: "out/{stem}.{ext}".to_owned(),
+        transforms: vec![TransformStep::new(
+            TransformTarget::Stem,
+            TextTransform::RegexReplace {
+                pattern: ".*".into(),
+                replacement: "../../etc/passwd".into(),
+            },
+        )],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        evil_re
+            .resolve(&EntryMeta::new("ok.jpg"), None, 0, None)
+            .unwrap_err(),
+        TransferError::PathTraversal(_)
+    ));
+}
+
+#[test]
+fn deterministic_plan_batch_and_auto_suffix() {
+    let tx = PathTransform::compile(PathTransformConfig {
+        template: "flat/{stem}.{ext_lower}".to_owned(),
+        collision: CollisionPolicy::AutoSuffix,
+        ..Default::default()
+    })
+    .unwrap();
+    let src = EndpointUri::parse("file:///src").unwrap();
+    let dst = EndpointUri::parse("file:///dst").unwrap();
+    let entries = vec![
+        (EntryMeta::new("b/IMG.JPG"), None),
+        (EntryMeta::new("a/IMG.jpg"), None),
+        (EntryMeta::new("c/IMG.JPG"), None),
+    ];
+    let plan = tx
+        .plan_batch(src, &[dst], TransferMode::Copy, &entries)
+        .unwrap();
+    let keys: Vec<&str> = plan
+        .items
+        .iter()
+        .map(|i| i.destinations[0].dest_key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["flat/IMG.jpg", "flat/IMG_1.jpg", "flat/IMG_2.jpg"]
+    );
+    assert_eq!(plan.items[0].source_entry.key, "a/IMG.jpg");
+}

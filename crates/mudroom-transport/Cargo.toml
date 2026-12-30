@@ -5,7 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Dual-mode 4-pool transport, file/HTTP endpoints, and quiescence-gated watchers built on libimg-io"
+description = "Thin transport, file/HTTP endpoints, quiescence-gated watchers, and WAL seen store over libimg-io"
+
+[features]
+bench = ["dep:tiny_http"]
 
 [dependencies]
 blake3.workspace = true
@@ -21,6 +24,7 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tiny_http = { workspace = true, optional = true }
 ureq.workspace = true
 url.workspace = true
 walkdir.workspace = true

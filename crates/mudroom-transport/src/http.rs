@@ -1,446 +1,225 @@
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use libimg_core::{ImgError, ImgResult, IoErrorKind};
-use libimg_io::{ByteSink, ByteSource, MemorySource, RangeCoalescer};
-use mudroom_core::transform::MAX_COLLISION_SUFFIX;
+use libimg_core::{ImgResult, IoErrorKind};
+use libimg_io::{ByteSink, ByteSource, MemorySource};
 use mudroom_core::{
-    AssetId, CollisionPolicy, ConcurrencyHint, EndpointUri, EntryMeta, RelPath, TransferError,
-    percent_decode_utf8,
+    AssetId, CollisionPolicy, EndpointUri, EntryMeta, MAX_COLLISION_SUFFIX, MAX_CONCURRENCY,
+    RelPath, Result, TransferError, percent_decode_utf8,
 };
 use regex::Regex;
 use serde::Deserialize;
-use tempfile::NamedTempFile;
-use ureq::http::{HeaderMap, Request};
-use ureq::{Agent, SendBody};
+use ureq::http::{HeaderMap, Request, Response, request::Builder};
+use ureq::{Agent, Body, SendBody};
 
-use crate::endpoint::{
-    CoalescedByteSource, CommitOutcome, DestEndpoint, ListingResult, OpenedStream,
-    RangeFallbackPolicy, SourceEndpoint, StagedSink,
+use crate::{
+    CommitOutcome, DestEndpoint, ListingResult, OpenedStream, RangeFallbackPolicy, STAGING_PREFIX,
+    SourceEndpoint, StagedSink, TempStage, hash_reader, io_err, to_img_io,
 };
-use crate::{STAGING_PREFIX, io_error};
 
-/// Header carrying the verified 64-char lowercase `blake3` digest on HTTP uploads/stats.
 pub const HEADER_BLAKE3: &str = "X-Mudroom-Blake3";
+static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
-static PART_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Upload strategy for [`HttpEndpoint`] destinations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HttpUploadMode {
-    /// Stage locally, verify byte count + `blake3`, then stream `PUT` to the final URL.
     #[default]
     Put,
-    /// Stage locally, verify byte count + `blake3`, then stream `POST` to the final URL.
     Post,
-    /// Upload to a sibling `.mudroom-part-<pid>-<n>` URL via `PUT`, then
-    /// issue WebDAV `MOVE` to `<final>` (and best-effort `DELETE` the part on failure).
     WebDavMove,
 }
-
-/// Configuration for [`HttpEndpoint`].
-#[derive(Debug, Clone)]
-pub struct HttpConfig {
-    /// Connect and per-read/per-write socket timeout (does not cap total large-file duration).
-    pub timeout: Duration,
-    /// Preferred concurrency hint for the adaptive read/write pools.
-    pub concurrency: ConcurrencyHint,
-    /// Behavior when a remote server does not support HTTP `Range` requests.
-    pub range_fallback: RangeFallbackPolicy,
-    /// Upload method / WebDAV commit hook.
-    pub upload_mode: HttpUploadMode,
-    /// Issue WebDAV `MKCOL` for parent directory segments before uploading.
-    pub webdav_mkcol: bool,
-    /// [`RangeCoalescer`] profile wrapping [`HttpEndpoint::open_random`].
-    pub coalescer: RangeCoalescer,
-    /// Small-read prefetch window for [`CoalescedByteSource`] (`0` disables caching).
-    pub prefetch_bytes: usize,
-    /// Maximum directory/index listing body size in bytes.
-    pub max_index_bytes: u64,
-    /// Optional environment variable name holding a Bearer token (never passed in argv).
-    pub bearer_token_env: Option<String>,
-    /// Additional non-secret request headers.
-    pub extra_headers: Vec<(String, String)>,
+impl FromStr for HttpUploadMode {
+    type Err = TransferError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "put" => Ok(Self::Put),
+            "post" => Ok(Self::Post),
+            "webdav-move" | "webdav_move" => Ok(Self::WebDavMove),
+            _ => Err(TransferError::InvalidConfig(format!("bad mode '{s}'"))),
+        }
+    }
 }
 
+#[derive(Debug, Clone)]
+pub struct HttpConfig {
+    pub timeout: Duration,
+    pub concurrency: usize,
+    pub range_fallback: RangeFallbackPolicy,
+    pub upload_mode: HttpUploadMode,
+    pub webdav_mkcol: bool,
+    pub max_index_bytes: u64,
+    pub bearer_token_env: Option<String>,
+}
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
-            concurrency: ConcurrencyHint::default_remote(),
+            concurrency: 8,
             range_fallback: RangeFallbackPolicy::Fail,
             upload_mode: HttpUploadMode::Put,
             webdav_mkcol: false,
-            coalescer: RangeCoalescer::http_range(),
-            prefetch_bytes: 64 * 1024,
             max_index_bytes: 16 * 1024 * 1024,
             bearer_token_env: None,
-            extra_headers: Vec::new(),
         }
     }
 }
 
-/// HTTP/HTTPS source and destination endpoint backed by `ureq` (`rustls`,
-/// `Accept-Encoding: identity` for bit-exact streaming and byte ranges).
 #[derive(Clone)]
 pub struct HttpEndpoint {
     uri: EndpointUri,
     agent: Agent,
-    config: HttpConfig,
-    auth_header: Option<Arc<str>>,
-}
-
-impl std::fmt::Debug for HttpEndpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpEndpoint")
-            .field("uri", &self.uri)
-            .field("config", &self.config)
-            .field("has_auth", &self.auth_header.is_some())
-            .finish()
-    }
+    cfg: HttpConfig,
+    auth: Option<Arc<str>>,
 }
 
 impl HttpEndpoint {
-    /// Construct an [`HttpEndpoint`] for an `http://` or `https://` URI.
-    pub fn new(uri: EndpointUri, config: HttpConfig) -> Result<Self, TransferError> {
+    pub fn new(uri: EndpointUri, cfg: HttpConfig) -> Result<Self> {
         if !uri.scheme().is_http() {
-            return Err(TransferError::InvalidUri(format!(
-                "expected http:// or https:// URI, got {uri}"
-            )));
+            return Err(TransferError::InvalidUri(format!("not http(s): {uri}")));
         }
-        let auth_header = match &config.bearer_token_env {
-            Some(var) => {
-                let token = std::env::var(var).map_err(|_| {
-                    TransferError::InvalidConfig(format!(
-                        "bearer token environment variable '{var}' is not set"
-                    ))
-                })?;
-                if token.trim().is_empty() {
-                    return Err(TransferError::InvalidConfig(format!(
-                        "bearer token environment variable '{var}' is empty"
-                    )));
-                }
-                Some(Arc::<str>::from(format!("Bearer {}", token.trim())))
-            }
+        let auth = match &cfg.bearer_token_env {
             None => None,
+            Some(var) => {
+                let bad = |w| TransferError::InvalidConfig(format!("bearer env '{var}' {w}"));
+                let tok = std::env::var(var).map_err(|_| bad("is not set"))?;
+                let tok = tok.trim();
+                if tok.is_empty() {
+                    return Err(bad("is empty"));
+                }
+                Some(Arc::<str>::from(format!("Bearer {tok}")))
+            }
         };
-
-        let allow_webdav = config.webdav_mkcol || config.upload_mode == HttpUploadMode::WebDavMove;
-        let agent_cfg = Agent::config_builder()
+        let dav = cfg.webdav_mkcol || cfg.upload_mode == HttpUploadMode::WebDavMove;
+        let t = Some(cfg.timeout);
+        let agent: Agent = Agent::config_builder()
             .http_status_as_error(false)
-            .allow_non_standard_methods(allow_webdav)
-            .timeout_connect(Some(config.timeout))
-            .timeout_per_read(Some(config.timeout))
-            .timeout_per_write(Some(config.timeout))
+            .allow_non_standard_methods(dav)
+            .timeout_connect(t)
+            .timeout_per_read(t)
+            .timeout_per_write(t)
             .accept_encoding("identity")
-            .build();
-
+            .max_idle_connections(128)
+            .max_idle_connections_per_host(32)
+            .max_idle_age(Duration::from_secs(60))
+            .no_delay(true)
+            .input_buffer_size(256 * 1024)
+            .output_buffer_size(256 * 1024)
+            .build()
+            .into();
         Ok(Self {
             uri,
-            agent: agent_cfg.into(),
-            config,
-            auth_header,
+            agent,
+            cfg,
+            auth,
         })
     }
-
-    /// Open a [`CoalescedByteSource`] directly (exposing `read_ranges` and `IoMeter`).
-    pub fn open_random_coalesced(
-        &self,
-        key: &RelPath,
-    ) -> Result<Arc<CoalescedByteSource>, TransferError> {
-        let url = self.uri.join_key(key)?;
-        let head = self.send_empty("HEAD", &url, &[])?;
-        let status = head.status().as_u16();
-        if status == 404 {
-            return Err(TransferError::NotFound(url));
+    fn builder(&self, m: &str, url: &str, hdrs: &[(&str, &str)]) -> Builder {
+        let mut b = Request::builder().method(m).uri(url);
+        b = b.header("Accept-Encoding", "identity");
+        if let Some(a) = &self.auth {
+            b = b.header("Authorization", a.as_ref());
         }
-        if !(200..300).contains(&status) {
-            return Err(TransferError::Http {
-                status,
-                url,
-                message: "HEAD probe failed".to_owned(),
-            });
+        for &(k, v) in hdrs {
+            b = b.header(k, v);
         }
-
-        let headers = head.headers();
-        let mut known_len = parse_content_length(headers);
-        let mut etag = header_str(headers, "etag").map(str::to_owned);
-        let accept_ranges =
-            header_str(headers, "accept-ranges").map(|s| s.trim().to_ascii_lowercase());
-        drop(head);
-
-        if known_len == Some(0) {
-            return Ok(Arc::new(CoalescedByteSource::new(
-                Arc::new(MemorySource::from(Vec::new())),
-                self.config.coalescer,
-                0,
-            )));
-        }
-
-        let range_supported = match accept_ranges.as_deref() {
-            Some(v) if v.split(',').any(|t| t.trim() == "bytes") => true,
-            Some("none") => false,
-            _ => {
-                // Probe with a 1-byte Range request when Accept-Ranges is omitted.
-                let mut probe = self.send_empty("GET", &url, &[("Range", "bytes=0-0")])?;
-                let pstatus = probe.status().as_u16();
-                match pstatus {
-                    206 => {
-                        let cr = header_str(probe.headers(), "content-range")
-                            .and_then(parse_content_range);
-                        if let Some(ContentRange::Bytes {
-                            start: 0,
-                            end: 0,
-                            total,
-                        }) = cr
-                        {
-                            if known_len.is_none() {
-                                known_len = total;
-                            }
-                            if etag.is_none() {
-                                etag = header_str(probe.headers(), "etag").map(str::to_owned);
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    200 => {
-                        // Server ignored Range and returned the full representation.
-                        return self.handle_range_fallback_response(
-                            &url,
-                            key.as_str(),
-                            &mut probe,
-                            known_len,
-                        );
-                    }
-                    404 => return Err(TransferError::NotFound(url)),
-                    416 => {
-                        let cr = header_str(probe.headers(), "content-range")
-                            .and_then(parse_content_range);
-                        if matches!(cr, Some(ContentRange::Unsatisfied { total: 0 })) {
-                            return Ok(Arc::new(CoalescedByteSource::new(
-                                Arc::new(MemorySource::from(Vec::new())),
-                                self.config.coalescer,
-                                0,
-                            )));
-                        }
-                        false
-                    }
-                    _ => {
-                        return Err(TransferError::Http {
-                            status: pstatus,
-                            url,
-                            message: "Range probe failed".to_owned(),
-                        });
-                    }
-                }
-            }
-        };
-
-        if !range_supported {
-            return self.handle_range_fallback_fetch(&url, key.as_str(), known_len);
-        }
-
-        let range_src = HttpRangeSource {
-            endpoint: self.clone(),
-            url,
-            key: key.to_string(),
-            known_len,
-            expected_etag: etag,
-        };
-        Ok(Arc::new(CoalescedByteSource::new(
-            Arc::new(range_src),
-            self.config.coalescer,
-            self.config.prefetch_bytes,
-        )))
+        b
     }
-
-    fn handle_range_fallback_fetch(
-        &self,
-        url: &str,
-        key: &str,
-        known_len: Option<u64>,
-    ) -> Result<Arc<CoalescedByteSource>, TransferError> {
-        let max_bytes = match self.config.range_fallback {
-            RangeFallbackPolicy::Fail => {
-                return Err(TransferError::RangeUnsupported(format!(
-                    "{url} does not advertise or honor byte ranges"
-                )));
-            }
-            RangeFallbackPolicy::BufferFull { max_bytes } => max_bytes,
-        };
-        if let Some(len) = known_len
-            && len > max_bytes
-        {
-            return Err(TransferError::RangeUnsupported(format!(
-                "{url} lacks Range support and size {len} exceeds fallback limit {max_bytes}"
-            )));
-        }
-        let mut resp = self.send_empty("GET", url, &[])?;
-        let status = resp.status().as_u16();
-        if status == 404 {
-            return Err(TransferError::NotFound(url.to_owned()));
-        }
-        if status != 200 {
-            return Err(TransferError::Http {
-                status,
-                url: url.to_owned(),
-                message: "full-body fallback GET failed".to_owned(),
-            });
-        }
-        self.handle_range_fallback_response(url, key, &mut resp, known_len)
+    fn send(&self, m: &str, url: &str, hdrs: &[(&str, &str)]) -> Result<Response<Body>> {
+        let bad = |e| TransferError::InvalidUri(format!("{m} {url}: {e}"));
+        let req = self.builder(m, url, hdrs).body(()).map_err(bad)?;
+        self.agent.run(req).map_err(|e| ureq_err(m, url, e))
     }
-
-    fn handle_range_fallback_response(
-        &self,
-        url: &str,
-        key: &str,
-        resp: &mut ureq::http::Response<ureq::Body>,
-        head_len: Option<u64>,
-    ) -> Result<Arc<CoalescedByteSource>, TransferError> {
-        let max_bytes = match self.config.range_fallback {
-            RangeFallbackPolicy::Fail => {
-                return Err(TransferError::RangeUnsupported(format!(
-                    "{url} returned 200 OK instead of 206 Partial Content"
-                )));
-            }
-            RangeFallbackPolicy::BufferFull { max_bytes } => max_bytes,
-        };
-        let expected_len = parse_content_length(resp.headers()).or(head_len);
-        if let Some(len) = expected_len
-            && len > max_bytes
-        {
-            return Err(TransferError::RangeUnsupported(format!(
-                "{url} lacks Range support and size {len} exceeds fallback limit {max_bytes}"
-            )));
-        }
-        let bytes = read_bounded(
-            &mut resp.body_mut().as_reader(),
-            max_bytes,
-            &format!("fallback GET {url}"),
-        )?;
-        if let Some(expected) = expected_len
-            && (bytes.len() as u64) != expected
-        {
-            return Err(TransferError::SizeMismatch {
-                key: key.to_owned(),
-                expected,
-                actual: bytes.len() as u64,
-            });
-        }
-        Ok(Arc::new(CoalescedByteSource::new(
-            Arc::new(MemorySource::from(bytes)),
-            self.config.coalescer,
-            0,
-        )))
+    fn upload(&self, m: &str, url: &str, len: u64, h: AssetId, r: &mut dyn Read) -> Result<u16> {
+        let (ls, hs) = (len.to_string(), h.to_hex());
+        let hdrs = [
+            ("Content-Type", "application/octet-stream"),
+            ("Content-Length", ls.as_str()),
+            (HEADER_BLAKE3, hs.as_str()),
+        ];
+        let bad = |e| TransferError::InvalidUri(format!("{m} {url}: {e}"));
+        let body = SendBody::from_reader(r);
+        let req = self.builder(m, url, &hdrs).body(body).map_err(bad)?;
+        let mut resp = self.agent.run(req).map_err(|e| ureq_err(m, url, e))?;
+        drain(&mut resp);
+        Ok(resp.status().as_u16())
     }
-
-    fn send_empty(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(&str, &str)],
-    ) -> Result<ureq::http::Response<ureq::Body>, TransferError> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(url)
-            .header("Accept-Encoding", "identity");
-        if let Some(ref auth) = self.auth_header {
-            builder = builder.header("Authorization", auth.as_ref());
-        }
-        for (k, v) in &self.config.extra_headers {
-            builder = builder.header(k.as_str(), v.as_str());
-        }
-        for (k, v) in headers {
-            builder = builder.header(*k, *v);
-        }
-        let req = builder
-            .body(())
-            .map_err(|e| TransferError::InvalidUri(format!("build {method} {url}: {e}")))?;
-        self.agent
-            .run(req)
-            .map_err(|e| ureq_error(format!("{method} {url}"), e))
-    }
-
-    fn send_reader(
-        &self,
-        method: &str,
-        url: &str,
-        content_len: u64,
-        digest: AssetId,
-        reader: &mut dyn Read,
-    ) -> Result<ureq::http::Response<ureq::Body>, TransferError> {
-        let len_str = content_len.to_string();
-        let hash_str = digest.to_hex();
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(url)
-            .header("Accept-Encoding", "identity")
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", len_str.as_str())
-            .header(HEADER_BLAKE3, hash_str.as_str());
-        if let Some(ref auth) = self.auth_header {
-            builder = builder.header("Authorization", auth.as_ref());
-        }
-        for (k, v) in &self.config.extra_headers {
-            builder = builder.header(k.as_str(), v.as_str());
-        }
-        let req = builder
-            .body(SendBody::from_reader(reader))
-            .map_err(|e| TransferError::InvalidUri(format!("build {method} {url}: {e}")))?;
-        self.agent
-            .run(req)
-            .map_err(|e| ureq_error(format!("{method} {url}"), e))
-    }
-
-    fn ensure_webdav_parents(&self, key: &RelPath) -> Result<(), TransferError> {
-        let parent = key.parent_dir();
-        if parent.is_empty() {
-            return Ok(());
-        }
+    fn mkcol_parents(&self, key: &RelPath) -> Result<()> {
         let mut acc = String::new();
-        for seg in parent.split('/') {
+        for seg in key.parent_dir().split('/').filter(|s| !s.is_empty()) {
             if !acc.is_empty() {
                 acc.push('/');
             }
             acc.push_str(seg);
-            let rel = RelPath::parse(&acc)?;
-            let mut dir_url = self.uri.join_key(&rel)?;
-            if !dir_url.ends_with('/') && !dir_url.contains('?') {
-                dir_url.push('/');
-            }
-            let resp = self.send_empty("MKCOL", &dir_url, &[])?;
-            let status = resp.status().as_u16();
-            // 201 Created, 200/204 OK, 405 Method Not Allowed (already exists per RFC 4918).
-            if !matches!(status, 200 | 201 | 204 | 405) {
-                return Err(TransferError::Http {
-                    status,
-                    url: dir_url,
-                    message: "WebDAV MKCOL failed".to_owned(),
-                });
+            let url = dir_url(self.uri.join_key(&RelPath::parse(&acc)?)?);
+            let st = self.send("MKCOL", &url, &[])?.status().as_u16();
+            if !matches!(st, 200 | 201 | 204 | 405) {
+                return Err(TransferError::Http(st, format!("MKCOL {url}")));
             }
         }
         Ok(())
     }
-
-    fn hash_remote(&self, key: &RelPath) -> Result<AssetId, TransferError> {
-        let mut opened = self.open_stream(key)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            match opened.reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    hasher.update(&buf[..n]);
+    fn buffer_full(&self, url: &str, len: Option<u64>, max: u64) -> Result<Arc<dyn ByteSource>> {
+        if len.is_some_and(|l| l > max) {
+            return Err(TransferError::RangeUnsupported(format!("{url} > {max}B")));
+        }
+        let mut resp = self.send("GET", url, &[])?;
+        check_ok(resp.status().as_u16(), url, "GET")?;
+        let cl = content_len(resp.headers()).or(len);
+        let data = read_bounded(&mut resp.body_mut().as_reader(), max, url)?;
+        if cl.is_some_and(|exp| data.len() as u64 != exp) {
+            let m = format!("{url}: expected {cl:?}, got {}", data.len());
+            return Err(TransferError::SizeMismatch(m));
+        }
+        Ok(Arc::new(MemorySource::from(data)))
+    }
+    fn resolve_target(
+        &self,
+        key: &RelPath,
+        exp: u64,
+        hash: AssetId,
+        col: CollisionPolicy,
+    ) -> Result<Option<RelPath>> {
+        let stat = |k: &RelPath| SourceEndpoint::stat(self, k);
+        let clash = || Err(TransferError::Collision(key.to_string()));
+        match col {
+            CollisionPolicy::Overwrite => Ok(Some(key.clone())),
+            CollisionPolicy::Fail => match stat(key)? {
+                Some(_) => clash(),
+                None => Ok(Some(key.clone())),
+            },
+            CollisionPolicy::SkipIfSameHash => {
+                let Some(ex) = stat(key)? else {
+                    return Ok(Some(key.clone()));
+                };
+                if ex.size_bytes.is_some_and(|s| s != exp) {
+                    return clash();
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(io_error(format!("hash remote {key}"), e)),
+                let same = match ex.blake3 {
+                    Some(h) => h == hash,
+                    None => {
+                        let mut s = self.open_stream(key)?;
+                        let got = hash_reader(&mut s.reader).map_err(|e| io_err("hash", e))?;
+                        got == (hash, exp)
+                    }
+                };
+                if same { Ok(None) } else { clash() }
+            }
+            CollisionPolicy::AutoSuffix => {
+                let (mut cand, mut n) = (key.clone(), 0u32);
+                while stat(&cand)?.is_some() {
+                    n += 1;
+                    if n > MAX_COLLISION_SUFFIX {
+                        return clash();
+                    }
+                    cand = key.with_numeric_suffix(n)?;
+                }
+                Ok(Some(cand))
             }
         }
-        Ok(AssetId::from_bytes(*hasher.finalize().as_bytes()))
     }
 }
 
@@ -448,139 +227,105 @@ impl SourceEndpoint for HttpEndpoint {
     fn uri(&self) -> &EndpointUri {
         &self.uri
     }
-
-    fn concurrency_hint(&self) -> ConcurrencyHint {
-        self.config.concurrency
+    fn concurrency(&self) -> usize {
+        self.cfg.concurrency.clamp(1, MAX_CONCURRENCY)
     }
-
-    fn range_coalescer(&self) -> RangeCoalescer {
-        self.config.coalescer
-    }
-
-    fn list(&self, if_none_match: Option<&str>) -> Result<ListingResult, TransferError> {
-        let mut url = self.uri.as_str().to_owned();
-        if !url.ends_with('/') && !url.contains('?') {
-            url.push('/');
-        }
-        let mut headers = Vec::new();
-        if let Some(etag) = if_none_match {
-            headers.push(("If-None-Match", etag));
-        }
-        let mut resp = self.send_empty("GET", &url, &headers)?;
-        let status = resp.status().as_u16();
-        if status == 304 {
+    fn list(&self, inm: Option<&str>) -> Result<ListingResult> {
+        let url = dir_url(self.uri.as_str().to_owned());
+        let hdrs: Vec<_> = inm.into_iter().map(|e| ("If-None-Match", e)).collect();
+        let mut resp = self.send("GET", &url, &hdrs)?;
+        let st = resp.status().as_u16();
+        if st == 304 {
             return Ok(ListingResult::NotModified);
         }
-        if status == 404 {
-            return Err(TransferError::NotFound(url));
-        }
-        if !(200..300).contains(&status) {
-            return Err(TransferError::Http {
-                status,
-                url,
-                message: "directory listing GET failed".to_owned(),
-            });
-        }
-
-        let etag = header_str(resp.headers(), "etag").map(str::to_owned);
-        let is_json_ct = header_str(resp.headers(), "content-type")
-            .is_some_and(|s| s.to_ascii_lowercase().contains("json"));
-        let bytes = read_bounded(
-            &mut resp.body_mut().as_reader(),
-            self.config.max_index_bytes,
-            &format!("listing {url}"),
-        )
-        .map_err(|e| match e {
-            TransferError::RangeUnsupported(message) => TransferError::Io {
-                context: format!("listing {url}"),
-                message,
-                retryable: false,
-            },
+        check_ok(st, &url, "list")?;
+        let etag = hdr(resp.headers(), "etag").map(str::to_owned);
+        let ct = hdr(resp.headers(), "content-type").unwrap_or("");
+        let is_json = ct.to_ascii_lowercase().contains("json");
+        let max = self.cfg.max_index_bytes;
+        let raw = read_bounded(&mut resp.body_mut().as_reader(), max, &url);
+        let bytes = raw.map_err(|e| match e {
+            TransferError::RangeUnsupported(m) => TransferError::Io(m, false),
             other => other,
         })?;
-        let text = String::from_utf8(bytes).map_err(|e| TransferError::Io {
-            context: format!("listing {url}"),
-            message: format!("non-UTF-8 listing body: {e}"),
-            retryable: false,
-        })?;
-
-        let trimmed = text.trim_start();
-        let entries = if is_json_ct || trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let bad_u = |e| TransferError::Io(format!("list UTF-8: {e}"), false);
+        let text = String::from_utf8(bytes).map_err(bad_u)?;
+        let t = text.trim_start();
+        let entries = if is_json || t.starts_with(['[', '{']) {
             parse_json_listing(&text, &url)?
         } else {
-            let keys = parse_html_index_links(&text);
-            let mut out = Vec::with_capacity(keys.len());
-            for key in keys {
-                match SourceEndpoint::stat(self, &key)? {
-                    Some(meta) => out.push(meta),
-                    None => continue,
+            let mut out = Vec::new();
+            for k in parse_html_index_links(&text) {
+                if let Some(m) = SourceEndpoint::stat(self, &k)? {
+                    out.push(m);
                 }
             }
             out
         };
-
         Ok(ListingResult::Entries { entries, etag })
     }
-
-    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>, TransferError> {
+    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         let url = self.uri.join_key(key)?;
-        let resp = self.send_empty("HEAD", &url, &[])?;
-        let status = resp.status().as_u16();
-        if status == 404 {
+        let resp = self.send("HEAD", &url, &[])?;
+        let st = resp.status().as_u16();
+        if st == 404 {
             return Ok(None);
         }
-        if !(200..300).contains(&status) {
-            return Err(TransferError::Http {
-                status,
-                url,
-                message: "HEAD failed".to_owned(),
-            });
-        }
+        check_ok(st, &url, "HEAD")?;
         Ok(Some(entry_from_headers(key.to_string(), resp.headers())))
     }
-
-    fn open_stream(&self, key: &RelPath) -> Result<OpenedStream, TransferError> {
+    fn open_stream(&self, key: &RelPath) -> Result<OpenedStream> {
         let url = self.uri.join_key(key)?;
-        let resp = self.send_empty("GET", &url, &[])?;
-        let status = resp.status().as_u16();
-        if status == 404 {
-            return Err(TransferError::NotFound(url));
-        }
-        if status != 200 {
-            return Err(TransferError::Http {
-                status,
-                url,
-                message: "GET stream failed".to_owned(),
-            });
-        }
+        let resp = self.send("GET", &url, &[])?;
+        check_ok(resp.status().as_u16(), &url, "GET")?;
         let meta = entry_from_headers(key.to_string(), resp.headers());
-        let reader = resp.into_body().into_reader();
-        Ok(OpenedStream {
-            reader: Box::new(reader),
-            meta,
-        })
+        let reader = Box::new(resp.into_body().into_reader());
+        Ok(OpenedStream { reader, meta })
     }
-
-    fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>, TransferError> {
-        let src = self.open_random_coalesced(key)?;
-        Ok(src)
-    }
-
-    fn remove(&self, key: &RelPath) -> Result<(), TransferError> {
+    fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>> {
         let url = self.uri.join_key(key)?;
-        let resp = self.send_empty("DELETE", &url, &[])?;
-        let status = resp.status().as_u16();
-        if matches!(status, 200 | 202 | 204) {
-            Ok(())
-        } else if status == 404 {
-            Err(TransferError::NotFound(url))
-        } else {
-            Err(TransferError::Http {
-                status,
-                url,
-                message: "DELETE failed".to_owned(),
-            })
+        let head = self.send("HEAD", &url, &[])?;
+        check_ok(head.status().as_u16(), &url, "HEAD")?;
+        let mut len = content_len(head.headers());
+        let mut etag = hdr(head.headers(), "etag").map(str::to_owned);
+        let ar = hdr(head.headers(), "accept-ranges").map(|s| s.trim().to_ascii_lowercase());
+        drop(head);
+        let empty = || Ok(Arc::new(MemorySource::from(Vec::new())) as Arc<dyn ByteSource>);
+        if len == Some(0) {
+            return empty();
         }
+        let ok = match ar.as_deref() {
+            Some(v) if v.split(',').any(|t| t.trim() == "bytes") => true,
+            Some("none") => false,
+            _ => {
+                let mut p = self.send("GET", &url, &[("Range", "bytes=0-0")])?;
+                let cr = hdr(p.headers(), "content-range").and_then(parse_content_range);
+                match (p.status().as_u16(), cr) {
+                    (206, Some(ContentRange::Bytes(0, 0, tot))) => {
+                        let pet = hdr(p.headers(), "etag").map(str::to_owned);
+                        len = tot.or_else(|| len.filter(|_| pet.is_none() || pet == etag));
+                        etag = pet.or(etag);
+                        let _ = p.body_mut().as_reader().read(&mut [0u8; 1]);
+                        true
+                    }
+                    (416, Some(ContentRange::Unsatisfied(0))) => return empty(),
+                    _ => false,
+                }
+            }
+        };
+        if ok {
+            let ep = self.clone();
+            return Ok(Arc::new(HttpRange { ep, url, len, etag }));
+        }
+        match self.cfg.range_fallback {
+            RangeFallbackPolicy::Fail => Err(TransferError::RangeUnsupported(url)),
+            RangeFallbackPolicy::BufferFull(max) => self.buffer_full(&url, len, max),
+        }
+    }
+    fn remove(&self, key: &RelPath) -> Result<()> {
+        let url = self.uri.join_key(key)?;
+        let st = self.send("DELETE", &url, &[])?.status().as_u16();
+        check_ok(st, &url, "DELETE")
     }
 }
 
@@ -588,584 +333,261 @@ impl DestEndpoint for HttpEndpoint {
     fn uri(&self) -> &EndpointUri {
         &self.uri
     }
-
-    fn concurrency_hint(&self) -> ConcurrencyHint {
-        self.config.concurrency
+    fn concurrency(&self) -> usize {
+        self.cfg.concurrency.clamp(1, MAX_CONCURRENCY)
     }
-
-    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>, TransferError> {
+    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         SourceEndpoint::stat(self, key)
     }
-
-    fn open_staged(&self, hint_key: &RelPath) -> Result<Box<dyn StagedSink>, TransferError> {
-        let tmp = tempfile::Builder::new()
-            .prefix(STAGING_PREFIX)
-            .tempfile()
-            .map_err(|e| io_error("create HTTP staging tempfile", e))?;
-        Ok(Box::new(HttpStagedSink {
-            endpoint: self.clone(),
-            label: format!("{}/{hint_key}", self.uri),
-            tmp,
+    fn open_staged(&self, _: &RelPath) -> Result<Box<dyn StagedSink>> {
+        let tmp = tempfile::Builder::new().prefix(STAGING_PREFIX).tempfile();
+        let stage = TempStage {
+            tmp: tmp.map_err(|e| io_err("http stage", e))?,
             written: 0,
-        }))
+        };
+        Ok(Box::new(HttpSink(self.clone(), stage)))
     }
 }
 
-struct HttpRangeSource {
-    endpoint: HttpEndpoint,
+struct HttpRange {
+    ep: HttpEndpoint,
     url: String,
-    key: String,
-    known_len: Option<u64>,
-    expected_etag: Option<String>,
+    len: Option<u64>,
+    etag: Option<String>,
 }
-
-impl ByteSource for HttpRangeSource {
+impl ByteSource for HttpRange {
     fn len(&self) -> Option<u64> {
-        self.known_len
+        self.len
     }
-
     fn is_seekable(&self) -> bool {
         true
     }
-
-    fn read_at(&self, offset: u64, dst: &mut [u8]) -> ImgResult<usize> {
-        if dst.is_empty() {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> ImgResult<usize> {
+        let want = match self.len {
+            Some(l) if off >= l => return Ok(0),
+            Some(l) => buf.len().min((l - off).min(usize::MAX as u64) as usize),
+            None => buf.len(),
+        };
+        if want == 0 {
             return Ok(0);
         }
-        let want = match self.known_len {
-            Some(total) if offset >= total => return Ok(0),
-            Some(total) => (dst.len() as u64).min(total - offset),
-            None => dst.len() as u64,
-        };
-        let end_inclusive = offset
-            .checked_add(want - 1)
-            .ok_or_else(|| ImgError::overflow("http_range_end", Some(offset), Some(want)))?;
-        let range_hdr = format!("bytes={offset}-{end_inclusive}");
-
-        let mut headers = vec![("Range", range_hdr.as_str())];
-        if let Some(ref etag) = self.expected_etag
-            && !etag.starts_with("W/")
+        let err = |m: String| to_img_io(IoErrorKind::Other, m, Some(off));
+        let ioe = |e: io::Error| to_img_io(e.kind().into(), e.to_string(), Some(off));
+        let end = off.saturating_add(want as u64 - 1);
+        let range = format!("bytes={off}-{end}");
+        let mut hdrs = vec![("Range", range.as_str())];
+        if let Some(et) = &self.etag {
+            hdrs.push(("If-Match", et.as_str()));
+        }
+        let res = self.ep.send("GET", &self.url, &hdrs);
+        let mut resp = res.map_err(|e| err(e.to_string()))?;
+        let st = resp.status().as_u16();
+        let cr = hdr(resp.headers(), "content-range").and_then(parse_content_range);
+        if st == 412 {
+            return Err(err(format!("ETag changed (412) for {}", self.url)));
+        }
+        if st == 416 && matches!(cr, Some(ContentRange::Unsatisfied(t)) if off >= t) {
+            return Ok(0);
+        }
+        if st != 206 {
+            return Err(err(format!("expected 206, got {st} for {}", self.url)));
+        }
+        if let (Some(exp), Some(got)) = (&self.etag, hdr(resp.headers(), "etag"))
+            && exp != got
         {
-            headers.push(("If-Match", etag.as_str()));
+            return Err(err(format!("ETag changed ({exp} -> {got})")));
         }
-
-        let mut resp = self
-            .endpoint
-            .send_empty("GET", &self.url, &headers)
-            .map_err(|e| ImgError::IoError {
-                io_kind: IoErrorKind::Other,
-                message: e.to_string(),
-                offset: Some(offset),
-            })?;
-
-        let status = resp.status().as_u16();
-        match status {
-            412 => Err(ImgError::IoError {
-                io_kind: IoErrorKind::InvalidData,
-                message: format!(
-                    "remote ETag changed for '{}' (HTTP 412 Precondition Failed)",
-                    self.key
-                ),
-                offset: Some(offset),
-            }),
-            416 => {
-                if let Some(ContentRange::Unsatisfied { total }) =
-                    header_str(resp.headers(), "content-range").and_then(parse_content_range)
-                    && offset >= total
-                {
-                    return Ok(0);
-                }
-                Err(ImgError::IoError {
-                    io_kind: IoErrorKind::UnexpectedEof,
-                    message: format!("HTTP 416 Range Not Satisfiable for '{}'", self.url),
-                    offset: Some(offset),
-                })
-            }
-            200 => Err(ImgError::IoError {
-                io_kind: IoErrorKind::NonSeekable,
-                message: format!(
-                    "server ignored Range header for '{}' (returned 200 OK instead of 206)",
-                    self.url
-                ),
-                offset: Some(offset),
-            }),
-            206 => {
-                if let (Some(expected), Some(actual)) = (
-                    self.expected_etag.as_deref(),
-                    header_str(resp.headers(), "etag"),
-                ) && expected != actual
-                {
-                    return Err(ImgError::IoError {
-                        io_kind: IoErrorKind::InvalidData,
-                        message: format!(
-                            "remote ETag changed for '{}': expected {expected}, got {actual}",
-                            self.key
-                        ),
-                        offset: Some(offset),
-                    });
-                }
-
-                let cr_raw = header_str(resp.headers(), "content-range").ok_or_else(|| {
-                    ImgError::IoError {
-                        io_kind: IoErrorKind::InvalidData,
-                        message: format!("missing Content-Range header on 206 from '{}'", self.url),
-                        offset: Some(offset),
-                    }
-                })?;
-                let Some(ContentRange::Bytes { start, end, total }) = parse_content_range(cr_raw)
-                else {
-                    return Err(ImgError::IoError {
-                        io_kind: IoErrorKind::InvalidData,
-                        message: format!("malformed Content-Range '{cr_raw}' from '{}'", self.url),
-                        offset: Some(offset),
-                    });
-                };
-                if start != offset || end < start || end > end_inclusive {
-                    return Err(ImgError::IoError {
-                        io_kind: IoErrorKind::InvalidData,
-                        message: format!(
-                            "unexpected Content-Range '{cr_raw}' for requested {range_hdr}"
-                        ),
-                        offset: Some(offset),
-                    });
-                }
-                if let (Some(known), Some(reported)) = (self.known_len, total)
-                    && known != reported
-                {
-                    return Err(ImgError::IoError {
-                        io_kind: IoErrorKind::InvalidData,
-                        message: format!(
-                            "remote length changed for '{}': expected {known}, got {reported}",
-                            self.key
-                        ),
-                        offset: Some(offset),
-                    });
-                }
-
-                let expected_n = (end - start + 1) as usize;
-                let mut reader = resp.body_mut().as_reader();
-                let mut filled = 0usize;
-                while filled < expected_n {
-                    match reader.read(&mut dst[filled..expected_n]) {
-                        Ok(0) => {
-                            return Err(ImgError::IoError {
-                                io_kind: IoErrorKind::UnexpectedEof,
-                                message: format!(
-                                    "truncated 206 body for '{}': expected {expected_n}, got {filled}",
-                                    self.key
-                                ),
-                                offset: Some(offset + filled as u64),
-                            });
-                        }
-                        Ok(n) => filled += n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            return Err(ImgError::IoError {
-                                io_kind: IoErrorKind::from(e.kind()),
-                                message: format!("read 206 body '{}': {e}", self.key),
-                                offset: Some(offset + filled as u64),
-                            });
-                        }
-                    }
-                }
-                // Guard against trailing bytes beyond the declared Content-Range.
-                let mut extra = [0u8; 1];
-                if let Ok(1) = reader.read(&mut extra) {
-                    return Err(ImgError::IoError {
-                        io_kind: IoErrorKind::InvalidData,
-                        message: format!(
-                            "206 body exceeded Content-Range length {expected_n} for '{}'",
-                            self.key
-                        ),
-                        offset: Some(offset + expected_n as u64),
-                    });
-                }
-                Ok(expected_n)
-            }
-            other => Err(ImgError::IoError {
-                io_kind: IoErrorKind::Other,
-                message: format!("HTTP {other} on Range GET '{}'", self.url),
-                offset: Some(offset),
-            }),
+        let Some(ContentRange::Bytes(s, ce, _)) = cr else {
+            return Err(err("missing/invalid Content-Range".into()));
+        };
+        if s != off || ce > end {
+            return Err(err(format!("unexpected Content-Range {s}-{ce}")));
         }
+        let n = (ce - s + 1) as usize;
+        let mut r = resp.body_mut().as_reader();
+        r.read_exact(&mut buf[..n]).map_err(ioe)?;
+        if r.read(&mut [0u8; 1]).map_err(ioe)? != 0 {
+            return Err(err("206 body exceeded Content-Range".into()));
+        }
+        Ok(n)
     }
 }
 
-struct HttpStagedSink {
-    endpoint: HttpEndpoint,
-    label: String,
-    tmp: NamedTempFile,
-    written: u64,
-}
-
-impl ByteSink for HttpStagedSink {
+struct HttpSink(HttpEndpoint, TempStage);
+impl ByteSink for HttpSink {
     fn write_chunk(&mut self, chunk: &[u8]) -> ImgResult<()> {
-        self.tmp.write_all(chunk).map_err(|e| ImgError::IoError {
-            io_kind: IoErrorKind::from(e.kind()),
-            message: format!("{}: {e}", self.label),
-            offset: Some(self.written),
-        })?;
-        self.written = self.written.saturating_add(chunk.len() as u64);
-        Ok(())
+        self.1.write(chunk)
     }
-
     fn finish(&mut self) -> ImgResult<()> {
-        self.tmp.flush().map_err(|e| ImgError::IoError {
-            io_kind: IoErrorKind::from(e.kind()),
-            message: format!("flush {}: {e}", self.label),
-            offset: Some(self.written),
-        })
-    }
-
-    fn label(&self) -> &str {
-        &self.label
+        self.1.flush(false)
     }
 }
-
-impl StagedSink for HttpStagedSink {
+impl StagedSink for HttpSink {
     fn as_byte_sink(&mut self) -> &mut dyn ByteSink {
         self
     }
-
     fn bytes_written(&self) -> u64 {
-        self.written
+        self.1.written
     }
-
     fn commit(
         mut self: Box<Self>,
-        final_key: &RelPath,
-        expected_bytes: u64,
-        expected_hash: AssetId,
-        collision: CollisionPolicy,
-    ) -> Result<CommitOutcome, TransferError> {
-        if self.written != expected_bytes {
-            return Err(TransferError::SizeMismatch {
-                key: final_key.to_string(),
-                expected: expected_bytes,
-                actual: self.written,
-            });
-        }
-
-        let target_key = match collision {
-            CollisionPolicy::Overwrite => final_key.clone(),
-            CollisionPolicy::Fail => {
-                if SourceEndpoint::stat(&self.endpoint, final_key)?.is_some() {
-                    return Err(TransferError::Collision {
-                        dest_key: final_key.to_string(),
-                        policy: CollisionPolicy::Fail,
-                    });
-                }
-                final_key.clone()
-            }
-            CollisionPolicy::SkipIfSameHash => {
-                if let Some(existing) = SourceEndpoint::stat(&self.endpoint, final_key)? {
-                    let same = if let Some(h) = existing.blake3 {
-                        h == expected_hash
-                            && existing.size_bytes.is_none_or(|s| s == expected_bytes)
-                    } else if existing.size_bytes.is_some_and(|s| s != expected_bytes) {
-                        false
-                    } else {
-                        self.endpoint.hash_remote(final_key)? == expected_hash
-                    };
-                    if same {
-                        return Ok(CommitOutcome::SkippedSameHash {
-                            key: final_key.clone(),
-                        });
-                    }
-                    return Err(TransferError::Collision {
-                        dest_key: final_key.to_string(),
-                        policy: CollisionPolicy::SkipIfSameHash,
-                    });
-                }
-                final_key.clone()
-            }
-            CollisionPolicy::AutoSuffix => {
-                let mut candidate = final_key.clone();
-                let mut suffix = 0u32;
-                while SourceEndpoint::stat(&self.endpoint, &candidate)?.is_some() {
-                    suffix += 1;
-                    if suffix > MAX_COLLISION_SUFFIX {
-                        return Err(TransferError::Collision {
-                            dest_key: final_key.to_string(),
-                            policy: CollisionPolicy::AutoSuffix,
-                        });
-                    }
-                    candidate = final_key.with_numeric_suffix(suffix)?;
-                }
-                candidate
-            }
+        key: &RelPath,
+        exp: u64,
+        hash: AssetId,
+        col: CollisionPolicy,
+    ) -> Result<CommitOutcome> {
+        self.1.check_len(key, exp)?;
+        let Some(target) = self.0.resolve_target(key, exp, hash, col)? else {
+            return Ok(CommitOutcome::SkippedSameHash(key.clone()));
         };
-
-        if self.endpoint.config.webdav_mkcol {
-            self.endpoint.ensure_webdav_parents(&target_key)?;
+        if self.0.cfg.webdav_mkcol {
+            self.0.mkcol_parents(&target)?;
         }
-
-        self.tmp
-            .as_file_mut()
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| io_error("rewind HTTP staging file", e))?;
-
-        let final_url = self.endpoint.uri.join_key(&target_key)?;
-        match self.endpoint.config.upload_mode {
-            HttpUploadMode::Put | HttpUploadMode::Post => {
-                let method = if self.endpoint.config.upload_mode == HttpUploadMode::Put {
-                    "PUT"
-                } else {
-                    "POST"
-                };
-                let resp = self.endpoint.send_reader(
-                    method,
-                    &final_url,
-                    self.written,
-                    expected_hash,
-                    self.tmp.as_file_mut(),
-                )?;
-                let status = resp.status().as_u16();
-                if !(200..300).contains(&status) {
-                    return Err(TransferError::Http {
-                        status,
-                        url: final_url,
-                        message: format!("{method} upload failed"),
-                    });
-                }
-            }
-            HttpUploadMode::WebDavMove => {
-                let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let part_name = format!("{STAGING_PREFIX}{}-{seq}", std::process::id());
-                let part_raw = if target_key.parent_dir().is_empty() {
-                    part_name
-                } else {
-                    format!("{}/{part_name}", target_key.parent_dir())
-                };
-                let part_key = RelPath::parse(&part_raw)?;
-                let part_url = self.endpoint.uri.join_key(&part_key)?;
-                let put_resp = match self.endpoint.send_reader(
-                    "PUT",
-                    &part_url,
-                    self.written,
-                    expected_hash,
-                    self.tmp.as_file_mut(),
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = self.endpoint.send_empty("DELETE", &part_url, &[]);
-                        return Err(err);
-                    }
-                };
-                let put_status = put_resp.status().as_u16();
-                if !(200..300).contains(&put_status) {
-                    let _ = self.endpoint.send_empty("DELETE", &part_url, &[]);
-                    return Err(TransferError::Http {
-                        status: put_status,
-                        url: part_url,
-                        message: "WebDAV staged PUT failed".to_owned(),
-                    });
-                }
-                let overwrite = if collision == CollisionPolicy::Overwrite {
-                    "T"
-                } else {
-                    "F"
-                };
-                let mv_resp = match self.endpoint.send_empty(
-                    "MOVE",
-                    &part_url,
-                    &[
-                        ("Destination", final_url.as_str()),
-                        ("Overwrite", overwrite),
-                    ],
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = self.endpoint.send_empty("DELETE", &part_url, &[]);
-                        return Err(err);
-                    }
-                };
-                let mv_status = mv_resp.status().as_u16();
-                if !(200..300).contains(&mv_status) {
-                    let _ = self.endpoint.send_empty("DELETE", &part_url, &[]);
-                    if mv_status == 412 && collision != CollisionPolicy::Overwrite {
-                        return Err(TransferError::Collision {
-                            dest_key: target_key.to_string(),
-                            policy: collision,
-                        });
-                    }
-                    return Err(TransferError::Http {
-                        status: mv_status,
-                        url: final_url,
-                        message: "WebDAV MOVE commit failed".to_owned(),
-                    });
-                }
-            }
+        let (ep, n, f) = (&self.0, self.1.written, self.1.tmp.as_file_mut());
+        f.seek(SeekFrom::Start(0)).map_err(|e| io_err("seek", e))?;
+        let dst = ep.uri.join_key(&target)?;
+        if ep.cfg.upload_mode != HttpUploadMode::WebDavMove {
+            let m = match ep.cfg.upload_mode {
+                HttpUploadMode::Post => "POST",
+                _ => "PUT",
+            };
+            check_ok(ep.upload(m, &dst, n, hash, f)?, &dst, m)?;
+            return Ok(CommitOutcome::Committed(target, n));
         }
-
-        Ok(CommitOutcome::Committed {
-            key: target_key,
-            bytes_written: self.written,
-        })
+        let part = ep.uri.join_key(&staging_key(&target)?)?;
+        let ow = if col == CollisionPolicy::Overwrite {
+            "T"
+        } else {
+            "F"
+        };
+        let res = (|| {
+            check_ok(ep.upload("PUT", &part, n, hash, f)?, &part, "stage PUT")?;
+            let hdrs = [("Destination", dst.as_str()), ("Overwrite", ow)];
+            let mut mv = ep.send("MOVE", &part, &hdrs)?;
+            drain(&mut mv);
+            match mv.status().as_u16() {
+                412 => Err(TransferError::Collision(target.to_string())),
+                s => check_ok(s, &dst, "MOVE"),
+            }
+        })();
+        if res.is_err() {
+            let _ = ep.send("DELETE", &part, &[]);
+        }
+        res.map(|()| CommitOutcome::Committed(target, n))
     }
+}
 
-    fn abort(self: Box<Self>) {
-        let _ = self.tmp.close();
+fn staging_key(target: &RelPath) -> Result<RelPath> {
+    let (pid, seq) = (std::process::id(), PART_SEQ.fetch_add(1, Ordering::Relaxed));
+    let nonce = RandomState::new().hash_one((pid, seq));
+    let name = format!("{STAGING_PREFIX}{pid}-{seq}-{nonce:016x}");
+    let p = target.parent_dir();
+    let sep = if p.is_empty() { "" } else { "/" };
+    RelPath::parse(&format!("{p}{sep}{name}"))
+}
+fn drain(resp: &mut Response<Body>) {
+    let mut r = resp.body_mut().as_reader().take(4096);
+    let _ = io::copy(&mut r, &mut io::sink());
+}
+fn dir_url(mut u: String) -> String {
+    if !u.ends_with('/') && !u.contains('?') {
+        u.push('/');
     }
+    u
+}
+fn check_ok(st: u16, url: &str, op: &str) -> Result<()> {
+    match st {
+        200..=299 => Ok(()),
+        404 => Err(TransferError::NotFound(url.to_owned())),
+        _ => Err(TransferError::Http(st, format!("{op} {url}"))),
+    }
+}
+fn hdr<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name)?.to_str().ok()
+}
+fn content_len(h: &HeaderMap) -> Option<u64> {
+    hdr(h, "content-length")?.trim().parse().ok()
+}
+fn entry_from_headers(key: String, h: &HeaderMap) -> EntryMeta {
+    let bh = hdr(h, HEADER_BLAKE3).and_then(|s| AssetId::from_hex(s.trim()).ok());
+    EntryMeta {
+        key,
+        size_bytes: content_len(h),
+        mtime_ns: None,
+        etag: hdr(h, "etag").map(str::to_owned),
+        blake3: bh,
+    }
+}
+fn read_bounded(r: &mut dyn Read, max: u64, ctx: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut lim = r.take(max.saturating_add(1));
+    lim.read_to_end(&mut out).map_err(|e| io_err(ctx, e))?;
+    if out.len() as u64 > max {
+        return Err(TransferError::RangeUnsupported(format!("{ctx} > {max}B")));
+    }
+    Ok(out)
+}
+fn ureq_err(m: &str, url: &str, e: ureq::Error) -> TransferError {
+    use ureq::Error::*;
+    let retry = matches!(e, Timeout(_) | Io(_) | ConnectionFailed | HostNotFound);
+    TransferError::Io(format!("{m} {url}: {e}"), retry)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContentRange {
-    Bytes {
-        start: u64,
-        end: u64,
-        total: Option<u64>,
-    },
-    Unsatisfied {
-        total: u64,
-    },
+    Bytes(u64, u64, Option<u64>),
+    Unsatisfied(u64),
 }
-
-fn parse_content_range(raw: &str) -> Option<ContentRange> {
-    let rest = raw.trim().strip_prefix("bytes ")?;
-    let (span, total_str) = rest.split_once('/')?;
-    if span.trim() == "*" {
-        let total = total_str.trim().parse::<u64>().ok()?;
-        return Some(ContentRange::Unsatisfied { total });
+fn parse_content_range(s: &str) -> Option<ContentRange> {
+    let (span, tot) = s.trim().strip_prefix("bytes ")?.split_once('/')?;
+    if span == "*" {
+        return Some(ContentRange::Unsatisfied(tot.parse().ok()?));
     }
-    let (s, e) = span.split_once('-')?;
-    let start = s.trim().parse::<u64>().ok()?;
-    let end = e.trim().parse::<u64>().ok()?;
-    if end < start {
+    let (a, b) = span.split_once('-')?;
+    let (start, end): (u64, u64) = (a.parse().ok()?, b.parse().ok()?);
+    let total = (tot != "*").then(|| tot.parse().ok()).flatten();
+    if tot != "*" && total.is_none() {
         return None;
     }
-    let total = if total_str.trim() == "*" {
-        None
-    } else {
-        let t = total_str.trim().parse::<u64>().ok()?;
-        if end >= t {
-            return None;
-        }
-        Some(t)
-    };
-    Some(ContentRange::Bytes { start, end, total })
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|v| v.to_str().ok())
-}
-
-fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
-    header_str(headers, "content-length").and_then(|s| s.trim().parse::<u64>().ok())
-}
-
-fn entry_from_headers(key: String, headers: &HeaderMap) -> EntryMeta {
-    EntryMeta {
-        key,
-        size_bytes: parse_content_length(headers),
-        mtime_ns: None,
-        etag: header_str(headers, "etag").map(str::to_owned),
-        blake3: header_str(headers, HEADER_BLAKE3).and_then(|s| AssetId::from_hex(s.trim()).ok()),
-    }
-}
-
-fn read_bounded(
-    reader: &mut dyn Read,
-    max_bytes: u64,
-    context: &str,
-) -> Result<Vec<u8>, TransferError> {
-    let mut out = Vec::new();
-    let mut limited = reader.take(max_bytes.saturating_add(1));
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| io_error(context, e))?;
-    if (out.len() as u64) > max_bytes {
-        return Err(TransferError::RangeUnsupported(format!(
-            "{context} exceeded maximum buffer size {max_bytes} bytes"
-        )));
-    }
-    Ok(out)
-}
-
-fn ureq_error(context: String, err: ureq::Error) -> TransferError {
-    let retryable = matches!(
-        err,
-        ureq::Error::Timeout(_)
-            | ureq::Error::Io(_)
-            | ureq::Error::ConnectionFailed
-            | ureq::Error::HostNotFound
-    );
-    TransferError::Io {
-        context,
-        message: err.to_string(),
-        retryable,
-    }
-}
-
-#[derive(Deserialize)]
-struct JsonEntry {
-    #[serde(alias = "name")]
-    key: String,
-    #[serde(default, alias = "size")]
-    size_bytes: Option<u64>,
-    #[serde(default)]
-    mtime_ns: Option<i64>,
-    #[serde(default)]
-    etag: Option<String>,
-    #[serde(default)]
-    blake3: Option<AssetId>,
+    let ok = start <= end && total.is_none_or(|t| end < t);
+    ok.then_some(ContentRange::Bytes(start, end, total))
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum JsonListing {
-    Array(Vec<JsonEntry>),
-    Wrapped { entries: Vec<JsonEntry> },
+    Array(Vec<EntryMeta>),
+    Wrapped { entries: Vec<EntryMeta> },
 }
-
-fn parse_json_listing(text: &str, url: &str) -> Result<Vec<EntryMeta>, TransferError> {
-    let parsed: JsonListing = serde_json::from_str(text).map_err(|e| TransferError::Io {
-        context: format!("parse JSON listing {url}"),
-        message: e.to_string(),
-        retryable: false,
-    })?;
-    let raw = match parsed {
+fn parse_json_listing(text: &str, url: &str) -> Result<Vec<EntryMeta>> {
+    let bad = |e| TransferError::Io(format!("list JSON {url}: {e}"), false);
+    let raw = match serde_json::from_str::<JsonListing>(text).map_err(bad)? {
         JsonListing::Array(v) | JsonListing::Wrapped { entries: v } => v,
     };
-    Ok(raw
-        .into_iter()
-        .filter(|e| {
-            !e.key
-                .rsplit('/')
-                .next()
-                .is_some_and(|n| n.starts_with(STAGING_PREFIX))
-        })
-        .map(|e| EntryMeta {
-            key: e.key,
-            size_bytes: e.size_bytes,
-            mtime_ns: e.mtime_ns,
-            etag: e.etag,
-            blake3: e.blake3,
-        })
-        .collect())
+    let mut out = Vec::with_capacity(raw.len());
+    for e in raw {
+        if !RelPath::parse(&e.key)?
+            .file_name()
+            .starts_with(STAGING_PREFIX)
+        {
+            out.push(e);
+        }
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(out)
 }
-
 fn parse_html_index_links(html: &str) -> Vec<RelPath> {
-    static HREF_RE: OnceLock<Regex> = OnceLock::new();
-    let re = HREF_RE.get_or_init(|| {
-        Regex::new(r#"(?i)<a\s+[^>]*href\s*=\s*["']([^"']+)["']"#)
-            .expect("static HTML href regex is valid")
-    });
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let pat = r#"(?i)<a\s+[^>]*href\s*=\s*["']([^"']+)["']"#;
+    let re = RE.get_or_init(|| Regex::new(pat).unwrap());
     let mut out = Vec::new();
     for cap in re.captures_iter(html) {
-        let href = &cap[1];
-        let cleaned = href.split(['?', '#']).next().unwrap_or(href);
-        if cleaned.is_empty()
-            || cleaned.starts_with('/')
-            || cleaned.ends_with('/')
-            || cleaned.contains("://")
-        {
+        let c = cap[1].split(['?', '#']).next().unwrap_or("");
+        if c.is_empty() || c.starts_with('/') || c.ends_with('/') || c.contains("://") {
             continue;
         }
-        let Ok(decoded) = percent_decode_utf8(cleaned) else {
-            continue;
-        };
-        if let Ok(rel) = RelPath::parse(&decoded)
+        if let Ok(dec) = percent_decode_utf8(c)
+            && let Ok(rel) = RelPath::parse(&dec)
             && !rel.file_name().starts_with(STAGING_PREFIX)
             && !out.contains(&rel)
         {
@@ -1183,26 +605,19 @@ mod tests {
     fn content_range_parser() {
         assert_eq!(
             parse_content_range("bytes 0-99/1000"),
-            Some(ContentRange::Bytes {
-                start: 0,
-                end: 99,
-                total: Some(1000),
-            })
+            Some(ContentRange::Bytes(0, 99, Some(1000)))
         );
         assert_eq!(
             parse_content_range("bytes 10-10/*"),
-            Some(ContentRange::Bytes {
-                start: 10,
-                end: 10,
-                total: None,
-            })
+            Some(ContentRange::Bytes(10, 10, None))
         );
         assert_eq!(
             parse_content_range("bytes */0"),
-            Some(ContentRange::Unsatisfied { total: 0 })
+            Some(ContentRange::Unsatisfied(0))
         );
         assert_eq!(parse_content_range("bytes 100-50/1000"), None);
         assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("bytes 0-10/abc"), None);
     }
 
     #[test]
@@ -1223,14 +638,37 @@ mod tests {
             <a href="caf%C3%A9.jpg">café.jpg</a>
             <a href=".mudroom-part-1">tmp</a>
         "#;
-        let links = parse_html_index_links(html);
         assert_eq!(
-            links,
+            parse_html_index_links(html),
             vec![
                 RelPath::parse("IMG_0001.JPG").unwrap(),
                 RelPath::parse("IMG 0002.JPG").unwrap(),
                 RelPath::parse("café.jpg").unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn staging_key_includes_pid_seq_and_unique_hex_nonce() {
+        let target = RelPath::parse("nested/dir/photo.dng").unwrap();
+        let a = staging_key(&target).unwrap();
+        let b = staging_key(&target).unwrap();
+        assert_eq!(a.parent_dir(), "nested/dir");
+        assert_ne!(a, b);
+        let pid = std::process::id().to_string();
+        let mut nonces = Vec::new();
+        for k in [&a, &b] {
+            let rest = k.file_name().strip_prefix(STAGING_PREFIX).unwrap();
+            let parts: Vec<&str> = rest.split('-').collect();
+            assert_eq!(parts.len(), 3, "got {rest}");
+            assert_eq!(parts[0], pid);
+            assert!(parts[1].parse::<u64>().is_ok());
+            assert_eq!(parts[2].len(), 16);
+            assert!(parts[2].chars().all(|c| c.is_ascii_hexdigit()));
+            nonces.push(parts[2].to_owned());
+        }
+        assert_ne!(nonces[0], nonces[1]);
+        let root = staging_key(&RelPath::parse("photo.dng").unwrap()).unwrap();
+        assert_eq!(root.parent_dir(), "");
     }
 }

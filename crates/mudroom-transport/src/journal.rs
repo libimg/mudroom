@@ -1,1047 +1,289 @@
-//! Minimal SQLite `WAL` transport checkpoint and watcher `seen` journal with a
-//! single-writer batched micro-commit actor.
-//!
-//! Stores strictly transport state (`meta`, `source_cursors`, `seen_entries`,
-//! and `transfers`) — no asset catalog, full-text index, or sidecar state.
-
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use mudroom_core::{
-    AssetId, EndpointUri, JournalSummary, SCHEMA_VERSION, SeenEntry, TransferError, TransferRecord,
-    TransferStatus,
+    EndpointUri, EntryMeta, JournalSummary, Result, TransferError, TransferRecord, TransferStatus,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
 
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+use crate::{lock, now_unix_ns};
 
+const JOURNAL_VERSION: &str = "2";
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS source_cursors (
-    source_uri    TEXT PRIMARY KEY,
-    listing_etag  TEXT,
-    updated_at_ns INTEGER NOT NULL
-);
-
+    source_uri TEXT PRIMARY KEY, listing_etag TEXT, updated_at_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS seen_entries (
-    source_uri    TEXT NOT NULL,
-    key           TEXT NOT NULL,
-    size_bytes    INTEGER,
-    mtime_ns      INTEGER,
-    etag          TEXT,
-    blake3        TEXT,
-    updated_at_ns INTEGER NOT NULL,
-    PRIMARY KEY (source_uri, key)
-);
-
+    source_uri TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (source_uri, key));
 CREATE TABLE IF NOT EXISTS transfers (
-    source_uri        TEXT NOT NULL,
-    source_key        TEXT NOT NULL,
-    dest_uri          TEXT NOT NULL,
-    dest_key          TEXT NOT NULL,
-    source_size_bytes INTEGER,
-    source_mtime_ns   INTEGER,
-    source_etag       TEXT,
-    status            TEXT NOT NULL,
-    bytes_written     INTEGER NOT NULL,
-    blake3            TEXT,
-    attempts          INTEGER NOT NULL,
-    retryable         INTEGER NOT NULL,
-    last_error        TEXT,
-    updated_at_ns     INTEGER NOT NULL,
-    PRIMARY KEY (source_uri, source_key, dest_uri)
-);
+    source_uri TEXT NOT NULL, source_key TEXT NOT NULL, dest_uri TEXT NOT NULL,
+    status TEXT NOT NULL, retryable INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL,
+    payload TEXT NOT NULL, PRIMARY KEY (source_uri, source_key, dest_uri));
+CREATE INDEX IF NOT EXISTS idx_transfers_status ON transfers (status, retryable, updated_at_ns);";
 
-CREATE INDEX IF NOT EXISTS idx_transfers_status
-    ON transfers (status, retryable, updated_at_ns);
-"#;
-
-/// Current UTC wall-clock timestamp in Unix nanoseconds.
-pub fn now_unix_ns() -> i64 {
-    system_time_to_ns(SystemTime::now()).unwrap_or(0)
+fn jerr(e: impl std::fmt::Display) -> TransferError {
+    TransferError::Journal(e.to_string())
+}
+fn enc(v: &impl Serialize) -> Result<String> {
+    serde_json::to_string(v).map_err(jerr)
+}
+fn dec<T: DeserializeOwned>(s: String) -> Result<T> {
+    serde_json::from_str(&s).map_err(jerr)
 }
 
-/// Convert a [`SystemTime`] to Unix nanoseconds, returning `None` on `i64` overflow.
-pub fn system_time_to_ns(time: SystemTime) -> Option<i64> {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).ok(),
-        Err(e) => i64::try_from(e.duration().as_nanos())
-            .ok()
-            .and_then(i64::checked_neg),
-    }
-}
-
-/// Compute the `blake3` [`AssetId`] of an in-memory byte slice.
-pub fn hash_bytes(bytes: &[u8]) -> AssetId {
-    AssetId::from_bytes(*blake3::hash(bytes).as_bytes())
-}
-
-/// Stream a file from disk and return its `(AssetId, byte_len)`.
-pub fn hash_file(path: &Path) -> io::Result<(AssetId, u64)> {
-    let mut file = File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                total = total.saturating_add(n as u64);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok((AssetId::from_bytes(*hasher.finalize().as_bytes()), total))
-}
-
-fn sql_err(err: rusqlite::Error) -> TransferError {
-    TransferError::Journal(format!("sqlite error: {err}"))
-}
-
-/// Durable SQLite `WAL` store for watcher `seen` cursors, remote listing
-/// `ETag`s, and per-destination transfer checkpoints.
+/// Minimal SQLite `WAL` store for watcher `seen` cursors, listing `ETag`s, and resume checkpoints.
 #[derive(Clone)]
-pub struct SqliteJournal {
-    path: Option<PathBuf>,
-    conn: Arc<Mutex<Connection>>,
-}
+pub struct SeenStore(Arc<Mutex<Connection>>);
 
-impl SqliteJournal {
-    /// Open (or create) a file-backed SQLite journal configured for `WAL` mode,
-    /// `synchronous = NORMAL`, and `foreign_keys = ON`.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, TransferError> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| {
-                TransferError::Journal(format!("create journal dir {}: {e}", parent.display()))
-            })?;
+impl SeenStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(d).map_err(jerr)?;
         }
-        let conn = open_configured_connection(&path)?;
-        init_schema(&conn)?;
-        Ok(Self {
-            path: Some(path),
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Self::init(Connection::open(p).map_err(jerr)?, true)
     }
-
-    /// Open an ephemeral in-memory journal (useful for tests).
-    pub fn open_in_memory() -> Result<Self, TransferError> {
-        let conn = Connection::open_in_memory().map_err(sql_err)?;
-        configure_pragmas(&conn, false)?;
-        init_schema(&conn)?;
-        Ok(Self {
-            path: None,
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory().map_err(jerr)?, false)
     }
-
-    /// Path to the backing SQLite file, if file-backed.
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
-    /// Spawn a dedicated single-writer [`BatchedJournal`] actor over this store.
-    ///
-    /// For file-backed journals, the writer opens its own SQLite connection so
-    /// concurrent WAL readers never block behind queued writes.
-    pub fn batched(&self, config: BatchConfig) -> Result<BatchedJournal, TransferError> {
-        config.validate()?;
-        let writer_conn = match &self.path {
-            Some(path) => Arc::new(Mutex::new(open_configured_connection(path)?)),
-            None => Arc::clone(&self.conn),
-        };
-        BatchedJournal::spawn(self.clone(), writer_conn, config)
-    }
-
-    fn with_conn<T>(
-        &self,
-        f: impl FnOnce(&mut Connection) -> Result<T, TransferError>,
-    ) -> Result<T, TransferError> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| TransferError::Journal("journal connection mutex poisoned".to_owned()))?;
-        f(&mut guard)
-    }
-
-    /// Return the active SQLite `PRAGMA journal_mode` string (e.g. `"wal"`).
-    pub fn journal_mode(&self) -> Result<String, TransferError> {
-        self.with_conn(|conn| {
-            let mode: String = conn
-                .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
-                .map_err(sql_err)?;
-            Ok(mode.to_ascii_lowercase())
-        })
-    }
-
-    /// Fetch the persisted remote listing `ETag` cursor for `source_uri`.
-    pub fn get_source_etag(
-        &self,
-        source_uri: &EndpointUri,
-    ) -> Result<Option<String>, TransferError> {
-        self.with_conn(|conn| {
-            let row: Option<Option<String>> = conn
-                .query_row(
-                    "SELECT listing_etag FROM source_cursors WHERE source_uri = ?1",
-                    params![source_uri.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql_err)?;
-            Ok(row.flatten())
-        })
-    }
-
-    /// Persist a remote listing `ETag` cursor for `source_uri`.
-    pub fn set_source_etag(
-        &self,
-        source_uri: &EndpointUri,
-        etag: Option<&str>,
-    ) -> Result<(), TransferError> {
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_err)?;
-            apply_set_source_etag(&tx, source_uri, etag, now_unix_ns())?;
-            tx.commit().map_err(sql_err)
-        })
-    }
-
-    /// Look up a single watcher `seen` entry.
-    pub fn get_seen(
-        &self,
-        source_uri: &EndpointUri,
-        key: &str,
-    ) -> Result<Option<SeenEntry>, TransferError> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT source_uri, key, size_bytes, mtime_ns, etag, blake3, updated_at_ns
-                 FROM seen_entries WHERE source_uri = ?1 AND key = ?2",
-                params![source_uri.as_str(), key],
-                row_to_seen,
-            )
-            .optional()
-            .map_err(sql_err)?
-            .transpose()
-        })
-    }
-
-    /// List all watcher `seen` entries for `source_uri`, ordered by key.
-    pub fn list_seen(&self, source_uri: &EndpointUri) -> Result<Vec<SeenEntry>, TransferError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT source_uri, key, size_bytes, mtime_ns, etag, blake3, updated_at_ns
-                     FROM seen_entries WHERE source_uri = ?1 ORDER BY key ASC",
-                )
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map(params![source_uri.as_str()], row_to_seen)
-                .map_err(sql_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(sql_err)??);
+    fn init(c: Connection, wal: bool) -> Result<Self> {
+        c.busy_timeout(Duration::from_secs(5)).map_err(jerr)?;
+        if wal {
+            let r = c.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0));
+            let mode: String = r.map_err(jerr)?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(jerr(format!("expected WAL mode, got '{mode}'")));
             }
-            Ok(out)
-        })
+        }
+        let prag = "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;";
+        c.execute_batch(prag).map_err(jerr)?;
+        c.execute_batch(SCHEMA).map_err(jerr)?;
+        let q = "SELECT value FROM meta WHERE key = 'schema_version'";
+        let cur: Option<String> = c.query_row(q, [], |r| r.get(0)).optional().map_err(jerr)?;
+        match cur.as_deref() {
+            None => {
+                let ins = "INSERT INTO meta VALUES ('schema_version', ?1)";
+                c.execute(ins, [JOURNAL_VERSION]).map_err(jerr)?;
+            }
+            Some(JOURNAL_VERSION) => {}
+            Some(v) => return Err(jerr(format!("schema_version {v} != {JOURNAL_VERSION}"))),
+        }
+        Ok(Self(Arc::new(Mutex::new(c))))
     }
-
-    /// Insert or update a watcher `seen` entry synchronously.
-    pub fn upsert_seen(&self, entry: &SeenEntry) -> Result<(), TransferError> {
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_err)?;
-            apply_upsert_seen(&tx, entry)?;
-            tx.commit().map_err(sql_err)
-        })
+    fn get_one<T: DeserializeOwned>(&self, q: &str, p: &[&str]) -> Result<Option<T>> {
+        let c = lock(&self.0);
+        let r = c.query_row(q, rusqlite::params_from_iter(p), |r| r.get(0));
+        r.optional().map_err(jerr)?.map(dec).transpose()
     }
-
-    /// Remove a watcher `seen` entry synchronously.
-    pub fn remove_seen(&self, source_uri: &EndpointUri, key: &str) -> Result<(), TransferError> {
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_err)?;
-            apply_remove_seen(&tx, source_uri, key)?;
-            tx.commit().map_err(sql_err)
-        })
+    pub fn journal_mode(&self) -> Result<String> {
+        let c = lock(&self.0);
+        let r = c.query_row("PRAGMA journal_mode;", [], |r| r.get(0));
+        r.map_err(jerr)
     }
-
-    /// Look up a single `(source_uri, source_key, dest_uri)` transfer checkpoint.
+    pub fn get_source_etag(&self, src: &EndpointUri) -> Result<Option<String>> {
+        let c = lock(&self.0);
+        let q = "SELECT listing_etag FROM source_cursors WHERE source_uri = ?1";
+        let r = c.query_row(q, [src.as_str()], |r| r.get(0)).optional();
+        Ok(r.map_err(jerr)?.flatten())
+    }
+    pub fn set_source_etag(&self, src: &EndpointUri, etag: Option<&str>) -> Result<()> {
+        let q = "INSERT OR REPLACE INTO source_cursors VALUES (?1, ?2, ?3)";
+        let p = params![src.as_str(), etag, now_unix_ns()];
+        lock(&self.0).execute(q, p).map_err(jerr).map(|_| ())
+    }
+    pub fn get_seen(&self, src: &EndpointUri, key: &str) -> Result<Option<EntryMeta>> {
+        let q = "SELECT payload FROM seen_entries WHERE source_uri=?1 AND key=?2";
+        self.get_one(q, &[src.as_str(), key])
+    }
+    pub fn list_seen(&self, src: &EndpointUri) -> Result<Vec<EntryMeta>> {
+        let c = lock(&self.0);
+        let q = "SELECT payload FROM seen_entries WHERE source_uri=?1 ORDER BY key";
+        let mut st = c.prepare(q).map_err(jerr)?;
+        let rows = st.query_map([src.as_str()], |r| r.get(0)).map_err(jerr)?;
+        rows.map(|r| dec(r.map_err(jerr)?)).collect()
+    }
+    pub fn upsert_seen(&self, src: &EndpointUri, e: &EntryMeta) -> Result<()> {
+        let q = "INSERT OR REPLACE INTO seen_entries VALUES (?1, ?2, ?3)";
+        let p = params![src.as_str(), e.key, enc(e)?];
+        lock(&self.0).execute(q, p).map_err(jerr).map(|_| ())
+    }
+    pub fn remove_seen(&self, src: &EndpointUri, key: &str) -> Result<()> {
+        let q = "DELETE FROM seen_entries WHERE source_uri=?1 AND key=?2";
+        let p = [src.as_str(), key];
+        lock(&self.0).execute(q, p).map_err(jerr).map(|_| ())
+    }
     pub fn get_transfer(
         &self,
-        source_uri: &EndpointUri,
-        source_key: &str,
-        dest_uri: &EndpointUri,
-    ) -> Result<Option<TransferRecord>, TransferError> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT source_uri, source_key, dest_uri, dest_key,
-                        source_size_bytes, source_mtime_ns, source_etag,
-                        status, bytes_written, blake3, attempts, retryable,
-                        last_error, updated_at_ns
-                 FROM transfers
-                 WHERE source_uri = ?1 AND source_key = ?2 AND dest_uri = ?3",
-                params![source_uri.as_str(), source_key, dest_uri.as_str()],
-                row_to_transfer,
-            )
-            .optional()
-            .map_err(sql_err)?
-            .transpose()
-        })
+        s: &EndpointUri,
+        k: &str,
+        d: &EndpointUri,
+    ) -> Result<Option<TransferRecord>> {
+        let q =
+            "SELECT payload FROM transfers WHERE source_uri=?1 AND source_key=?2 AND dest_uri=?3";
+        self.get_one(q, &[s.as_str(), k, d.as_str()])
     }
-
-    /// List transfer records (optionally filtered by status), newest first.
     pub fn list_transfers(
         &self,
-        status: Option<TransferStatus>,
-        limit: usize,
-    ) -> Result<Vec<TransferRecord>, TransferError> {
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.with_conn(|conn| {
-            let mut out = Vec::new();
-            match status {
-                Some(st) => {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT source_uri, source_key, dest_uri, dest_key,
-                                    source_size_bytes, source_mtime_ns, source_etag,
-                                    status, bytes_written, blake3, attempts, retryable,
-                                    last_error, updated_at_ns
-                             FROM transfers
-                             WHERE status = ?1
-                             ORDER BY updated_at_ns DESC, source_key ASC, dest_uri ASC
-                             LIMIT ?2",
-                        )
-                        .map_err(sql_err)?;
-                    let rows = stmt
-                        .query_map(params![st.as_str(), limit_i64], row_to_transfer)
-                        .map_err(sql_err)?;
-                    for row in rows {
-                        out.push(row.map_err(sql_err)??);
-                    }
-                }
-                None => {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT source_uri, source_key, dest_uri, dest_key,
-                                    source_size_bytes, source_mtime_ns, source_etag,
-                                    status, bytes_written, blake3, attempts, retryable,
-                                    last_error, updated_at_ns
-                             FROM transfers
-                             ORDER BY updated_at_ns DESC, source_key ASC, dest_uri ASC
-                             LIMIT ?1",
-                        )
-                        .map_err(sql_err)?;
-                    let rows = stmt
-                        .query_map(params![limit_i64], row_to_transfer)
-                        .map_err(sql_err)?;
-                    for row in rows {
-                        out.push(row.map_err(sql_err)??);
-                    }
-                }
-            }
-            Ok(out)
-        })
+        st: Option<TransferStatus>,
+        retry: bool,
+        lim: usize,
+    ) -> Result<Vec<TransferRecord>> {
+        let c = lock(&self.0);
+        let q = "SELECT payload FROM transfers WHERE (?1 IS NULL OR status=?1) \
+                 AND (?2=0 OR retryable=1) ORDER BY updated_at_ns DESC, source_key, dest_uri LIMIT ?3";
+        let mut stmt = c.prepare(q).map_err(jerr)?;
+        let lim = i64::try_from(lim).unwrap_or(i64::MAX);
+        let p = params![st.map(TransferStatus::as_str), retry, lim];
+        let rows = stmt.query_map(p, |r| r.get(0)).map_err(jerr)?;
+        rows.map(|r| dec(r.map_err(jerr)?)).collect()
     }
-
-    /// List all failed transfers marked retryable, ordered deterministically.
-    pub fn list_retryable_transfers(&self) -> Result<Vec<TransferRecord>, TransferError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT source_uri, source_key, dest_uri, dest_key,
-                            source_size_bytes, source_mtime_ns, source_etag,
-                            status, bytes_written, blake3, attempts, retryable,
-                            last_error, updated_at_ns
-                     FROM transfers
-                     WHERE status = ?1 AND retryable = 1
-                     ORDER BY source_uri ASC, source_key ASC, dest_uri ASC",
-                )
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map(params![TransferStatus::Failed.as_str()], row_to_transfer)
-                .map_err(sql_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(sql_err)??);
-            }
-            Ok(out)
-        })
+    pub fn list_retryable_transfers(&self) -> Result<Vec<TransferRecord>> {
+        self.list_transfers(Some(TransferStatus::Failed), true, i64::MAX as usize)
     }
-
-    /// Insert or update a transfer checkpoint synchronously.
-    pub fn upsert_transfer(&self, record: &TransferRecord) -> Result<(), TransferError> {
-        self.with_conn(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_err)?;
-            apply_upsert_transfer(&tx, record)?;
-            tx.commit().map_err(sql_err)
-        })
-    }
-
-    /// Compute aggregate counts across seen entries and transfer states.
-    pub fn summary(&self) -> Result<JournalSummary, TransferError> {
-        self.with_conn(|conn| {
-            let seen: i64 = conn
-                .query_row("SELECT COUNT(*) FROM seen_entries", [], |r| r.get(0))
-                .map_err(sql_err)?;
-            let mut summary = JournalSummary {
-                seen_entries: u64::try_from(seen).unwrap_or(0),
-                ..JournalSummary::default()
-            };
-            let mut stmt = conn
-                .prepare(
-                    "SELECT status, retryable, COUNT(*) FROM transfers GROUP BY status, retryable",
-                )
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(sql_err)?;
-            for row in rows {
-                let (status_str, retryable, count) = row.map_err(sql_err)?;
-                let n = u64::try_from(count).unwrap_or(0);
-                match TransferStatus::from_str(&status_str)? {
-                    TransferStatus::Pending => summary.pending += n,
-                    TransferStatus::InProgress => summary.in_progress += n,
-                    TransferStatus::Committed => summary.committed += n,
-                    TransferStatus::Skipped => summary.skipped += n,
-                    TransferStatus::Failed => {
-                        summary.failed += n;
-                        if retryable != 0 {
-                            summary.retryable_failed += n;
-                        }
-                    }
-                }
-            }
-            Ok(summary)
-        })
-    }
-}
-
-/// Tuning parameters for [`BatchedJournal`] micro-commits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatchConfig {
-    /// Maximum operations grouped into one SQLite `BEGIN IMMEDIATE` transaction.
-    pub max_batch_size: usize,
-    /// Maximum delay before flushing a non-empty partial batch.
-    pub flush_interval: Duration,
-    /// Bounded channel capacity providing backpressure to producers.
-    pub queue_capacity: usize,
-}
-
-impl Default for BatchConfig {
-    fn default() -> Self {
-        Self {
-            max_batch_size: 64,
-            flush_interval: Duration::from_millis(25),
-            queue_capacity: 1024,
+    /// Upsert transfer records atomically inside a single `IMMEDIATE` transaction.
+    pub fn upsert_transfers(&self, recs: &[TransferRecord]) -> Result<()> {
+        if recs.is_empty() {
+            return Ok(());
         }
-    }
-}
-
-impl BatchConfig {
-    fn validate(&self) -> Result<(), TransferError> {
-        if self.max_batch_size == 0 || self.queue_capacity == 0 {
-            return Err(TransferError::InvalidConfig(
-                "BatchConfig max_batch_size and queue_capacity must be > 0".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Mutation submitted to the single-writer [`BatchedJournal`] actor.
-#[derive(Debug, Clone)]
-pub enum JournalOp {
-    UpsertSeen(SeenEntry),
-    RemoveSeen {
-        source_uri: EndpointUri,
-        key: String,
-    },
-    SetSourceEtag {
-        source_uri: EndpointUri,
-        etag: Option<String>,
-    },
-    UpsertTransfer(TransferRecord),
-}
-
-enum JournalMsg {
-    Op(Box<JournalOp>),
-    Flush(Sender<Result<usize, String>>),
-    Shutdown(Sender<Result<(), String>>),
-}
-
-/// Single-writer SQLite `WAL` actor coalescing concurrent journal mutations
-/// into batched micro-commits.
-pub struct BatchedJournal {
-    store: SqliteJournal,
-    tx: Sender<JournalMsg>,
-    commits: Arc<AtomicU64>,
-    ops_committed: Arc<AtomicU64>,
-    handle: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl BatchedJournal {
-    fn spawn(
-        store: SqliteJournal,
-        writer_conn: Arc<Mutex<Connection>>,
-        config: BatchConfig,
-    ) -> Result<Self, TransferError> {
-        let (tx, rx) = bounded::<JournalMsg>(config.queue_capacity);
-        let commits = Arc::new(AtomicU64::new(0));
-        let ops_committed = Arc::new(AtomicU64::new(0));
-        let commits_w = Arc::clone(&commits);
-        let ops_w = Arc::clone(&ops_committed);
-
-        let handle = thread::Builder::new()
-            .name("mudroom-journal".to_owned())
-            .spawn(move || run_writer_loop(rx, writer_conn, config, commits_w, ops_w))
-            .map_err(|e| TransferError::Journal(format!("spawn mudroom-journal thread: {e}")))?;
-
-        Ok(Self {
-            store,
-            tx,
-            commits,
-            ops_committed,
-            handle: Mutex::new(Some(handle)),
-        })
-    }
-
-    /// Borrow the underlying [`SqliteJournal`] for concurrent WAL reads.
-    #[inline]
-    pub const fn store(&self) -> &SqliteJournal {
-        &self.store
-    }
-
-    /// Total SQLite transactions committed by this writer.
-    pub fn commits_executed(&self) -> u64 {
-        self.commits.load(Ordering::Acquire)
-    }
-
-    /// Total [`JournalOp`] mutations committed by this writer.
-    pub fn ops_committed(&self) -> u64 {
-        self.ops_committed.load(Ordering::Acquire)
-    }
-
-    /// Enqueue a mutation (blocks only when the bounded queue is full).
-    pub fn submit(&self, op: JournalOp) -> Result<(), TransferError> {
-        self.tx
-            .send(JournalMsg::Op(Box::new(op)))
-            .map_err(|_| TransferError::Journal("journal writer shut down".to_owned()))
-    }
-
-    /// Enqueue a `seen` cursor upsert.
-    pub fn record_seen(&self, entry: SeenEntry) -> Result<(), TransferError> {
-        self.submit(JournalOp::UpsertSeen(entry))
-    }
-
-    /// Enqueue a `seen` cursor deletion.
-    pub fn remove_seen(&self, source_uri: EndpointUri, key: String) -> Result<(), TransferError> {
-        self.submit(JournalOp::RemoveSeen { source_uri, key })
-    }
-
-    /// Enqueue a remote listing `ETag` cursor update.
-    pub fn set_source_etag(
-        &self,
-        source_uri: EndpointUri,
-        etag: Option<String>,
-    ) -> Result<(), TransferError> {
-        self.submit(JournalOp::SetSourceEtag { source_uri, etag })
-    }
-
-    /// Enqueue a transfer checkpoint upsert.
-    pub fn record_transfer(&self, record: TransferRecord) -> Result<(), TransferError> {
-        self.submit(JournalOp::UpsertTransfer(record))
-    }
-
-    /// Block until all previously enqueued mutations are committed to SQLite.
-    pub fn flush(&self) -> Result<usize, TransferError> {
-        let (ack_tx, ack_rx) = bounded(1);
-        self.tx
-            .send(JournalMsg::Flush(ack_tx))
-            .map_err(|_| TransferError::Journal("journal writer shut down".to_owned()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| TransferError::Journal("journal writer exited during flush".to_owned()))?
-            .map_err(TransferError::Journal)
-    }
-}
-
-impl Drop for BatchedJournal {
-    fn drop(&mut self) {
-        let (ack_tx, ack_rx) = bounded(1);
-        if self.tx.send(JournalMsg::Shutdown(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
-        }
-        if let Ok(mut guard) = self.handle.lock()
-            && let Some(h) = guard.take()
+        let mut c = lock(&self.0);
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate);
+        let tx = tx.map_err(jerr)?;
+        let q = "INSERT OR REPLACE INTO transfers VALUES (?1,?2,?3,?4,?5,?6,?7)";
         {
-            let _ = h.join();
-        }
-    }
-}
-
-fn run_writer_loop(
-    rx: Receiver<JournalMsg>,
-    conn: Arc<Mutex<Connection>>,
-    config: BatchConfig,
-    commits: Arc<AtomicU64>,
-    ops_committed: Arc<AtomicU64>,
-) {
-    let mut batch: Vec<JournalOp> = Vec::with_capacity(config.max_batch_size);
-    let mut last_err: Option<String> = None;
-
-    loop {
-        let first = match rx.recv() {
-            Ok(msg) => msg,
-            Err(_) => {
-                if !batch.is_empty() {
-                    let _ = commit_batch(&conn, &mut batch, &commits, &ops_committed);
-                }
-                return;
+            let mut st = tx.prepare_cached(q).map_err(jerr)?;
+            for r in recs {
+                let (o, j) = (&r.outcome, enc(r)?);
+                let (su, du) = (r.source_uri.as_str(), o.dest_uri.as_str());
+                let p = params![
+                    su,
+                    r.source.key,
+                    du,
+                    o.status.as_str(),
+                    o.retryable,
+                    r.updated_at_ns,
+                    j
+                ];
+                st.execute(p).map_err(jerr)?;
             }
+        }
+        tx.commit().map_err(jerr)
+    }
+    pub fn summary(&self) -> Result<JournalSummary> {
+        let c = lock(&self.0);
+        let seen: i64 = c
+            .query_row("SELECT COUNT(*) FROM seen_entries", [], |r| r.get(0))
+            .map_err(jerr)?;
+        let mut s = JournalSummary {
+            seen_entries: seen as u64,
+            ..Default::default()
         };
-
-        let mut flush_waiters: Vec<Sender<Result<usize, String>>> = Vec::new();
-        let mut shutdown_waiter: Option<Sender<Result<(), String>>> = None;
-
-        match first {
-            JournalMsg::Op(op) => batch.push(*op),
-            JournalMsg::Flush(ack) => flush_waiters.push(ack),
-            JournalMsg::Shutdown(ack) => shutdown_waiter = Some(ack),
-        }
-
-        if flush_waiters.is_empty() && shutdown_waiter.is_none() {
-            let deadline = Instant::now() + config.flush_interval;
-            while batch.len() < config.max_batch_size {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match rx.recv_timeout(remaining) {
-                    Ok(JournalMsg::Op(op)) => batch.push(*op),
-                    Ok(JournalMsg::Flush(ack)) => {
-                        flush_waiters.push(ack);
-                        break;
-                    }
-                    Ok(JournalMsg::Shutdown(ack)) => {
-                        shutdown_waiter = Some(ack);
-                        break;
-                    }
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        if !batch.is_empty() {
-                            let _ = commit_batch(&conn, &mut batch, &commits, &ops_committed);
-                        }
-                        return;
-                    }
+        let q = "SELECT status, retryable, COUNT(*) FROM transfers GROUP BY status, retryable";
+        let mut st = c.prepare(q).map_err(jerr)?;
+        let map = |r: &Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get(2)?));
+        for row in st.query_map([], map).map_err(jerr)? {
+            let (status, retry, n): (String, bool, i64) = row.map_err(jerr)?;
+            let n = n as u64;
+            match TransferStatus::from_str(&status).map_err(jerr)? {
+                TransferStatus::Committed => s.committed += n,
+                TransferStatus::Skipped => s.skipped += n,
+                TransferStatus::Failed => {
+                    s.failed += n;
+                    s.retryable_failed += if retry { n } else { 0 };
                 }
             }
         }
-
-        while batch.len() < config.max_batch_size
-            || !flush_waiters.is_empty()
-            || shutdown_waiter.is_some()
-        {
-            match rx.try_recv() {
-                Ok(JournalMsg::Op(op)) => batch.push(*op),
-                Ok(JournalMsg::Flush(ack)) => flush_waiters.push(ack),
-                Ok(JournalMsg::Shutdown(ack)) => shutdown_waiter = Some(ack),
-                Err(_) => break,
-            }
-        }
-
-        let res = if batch.is_empty() {
-            Ok(0)
-        } else {
-            commit_batch(&conn, &mut batch, &commits, &ops_committed)
-        };
-
-        match &res {
-            Err(e) => last_err = Some(e.clone()),
-            // `commit_batch` retains failed ops until a retry commits them, so
-            // once `batch` is empty and `res` succeeded, all prior ops are durable.
-            Ok(_) if batch.is_empty() => last_err = None,
-            Ok(_) => {}
-        }
-
-        if !flush_waiters.is_empty() {
-            let reply = match (&res, &last_err) {
-                (Err(e), _) => Err(e.clone()),
-                (Ok(_), Some(prev)) => Err(prev.clone()),
-                (Ok(n), None) => Ok(*n),
-            };
-            for ack in flush_waiters {
-                let _ = ack.send(reply.clone());
-            }
-        }
-
-        if let Some(ack) = shutdown_waiter {
-            let reply = match (&res, &last_err) {
-                (Err(e), _) => Err(e.clone()),
-                (Ok(_), Some(prev)) => Err(prev.clone()),
-                (Ok(_), None) => Ok(()),
-            };
-            let _ = ack.send(reply);
-            return;
-        }
+        Ok(s)
     }
-}
-
-fn commit_batch(
-    conn: &Arc<Mutex<Connection>>,
-    batch: &mut Vec<JournalOp>,
-    commits: &AtomicU64,
-    ops_committed: &AtomicU64,
-) -> Result<usize, String> {
-    let count = batch.len();
-    let mut guard = conn
-        .lock()
-        .map_err(|_| "journal writer connection mutex poisoned".to_owned())?;
-    let tx = guard
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    let now = now_unix_ns();
-    for op in batch.iter() {
-        match op {
-            JournalOp::UpsertSeen(entry) => apply_upsert_seen(&tx, entry),
-            JournalOp::RemoveSeen { source_uri, key } => apply_remove_seen(&tx, source_uri, key),
-            JournalOp::SetSourceEtag { source_uri, etag } => {
-                apply_set_source_etag(&tx, source_uri, etag.as_deref(), now)
-            }
-            JournalOp::UpsertTransfer(rec) => apply_upsert_transfer(&tx, rec),
-        }
-        .map_err(|e| e.to_string())?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    batch.clear();
-    commits.fetch_add(1, Ordering::Release);
-    ops_committed.fetch_add(count as u64, Ordering::Release);
-    Ok(count)
-}
-
-fn open_configured_connection(path: &Path) -> Result<Connection, TransferError> {
-    let conn = Connection::open(path).map_err(sql_err)?;
-    configure_pragmas(&conn, true)?;
-    Ok(conn)
-}
-
-fn configure_pragmas(conn: &Connection, enable_wal: bool) -> Result<(), TransferError> {
-    conn.busy_timeout(Duration::from_secs(5)).map_err(sql_err)?;
-    if enable_wal {
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
-            .map_err(sql_err)?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(TransferError::Journal(format!(
-                "failed to enable SQLite WAL mode (got '{mode}')"
-            )));
-        }
-    }
-    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
-        .map_err(sql_err)
-}
-
-fn init_schema(conn: &Connection) -> Result<(), TransferError> {
-    conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql_err)?;
-    let expected = SCHEMA_VERSION.to_string();
-    match existing {
-        Some(v) if v != expected => Err(TransferError::InvalidConfig(format!(
-            "unsupported journal schema_version '{v}' (expected '{expected}')"
-        ))),
-        Some(_) => Ok(()),
-        None => {
-            conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
-                params![expected],
-            )
-            .map_err(sql_err)?;
-            Ok(())
-        }
-    }
-}
-
-fn u64_to_i64(v: u64, field: &str) -> Result<i64, TransferError> {
-    i64::try_from(v)
-        .map_err(|_| TransferError::Journal(format!("{field} exceeds SQLite i64::MAX: {v}")))
-}
-
-fn opt_u64_to_i64(v: Option<u64>, field: &str) -> Result<Option<i64>, TransferError> {
-    v.map(|n| u64_to_i64(n, field)).transpose()
-}
-
-fn i64_to_u64(v: i64, field: &str) -> Result<u64, TransferError> {
-    u64::try_from(v).map_err(|_| TransferError::Journal(format!("negative {field} in SQLite: {v}")))
-}
-
-fn apply_set_source_etag(
-    tx: &Transaction<'_>,
-    source_uri: &EndpointUri,
-    etag: Option<&str>,
-    now_ns: i64,
-) -> Result<(), TransferError> {
-    tx.execute(
-        "INSERT INTO source_cursors (source_uri, listing_etag, updated_at_ns)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(source_uri) DO UPDATE SET
-             listing_etag = excluded.listing_etag,
-             updated_at_ns = excluded.updated_at_ns",
-        params![source_uri.as_str(), etag, now_ns],
-    )
-    .map_err(sql_err)?;
-    Ok(())
-}
-
-fn apply_upsert_seen(tx: &Transaction<'_>, entry: &SeenEntry) -> Result<(), TransferError> {
-    let size = opt_u64_to_i64(entry.size_bytes, "seen.size_bytes")?;
-    let hash = entry.blake3.map(|h| h.to_hex());
-    tx.execute(
-        "INSERT INTO seen_entries (source_uri, key, size_bytes, mtime_ns, etag, blake3, updated_at_ns)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(source_uri, key) DO UPDATE SET
-             size_bytes = excluded.size_bytes,
-             mtime_ns = excluded.mtime_ns,
-             etag = excluded.etag,
-             blake3 = excluded.blake3,
-             updated_at_ns = excluded.updated_at_ns",
-        params![
-            entry.source_uri.as_str(),
-            entry.key,
-            size,
-            entry.mtime_ns,
-            entry.etag,
-            hash,
-            entry.updated_at_ns,
-        ],
-    )
-    .map_err(sql_err)?;
-    Ok(())
-}
-
-fn apply_remove_seen(
-    tx: &Transaction<'_>,
-    source_uri: &EndpointUri,
-    key: &str,
-) -> Result<(), TransferError> {
-    tx.execute(
-        "DELETE FROM seen_entries WHERE source_uri = ?1 AND key = ?2",
-        params![source_uri.as_str(), key],
-    )
-    .map_err(sql_err)?;
-    Ok(())
-}
-
-fn apply_upsert_transfer(tx: &Transaction<'_>, rec: &TransferRecord) -> Result<(), TransferError> {
-    let src_size = opt_u64_to_i64(rec.source_size_bytes, "transfer.source_size_bytes")?;
-    let written = u64_to_i64(rec.bytes_written, "transfer.bytes_written")?;
-    let hash = rec.blake3.map(|h| h.to_hex());
-    tx.execute(
-        "INSERT INTO transfers (
-             source_uri, source_key, dest_uri, dest_key,
-             source_size_bytes, source_mtime_ns, source_etag,
-             status, bytes_written, blake3, attempts, retryable,
-             last_error, updated_at_ns
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(source_uri, source_key, dest_uri) DO UPDATE SET
-             dest_key = excluded.dest_key,
-             source_size_bytes = excluded.source_size_bytes,
-             source_mtime_ns = excluded.source_mtime_ns,
-             source_etag = excluded.source_etag,
-             status = excluded.status,
-             bytes_written = excluded.bytes_written,
-             blake3 = excluded.blake3,
-             attempts = excluded.attempts,
-             retryable = excluded.retryable,
-             last_error = excluded.last_error,
-             updated_at_ns = excluded.updated_at_ns",
-        params![
-            rec.source_uri.as_str(),
-            rec.source_key,
-            rec.dest_uri.as_str(),
-            rec.dest_key,
-            src_size,
-            rec.source_mtime_ns,
-            rec.source_etag,
-            rec.status.as_str(),
-            written,
-            hash,
-            i64::from(rec.attempts),
-            i64::from(rec.retryable),
-            rec.last_error,
-            rec.updated_at_ns,
-        ],
-    )
-    .map_err(sql_err)?;
-    Ok(())
-}
-
-fn row_to_seen(row: &Row<'_>) -> rusqlite::Result<Result<SeenEntry, TransferError>> {
-    let source_uri: String = row.get(0)?;
-    let key: String = row.get(1)?;
-    let size_bytes: Option<i64> = row.get(2)?;
-    let mtime_ns: Option<i64> = row.get(3)?;
-    let etag: Option<String> = row.get(4)?;
-    let blake3: Option<String> = row.get(5)?;
-    let updated_at_ns: i64 = row.get(6)?;
-    Ok((|| {
-        Ok(SeenEntry {
-            source_uri: EndpointUri::parse(&source_uri)?,
-            key,
-            size_bytes: size_bytes
-                .map(|n| i64_to_u64(n, "seen.size_bytes"))
-                .transpose()?,
-            mtime_ns,
-            etag,
-            blake3: blake3.as_deref().map(AssetId::from_hex).transpose()?,
-            updated_at_ns,
-        })
-    })())
-}
-
-fn row_to_transfer(row: &Row<'_>) -> rusqlite::Result<Result<TransferRecord, TransferError>> {
-    let source_uri: String = row.get(0)?;
-    let source_key: String = row.get(1)?;
-    let dest_uri: String = row.get(2)?;
-    let dest_key: String = row.get(3)?;
-    let source_size_bytes: Option<i64> = row.get(4)?;
-    let source_mtime_ns: Option<i64> = row.get(5)?;
-    let source_etag: Option<String> = row.get(6)?;
-    let status: String = row.get(7)?;
-    let bytes_written: i64 = row.get(8)?;
-    let blake3: Option<String> = row.get(9)?;
-    let attempts: i64 = row.get(10)?;
-    let retryable: i64 = row.get(11)?;
-    let last_error: Option<String> = row.get(12)?;
-    let updated_at_ns: i64 = row.get(13)?;
-    Ok((|| {
-        Ok(TransferRecord {
-            source_uri: EndpointUri::parse(&source_uri)?,
-            source_key,
-            dest_uri: EndpointUri::parse(&dest_uri)?,
-            dest_key,
-            source_size_bytes: source_size_bytes
-                .map(|n| i64_to_u64(n, "transfer.source_size_bytes"))
-                .transpose()?,
-            source_mtime_ns,
-            source_etag,
-            status: TransferStatus::from_str(&status)?,
-            bytes_written: i64_to_u64(bytes_written, "transfer.bytes_written")?,
-            blake3: blake3.as_deref().map(AssetId::from_hex).transpose()?,
-            attempts: u32::try_from(attempts).map_err(|_| {
-                TransferError::Journal(format!("invalid transfer.attempts: {attempts}"))
-            })?,
-            retryable: retryable != 0,
-            last_error,
-            updated_at_ns,
-        })
-    })())
 }
 
 #[cfg(test)]
 mod tests {
+    use mudroom_core::{AssetId, DestTransferOutcome, RelPath};
+
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
-    fn wal_mode_batched_commits_and_seen_cursor() {
-        let dir = TempDir::new().unwrap();
-        let store = SqliteJournal::open(dir.path().join("journal.db")).unwrap();
+    fn wal_mode_batched_upsert_seen_cursor_and_schema_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seen.db");
+        let store = SeenStore::open(&path).unwrap();
         assert_eq!(store.journal_mode().unwrap(), "wal");
 
-        let journal = store
-            .batched(BatchConfig {
-                max_batch_size: 64,
-                flush_interval: Duration::from_millis(200),
-                queue_capacity: 256,
-            })
-            .unwrap();
-
-        let src = EndpointUri::parse("file:///card").unwrap();
-        let dst = EndpointUri::parse("file:///archive").unwrap();
-        for i in 0..50u32 {
-            journal
-                .record_transfer(TransferRecord {
-                    source_uri: src.clone(),
-                    source_key: format!("IMG_{i:04}.DNG"),
-                    dest_uri: dst.clone(),
-                    dest_key: format!("2026/IMG_{i:04}.dng"),
-                    source_size_bytes: Some(100),
-                    source_mtime_ns: Some(1),
-                    source_etag: None,
-                    status: if i == 7 {
-                        TransferStatus::Failed
-                    } else {
-                        TransferStatus::Committed
-                    },
-                    bytes_written: if i == 7 { 0 } else { 100 },
-                    blake3: None,
-                    attempts: 1,
-                    retryable: i == 7,
-                    last_error: (i == 7).then(|| "transient timeout".to_owned()),
-                    updated_at_ns: now_unix_ns(),
-                })
-                .unwrap();
-        }
-        journal
-            .record_seen(SeenEntry {
-                source_uri: src.clone(),
-                key: "IMG_0000.DNG".to_owned(),
-                size_bytes: Some(100),
-                mtime_ns: Some(1),
-                etag: Some("\"v1\"".to_owned()),
-                blake3: None,
-                updated_at_ns: now_unix_ns(),
-            })
-            .unwrap();
-        journal
-            .set_source_etag(src.clone(), Some("\"list-v1\"".to_owned()))
-            .unwrap();
-        journal.flush().unwrap();
-
-        assert_eq!(journal.ops_committed(), 52);
-        assert!(
-            journal.commits_executed() < 10,
-            "expected batched micro-commits, got {}",
-            journal.commits_executed()
-        );
-
-        let summary = store.summary().unwrap();
-        assert_eq!(summary.seen_entries, 1);
-        assert_eq!(summary.committed, 49);
-        assert_eq!(summary.failed, 1);
-        assert_eq!(summary.retryable_failed, 1);
-        assert_eq!(store.list_retryable_transfers().unwrap().len(), 1);
+        let src = EndpointUri::parse("https://example.com/src").unwrap();
+        let dst = EndpointUri::parse("file:///dst").unwrap();
+        assert_eq!(store.get_source_etag(&src).unwrap(), None);
+        store.set_source_etag(&src, Some("\"v1\"")).unwrap();
         assert_eq!(
             store.get_source_etag(&src).unwrap().as_deref(),
-            Some("\"list-v1\"")
+            Some("\"v1\"")
         );
+
+        let e = EntryMeta {
+            key: "a.dng".into(),
+            size_bytes: Some(123),
+            etag: Some("\"e1\"".into()),
+            blake3: Some(AssetId::from_bytes([7; 32])),
+            ..Default::default()
+        };
+        store.upsert_seen(&src, &e).unwrap();
+        assert_eq!(store.get_seen(&src, "a.dng").unwrap().as_ref(), Some(&e));
+        assert_eq!(store.list_seen(&src).unwrap().len(), 1);
+
+        let recs: Vec<TransferRecord> = (0..10)
+            .map(|i| {
+                let k = format!("f_{i}.dng");
+                let failed = i == 9;
+                TransferRecord {
+                    source_uri: src.clone(),
+                    source: EntryMeta::new(&k),
+                    outcome: DestTransferOutcome {
+                        dest_uri: dst.clone(),
+                        dest_key: Some(RelPath::parse(&k).unwrap()),
+                        status: if failed {
+                            TransferStatus::Failed
+                        } else {
+                            TransferStatus::Committed
+                        },
+                        bytes_written: if failed { 0 } else { 10 },
+                        retryable: failed,
+                        error: failed.then(|| "boom".into()),
+                    },
+                    blake3: None,
+                    attempts: 1,
+                    updated_at_ns: i,
+                }
+            })
+            .collect();
+        store.upsert_transfers(&recs).unwrap();
+        let sum = store.summary().unwrap();
+        assert_eq!(
+            (
+                sum.seen_entries,
+                sum.committed,
+                sum.failed,
+                sum.retryable_failed
+            ),
+            (1, 9, 1, 1)
+        );
+        assert_eq!(store.list_retryable_transfers().unwrap().len(), 1);
+
+        store.remove_seen(&src, "a.dng").unwrap();
+        assert_eq!(store.get_seen(&src, "a.dng").unwrap(), None);
+        drop(store);
+
+        // Older/mismatched schema_version fails loudly instead of silently reading bad columns.
+        let old = dir.path().join("old.db");
+        let c = Connection::open(&old).unwrap();
+        c.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '1');",
+        )
+        .unwrap();
+        drop(c);
+        assert!(SeenStore::open(&old).is_err());
     }
 }

@@ -1,734 +1,417 @@
 #![forbid(unsafe_code)]
 
-//! Thin command-line surface over `mudroom-core` and `mudroom-transport`.
-
-use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
-use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use mudroom_core::{
-    CollisionPolicy, ConcurrencyHint, EndpointUri, JournalSummary, MudroomConfig, PathTransform,
-    RelPath, TransferMode, TransferRecord, TransferStatus, WatchEventKind,
-};
-use mudroom_transport::{
-    BatchConfig, BatchTransferRequest, BatchedJournal, EngineConfig, FileEndpoint, HttpConfig,
-    HttpUploadMode, InMemorySeenCursor, RangeFallbackPolicy, SeenCursor, SourceEndpoint,
-    SqliteJournal, TransferRequest, TransportEngine, WatchConfig, Watcher, open_dest, open_source,
-};
-use serde::Serialize;
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use mudroom_core::*;
+use mudroom_transport::bench::{BenchConfig, run_bench};
+use mudroom_transport::*;
+use serde_json::{json, to_string, to_string_pretty};
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "mudroom",
-    version,
-    about = "Fast, bit-accurate photo transport and watcher CLI built on libimg"
-)]
+#[derive(Parser)]
+#[command(name = "mudroom", version, about = "Media transport over libimg-io")]
 struct Cli {
-    /// Emit structured JSON output.
     #[arg(long, global = true)]
     json: bool,
-
     #[command(subcommand)]
-    command: Command,
+    cmd: Cmd,
 }
-
-#[derive(Subcommand, Debug)]
-enum Command {
-    /// Preview destination paths and collisions without copying bytes (dry run).
+#[derive(Subcommand)]
+enum Cmd {
+    /// Dry-run a transfer and print resolved destination paths.
     Plan(PlanArgs),
-    /// Copy entries from one source to one or more destinations (bit-accurate, 1-read).
-    Copy(TransferArgs),
-    /// Move entries from one source to one or more destinations (removes source only after all commit).
-    Move(TransferArgs),
-    /// Watch a local directory or remote HTTP index and transfer entries once quiescent.
+    /// Copy files from one source to one or more destinations.
+    Copy(Common),
+    /// Copy files and remove source only after all destinations commit.
+    Move(Common),
+    /// Watch a source for stabilized files and transfer them.
     Watch(WatchArgs),
-    /// Probe a remote (or local) object via ByteSource range reads without downloading the full file.
-    PreviewRemote(PreviewRemoteArgs),
-    /// Inspect SQLite WAL transport journal counts and recent transfers.
+    /// Probe a remote object's header via bounded HTTP Range read.
+    PreviewRemote(PreviewArgs),
+    /// Inspect an existing SQLite WAL journal (never creates a missing file).
     Status(StatusArgs),
+    /// Run deterministic baseline transport benchmarks.
+    Bench(BenchArgs),
 }
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum CollisionArg {
-    SkipIfSameHash,
-    AutoSuffix,
-    Overwrite,
-    Fail,
-}
-
-impl From<CollisionArg> for CollisionPolicy {
-    fn from(v: CollisionArg) -> Self {
-        match v {
-            CollisionArg::SkipIfSameHash => Self::SkipIfSameHash,
-            CollisionArg::AutoSuffix => Self::AutoSuffix,
-            CollisionArg::Overwrite => Self::Overwrite,
-            CollisionArg::Fail => Self::Fail,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum UploadModeArg {
-    Put,
-    Post,
-    WebdavMove,
-}
-
-impl From<UploadModeArg> for HttpUploadMode {
-    fn from(v: UploadModeArg) -> Self {
-        match v {
-            UploadModeArg::Put => Self::Put,
-            UploadModeArg::Post => Self::Post,
-            UploadModeArg::WebdavMove => Self::WebDavMove,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum StatusArg {
-    Pending,
-    InProgress,
-    Committed,
-    Skipped,
-    Failed,
-}
-
-impl From<StatusArg> for TransferStatus {
-    fn from(v: StatusArg) -> Self {
-        match v {
-            StatusArg::Pending => Self::Pending,
-            StatusArg::InProgress => Self::InProgress,
-            StatusArg::Committed => Self::Committed,
-            StatusArg::Skipped => Self::Skipped,
-            StatusArg::Failed => Self::Failed,
-        }
-    }
-}
-
-#[derive(Args, Debug, Clone)]
-struct CommonArgs {
-    /// Source endpoint URI (`file://`, `http://`, `https://`) or local path.
-    source: String,
-
-    /// One or more destination endpoint URIs or local paths.
+#[derive(Args)]
+struct Common {
+    src: String,
     #[arg(required = true)]
-    destinations: Vec<String>,
-
-    /// Optional `.mudroom.toml` configuration file.
+    dests: Vec<String>,
     #[arg(long)]
     config: Option<PathBuf>,
-
-    /// Override destination path template (e.g. `{yyyy}/{mm}/{dd}/{camera}/{stem}.{ext_lower}`).
-    #[arg(long)]
-    template: Option<String>,
-
-    /// Additional ignore glob pattern (repeatable).
-    #[arg(long)]
-    ignore: Vec<String>,
-
-    /// Destination collision policy.
-    #[arg(long, value_enum)]
-    collision: Option<CollisionArg>,
-
-    /// Path to SQLite WAL transport journal database.
     #[arg(long)]
     db: Option<PathBuf>,
-
-    /// Environment variable name holding an HTTP Bearer token when all HTTP
-    /// endpoints share a single origin (never pass secrets in argv).
-    #[arg(
-        long,
-        conflicts_with_all = ["source_bearer_token_env", "dest_bearer_token_env"]
-    )]
-    bearer_token_env: Option<String>,
-
-    /// Environment variable name holding an HTTP Bearer token for the source only.
     #[arg(long)]
-    source_bearer_token_env: Option<String>,
-
-    /// Environment variable name holding an HTTP Bearer token for HTTP destinations
-    /// (rejected if destinations span multiple distinct HTTP origins).
+    template: Option<String>,
     #[arg(long)]
-    dest_bearer_token_env: Option<String>,
-
-    /// HTTP destination upload strategy.
-    #[arg(long, value_enum, default_value_t = UploadModeArg::Put)]
-    upload_mode: UploadModeArg,
-
-    /// Issue WebDAV `MKCOL` for parent directories before HTTP upload.
+    ignore: Vec<String>,
     #[arg(long)]
-    webdav_mkcol: bool,
-
-    /// Force sequential source reads (1–2, recommended for SD cards/HDDs; e.g. `--sequential` or `--sequential=2`).
-    #[arg(long, num_args = 0..=1, require_equals = true, conflicts_with = "concurrency")]
-    sequential: Option<Option<u8>>,
-
-    /// Override parallel source read concurrency (1–32).
+    collision: Option<CollisionPolicy>,
+    #[arg(long)]
+    threads: Option<usize>,
+    #[arg(long)]
+    chunk_size: Option<usize>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "1", require_equals = true, conflicts_with = "concurrency")]
+    sequential: Option<usize>,
     #[arg(long)]
     concurrency: Option<usize>,
-}
-
-#[derive(Args, Debug)]
-struct PlanArgs {
-    #[command(flatten)]
-    common: CommonArgs,
-
-    /// Read bounded file headers to populate EXIF `{camera}` and `{yyyy}/{mm}/{dd}`.
-    #[arg(long)]
-    probe_headers: bool,
-
-    /// Plan as a move operation instead of copy.
-    #[arg(long, name = "move")]
-    move_mode: bool,
-}
-
-#[derive(Args, Debug)]
-struct TransferArgs {
-    #[command(flatten)]
-    common: CommonArgs,
-
-    /// Re-transfer even if the SQLite journal marks a destination already committed.
     #[arg(long)]
     no_resume: bool,
-
-    /// Preview the plan without writing any destination files.
+    #[arg(long, default_value = "put")]
+    upload_mode: HttpUploadMode,
     #[arg(long)]
-    dry_run: bool,
+    webdav_mkcol: bool,
+    #[arg(long)]
+    bearer_token_env: Option<String>,
+    #[arg(long)]
+    source_bearer_token_env: Option<String>,
+    #[arg(long)]
+    dest_bearer_token_env: Option<String>,
 }
-
-#[derive(Args, Debug)]
-struct WatchArgs {
+#[derive(Args)]
+struct PlanArgs {
+    #[arg(long)]
+    r#move: bool,
+    #[arg(long)]
+    probe_headers: bool,
     #[command(flatten)]
-    common: CommonArgs,
-
-    /// Quiescence debounce window in milliseconds.
+    c: Common,
+}
+#[derive(Args)]
+struct WatchArgs {
+    #[arg(long)]
+    r#move: bool,
     #[arg(long)]
     quiescence_ms: Option<u64>,
-
-    /// Remote HTTP listing poll interval in milliseconds.
     #[arg(long)]
     poll_interval_ms: Option<u64>,
-
-    /// Remove source objects after every destination commits.
-    #[arg(long, name = "move")]
-    move_mode: bool,
-
-    /// Exit cleanly after processing this many watch events.
+    #[arg(long)]
+    no_initial: bool,
     #[arg(long)]
     max_events: Option<usize>,
-
-    /// Exit cleanly after this many milliseconds.
     #[arg(long)]
     timeout_ms: Option<u64>,
+    #[command(flatten)]
+    c: Common,
 }
-
-#[derive(Args, Debug)]
-struct PreviewRemoteArgs {
-    /// Full object URI (e.g. `https://example.com/photos/a.jpg`) or base URI when `--key` is set.
-    uri: String,
-
-    /// Optional relative key beneath `uri`.
-    #[arg(long)]
-    key: Option<String>,
-
-    /// Maximum leading bytes to range-read for the header/EXIF probe.
-    #[arg(long, default_value_t = 65_536)]
+#[derive(Args)]
+struct PreviewArgs {
+    url: String,
+    #[arg(long, default_value_t = 256 * 1024)]
     probe_bytes: usize,
-
-    /// Allow buffering the full object up to this many bytes if the server lacks `Range` support.
     #[arg(long)]
-    range_fallback_max_bytes: Option<u64>,
-
-    /// Environment variable name holding an HTTP Bearer token.
+    buffer_fallback_bytes: Option<u64>,
     #[arg(long)]
     bearer_token_env: Option<String>,
 }
-
-#[derive(Args, Debug)]
+#[derive(Args)]
 struct StatusArgs {
-    /// Path to SQLite WAL transport journal database.
     #[arg(long)]
     db: PathBuf,
-
-    /// Optional transfer status filter.
-    #[arg(long, value_enum)]
-    status: Option<StatusArg>,
-
-    /// Maximum transfer rows returned.
+    #[arg(long)]
+    status: Option<TransferStatus>,
+    #[arg(long)]
+    retryable_only: bool,
     #[arg(long, default_value_t = 50)]
     limit: usize,
 }
-
-#[derive(Serialize)]
-struct StatusOutput {
-    journal_mode: String,
-    summary: JournalSummary,
-    transfers: Vec<TransferRecord>,
+#[derive(Args)]
+struct BenchArgs {
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 3)]
+    iterations: usize,
+    #[arg(long)]
+    quick: bool,
+    #[arg(long)]
+    threads: Option<usize>,
+    #[arg(long)]
+    chunk_size: Option<usize>,
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
-        Err(err) => {
-            eprintln!("error: {err:#}");
-            ExitCode::from(1)
+struct Session {
+    cfg: MudroomConfig,
+    src: EndpointUri,
+    dests: Vec<EndpointUri>,
+    src_http: HttpConfig,
+    dst_http: HttpConfig,
+    store: Option<SeenStore>,
+    eng: TransportEngine,
+    tx: Arc<PathTransform>,
+}
+impl Session {
+    fn open(c: &Common, create_db: bool) -> Result<Self> {
+        let mut cfg = match &c.config {
+            Some(p) => {
+                let s = std::fs::read_to_string(p).with_context(|| format!("read {p:?}"))?;
+                MudroomConfig::from_toml_str(&s)?
+            }
+            None => MudroomConfig::default(),
+        };
+        if let Some(t) = &c.template {
+            cfg.transform.template.clone_from(t);
         }
+        cfg.transform.ignore.extend(c.ignore.iter().cloned());
+        cfg.transform.collision = c.collision.unwrap_or(cfg.transform.collision);
+        cfg.transport.threads = c.threads.or(cfg.transport.threads);
+        cfg.transport.chunk_size = c.chunk_size.unwrap_or(cfg.transport.chunk_size);
+        let sc = c.sequential.map(|n| n.clamp(1, 2)).or(c.concurrency);
+        cfg.transport.source_concurrency = sc.or(cfg.transport.source_concurrency);
+        cfg.validate()?;
+        let src = parse_uri(&c.src)?;
+        let dests: Vec<_> = c
+            .dests
+            .iter()
+            .map(|d| parse_uri(d))
+            .collect::<Result<_>>()?;
+        let (src_http, dst_http) = http_cfgs(c, &src, &dests)?;
+        let store = match &c.db {
+            Some(p) if create_db || p.exists() => Some(SeenStore::open(p)?),
+            _ => None,
+        };
+        let eng = TransportEngine::new(cfg.transport.clone(), store.clone())?;
+        let tx = Arc::new(PathTransform::compile(cfg.transform.clone())?);
+        Ok(Self {
+            cfg,
+            src,
+            dests,
+            src_http,
+            dst_http,
+            store,
+            eng,
+            tx,
+        })
+    }
+    fn open_dests(&self) -> Result<Vec<Arc<dyn DestEndpoint>>> {
+        let open = |u: &EndpointUri| Ok(open_dest(u, &self.dst_http)?);
+        self.dests.iter().map(open).collect()
     }
 }
 
-fn run(cli: Cli) -> Result<bool> {
-    match cli.command {
-        Command::Plan(args) => {
-            let mode = if args.move_mode {
-                TransferMode::Move
-            } else {
-                TransferMode::Copy
-            };
-            cmd_plan(&args.common, mode, args.probe_headers, cli.json)?;
-            Ok(true)
-        }
-        Command::Copy(args) => cmd_transfer(args, TransferMode::Copy, cli.json),
-        Command::Move(args) => cmd_transfer(args, TransferMode::Move, cli.json),
-        Command::Watch(args) => cmd_watch(args, cli.json),
-        Command::PreviewRemote(args) => {
-            cmd_preview_remote(args, cli.json)?;
-            Ok(true)
-        }
-        Command::Status(args) => {
-            cmd_status(args, cli.json)?;
-            Ok(true)
-        }
-    }
-}
-
-fn parse_endpoint_arg(raw: &str) -> Result<EndpointUri> {
+fn parse_uri(raw: &str) -> Result<EndpointUri> {
     if raw.contains("://") {
-        Ok(EndpointUri::parse(raw)?)
+        return Ok(EndpointUri::parse(raw)?);
+    }
+    Ok(SourceEndpoint::uri(&FileEndpoint::from_path(raw)?).clone())
+}
+fn http_cfgs(c: &Common, s: &EndpointUri, ds: &[EndpointUri]) -> Result<(HttpConfig, HttpConfig)> {
+    let d_orig: BTreeSet<_> = ds.iter().filter_map(EndpointUri::http_origin).collect();
+    if c.bearer_token_env.is_some() {
+        let mut all = d_orig.clone();
+        all.extend(s.http_origin());
+        if all.len() > 1 {
+            bail!("refusing --bearer-token-env across distinct HTTP origins");
+        }
+    }
+    if c.dest_bearer_token_env.is_some() && d_orig.len() > 1 {
+        bail!("refusing --dest-bearer-token-env across distinct HTTP destination origins");
+    }
+    let mk = |tok: &Option<String>| HttpConfig {
+        upload_mode: c.upload_mode,
+        webdav_mkcol: c.webdav_mkcol,
+        bearer_token_env: tok.clone().or_else(|| c.bearer_token_env.clone()),
+        ..Default::default()
+    };
+    Ok((mk(&c.source_bearer_token_env), mk(&c.dest_bearer_token_env)))
+}
+fn mode_of(mv: bool) -> TransferMode {
+    match mv {
+        true => TransferMode::Move,
+        false => TransferMode::Copy,
+    }
+}
+fn emit(j: bool, v: &impl serde::Serialize, text: impl FnOnce()) -> Result<()> {
+    if j {
+        println!("{}", to_string_pretty(v)?);
     } else {
-        let ep = FileEndpoint::from_path(raw)?;
-        Ok(SourceEndpoint::uri(&ep).clone())
-    }
-}
-
-fn load_config(common: &CommonArgs) -> Result<MudroomConfig> {
-    let mut cfg = match &common.config {
-        Some(path) => {
-            let text = fs::read_to_string(path)
-                .with_context(|| format!("read config {}", path.display()))?;
-            MudroomConfig::from_toml_str(&text)?
-        }
-        None => MudroomConfig::default(),
-    };
-    if let Some(ref tpl) = common.template {
-        cfg.transform.template.clone_from(tpl);
-    }
-    cfg.transform.ignore.extend(common.ignore.iter().cloned());
-    if let Some(col) = common.collision {
-        cfg.transform.collision = col.into();
-    }
-    if let Some(seq) = common.sequential {
-        cfg.transport.source_concurrency = Some(ConcurrencyHint::Sequential(seq.unwrap_or(1)));
-    } else if let Some(par) = common.concurrency {
-        cfg.transport.source_concurrency = Some(ConcurrencyHint::Parallel(par));
-    }
-    cfg.validate()?;
-    Ok(cfg)
-}
-
-fn open_journal(db: Option<&Path>) -> Result<(Option<SqliteJournal>, Option<Arc<BatchedJournal>>)> {
-    let Some(path) = db else {
-        return Ok((None, None));
-    };
-    let store =
-        SqliteJournal::open(path).with_context(|| format!("open journal {}", path.display()))?;
-    let journal = Arc::new(store.batched(BatchConfig::default())?);
-    Ok((Some(store), Some(journal)))
-}
-
-fn distinct_http_origins<'a>(uris: impl IntoIterator<Item = &'a EndpointUri>) -> BTreeSet<String> {
-    uris.into_iter()
-        .filter_map(EndpointUri::http_origin)
-        .map(|(scheme, host, port)| format!("{}://{host}:{port}", scheme.as_str()))
-        .collect()
-}
-
-type OpenedEndpoints = (
-    Arc<dyn mudroom_transport::SourceEndpoint>,
-    Vec<Arc<dyn mudroom_transport::DestEndpoint>>,
-);
-
-fn open_endpoints(common: &CommonArgs) -> Result<OpenedEndpoints> {
-    let src_uri = parse_endpoint_arg(&common.source)?;
-    let dest_uris = common
-        .destinations
-        .iter()
-        .map(|d| parse_endpoint_arg(d))
-        .collect::<Result<Vec<_>>>()?;
-
-    let (src_token_env, dest_token_env) = if let Some(ref shared) = common.bearer_token_env {
-        let origins = distinct_http_origins(std::iter::once(&src_uri).chain(dest_uris.iter()));
-        if origins.len() > 1 {
-            let list: Vec<_> = origins.into_iter().collect();
-            anyhow::bail!(
-                "--bearer-token-env cannot be shared across multiple distinct HTTP origins ({}); \
-                 use --source-bearer-token-env and/or --dest-bearer-token-env",
-                list.join(", ")
-            );
-        }
-        (Some(shared.clone()), Some(shared.clone()))
-    } else {
-        if common.dest_bearer_token_env.is_some() {
-            let dest_origins = distinct_http_origins(dest_uris.iter());
-            if dest_origins.len() > 1 {
-                let list: Vec<_> = dest_origins.into_iter().collect();
-                anyhow::bail!(
-                    "--dest-bearer-token-env cannot be shared across multiple distinct HTTP \
-                     destination origins ({})",
-                    list.join(", ")
-                );
-            }
-        }
-        (
-            common.source_bearer_token_env.clone(),
-            common.dest_bearer_token_env.clone(),
-        )
-    };
-
-    let src_http = HttpConfig {
-        upload_mode: common.upload_mode.into(),
-        webdav_mkcol: common.webdav_mkcol,
-        bearer_token_env: src_token_env,
-        ..HttpConfig::default()
-    };
-    let dest_http = HttpConfig {
-        upload_mode: common.upload_mode.into(),
-        webdav_mkcol: common.webdav_mkcol,
-        bearer_token_env: dest_token_env,
-        ..HttpConfig::default()
-    };
-
-    let source = open_source(&src_uri, &src_http)?;
-    let dests = dest_uris
-        .iter()
-        .map(|u| Ok(open_dest(u, &dest_http)?))
-        .collect::<Result<Vec<_>>>()?;
-    Ok((source, dests))
-}
-
-fn build_engine_config(
-    cfg: &MudroomConfig,
-    source: &dyn mudroom_transport::SourceEndpoint,
-) -> EngineConfig {
-    let default_cfg = EngineConfig::default();
-    let effective_src = cfg
-        .transport
-        .source_concurrency
-        .unwrap_or_else(|| source.concurrency_hint())
-        .effective_limit();
-    EngineConfig {
-        header_ring_bytes: cfg.transport.header_ring_bytes,
-        chunk_bytes: cfg.transport.chunk_bytes,
-        in_flight_chunks: cfg.transport.in_flight_chunks,
-        cpu_threads: cfg.transport.cpu_threads,
-        bulk_workers: default_cfg.bulk_workers.max(effective_src),
-        source_concurrency_override: cfg.transport.source_concurrency,
-        ..default_cfg
-    }
-}
-
-fn cmd_plan(
-    common: &CommonArgs,
-    mode: TransferMode,
-    probe_headers: bool,
-    json: bool,
-) -> Result<()> {
-    let cfg = load_config(common)?;
-    let transform = PathTransform::compile(cfg.transform.clone())?;
-    let (source, dests) = open_endpoints(common)?;
-    // `plan` is strictly read-only: never create a missing journal database.
-    let existing_db = common.db.as_deref().filter(|p| p.exists());
-    let (_, journal) = open_journal(existing_db)?;
-    let engine = TransportEngine::new(build_engine_config(&cfg, source.as_ref()), journal)?;
-    let plan = engine.plan(source.as_ref(), &dests, &transform, mode, probe_headers)?;
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
-    } else {
-        println!(
-            "plan ({mode:?}): {} item(s), {} skipped, {} known bytes",
-            plan.items.len(),
-            plan.skipped.len(),
-            plan.total_known_bytes
-        );
-        for item in &plan.items {
-            for d in &item.destinations {
-                let tag = if d.already_committed {
-                    " [already committed]"
-                } else if item.hash_pending {
-                    " [hash pending]"
-                } else {
-                    ""
-                };
-                println!(
-                    "  {} -> {}/{}{tag}",
-                    item.source_entry.key, d.endpoint, d.dest_key
-                );
-            }
-        }
+        text();
     }
     Ok(())
 }
 
-fn cmd_transfer(args: TransferArgs, mode: TransferMode, json: bool) -> Result<bool> {
-    if args.dry_run {
-        cmd_plan(&args.common, mode, false, json)?;
-        return Ok(true);
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Plan(a) => cmd_plan(a, cli.json),
+        Cmd::Copy(c) => cmd_batch(c, TransferMode::Copy, cli.json),
+        Cmd::Move(c) => cmd_batch(c, TransferMode::Move, cli.json),
+        Cmd::Watch(a) => cmd_watch(a, cli.json),
+        Cmd::PreviewRemote(a) => cmd_preview(a, cli.json),
+        Cmd::Status(a) => cmd_status(a, cli.json),
+        Cmd::Bench(a) => cmd_bench(a, cli.json),
     }
-    let cfg = load_config(&args.common)?;
-    let transform = Arc::new(PathTransform::compile(cfg.transform.clone())?);
-    let (source, dests) = open_endpoints(&args.common)?;
-    let (_, journal) = open_journal(args.common.db.as_deref())?;
-    let engine = TransportEngine::new(build_engine_config(&cfg, source.as_ref()), journal)?;
-
-    let report = engine.transfer_batch(BatchTransferRequest {
-        source,
-        destinations: dests,
-        entries: None,
-        transform,
-        mode,
-        resume: !args.no_resume,
-        progress: None,
-    })?;
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!(
-            "{mode:?}: {} succeeded, {} failed, {} ignored, {} bytes read",
-            report.files_succeeded,
-            report.files_failed,
-            report.files_ignored,
-            report.total_bytes_read
-        );
-        for f in &report.files {
-            if !f.is_ok() {
-                if let Some(ref e) = f.error {
-                    eprintln!("  FAIL {}: {e}", f.source_key);
-                }
-                for d in &f.destinations {
-                    if let Some(ref e) = d.error {
-                        eprintln!("  FAIL {} -> {}: {e}", f.source_key, d.dest_uri);
-                    }
-                }
-            }
-        }
-    }
-    Ok(report.files_failed == 0)
 }
-
-fn cmd_watch(args: WatchArgs, json: bool) -> Result<bool> {
-    let cfg = load_config(&args.common)?;
-    let transform = Arc::new(PathTransform::compile(cfg.transform.clone())?);
-    let (source, dests) = open_endpoints(&args.common)?;
-    let (store, journal) = open_journal(args.common.db.as_deref())?;
-    let cursor: Arc<dyn SeenCursor> = match store {
-        Some(s) => Arc::new(s),
-        None => Arc::new(InMemorySeenCursor::default()),
+fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {
+    let s = Session::open(&a.c, false)?;
+    let src = open_source(&s.src, &s.src_http)?;
+    let (m, res, ph) = (mode_of(a.r#move), !a.c.no_resume, a.probe_headers);
+    let p = s.eng.plan(&*src, &s.dests, &s.tx, m, res, ph)?;
+    emit(j, &p, || {
+        let (n, sk, b) = (p.items.len(), p.skipped.len(), p.total_known_bytes);
+        println!("planned={n} skipped={sk} bytes={b}");
+        for it in &p.items {
+            let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
+            let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
+            println!("  {} -> {}", it.source_entry.key, ds.join(", "));
+        }
+    })
+}
+fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
+    let s = Session::open(&c, true)?;
+    let r = s.eng.transfer_batch(BatchTransferRequest {
+        source: open_source(&s.src, &s.src_http)?,
+        destinations: s.open_dests()?,
+        entries: None,
+        transform: s.tx,
+        mode,
+        resume: !c.no_resume,
+    })?;
+    emit(j, &r, || {
+        let (ok, f) = (r.files_succeeded, r.files_failed);
+        let (ig, b) = (r.files_ignored, r.total_bytes_read);
+        println!("ok={ok} failed={f} ignored={ig} bytes={b}");
+    })?;
+    if r.files_failed > 0 {
+        bail!("{} file(s) failed", r.files_failed);
+    }
+    Ok(())
+}
+fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
+    let s = Session::open(&a.c, true)?;
+    let ds = s.open_dests()?;
+    let ws = s.store.map_or_else(SeenStore::open_in_memory, Ok)?;
+    let q = a.quiescence_ms.unwrap_or(s.cfg.watch.quiescence_ms);
+    let p = a.poll_interval_ms.unwrap_or(s.cfg.watch.poll_interval_ms);
+    let wcfg = WatchConfig {
+        quiescence: Duration::from_millis(q),
+        poll_interval: Duration::from_millis(p),
+        emit_initial: !a.no_initial,
+        ..Default::default()
     };
-    let engine = TransportEngine::new(build_engine_config(&cfg, source.as_ref()), journal)?;
-
-    let quiescence = Duration::from_millis(args.quiescence_ms.unwrap_or(cfg.watch.quiescence_ms));
-    let poll_interval =
-        Duration::from_millis(args.poll_interval_ms.unwrap_or(cfg.watch.poll_interval_ms));
-    let check_interval =
-        (quiescence / 4).clamp(Duration::from_millis(10), Duration::from_millis(50));
-    let watch_cfg = WatchConfig {
-        quiescence,
-        poll_interval,
-        check_interval,
-        ..WatchConfig::default()
-    };
-
-    let mode = if args.move_mode {
-        TransferMode::Move
+    let (src, h): (Arc<dyn SourceEndpoint>, _) = if s.src.scheme() == EndpointScheme::File {
+        let fe = Arc::new(FileEndpoint::from_uri(&s.src)?);
+        let h = Watcher::start_local(Arc::clone(&fe), wcfg, ws)?;
+        (fe, h)
     } else {
-        TransferMode::Copy
+        let se = open_source(&s.src, &s.src_http)?;
+        let h = Watcher::start_remote(Arc::clone(&se), wcfg, ws)?;
+        (se, h)
     };
-    let watcher = Watcher::start(Arc::clone(&source), watch_cfg, cursor)?;
-    let deadline = args
+    let end = a
         .timeout_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
-    let mut processed = 0usize;
-    let mut seq = cfg.transform.seq_start;
-    let mut all_ok = true;
-
-    loop {
-        if let Some(max) = args.max_events
-            && processed >= max
-        {
+    let (mut n, mut seq, mut failed) = (0usize, s.tx.config().seq_start, false);
+    let mode = mode_of(a.r#move);
+    while a.max_events.is_none_or(|m| n < m) {
+        while let Ok(e) = h.errors().try_recv() {
+            eprintln!("watch error: {e}");
+        }
+        let rem = end.map(|d| d.saturating_duration_since(Instant::now()));
+        if rem.is_some_and(|d| d.is_zero()) {
             break;
         }
-        let wait = match deadline {
-            Some(dl) => {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                rem.min(Duration::from_millis(100))
-            }
-            None => Duration::from_millis(100),
-        };
-
-        while let Ok(err) = watcher.errors().try_recv() {
-            eprintln!("watch warning: {err}");
-        }
-
-        let ev = match watcher.events().recv_timeout(wait) {
+        let wait = rem.unwrap_or(Duration::MAX).min(Duration::from_millis(100));
+        let ev = match h.events().recv_timeout(wait) {
             Ok(ev) => ev,
-            Err(err) if err.is_disconnected() => break,
+            Err(e) if e.is_disconnected() => break,
             Err(_) => continue,
         };
-        processed += 1;
-
-        match ev.kind {
-            WatchEventKind::Removed => {
-                watcher.mark_removed(&ev.entry.key)?;
-                if json {
-                    println!("{}", serde_json::to_string(&ev)?);
-                } else {
-                    println!("removed: {}", ev.entry.key);
-                }
+        if ev.kind == WatchEventKind::Removed {
+            h.mark_removed(&ev.entry.key)?;
+            continue;
+        }
+        let req = TransferRequest {
+            source: Arc::clone(&src),
+            destinations: ds.clone(),
+            entry: ev.entry.clone(),
+            transform: Arc::clone(&s.tx),
+            mode,
+            sequence: seq,
+            resume: !a.c.no_resume,
+        };
+        let r = match s.eng.transfer_one(req) {
+            Ok(r) => r,
+            Err(e) => {
+                failed = true;
+                eprintln!("watch error ({}): {e}", ev.entry.key);
+                continue;
             }
-            WatchEventKind::Created | WatchEventKind::Modified => {
-                let report = match engine.transfer_one(TransferRequest {
-                    source: Arc::clone(&source),
-                    destinations: dests.clone(),
-                    entry: ev.entry.clone(),
-                    transform: Arc::clone(&transform),
-                    mode,
-                    sequence: seq,
-                    resume: true,
-                    progress: None,
-                }) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        all_ok = false;
-                        eprintln!("watch error ({}): {err}", ev.entry.key);
-                        continue;
-                    }
-                };
-                if !report.ignored {
-                    seq = seq.saturating_add(1);
-                }
-                if report.is_ok() {
-                    watcher.mark_seen(&ev.entry, report.blake3)?;
-                } else {
-                    all_ok = false;
-                }
-                if json {
-                    println!("{}", serde_json::to_string(&report)?);
-                } else {
-                    println!(
-                        "{:?}: {} ({} bytes, ok={})",
-                        ev.kind,
-                        report.source_key,
-                        report.bytes_read,
-                        report.is_ok()
-                    );
-                }
-            }
+        };
+        seq = seq.saturating_add(u64::from(!r.ignored));
+        if r.is_ok() {
+            h.mark_seen(&ev.entry, r.blake3)?;
+        } else {
+            failed = true;
+        }
+        n += 1;
+        if j {
+            println!("{}", to_string(&r)?);
+        } else {
+            let (k, ok, b) = (&r.source_key, r.is_ok(), r.bytes_read);
+            println!("{k}: ok={ok} bytes={b}");
         }
     }
-
-    watcher.stop();
-    Ok(all_ok)
-}
-
-fn split_object_uri(raw: &str, explicit_key: Option<&str>) -> Result<(EndpointUri, RelPath)> {
-    let uri = parse_endpoint_arg(raw)?;
-    if let Some(k) = explicit_key {
-        return Ok((uri, RelPath::parse(k)?));
-    }
-    uri.split_last_segment()
-        .with_context(|| format!("pass --key <relative-path> for URI '{uri}'"))
-}
-
-fn cmd_preview_remote(args: PreviewRemoteArgs, json: bool) -> Result<()> {
-    let (base_uri, key) = split_object_uri(&args.uri, args.key.as_deref())?;
-    let http_cfg = HttpConfig {
-        range_fallback: match args.range_fallback_max_bytes {
-            Some(max_bytes) => RangeFallbackPolicy::BufferFull { max_bytes },
-            None => RangeFallbackPolicy::Fail,
-        },
-        bearer_token_env: args.bearer_token_env,
-        prefetch_bytes: 0,
-        ..HttpConfig::default()
-    };
-    let source = open_source(&base_uri, &http_cfg)?;
-    let engine = TransportEngine::new(EngineConfig::default(), None)?;
-    let report = engine.preview_remote(source, key, args.probe_bytes)?;
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!(
-            "{}/{}: size={:?} seekable={} read={}B requests={} header_blake3_8={} camera={:?}",
-            report.source,
-            report.key,
-            report.size_bytes,
-            report.seekable,
-            report.probe_bytes_read,
-            report.range_requests,
-            report.header_blake3_8,
-            report.capture.camera_label()
-        );
+    h.stop();
+    if failed {
+        bail!("one or more watched transfers failed");
     }
     Ok(())
 }
-
-fn cmd_status(args: StatusArgs, json: bool) -> Result<()> {
-    if !args.db.exists() {
-        anyhow::bail!("journal database does not exist: {}", args.db.display());
-    }
-    let store = SqliteJournal::open(&args.db)
-        .with_context(|| format!("open journal {}", args.db.display()))?;
-    let journal_mode = store.journal_mode()?;
-    let summary = store.summary()?;
-    let transfers = store.list_transfers(args.status.map(Into::into), args.limit)?;
-    let out = StatusOutput {
-        journal_mode,
-        summary,
-        transfers,
+fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
+    let (base, key) = EndpointUri::parse(&a.url)?.split_last_segment()?;
+    let fb = a.buffer_fallback_bytes.map(RangeFallbackPolicy::BufferFull);
+    let hc = HttpConfig {
+        range_fallback: fb.unwrap_or_default(),
+        bearer_token_env: a.bearer_token_env,
+        ..Default::default()
     };
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        println!(
-            "db={} mode={} seen={} committed={} skipped={} failed={} (retryable={}) pending={} in_progress={}",
-            args.db.display(),
-            out.journal_mode,
-            out.summary.seen_entries,
-            out.summary.committed,
-            out.summary.skipped,
-            out.summary.failed,
-            out.summary.retryable_failed,
-            out.summary.pending,
-            out.summary.in_progress,
-        );
-        for t in &out.transfers {
-            println!(
-                "  [{}] {} -> {}/{} ({}B, attempts={})",
-                t.status, t.source_key, t.dest_uri, t.dest_key, t.bytes_written, t.attempts
-            );
-        }
+    let eng = TransportEngine::new(TransportConfig::default(), None)?;
+    let r = eng.preview_remote(open_source(&base, &hc)?, key, a.probe_bytes)?;
+    emit(j, &r, || {
+        let (k, sz, pr) = (&r.key, r.size_bytes, r.probe_bytes_read);
+        let (rq, h) = (r.range_requests, &r.header_blake3_8);
+        println!("{k} size={sz:?} probed={pr} reqs={rq} blake3_8={h}");
+    })
+}
+fn cmd_status(a: StatusArgs, j: bool) -> Result<()> {
+    if !a.db.exists() {
+        bail!("journal does not exist: {}", a.db.display());
     }
-    Ok(())
+    let st = SeenStore::open(&a.db)?;
+    let (mode, s) = (st.journal_mode()?, st.summary()?);
+    let rows = st.list_transfers(a.status, a.retryable_only, a.limit)?;
+    let out = json!({ "db": a.db, "journal_mode": mode, "summary": s, "transfers": rows });
+    emit(j, &out, || {
+        let (db, sn, c) = (a.db.display(), s.seen_entries, s.committed);
+        let (sk, f, rf) = (s.skipped, s.failed, s.retryable_failed);
+        println!(
+            "db={db} mode={mode} seen={sn} committed={c} skipped={sk} failed={f} (retry={rf})"
+        );
+    })
+}
+fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
+    let def = TransportConfig::default();
+    let transport = TransportConfig {
+        threads: a.threads,
+        chunk_size: a.chunk_size.unwrap_or(def.chunk_size),
+        ..def
+    };
+    let r = run_bench(&BenchConfig {
+        work_dir: a.work_dir,
+        iterations: a.iterations,
+        quick: a.quick,
+        transport,
+    })?;
+    emit(j, &r, || {
+        let (th, cs, it) = (r.threads, r.chunk_size, r.iterations);
+        println!("threads={th} chunk={cs} iters={it}");
+        for b in &r.cases {
+            let (nm, f, by) = (&b.name, b.files, b.bytes);
+            let (ms, mb, fps) = (b.median_ms, b.mb_per_s, b.files_per_s);
+            println!("  {nm:<11} {f:>5}f {by:>10}B {ms:>7.2}ms {mb:>7.1} MB/s {fps:>7.0} f/s");
+        }
+    })
 }

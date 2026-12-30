@@ -11,14 +11,14 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 | Crate | Responsibility |
 | :--- | :--- |
 | `crates/mudroom-core` | Strictly zero-I/O transport, watcher, and transform domain types (native + `wasm32-unknown-unknown`), `.mudroom.toml` rule configuration, and deterministic `PathTransform` with fail-closed traversal jail. |
-| `crates/mudroom-transport` | Dual-mode `SourceEndpoint` / `DestEndpoint` traits over `libimg-io` (`open_stream` single-read `HeaderRing` + `MultiSink` + `blake3` + atomic staged commit; `open_random` `ByteSource` + `RangeCoalescer`), built-in `file://` and `http(s)://` adapters (seams ready for `smb://`, `s3://`, `sftp://`), 4-pool bounded-backpressure engine with foreground priority (`transfer_one` / `open_random` ahead of `transfer_batch`), unified `notify` + HTTP `ETag` `Watcher` with a quiescence gate, and a minimal SQLite `WAL` checkpoint/`seen` journal (`SqliteJournal` / `BatchedJournal`). |
-| `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, and `status` (all supporting `--json`). |
+| `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`open_stream` single-read `HeaderRing` + `MultiSink` + `blake3` + atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://` and pooled `http(s)://` adapters (seams ready for `smb://`, `s3://`, `sftp://`), scoped-worker `TransportEngine` with foreground priority (`transfer_one` / `open_random` ahead of `transfer_batch`), unified `notify` + HTTP `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
+| `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, and `bench` (all supporting `--json`). |
 
 ## Architecture Highlights
 
-- **Single-read, bit-accurate `1 -> N` ingest:** `open_stream` reads each source byte once into a bounded `HeaderRing` (`64–256 KiB`) for zero-pixel EXIF probing (`libimg-codec`), fans out through `libimg-io::MultiSink` (`TeeFanout::Parallel`, `TeeErrorPolicy::BestEffort`), computes a streaming `blake3` digest, verifies exact byte counts, and commits each destination atomically (staging -> verify -> rename/abort).
-- **Random-access streaming previews:** `open_random` returns a `RangeCoalescer`-backed `Arc<dyn libimg_io::ByteSource>` with `Accept-Ranges` / `Content-Range` / `ETag` validation and configurable fallback policy for servers without `Range` support.
-- **4-pool concurrency:** (1) adaptive per-source read pool (`Sequential` 1–2 vs `Parallel` up to 32, plus intra-file ranged prefetch on seekable sources) with a reserved foreground priority lane, (2) dedicated `rayon` CPU pool for header probing, transforms, and parallel `blake3`, (3) independent per-destination bounded `MultiSink` write queues with URI-ordered permit acquisition, and (4) a single-writer batched SQLite `WAL` journal actor.
+- **Single-read, bit-accurate `1 -> N` ingest:** `open_stream` reads each source byte once, peeks a bounded `HeaderRing` for zero-pixel EXIF probing (`libimg-codec`) only when `PathTransform::needs_header_probe_for` requires EXIF tokens, fans out through `libimg-io::MultiSink` (`TeeFanout::Parallel`, `TeeErrorPolicy::BestEffort`), computes a streaming `blake3` digest, verifies exact byte counts, and commits each destination atomically (staging -> verify -> rename/abort).
+- **Random-access streaming previews:** `open_random` returns a seekable `Arc<dyn libimg_io::ByteSource>` (composable directly with `libimg_io::RangeCoalescer` and `read_vectored_coalesced`) with `Accept-Ranges` / `Content-Range` / `ETag` validation and configurable fallback policy for servers without `Range` support.
+- **Bounded concurrency:** Scoped batch workers bounded by per-endpoint concurrency (`1..=32`) with a reserved `limit + 1` foreground priority slot, a `rayon` CPU pool capped at `<= 16` threads by default for EXIF probing and parallel `blake3`, per-destination `MultiSink` write queues with URI-ordered permit acquisition, and a `Mutex<Connection>` SQLite `WAL` `SeenStore` committing bulk checkpoints in batched `IMMEDIATE` transactions.
 - **Quiescence-gated watching:** Local `notify` + recursive walk and remote HTTP `ETag`/`If-None-Match` polling hold observed entries until `(size_bytes, mtime_ns, etag)` stay unchanged across the debounce window, deduplicating against the durable SQLite `seen` cursor.
 
 ## Quick Start
@@ -42,6 +42,9 @@ cargo run -p mudroom-cli -- preview-remote https://example.com/photos/frame.jpg 
 
 # Inspect transport journal status
 cargo run -p mudroom-cli -- status --db ./mudroom.db --json
+
+# Run deterministic baseline transport benchmarks
+cargo run --release -p mudroom-cli -- bench --iterations 3
 ```
 
 ## Development

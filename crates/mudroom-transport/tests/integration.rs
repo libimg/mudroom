@@ -7,17 +7,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libimg_core::{ImgError, ImgResult, IoErrorKind};
-use libimg_io::{ByteRange, ByteSink, ByteSource, MemorySource, RangeCoalescer};
+use libimg_io::{
+    ByteRange, ByteSink, ByteSource, IoMeter, MemorySource, RangeCoalescer, read_vectored_coalesced,
+};
 use mudroom_core::{
-    AssetId, CollisionPolicy, ConcurrencyHint, EndpointUri, EntryMeta, PathTransform,
+    AssetId, CollisionPolicy, EndpointUri, EntryMeta, MAX_DEFAULT_THREADS, PathTransform,
     PathTransformConfig, RelPath, TextTransform, TransferError, TransferMode, TransferStatus,
-    TransformStep, TransformTarget, WatchEventKind,
+    TransformStep, TransformTarget, TransportConfig, WatchEventKind,
 };
 use mudroom_transport::{
-    BatchConfig, BatchTransferRequest, CommitOutcome, DestEndpoint, EngineConfig, FileEndpoint,
-    HttpConfig, HttpEndpoint, HttpUploadMode, ListingResult, OpenedStream, RangeFallbackPolicy,
-    SourceEndpoint, SqliteJournal, StagedSink, TransferRequest, TransportEngine, WatchConfig,
-    Watcher, hash_bytes, hash_file,
+    BatchTransferRequest, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig, HttpEndpoint,
+    HttpUploadMode, ListingResult, OpenedStream, RangeFallbackPolicy, SeenStore, SourceEndpoint,
+    StagedSink, TransferRequest, TransportEngine, WatchConfig, Watcher, hash_bytes, hash_file,
 };
 use tempfile::TempDir;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -106,8 +107,8 @@ impl DestEndpoint for InstrumentedDest {
         DestEndpoint::uri(&self.inner)
     }
 
-    fn concurrency_hint(&self) -> ConcurrencyHint {
-        DestEndpoint::concurrency_hint(&self.inner)
+    fn concurrency(&self) -> usize {
+        DestEndpoint::concurrency(&self.inner)
     }
 
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>, TransferError> {
@@ -507,8 +508,7 @@ fn edge_case_1_watcher_quiescence_half_written_file() {
     let dst_dir = dir.path().join("archive");
     fs::create_dir_all(&src_dir).unwrap();
 
-    let store = SqliteJournal::open(dir.path().join("mudroom.db")).unwrap();
-    let journal = Arc::new(store.batched(BatchConfig::default()).unwrap());
+    let store = SeenStore::open(dir.path().join("mudroom.db")).unwrap();
     let source = Arc::new(FileEndpoint::from_path(&src_dir).unwrap());
     let dest: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst_dir).unwrap());
 
@@ -519,7 +519,7 @@ fn edge_case_1_watcher_quiescence_half_written_file() {
             check_interval: Duration::from_millis(20),
             ..WatchConfig::default()
         },
-        Arc::new(store.clone()),
+        store.clone(),
     )
     .unwrap();
 
@@ -560,7 +560,7 @@ fn edge_case_1_watcher_quiescence_half_written_file() {
     assert_eq!(ev.entry.key, "growing.dng");
     assert_eq!(ev.entry.size_bytes, Some(500_000));
 
-    let engine = TransportEngine::new(EngineConfig::default(), Some(journal)).unwrap();
+    let engine = TransportEngine::new(TransportConfig::default(), Some(store.clone())).unwrap();
     let transform = Arc::new(PathTransform::from_template("{stem}.{ext}").unwrap());
     let report = engine
         .transfer_one(TransferRequest {
@@ -571,7 +571,6 @@ fn edge_case_1_watcher_quiescence_half_written_file() {
             mode: TransferMode::Copy,
             sequence: 1,
             resume: true,
-            progress: None,
         })
         .unwrap();
     assert!(report.is_ok());
@@ -598,16 +597,15 @@ fn edge_case_2_multisink_slow_failing_dest_isolation_and_resume() {
     let expected_hash = hash_bytes(&payload);
     fs::write(src_dir.join("R001.DNG"), &payload).unwrap();
 
-    let store = SqliteJournal::open(dir.path().join("journal.db")).unwrap();
-    let journal = Arc::new(store.batched(BatchConfig::default()).unwrap());
+    let store = SeenStore::open(dir.path().join("journal.db")).unwrap();
     let engine = TransportEngine::new(
-        EngineConfig {
-            header_ring_bytes: 64 * 1024,
-            chunk_bytes: 64 * 1024,
+        TransportConfig {
+            header_probe_bytes: 64 * 1024,
+            chunk_size: 64 * 1024,
             in_flight_chunks: 4,
-            ..EngineConfig::default()
+            ..TransportConfig::default()
         },
-        Some(journal),
+        Some(store.clone()),
     )
     .unwrap();
 
@@ -643,7 +641,6 @@ fn edge_case_2_multisink_slow_failing_dest_isolation_and_resume() {
             transform: Arc::clone(&transform),
             mode: TransferMode::Move,
             resume: true,
-            progress: None,
         })
         .unwrap();
 
@@ -669,7 +666,7 @@ fn edge_case_2_multisink_slow_failing_dest_isolation_and_resume() {
 
     let retryable = store.list_retryable_transfers().unwrap();
     assert_eq!(retryable.len(), 1);
-    assert_eq!(&retryable[0].dest_uri, dest_b.uri());
+    assert_eq!(&retryable[0].outcome.dest_uri, dest_b.uri());
 
     // Heal Dest B and resume: ONLY Dest B is opened/retried; Dest A is untouched.
     dest_b.fail_writes.store(false, Ordering::SeqCst);
@@ -684,7 +681,6 @@ fn edge_case_2_multisink_slow_failing_dest_isolation_and_resume() {
             transform,
             mode: TransferMode::Move,
             resume: true,
-            progress: None,
         })
         .unwrap();
 
@@ -734,7 +730,7 @@ fn edge_case_3_path_traversal_and_malicious_exif_rejected_before_dest_open() {
     let dest = Arc::new(InstrumentedDest::new(
         FileEndpoint::from_path(&dst_dir).unwrap(),
     ));
-    let engine = TransportEngine::new(EngineConfig::default(), None).unwrap();
+    let engine = TransportEngine::new(TransportConfig::default(), None).unwrap();
     let transform = Arc::new(
         PathTransform::compile(PathTransformConfig {
             template: "{yyyy}/{mm}/{dd}/{camera}/{stem}_{blake3_8}.{ext_lower}".to_owned(),
@@ -763,7 +759,6 @@ fn edge_case_3_path_traversal_and_malicious_exif_rejected_before_dest_open() {
                 mode: TransferMode::Copy,
                 sequence: 1,
                 resume: false,
-                progress: None,
             })
             .unwrap_err();
         assert!(
@@ -788,7 +783,6 @@ fn edge_case_3_path_traversal_and_malicious_exif_rejected_before_dest_open() {
             mode: TransferMode::Copy,
             sequence: 1,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert!(report.is_ok());
@@ -814,30 +808,26 @@ fn edge_case_4_http_range_coalescing_no_range_fallback_and_etag_watcher_restart(
     srv.put("a.jpg", payload.clone(), "\"a-v1\"");
 
     // (a) Coalesced multi-range read merges two nearby spans into 1 HTTP 206 request.
-    let ep = HttpEndpoint::new(
-        uri.clone(),
-        HttpConfig {
-            prefetch_bytes: 0,
-            coalescer: RangeCoalescer::http_range(),
-            ..HttpConfig::default()
-        },
+    let ep = HttpEndpoint::new(uri.clone(), HttpConfig::default()).unwrap();
+    let key_a = RelPath::parse("a.jpg").unwrap();
+    let coalesced = ep.open_random(&key_a).unwrap();
+    let meter = IoMeter::new();
+    let slices = read_vectored_coalesced(
+        &*coalesced,
+        &[
+            ByteRange::new(100, 200).unwrap(),
+            ByteRange::new(1000, 150).unwrap(),
+        ],
+        &RangeCoalescer::http_range(),
+        Some(&meter),
+        None,
     )
     .unwrap();
-    let key_a = RelPath::parse("a.jpg").unwrap();
-    let coalesced = ep.open_random_coalesced(&key_a).unwrap();
-    let slices = coalesced
-        .read_ranges(
-            &[
-                ByteRange::new(100, 200).unwrap(),
-                ByteRange::new(1000, 150).unwrap(),
-            ],
-            None,
-        )
-        .unwrap();
     assert_eq!(slices[0], &payload[100..300]);
     assert_eq!(slices[1], &payload[1000..1150]);
     assert_eq!(srv.range_requests.load(Ordering::SeqCst), 1);
-    assert_eq!(coalesced.snapshot().coalesced_spans, 1);
+    assert_eq!(srv.range_bytes_served.load(Ordering::SeqCst), 1050);
+    assert_eq!(meter.snapshot().coalesced_spans, 1);
 
     // (b) ETag changing mid-read fails explicitly (HTTP 412).
     srv.put("a.jpg", make_payload(128 * 1024, 4), "\"a-v2\"");
@@ -857,7 +847,7 @@ fn edge_case_4_http_range_coalescing_no_range_fallback_and_etag_watcher_restart(
         let too_small = HttpEndpoint::new(
             uri.clone(),
             HttpConfig {
-                range_fallback: RangeFallbackPolicy::BufferFull { max_bytes: 1024 },
+                range_fallback: RangeFallbackPolicy::BufferFull(1024),
                 ..HttpConfig::default()
             },
         )
@@ -870,9 +860,7 @@ fn edge_case_4_http_range_coalescing_no_range_fallback_and_etag_watcher_restart(
         let fallback = HttpEndpoint::new(
             uri.clone(),
             HttpConfig {
-                range_fallback: RangeFallbackPolicy::BufferFull {
-                    max_bytes: 256 * 1024,
-                },
+                range_fallback: RangeFallbackPolicy::BufferFull(256 * 1024),
                 ..HttpConfig::default()
             },
         )
@@ -907,13 +895,12 @@ fn edge_case_4_http_range_coalescing_no_range_fallback_and_etag_watcher_restart(
     };
 
     {
-        let store = SqliteJournal::open(&db_path).unwrap();
-        let journal = Arc::new(store.batched(BatchConfig::default()).unwrap());
-        let engine = TransportEngine::new(EngineConfig::default(), Some(journal)).unwrap();
+        let store = SeenStore::open(&db_path).unwrap();
+        let engine = TransportEngine::new(TransportConfig::default(), Some(store.clone())).unwrap();
         let src: Arc<dyn SourceEndpoint> =
             Arc::new(HttpEndpoint::new(uri.clone(), HttpConfig::default()).unwrap());
         let dst: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst_dir).unwrap());
-        let watcher = Watcher::start_remote(Arc::clone(&src), watch_cfg, Arc::new(store)).unwrap();
+        let watcher = Watcher::start_remote(Arc::clone(&src), watch_cfg, store).unwrap();
 
         let mut seen_keys = Vec::new();
         for _ in 0..2 {
@@ -930,7 +917,6 @@ fn edge_case_4_http_range_coalescing_no_range_fallback_and_etag_watcher_restart(
                     mode: TransferMode::Copy,
                     sequence: 1,
                     resume: true,
-                    progress: None,
                 })
                 .unwrap();
             assert!(rep.is_ok());
@@ -951,13 +937,12 @@ fn edge_case_4_http_range_coalescing_no_range_fallback_and_etag_watcher_restart(
 
     // Restart watcher against the reopened SQLite DB: unchanged files must NOT re-emit.
     let gets_before = srv.full_gets.load(Ordering::SeqCst);
-    let store2 = SqliteJournal::open(&db_path).unwrap();
-    let journal2 = Arc::new(store2.batched(BatchConfig::default()).unwrap());
-    let engine2 = TransportEngine::new(EngineConfig::default(), Some(journal2)).unwrap();
+    let store2 = SeenStore::open(&db_path).unwrap();
+    let engine2 = TransportEngine::new(TransportConfig::default(), Some(store2.clone())).unwrap();
     let src2: Arc<dyn SourceEndpoint> =
         Arc::new(HttpEndpoint::new(uri, HttpConfig::default()).unwrap());
     let dst2: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst_dir).unwrap());
-    let watcher2 = Watcher::start_remote(Arc::clone(&src2), watch_cfg, Arc::new(store2)).unwrap();
+    let watcher2 = Watcher::start_remote(Arc::clone(&src2), watch_cfg, store2).unwrap();
 
     assert!(
         watcher2
@@ -987,7 +972,6 @@ fn edge_case_4_http_range_coalescing_no_range_fallback_and_etag_watcher_restart(
             mode: TransferMode::Copy,
             sequence: 1,
             resume: true,
-            progress: None,
         })
         .unwrap();
     assert!(rep.is_ok());
@@ -1047,8 +1031,8 @@ impl SourceEndpoint for GatedSource {
         &self.uri
     }
 
-    fn concurrency_hint(&self) -> ConcurrencyHint {
-        ConcurrencyHint::Sequential(1)
+    fn concurrency(&self) -> usize {
+        1
     }
 
     fn list(&self, _if_none_match: Option<&str>) -> Result<ListingResult, TransferError> {
@@ -1105,12 +1089,9 @@ fn edge_case_5_foreground_preemption_during_saturated_bulk_batch() {
     let dst_dir = dir.path().join("dst");
     let engine = Arc::new(
         TransportEngine::new(
-            EngineConfig {
-                bulk_workers: 1,
-                foreground_workers: 1,
-                bulk_queue_capacity: 2,
-                foreground_queue_capacity: 4,
-                ..EngineConfig::default()
+            TransportConfig {
+                threads: Some(1),
+                ..TransportConfig::default()
             },
             None,
         )
@@ -1137,7 +1118,6 @@ fn edge_case_5_foreground_preemption_during_saturated_bulk_batch() {
                 transform: tx_b,
                 mode: TransferMode::Copy,
                 resume: false,
-                progress: None,
             })
             .unwrap()
     });
@@ -1168,7 +1148,6 @@ fn edge_case_5_foreground_preemption_during_saturated_bulk_batch() {
             mode: TransferMode::Copy,
             sequence: 1,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert!(fg_rep.is_ok());
@@ -1186,7 +1165,7 @@ fn edge_case_5_foreground_preemption_during_saturated_bulk_batch() {
 }
 
 #[test]
-fn http_put_webdav_move_and_intra_file_ranged_prefetch() {
+fn http_put_webdav_move_and_stream_download() {
     let srv = LoopbackHttp::start(RangeMode::Supported);
     let uri = EndpointUri::parse(&srv.base_url).unwrap();
     let dir = TempDir::new().unwrap();
@@ -1198,16 +1177,7 @@ fn http_put_webdav_move_and_intra_file_ranged_prefetch() {
     let expected_hash = hash_bytes(&payload);
     fs::write(src_dir.join("big.bin"), &payload).unwrap();
 
-    let engine = TransportEngine::new(
-        EngineConfig {
-            ranged_read_threshold_bytes: 64 * 1024,
-            ranged_chunk_bytes: 32 * 1024,
-            max_ranged_concurrency: 4,
-            ..EngineConfig::default()
-        },
-        None,
-    )
-    .unwrap();
+    let engine = TransportEngine::new(TransportConfig::default(), None).unwrap();
 
     // Upload via WebDAV staged PUT + MKCOL + MOVE.
     let file_src: Arc<dyn SourceEndpoint> = Arc::new(FileEndpoint::from_path(&src_dir).unwrap());
@@ -1230,7 +1200,6 @@ fn http_put_webdav_move_and_intra_file_ranged_prefetch() {
             transform: Arc::new(PathTransform::from_template("nested/dir/{stem}.{ext}").unwrap()),
             mode: TransferMode::Copy,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(up.files_succeeded, 1, "upload failed: {up:?}");
@@ -1257,22 +1226,14 @@ fn http_put_webdav_move_and_intra_file_ranged_prefetch() {
             mode: TransferMode::Copy,
             sequence: 1,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(put_rep.destinations[0].status, TransferStatus::Skipped);
 
-    // Download back using intra-file parallel RangedPrefetchReader (8 x 32 KiB = 256 KiB).
-    let http_src: Arc<dyn SourceEndpoint> = Arc::new(
-        HttpEndpoint::new(
-            uri,
-            HttpConfig {
-                prefetch_bytes: 0,
-                ..HttpConfig::default()
-            },
-        )
-        .unwrap(),
-    );
+    // Download back via single-read streaming HTTP GET (striped reader moves to libimg-io).
+    let gets_before = srv.full_gets.load(Ordering::SeqCst);
+    let http_src: Arc<dyn SourceEndpoint> =
+        Arc::new(HttpEndpoint::new(uri, HttpConfig::default()).unwrap());
     let file_dst: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dl_dir).unwrap());
     let dl = engine
         .transfer_batch(BatchTransferRequest {
@@ -1282,16 +1243,11 @@ fn http_put_webdav_move_and_intra_file_ranged_prefetch() {
             transform: Arc::new(PathTransform::from_template("{src_dir}/{stem}.{ext}").unwrap()),
             mode: TransferMode::Copy,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(dl.files_succeeded, 1, "download failed: {dl:?}");
-    assert_eq!(srv.range_requests.load(Ordering::SeqCst), 8);
-    assert_eq!(
-        srv.range_bytes_served.load(Ordering::SeqCst),
-        payload.len(),
-        "every byte should be read exactly once"
-    );
+    assert_eq!(srv.full_gets.load(Ordering::SeqCst) - gets_before, 1);
+    assert_eq!(dl.total_bytes_read, payload.len() as u64);
     assert_eq!(
         hash_file(&dl_dir.join("nested/dir/big.bin")).unwrap().0,
         expected_hash
@@ -1311,9 +1267,8 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
     fs::write(photos.join("a.dng"), &payload).unwrap();
     fs::write(sub.join("b.dng"), &payload).unwrap();
 
-    let store = SqliteJournal::open(dir.path().join("journal.db")).unwrap();
-    let journal = Arc::new(store.batched(BatchConfig::default()).unwrap());
-    let engine = TransportEngine::new(EngineConfig::default(), Some(journal)).unwrap();
+    let store = SeenStore::open(dir.path().join("journal.db")).unwrap();
+    let engine = TransportEngine::new(TransportConfig::default(), Some(store.clone())).unwrap();
 
     let skip_tf = Arc::new(PathTransform::compile(PathTransformConfig::default()).unwrap());
     let overwrite_tf = Arc::new(
@@ -1333,7 +1288,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
             transform: Arc::clone(&skip_tf),
             mode: TransferMode::Move,
             resume: true,
-            progress: None,
         })
         .unwrap();
     assert_eq!(rep.files_succeeded, 2, "{rep:?}");
@@ -1350,7 +1304,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
             transform: Arc::clone(&skip_tf),
             mode: TransferMode::Move,
             resume: true,
-            progress: None,
         })
         .unwrap();
     assert_eq!(rep_resume.files_succeeded, 2);
@@ -1371,7 +1324,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
             transform: Arc::clone(&overwrite_tf),
             mode: TransferMode::Move,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(rep_ow.files_succeeded, 2);
@@ -1387,7 +1339,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
             transform: Arc::clone(&skip_tf),
             mode: TransferMode::Move,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(rep_single.files_succeeded, 1);
@@ -1410,7 +1361,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
             transform: overlap_tf,
             mode: TransferMode::Move,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(rep_overlap.files_succeeded, 1);
@@ -1430,7 +1380,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
                 transform: Arc::clone(&skip_tf),
                 mode: TransferMode::Move,
                 resume: false,
-                progress: None,
             })
             .unwrap();
         assert_eq!(rep_link.files_succeeded, 2);
@@ -1450,7 +1399,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
             transform: Arc::clone(&skip_tf),
             mode: TransferMode::Move,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(rep_fanout.files_succeeded, 2);
@@ -1472,7 +1420,6 @@ fn move_never_deletes_source_when_dest_resolves_to_same_object() {
             transform: skip_tf,
             mode: TransferMode::Move,
             resume: false,
-            progress: None,
         })
         .unwrap();
     assert_eq!(rep_http.files_succeeded, 1, "{rep_http:?}");
@@ -1490,9 +1437,8 @@ fn move_resume_retransfers_deleted_dest_and_rejects_etag_drift() {
     let expected = hash_bytes(&payload);
     fs::write(src.join("a.dng"), &payload).unwrap();
 
-    let store = SqliteJournal::open(dir.path().join("j.db")).unwrap();
-    let journal = Arc::new(store.batched(BatchConfig::default()).unwrap());
-    let engine = TransportEngine::new(EngineConfig::default(), Some(journal)).unwrap();
+    let store = SeenStore::open(dir.path().join("j.db")).unwrap();
+    let engine = TransportEngine::new(TransportConfig::default(), Some(store.clone())).unwrap();
     let tf = Arc::new(PathTransform::compile(PathTransformConfig::default()).unwrap());
 
     let cp = engine
@@ -1503,7 +1449,6 @@ fn move_resume_retransfers_deleted_dest_and_rejects_etag_drift() {
             transform: Arc::clone(&tf),
             mode: TransferMode::Copy,
             resume: true,
-            progress: None,
         })
         .unwrap();
     assert_eq!(cp.files_succeeded, 1);
@@ -1518,7 +1463,6 @@ fn move_resume_retransfers_deleted_dest_and_rejects_etag_drift() {
             transform: Arc::clone(&tf),
             mode: TransferMode::Move,
             resume: true,
-            progress: None,
         })
         .unwrap();
     assert_eq!(mv.files_succeeded, 1, "{mv:?}");
@@ -1546,7 +1490,6 @@ fn move_resume_retransfers_deleted_dest_and_rejects_etag_drift() {
             mode: TransferMode::Copy,
             sequence: 1,
             resume: false,
-            progress: None,
         })
         .unwrap_err();
     assert!(
@@ -1574,7 +1517,7 @@ fn local_watcher_detects_moved_in_directory_rename_and_symlink_root() {
     let watch_path = real_drop.clone();
 
     let source = Arc::new(FileEndpoint::from_path(&watch_path).unwrap());
-    let cursor = Arc::new(mudroom_transport::InMemorySeenCursor::default());
+    let cursor = SeenStore::open_in_memory().unwrap();
     let watcher = Watcher::start_local(
         source,
         WatchConfig {
@@ -1633,8 +1576,8 @@ impl SourceEndpoint for ScriptedRemoteSource {
         &self.uri
     }
 
-    fn concurrency_hint(&self) -> ConcurrencyHint {
-        ConcurrencyHint::Sequential(1)
+    fn concurrency(&self) -> usize {
+        1
     }
 
     fn list(&self, _if_none_match: Option<&str>) -> Result<ListingResult, TransferError> {
@@ -1699,7 +1642,7 @@ fn remote_watcher_slow_list_respects_quiescence_and_initial_304_does_not_swallow
             emit_initial: true,
             ..WatchConfig::default()
         },
-        Arc::new(mudroom_transport::InMemorySeenCursor::default()),
+        SeenStore::open_in_memory().unwrap(),
     )
     .unwrap();
     let ev1 = w1
@@ -1737,7 +1680,7 @@ fn remote_watcher_slow_list_respects_quiescence_and_initial_304_does_not_swallow
             emit_initial: false,
             ..WatchConfig::default()
         },
-        Arc::new(mudroom_transport::InMemorySeenCursor::default()),
+        SeenStore::open_in_memory().unwrap(),
     )
     .unwrap();
     let ev2 = w2
@@ -1747,4 +1690,227 @@ fn remote_watcher_slow_list_respects_quiescence_and_initial_304_does_not_swallow
     assert_eq!(ev2.entry.key, "new.jpg");
     assert_eq!(ev2.entry.size_bytes, Some(42));
     w2.stop();
+}
+
+#[test]
+fn header_probe_skip_and_default_thread_cap() {
+    let dir = TempDir::new().unwrap();
+    let src_dir = dir.path().join("src");
+    let dst_plain = dir.path().join("dst_plain");
+    let dst_exif = dir.path().join("dst_exif");
+    fs::create_dir_all(&src_dir).unwrap();
+    let jpg = build_jpeg_with_exif("RICOH GR IV", "2026:12:29 12:00:00");
+    fs::write(src_dir.join("shot.jpg"), &jpg).unwrap();
+
+    let engine = TransportEngine::new(TransportConfig::default(), None).unwrap();
+    assert!(engine.threads() >= 1 && engine.threads() <= MAX_DEFAULT_THREADS);
+
+    let src: Arc<dyn SourceEndpoint> = Arc::new(FileEndpoint::from_path(&src_dir).unwrap());
+    let plain = engine
+        .transfer_one(TransferRequest {
+            source: Arc::clone(&src),
+            destinations: vec![Arc::new(FileEndpoint::from_path(&dst_plain).unwrap())],
+            entry: EntryMeta::new("shot.jpg"),
+            transform: Arc::new(PathTransform::from_template("{src_dir}/{stem}.{ext}").unwrap()),
+            mode: TransferMode::Copy,
+            sequence: 1,
+            resume: false,
+        })
+        .unwrap();
+    assert!(plain.is_ok());
+    assert!(
+        !plain.header_probed,
+        "non-EXIF template must skip HeaderRing probe"
+    );
+    assert_eq!(fs::read(dst_plain.join("shot.jpg")).unwrap(), jpg);
+
+    let exif = engine
+        .transfer_one(TransferRequest {
+            source: src,
+            destinations: vec![Arc::new(FileEndpoint::from_path(&dst_exif).unwrap())],
+            entry: EntryMeta::new("shot.jpg"),
+            transform: Arc::new(PathTransform::from_template("{yyyy}/{stem}.{ext}").unwrap()),
+            mode: TransferMode::Copy,
+            sequence: 1,
+            resume: false,
+        })
+        .unwrap();
+    assert!(exif.is_ok());
+    assert!(exif.header_probed, "EXIF template must probe header");
+    assert_eq!(fs::read(dst_exif.join("2026/shot.jpg")).unwrap(), jpg);
+}
+
+#[test]
+fn local_watcher_emit_initial_false_seeds_and_dir_removal_emits_removed() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("watch");
+    let outside = dir.path().join("outside");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("existing.jpg"), b"old").unwrap();
+    fs::write(sub.join("inside.jpg"), b"nested").unwrap();
+
+    let src = Arc::new(FileEndpoint::from_path(&root).unwrap());
+    let w = Watcher::start_local(
+        src,
+        WatchConfig {
+            quiescence: Duration::from_millis(60),
+            check_interval: Duration::from_millis(15),
+            emit_initial: false,
+            ..WatchConfig::default()
+        },
+        SeenStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
+
+    // Pre-existing files must not emit Created, even when a new dir triggers a rescan.
+    assert!(w.events().recv_timeout(Duration::from_millis(180)).is_err());
+    let incoming = dir.path().join("incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    fs::write(incoming.join("fresh.jpg"), b"new").unwrap();
+    fs::rename(&incoming, root.join("incoming")).unwrap();
+
+    let ev = w.events().recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(
+        (ev.kind, ev.entry.key.as_str()),
+        (WatchEventKind::Created, "incoming/fresh.jpg")
+    );
+    assert!(
+        w.events().recv_timeout(Duration::from_millis(150)).is_err(),
+        "rescan must not emit pre-existing seeded files"
+    );
+
+    // Moving a tracked subdirectory away must emit Removed for its nested file.
+    fs::rename(&sub, &outside).unwrap();
+    let rm = w.events().recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(
+        (rm.kind, rm.entry.key.as_str()),
+        (WatchEventKind::Removed, "sub/inside.jpg")
+    );
+    w.stop();
+}
+
+#[test]
+fn move_rejects_size_drift_and_preserves_source_on_resume() {
+    let dir = TempDir::new().unwrap();
+    let src_dir = dir.path().join("src");
+    let dst_a_dir = dir.path().join("dst_a");
+    let dst_b_dir = dir.path().join("dst_b");
+    fs::create_dir_all(&src_dir).unwrap();
+    let src_file = src_dir.join("a.dng");
+    let v1 = make_payload(1000, 1);
+    let v2 = make_payload(500, 2);
+    fs::write(&src_file, &v1).unwrap();
+
+    let store = SeenStore::open(dir.path().join("j.db")).unwrap();
+    let engine = TransportEngine::new(TransportConfig::default(), Some(store.clone())).unwrap();
+    let src: Arc<dyn SourceEndpoint> = Arc::new(FileEndpoint::from_path(&src_dir).unwrap());
+    let dst_a: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst_a_dir).unwrap());
+    let dst_b: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst_b_dir).unwrap());
+    let tx = Arc::new(PathTransform::from_template("{stem}.{ext}").unwrap());
+
+    // Complete dest A with the original 1,000 B snapshot.
+    let listed = src
+        .stat(&RelPath::parse("a.dng").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.size_bytes, Some(1000));
+    let r1 = engine
+        .transfer_one(TransferRequest {
+            source: Arc::clone(&src),
+            destinations: vec![Arc::clone(&dst_a)],
+            entry: listed.clone(),
+            transform: Arc::clone(&tx),
+            mode: TransferMode::Copy,
+            sequence: 1,
+            resume: false,
+        })
+        .unwrap();
+    assert!(r1.is_ok());
+
+    // Source shrinks to 500 B between list()/resume check and open_stream().
+    fs::write(&src_file, &v2).unwrap();
+    let err = engine
+        .transfer_one(TransferRequest {
+            source: src,
+            destinations: vec![dst_a, dst_b],
+            entry: listed,
+            transform: tx,
+            mode: TransferMode::Move,
+            sequence: 1,
+            resume: true,
+        })
+        .unwrap_err();
+    assert!(matches!(err, TransferError::SizeMismatch(_)), "got {err:?}");
+    assert!(err.is_retryable());
+    assert_eq!(fs::read(&src_file).unwrap(), v2, "source must be preserved");
+    assert_eq!(fs::read(dst_a_dir.join("a.dng")).unwrap(), v1);
+    assert!(
+        !dst_b_dir.join("a.dng").exists(),
+        "dest B must not commit drifted bytes"
+    );
+    assert_eq!(store.list_retryable_transfers().unwrap().len(), 1);
+}
+
+#[test]
+fn plan_resume_preserves_sequence_numbers_matching_transfer_batch() {
+    let dir = TempDir::new().unwrap();
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("a.jpg"), b"aaaa").unwrap();
+    fs::write(src_dir.join("b.jpg"), b"bbbbbb").unwrap();
+
+    let store = SeenStore::open(dir.path().join("j.db")).unwrap();
+    let engine = TransportEngine::new(TransportConfig::default(), Some(store)).unwrap();
+    let src: Arc<dyn SourceEndpoint> = Arc::new(FileEndpoint::from_path(&src_dir).unwrap());
+    let dst: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst_dir).unwrap());
+    let tx = Arc::new(PathTransform::from_template("{seq:03}.{ext}").unwrap());
+
+    let a_meta = src
+        .stat(&RelPath::parse("a.jpg").unwrap())
+        .unwrap()
+        .unwrap();
+    let r = engine
+        .transfer_one(TransferRequest {
+            source: Arc::clone(&src),
+            destinations: vec![Arc::clone(&dst)],
+            entry: a_meta,
+            transform: Arc::clone(&tx),
+            mode: TransferMode::Copy,
+            sequence: 1,
+            resume: false,
+        })
+        .unwrap();
+    assert!(r.is_ok());
+
+    let plan = engine
+        .plan(
+            &*src,
+            &[dst.uri().clone()],
+            &tx,
+            TransferMode::Copy,
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.items[0].source_entry.key, "b.jpg");
+    assert_eq!(plan.items[0].destinations[0].dest_key.as_str(), "002.jpg");
+    assert_eq!(plan.total_known_bytes, 6);
+    assert_eq!(plan.skipped.len(), 1);
+
+    let batch = engine
+        .transfer_batch(BatchTransferRequest {
+            source: src,
+            destinations: vec![dst],
+            entries: None,
+            transform: tx,
+            mode: TransferMode::Copy,
+            resume: true,
+        })
+        .unwrap();
+    assert_eq!(batch.files_succeeded, 2);
+    assert_eq!(fs::read(dst_dir.join("001.jpg")).unwrap(), b"aaaa");
+    assert_eq!(fs::read(dst_dir.join("002.jpg")).unwrap(), b"bbbbbb");
 }

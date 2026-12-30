@@ -409,3 +409,55 @@ fn cli_bearer_token_origin_isolation_sequential_and_readonly_db() {
         "token missing on dest!"
     );
 }
+
+#[test]
+fn cli_bench_quick_json_smoke() {
+    let dir = TempDir::new().unwrap();
+    let out = mudroom_bin()
+        .args([
+            "bench",
+            "--quick",
+            "--iterations",
+            "1",
+            "--threads",
+            "2",
+            "--json",
+            "--work-dir",
+        ])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["threads"], 2);
+    assert_eq!(v["quick"], true);
+    let names: Vec<&str> = v["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["small_1to1", "large_1to1", "large_1to2", "http_1to1"]
+    );
+    for c in v["cases"].as_array().unwrap() {
+        assert!(c["mb_per_s"].as_f64().unwrap() > 0.0);
+        assert!(c["files_per_s"].as_f64().unwrap() > 0.0);
+    }
+    assert_eq!(
+        fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "bench tempdir must be cleaned up"
+    );
+
+    let zero = mudroom_bin()
+        .args(["bench", "--quick", "--iterations", "0"])
+        .output()
+        .unwrap();
+    assert!(!zero.status.success());
+}

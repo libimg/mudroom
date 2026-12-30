@@ -1,167 +1,127 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use libimg_core::{ImgError, ImgResult, IoErrorKind};
-use libimg_io::{ByteSink, ByteSource, FileSource, RangeCoalescer};
-use mudroom_core::transform::MAX_COLLISION_SUFFIX;
+use libimg_core::ImgResult;
+use libimg_io::{ByteSink, ByteSource, FileSource};
 use mudroom_core::{
-    AssetId, CollisionPolicy, ConcurrencyHint, EndpointScheme, EndpointUri, EntryMeta, RelPath,
-    TransferError,
+    AssetId, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, MAX_COLLISION_SUFFIX,
+    RelPath, Result, TransferError,
 };
-use tempfile::{Builder as TempBuilder, NamedTempFile};
 use url::Url;
 use walkdir::WalkDir;
 
-use crate::endpoint::{
-    CoalescedByteSource, CommitOutcome, DestEndpoint, ListingResult, OpenedStream, SourceEndpoint,
-    StagedSink,
+use crate::{
+    CommitOutcome, DestEndpoint, ListingResult, OpenedStream, STAGING_PREFIX, SourceEndpoint,
+    StagedSink, TempStage, hash_file, img_err, io_err, system_time_to_ns,
 };
-use crate::journal::{hash_file, system_time_to_ns};
-use crate::{STAGING_PREFIX, img_error_to_transfer, io_error};
 
-/// Local/mounted filesystem (`file://`) source and destination endpoint.
-///
-/// Supports both directory roots and single-file source roots. Writes always
-/// stage to a sibling `.mudroom-part-*` temp file, `fsync` on `finish`, verify
-/// exact byte counts, and atomically rename on `commit`.
 #[derive(Debug, Clone)]
 pub struct FileEndpoint {
     uri: EndpointUri,
     root: PathBuf,
-    canonical_root: Option<PathBuf>,
-    single_file_name: Option<String>,
-    concurrency: ConcurrencyHint,
+    canon: Option<PathBuf>,
+    single: Option<String>,
 }
 
 impl FileEndpoint {
-    /// Open a [`FileEndpoint`] from a `file://` [`EndpointUri`].
-    pub fn from_uri(uri: &EndpointUri) -> Result<Self, TransferError> {
+    pub fn from_uri(uri: &EndpointUri) -> Result<Self> {
+        let bad = || TransferError::InvalidUri(format!("bad file URI: {uri}"));
         if uri.scheme() != EndpointScheme::File {
-            return Err(TransferError::InvalidUri(format!(
-                "expected file:// URI, got {uri}"
-            )));
+            return Err(bad());
         }
-        let parsed = Url::parse(uri.as_str())
-            .map_err(|e| TransferError::InvalidUri(format!("{uri}: {e}")))?;
-        let root = parsed
-            .to_file_path()
-            .map_err(|()| TransferError::InvalidUri(format!("invalid local file path in {uri}")))?;
-        let canonical_root = fs::canonicalize(&root).ok();
-        let single_file_name = detect_single_file(&root)?;
+        let u = Url::parse(uri.as_str()).map_err(|_| bad())?;
+        Self::from_path(u.to_file_path().map_err(|()| bad())?)
+    }
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if p.as_os_str().is_empty() {
+            return Err(TransferError::InvalidUri("empty file path".into()));
+        }
+        let root = std::path::absolute(p).map_err(|e| io_err("abs path", e))?;
+        let bad = || TransferError::InvalidUri(format!("bad path: {root:?}"));
+        let url = Url::from_file_path(&root).map_err(|()| bad())?;
+        let uri = EndpointUri::parse(url.as_str())?;
+        let single = if fs::metadata(&root).is_ok_and(|m| m.is_file()) {
+            let n = root.file_name().and_then(|n| n.to_str()).ok_or_else(bad)?;
+            Some(RelPath::parse(n)?.to_string())
+        } else {
+            None
+        };
+        let canon = fs::canonicalize(&root).ok();
         Ok(Self {
-            uri: uri.clone(),
+            uri,
             root,
-            canonical_root,
-            single_file_name,
-            concurrency: ConcurrencyHint::default_parallel(),
+            canon,
+            single,
         })
     }
-
-    /// Open a [`FileEndpoint`] from an absolute (or current-dir-resolved) local path.
-    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, TransferError> {
-        let abs =
-            std::path::absolute(path.as_ref()).map_err(|e| io_error("resolve absolute path", e))?;
-        let url = Url::from_file_path(&abs).map_err(|()| {
-            TransferError::InvalidUri(format!(
-                "cannot convert path to file:// URI: {}",
-                abs.display()
-            ))
-        })?;
-        let uri = EndpointUri::parse(url.as_str())?;
-        Self::from_uri(&uri)
-    }
-
-    /// Override the endpoint's [`ConcurrencyHint`] (e.g. `Sequential(1)` for SD cards).
-    pub fn with_concurrency(mut self, hint: ConcurrencyHint) -> Self {
-        self.concurrency = hint;
-        self
-    }
-
-    /// Root filesystem path.
     pub fn root(&self) -> &Path {
         &self.root
     }
-
-    /// Resolve a validated [`RelPath`] strictly beneath `self.root`, rejecting
-    /// symlink components that escape the root directory.
-    pub fn resolve_jailed(&self, key: &RelPath) -> Result<PathBuf, TransferError> {
-        if let Some(ref single) = self.single_file_name {
-            if key.as_str() == single {
+    pub(crate) fn is_root(&self, p: &Path) -> bool {
+        p == self.root || self.canon.as_deref() == Some(p)
+    }
+    pub fn resolve_jailed(&self, key: &RelPath) -> Result<PathBuf> {
+        if let Some(s) = &self.single {
+            if key.as_str() == s {
                 return Ok(self.root.clone());
             }
             return Err(TransferError::NotFound(format!(
-                "single-file source {} does not contain '{key}'",
-                self.root.display()
+                "{:?} lacks {key}",
+                self.root
             )));
         }
-        resolve_under_root(&self.root, key)
+        resolve_under(&self.root, key)
     }
-
-    /// Convert a path under `self.root` (or its canonicalized path, e.g. macOS
-    /// FSEvents `/private/var/...` or symlinked roots) into a canonical
-    /// [`RelPath`], skipping staging artifacts.
     pub(crate) fn rel_key_for_path(&self, path: &Path) -> Option<RelPath> {
-        if let Some(ref single) = self.single_file_name {
-            let matches_root = path == self.root || self.canonical_root.as_deref() == Some(path);
-            return matches_root.then(|| RelPath::parse(single).ok())?;
+        if let Some(s) = &self.single {
+            return self.is_root(path).then(|| RelPath::parse(s).ok())?;
         }
-        let rel = path.strip_prefix(&self.root).ok().or_else(|| {
-            self.canonical_root
-                .as_deref()
-                .and_then(|canon| path.strip_prefix(canon).ok())
-        })?;
+        let r1 = path.strip_prefix(&self.root).ok();
+        let rel = r1.or_else(|| path.strip_prefix(self.canon.as_deref()?).ok())?;
         let mut parts = Vec::new();
-        for comp in rel.components() {
-            let s = comp.as_os_str().to_str()?;
-            if s.starts_with(STAGING_PREFIX) {
-                return None;
-            }
-            parts.push(s);
+        for c in rel.components() {
+            let Component::Normal(s) = c else { return None };
+            parts.push(s.to_str()?);
         }
-        if parts.is_empty() {
-            return None;
+        let key = RelPath::parse(&parts.join("/")).ok()?;
+        (!key.file_name().starts_with(STAGING_PREFIX)).then_some(key)
+    }
+    fn stat_key(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
+        let p = self.resolve_jailed(key)?;
+        let res = match self.single {
+            Some(_) => fs::metadata(&p),
+            None => fs::symlink_metadata(&p),
+        };
+        match res {
+            Ok(m) if m.is_file() => Ok(Some(meta_entry(key.to_string(), &m))),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(format!("stat {p:?}"), e)),
         }
-        RelPath::parse(&parts.join("/")).ok()
     }
 }
 
-fn detect_single_file(root: &Path) -> Result<Option<String>, TransferError> {
-    match fs::metadata(root) {
-        Ok(m) if m.is_file() => {
-            let name = root.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-                TransferError::InvalidUri(format!("non-UTF-8 file name in {}", root.display()))
-            })?;
-            Ok(Some(name.to_owned()))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn resolve_under_root(root: &Path, key: &RelPath) -> Result<PathBuf, TransferError> {
+fn resolve_under(root: &Path, key: &RelPath) -> Result<PathBuf> {
     let mut cur = root.to_path_buf();
     for comp in key.components() {
         cur.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-        {
-            return Err(TransferError::PathTraversal {
-                input: key.to_string(),
-                reason: format!("symlink component '{}' is forbidden inside jail", comp),
-            });
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            let m = format!("symlink '{comp}' in '{key}'");
+            return Err(TransferError::PathTraversal(m));
         }
     }
     Ok(cur)
 }
 
-fn meta_to_entry(key: String, meta: &fs::Metadata) -> EntryMeta {
+fn meta_entry(key: String, m: &fs::Metadata) -> EntryMeta {
     EntryMeta {
         key,
-        size_bytes: Some(meta.len()),
-        mtime_ns: meta.modified().ok().and_then(system_time_to_ns),
-        etag: None,
-        blake3: None,
+        size_bytes: Some(m.len()),
+        mtime_ns: m.modified().ok().and_then(system_time_to_ns),
+        ..Default::default()
     }
 }
 
@@ -169,102 +129,56 @@ impl SourceEndpoint for FileEndpoint {
     fn uri(&self) -> &EndpointUri {
         &self.uri
     }
-
-    fn concurrency_hint(&self) -> ConcurrencyHint {
-        self.concurrency
-    }
-
-    fn range_coalescer(&self) -> RangeCoalescer {
-        RangeCoalescer::local_nvme()
-    }
-
-    fn list(&self, _if_none_match: Option<&str>) -> Result<ListingResult, TransferError> {
-        if let Some(ref single) = self.single_file_name {
-            let meta = fs::metadata(&self.root)
-                .map_err(|e| io_error(format!("stat {}", self.root.display()), e))?;
+    fn list(&self, _: Option<&str>) -> Result<ListingResult> {
+        if let Some(s) = &self.single {
+            let m = fs::metadata(&self.root).map_err(|e| io_err("stat", e))?;
+            let entries = vec![meta_entry(s.clone(), &m)];
             return Ok(ListingResult::Entries {
-                entries: vec![meta_to_entry(single.clone(), &meta)],
+                entries,
                 etag: None,
             });
         }
         if !self.root.exists() {
             return Err(TransferError::NotFound(self.root.display().to_string()));
         }
+        let werr = |e: walkdir::Error| TransferError::Io(format!("walk: {e}"), false);
         let mut entries = Vec::new();
-        for item in WalkDir::new(&self.root)
-            .follow_links(false)
-            .sort_by_file_name()
-        {
-            let item = item.map_err(|e| {
-                io_error(
-                    format!("walk {}", self.root.display()),
-                    e.into_io_error()
-                        .unwrap_or_else(|| io::Error::other("walk error")),
-                )
-            })?;
-            if !item.file_type().is_file() {
-                continue;
+        for item in WalkDir::new(&self.root).follow_links(false) {
+            let de = item.map_err(werr)?;
+            if de.file_type().is_file()
+                && let Some(key) = self.rel_key_for_path(de.path())
+            {
+                entries.push(meta_entry(key.to_string(), &de.metadata().map_err(werr)?));
             }
-            let Some(rel) = self.rel_key_for_path(item.path()) else {
-                continue;
-            };
-            let meta = item.metadata().map_err(|e| {
-                io_error(
-                    format!("stat {}", item.path().display()),
-                    e.into_io_error()
-                        .unwrap_or_else(|| io::Error::other("stat error")),
-                )
-            })?;
-            entries.push(meta_to_entry(rel.to_string(), &meta));
         }
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(ListingResult::Entries {
             entries,
             etag: None,
         })
     }
-
-    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>, TransferError> {
-        let path = self.resolve_jailed(key)?;
-        let meta_res = if self.single_file_name.is_some() {
-            fs::metadata(&path)
-        } else {
-            fs::symlink_metadata(&path)
-        };
-        match meta_res {
-            Ok(meta) if meta.is_file() => Ok(Some(meta_to_entry(key.to_string(), &meta))),
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_error(format!("stat {}", path.display()), e)),
+    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
+        self.stat_key(key)
+    }
+    fn open_stream(&self, key: &RelPath) -> Result<OpenedStream> {
+        let p = self.resolve_jailed(key)?;
+        let f = File::open(&p).map_err(|e| io_err(format!("open {p:?}"), e))?;
+        let m = f.metadata().map_err(|e| io_err(format!("stat {p:?}"), e))?;
+        if !m.is_file() {
+            return Err(TransferError::NotFound(format!("not a file: {key}")));
         }
+        let (reader, meta) = (Box::new(f), meta_entry(key.to_string(), &m));
+        Ok(OpenedStream { reader, meta })
     }
-
-    fn open_stream(&self, key: &RelPath) -> Result<OpenedStream, TransferError> {
-        let path = self.resolve_jailed(key)?;
-        let file =
-            File::open(&path).map_err(|e| io_error(format!("open {}", path.display()), e))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| io_error(format!("stat {}", path.display()), e))?;
-        Ok(OpenedStream {
-            reader: Box::new(file),
-            meta: meta_to_entry(key.to_string(), &meta),
-        })
+    fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>> {
+        let p = self.resolve_jailed(key)?;
+        Ok(Arc::new(
+            FileSource::open(&p).map_err(|e| img_err("open", e))?,
+        ))
     }
-
-    fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>, TransferError> {
-        let path = self.resolve_jailed(key)?;
-        let src = FileSource::open(&path)
-            .map_err(|e| img_error_to_transfer(format!("open_random {}", path.display()), e))?;
-        Ok(Arc::new(CoalescedByteSource::new(
-            Arc::new(src),
-            RangeCoalescer::local_nvme(),
-            0,
-        )))
-    }
-
-    fn remove(&self, key: &RelPath) -> Result<(), TransferError> {
-        let path = self.resolve_jailed(key)?;
-        fs::remove_file(&path).map_err(|e| io_error(format!("remove {}", path.display()), e))
+    fn remove(&self, key: &RelPath) -> Result<()> {
+        let p = self.resolve_jailed(key)?;
+        fs::remove_file(&p).map_err(|e| io_err(format!("remove {p:?}"), e))
     }
 }
 
@@ -272,194 +186,95 @@ impl DestEndpoint for FileEndpoint {
     fn uri(&self) -> &EndpointUri {
         &self.uri
     }
-
-    fn concurrency_hint(&self) -> ConcurrencyHint {
-        self.concurrency
+    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
+        self.stat_key(key)
     }
-
-    fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>, TransferError> {
-        SourceEndpoint::stat(self, key)
-    }
-
-    fn open_staged(&self, hint_key: &RelPath) -> Result<Box<dyn StagedSink>, TransferError> {
-        if self.single_file_name.is_some() {
-            return Err(TransferError::InvalidConfig(format!(
-                "destination {} is an existing regular file, expected a directory",
-                self.root.display()
-            )));
+    fn open_staged(&self, hint: &RelPath) -> Result<Box<dyn StagedSink>> {
+        if self.single.is_some() {
+            let m = format!("dest is a file: {:?}", self.root);
+            return Err(TransferError::InvalidConfig(m));
         }
-        let target = resolve_under_root(&self.root, hint_key)?;
-        let parent = target.parent().unwrap_or(&self.root);
-        fs::create_dir_all(parent)
-            .map_err(|e| io_error(format!("mkdir {}", parent.display()), e))?;
-        let tmp = TempBuilder::new()
-            .prefix(STAGING_PREFIX)
-            .tempfile_in(parent)
-            .map_err(|e| io_error(format!("create staging file in {}", parent.display()), e))?;
-        Ok(Box::new(FileStagedSink {
-            root: self.root.clone(),
-            label: format!("{}/{hint_key}", self.uri),
-            tmp,
+        let target = resolve_under(&self.root, hint)?;
+        let dir = target.parent().unwrap_or(&self.root);
+        fs::create_dir_all(dir).map_err(|e| io_err("mkdir", e))?;
+        let mut b = tempfile::Builder::new();
+        let tmp = b.prefix(STAGING_PREFIX).tempfile_in(dir);
+        let stage = TempStage {
+            tmp: tmp.map_err(|e| io_err("stage", e))?,
             written: 0,
+        };
+        Ok(Box::new(FileSink {
+            root: self.root.clone(),
+            stage,
         }))
     }
 }
 
-struct FileStagedSink {
+struct FileSink {
     root: PathBuf,
-    label: String,
-    tmp: NamedTempFile,
-    written: u64,
+    stage: TempStage,
 }
-
-impl ByteSink for FileStagedSink {
+impl ByteSink for FileSink {
     fn write_chunk(&mut self, chunk: &[u8]) -> ImgResult<()> {
-        self.tmp.write_all(chunk).map_err(|e| ImgError::IoError {
-            io_kind: IoErrorKind::from(e.kind()),
-            message: format!("{}: {e}", self.label),
-            offset: Some(self.written),
-        })?;
-        self.written = self.written.saturating_add(chunk.len() as u64);
-        Ok(())
+        self.stage.write(chunk)
     }
-
     fn finish(&mut self) -> ImgResult<()> {
-        self.tmp.flush().map_err(|e| ImgError::IoError {
-            io_kind: IoErrorKind::from(e.kind()),
-            message: format!("flush {}: {e}", self.label),
-            offset: Some(self.written),
-        })?;
-        self.tmp
-            .as_file()
-            .sync_data()
-            .map_err(|e| ImgError::IoError {
-                io_kind: IoErrorKind::from(e.kind()),
-                message: format!("fsync {}: {e}", self.label),
-                offset: Some(self.written),
-            })
-    }
-
-    fn label(&self) -> &str {
-        &self.label
+        self.stage.flush(true)
     }
 }
-
-impl StagedSink for FileStagedSink {
+impl StagedSink for FileSink {
     fn as_byte_sink(&mut self) -> &mut dyn ByteSink {
         self
     }
-
     fn bytes_written(&self) -> u64 {
-        self.written
+        self.stage.written
     }
-
     fn commit(
         self: Box<Self>,
-        final_key: &RelPath,
-        expected_bytes: u64,
-        expected_hash: AssetId,
-        collision: CollisionPolicy,
-    ) -> Result<CommitOutcome, TransferError> {
-        if self.written != expected_bytes {
-            return Err(TransferError::SizeMismatch {
-                key: final_key.to_string(),
-                expected: expected_bytes,
-                actual: self.written,
-            });
+        key: &RelPath,
+        expected: u64,
+        hash: AssetId,
+        col: CollisionPolicy,
+    ) -> Result<CommitOutcome> {
+        self.stage.check_len(key, expected)?;
+        let (mut tmp, written) = (self.stage.tmp, self.stage.written);
+        let path = resolve_under(&self.root, key)?;
+        if let Some(d) = path.parent().filter(|d| Some(*d) != tmp.path().parent()) {
+            fs::create_dir_all(d).map_err(|e| io_err("mkdir", e))?;
         }
-
-        let final_path = resolve_under_root(&self.root, final_key)?;
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| io_error(format!("mkdir {}", parent.display()), e))?;
+        if col == CollisionPolicy::Overwrite {
+            tmp.persist(&path).map_err(|e| io_err("persist", e.error))?;
+            return Ok(CommitOutcome::Committed(key.clone(), written));
         }
-
-        let written = self.written;
-        match collision {
-            CollisionPolicy::Overwrite => {
-                self.tmp
-                    .persist(&final_path)
-                    .map_err(|e| io_error(format!("persist {}", final_path.display()), e.error))?;
-                Ok(CommitOutcome::Committed {
-                    key: final_key.clone(),
-                    bytes_written: written,
-                })
-            }
-            CollisionPolicy::Fail => match self.tmp.persist_noclobber(&final_path) {
-                Ok(_) => Ok(CommitOutcome::Committed {
-                    key: final_key.clone(),
-                    bytes_written: written,
-                }),
-                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-                    Err(TransferError::Collision {
-                        dest_key: final_key.to_string(),
-                        policy: CollisionPolicy::Fail,
-                    })
+        let (mut cand, mut n) = (key.clone(), 0u32);
+        loop {
+            let p = if n == 0 {
+                path.clone()
+            } else {
+                resolve_under(&self.root, &cand)?
+            };
+            let err = match tmp.persist_noclobber(&p) {
+                Ok(_) => return Ok(CommitOutcome::Committed(cand, written)),
+                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => e,
+                Err(e) => return Err(io_err("persist", e.error)),
+            };
+            match col {
+                CollisionPolicy::AutoSuffix if n < MAX_COLLISION_SUFFIX => {
+                    (tmp, n) = (err.file, n + 1);
+                    cand = key.with_numeric_suffix(n)?;
                 }
-                Err(e) => Err(io_error(
-                    format!("persist {}", final_path.display()),
-                    e.error,
-                )),
-            },
-            CollisionPolicy::SkipIfSameHash => match self.tmp.persist_noclobber(&final_path) {
-                Ok(_) => Ok(CommitOutcome::Committed {
-                    key: final_key.clone(),
-                    bytes_written: written,
-                }),
-                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-                    let (existing_hash, existing_len) = hash_file(&final_path).map_err(|err| {
-                        io_error(format!("hash existing {}", final_path.display()), err)
-                    })?;
-                    if existing_len == expected_bytes && existing_hash == expected_hash {
-                        Ok(CommitOutcome::SkippedSameHash {
-                            key: final_key.clone(),
-                        })
-                    } else {
-                        Err(TransferError::Collision {
-                            dest_key: final_key.to_string(),
-                            policy: CollisionPolicy::SkipIfSameHash,
-                        })
+                CollisionPolicy::SkipIfSameHash => {
+                    let m = fs::symlink_metadata(&p).map_err(|e| io_err("stat", e))?;
+                    if m.is_file()
+                        && m.len() == expected
+                        && hash_file(&p).map_err(|e| io_err("hash", e))? == (hash, expected)
+                    {
+                        return Ok(CommitOutcome::SkippedSameHash(cand));
                     }
+                    return Err(TransferError::Collision(key.to_string()));
                 }
-                Err(e) => Err(io_error(
-                    format!("persist {}", final_path.display()),
-                    e.error,
-                )),
-            },
-            CollisionPolicy::AutoSuffix => {
-                let mut tmp = self.tmp;
-                let mut candidate = final_key.clone();
-                let mut suffix = 0u32;
-                loop {
-                    let path = resolve_under_root(&self.root, &candidate)?;
-                    match tmp.persist_noclobber(&path) {
-                        Ok(_) => {
-                            return Ok(CommitOutcome::Committed {
-                                key: candidate,
-                                bytes_written: written,
-                            });
-                        }
-                        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-                            tmp = e.file;
-                            suffix += 1;
-                            if suffix > MAX_COLLISION_SUFFIX {
-                                return Err(TransferError::Collision {
-                                    dest_key: final_key.to_string(),
-                                    policy: CollisionPolicy::AutoSuffix,
-                                });
-                            }
-                            candidate = final_key.with_numeric_suffix(suffix)?;
-                        }
-                        Err(e) => {
-                            return Err(io_error(format!("persist {}", path.display()), e.error));
-                        }
-                    }
-                }
+                _ => return Err(TransferError::Collision(key.to_string())),
             }
         }
-    }
-
-    fn abort(self: Box<Self>) {
-        let _ = self.tmp.close();
     }
 }

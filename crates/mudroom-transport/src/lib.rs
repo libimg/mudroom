@@ -1,13 +1,8 @@
 #![forbid(unsafe_code)]
+//! Thin transport, endpoints, watchers, and SQLite WAL seen store over `libimg-io`.
 
-//! Dual-mode, 4-pool physical transport, quiescence-gated watchers, and a
-//! minimal SQLite `WAL` checkpoint/`seen` journal built on `mudroom-core` and
-//! `libimg-io`.
-//!
-//! Built-in Wave 1 adapters cover `file://` and `http(s)://`; `smb://`, `s3://`,
-//! and `sftp://` integrate through the same [`SourceEndpoint`] and
-//! [`DestEndpoint`] traits without modifying the engine.
-
+#[cfg(feature = "bench")]
+pub mod bench;
 pub mod endpoint;
 pub mod engine;
 pub mod file;
@@ -15,71 +10,45 @@ pub mod http;
 pub mod journal;
 pub mod watcher;
 
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use libimg_codec::{MetadataProbeOptions, probe_container_metadata_bytes};
-use libimg_core::ResourceBudget;
-use mudroom_core::{CaptureDate, CaptureMeta, EndpointScheme, EndpointUri, TransferError};
+use libimg_core::{ImgError, ImgResult, IoErrorKind, ResourceBudget};
+use mudroom_core::{
+    AssetId, CaptureMeta, EndpointScheme, EndpointUri, RelPath, Result, TransferError,
+    parse_capture_date,
+};
+use tempfile::NamedTempFile;
 
-pub use endpoint::{
-    CoalescedByteSource, CommitOutcome, DestEndpoint, ListingResult, OpenedStream,
-    RangeFallbackPolicy, RangedPrefetchReader, SourceEndpoint, StagedSink,
-};
-pub use engine::{
-    BatchTransferRequest, EngineConfig, ProgressCallback, RemotePreviewReport, TransferRequest,
-    TransportEngine,
-};
+pub use endpoint::*;
+pub use engine::{BatchTransferRequest, RemotePreviewReport, TransferRequest, TransportEngine};
 pub use file::FileEndpoint;
 pub use http::{HttpConfig, HttpEndpoint, HttpUploadMode};
-pub use journal::{
-    BatchConfig, BatchedJournal, JournalOp, SqliteJournal, hash_bytes, hash_file, now_unix_ns,
-    system_time_to_ns,
-};
-pub use watcher::{
-    InMemorySeenCursor, QuiescenceGate, SeenCursor, WatchConfig, Watcher, WatcherHandle,
-};
+pub use journal::SeenStore;
+pub use watcher::{QuiescenceGate, WatchConfig, Watcher, WatcherHandle};
 
-/// Prefix used for in-flight atomic staging files (ignored by listing and watchers).
 pub const STAGING_PREFIX: &str = ".mudroom-part-";
 
-/// Construct a built-in [`SourceEndpoint`] for `uri`.
-pub fn open_source(
-    uri: &EndpointUri,
-    http_config: &HttpConfig,
-) -> Result<Arc<dyn SourceEndpoint>, TransferError> {
+pub fn open_source(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn SourceEndpoint>> {
     match uri.scheme() {
         EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
-        EndpointScheme::Http | EndpointScheme::Https => Ok(Arc::new(HttpEndpoint::new(
-            uri.clone(),
-            http_config.clone(),
-        )?)),
-        other @ (EndpointScheme::Smb | EndpointScheme::S3 | EndpointScheme::Sftp) => Err(
-            TransferError::UnsupportedScheme(format!("{other}:// adapter is not yet built in")),
-        ),
+        s if s.is_http() => Ok(Arc::new(HttpEndpoint::new(uri.clone(), http.clone())?)),
+        _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
+    }
+}
+pub fn open_dest(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn DestEndpoint>> {
+    match uri.scheme() {
+        EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
+        s if s.is_http() => Ok(Arc::new(HttpEndpoint::new(uri.clone(), http.clone())?)),
+        _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
     }
 }
 
-/// Construct a built-in [`DestEndpoint`] for `uri`.
-pub fn open_dest(
-    uri: &EndpointUri,
-    http_config: &HttpConfig,
-) -> Result<Arc<dyn DestEndpoint>, TransferError> {
-    match uri.scheme() {
-        EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
-        EndpointScheme::Http | EndpointScheme::Https => Ok(Arc::new(HttpEndpoint::new(
-            uri.clone(),
-            http_config.clone(),
-        )?)),
-        other @ (EndpointScheme::Smb | EndpointScheme::S3 | EndpointScheme::Sftp) => Err(
-            TransferError::UnsupportedScheme(format!("{other}:// adapter is not yet built in")),
-        ),
-    }
-}
-
-/// Best-effort zero-pixel EXIF probe over a captured `HeaderRing` prefix.
-///
-/// Non-image or truncated prefixes return an empty [`CaptureMeta`] so generic
-/// bit-accurate bulk transfers still succeed on arbitrary file formats.
+/// Best-effort zero-pixel EXIF probe over a bounded header prefix.
 pub fn probe_header_bytes(prefix: &[u8], budget: &ResourceBudget) -> CaptureMeta {
     if prefix.is_empty() {
         return CaptureMeta::default();
@@ -89,79 +58,103 @@ pub fn probe_header_bytes(prefix: &[u8], budget: &ResourceBudget) -> CaptureMeta
         icc: false,
         xmp: false,
     };
-    let Ok(meta) = probe_container_metadata_bytes(prefix, opts, budget) else {
+    let meta = probe_container_metadata_bytes(prefix, opts, budget).ok();
+    let Some(exif) = meta.and_then(|m| m.exif) else {
         return CaptureMeta::default();
     };
-    capture_from_exif(meta.exif.as_ref())
-}
-
-fn capture_from_exif(exif: Option<&libimg_codec::ExifSummary>) -> CaptureMeta {
-    let Some(exif) = exif else {
-        return CaptureMeta::default();
-    };
-    let date = exif
-        .capture_time
-        .as_deref()
-        .and_then(CaptureDate::parse_exif_or_iso);
+    let date = exif.capture_time.as_deref().and_then(parse_capture_date);
     CaptureMeta {
-        camera_make: exif.make.clone(),
-        camera_model: exif.model.clone(),
-        lens_model: exif.lens_model.clone(),
-        serial_number: exif.serial_number.clone(),
-        capture_time: exif.capture_time.clone(),
+        camera_make: exif.make,
+        camera_model: exif.model,
+        capture_time: exif.capture_time,
         date,
-        orientation: exif.orientation.map(|o| o as u8),
-        iso: exif.iso,
-        focal_length_mm: exif.focal_length_mm,
-        aperture_f_number: exif.aperture_f_number,
-        exposure_time: exif.exposure_time.clone(),
     }
 }
 
-pub(crate) fn io_error(context: impl Into<String>, err: std::io::Error) -> TransferError {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        return TransferError::NotFound(format!("{}: {err}", context.into()));
+pub fn now_unix_ns() -> i64 {
+    system_time_to_ns(SystemTime::now()).unwrap_or(0)
+}
+pub fn system_time_to_ns(t: SystemTime) -> Option<i64> {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).ok(),
+        Err(e) => i64::try_from(e.duration().as_nanos()).ok()?.checked_neg(),
     }
-    let retryable = matches!(
-        err.kind(),
-        std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::Interrupted
-            | std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::Other
+}
+pub fn hash_bytes(bytes: &[u8]) -> AssetId {
+    AssetId(blake3::hash(bytes))
+}
+pub fn hash_reader(r: &mut dyn Read) -> io::Result<(AssetId, u64)> {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(r)?;
+    Ok((AssetId(h.finalize()), h.count()))
+}
+pub fn hash_file(path: &Path) -> io::Result<(AssetId, u64)> {
+    hash_reader(&mut File::open(path)?)
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+pub(crate) fn io_err(ctx: impl AsRef<str>, e: io::Error) -> TransferError {
+    use ErrorKind::*;
+    let msg = format!("{}: {e}", ctx.as_ref());
+    if e.kind() == NotFound {
+        return TransferError::NotFound(msg);
+    }
+    let k = e.kind();
+    let net = matches!(
+        k,
+        ConnectionReset | ConnectionAborted | ConnectionRefused | BrokenPipe
     );
-    TransferError::Io {
-        context: context.into(),
-        message: err.to_string(),
-        retryable,
+    let tmp = matches!(
+        k,
+        TimedOut | Interrupted | WouldBlock | UnexpectedEof | Other
+    );
+    TransferError::Io(msg, net || tmp)
+}
+pub(crate) fn is_img_retryable(e: &ImgError) -> bool {
+    use IoErrorKind::*;
+    let ImgError::IoError { io_kind, .. } = e else {
+        return false;
+    };
+    matches!(io_kind, TimedOut | Interrupted | UnexpectedEof | Other)
+}
+pub(crate) fn img_err(ctx: &str, e: ImgError) -> TransferError {
+    TransferError::Io(format!("{ctx}: {e}"), is_img_retryable(&e))
+}
+pub(crate) fn to_img_io(io_kind: IoErrorKind, message: String, offset: Option<u64>) -> ImgError {
+    ImgError::IoError {
+        io_kind,
+        message,
+        offset,
     }
 }
 
-pub(crate) fn img_error_to_transfer(
-    context: impl Into<String>,
-    err: libimg_core::ImgError,
-) -> TransferError {
-    let retryable = is_img_error_retryable(&err);
-    TransferError::Io {
-        context: context.into(),
-        message: err.to_string(),
-        retryable,
-    }
+pub(crate) struct TempStage {
+    pub tmp: NamedTempFile,
+    pub written: u64,
 }
-
-pub(crate) fn is_img_error_retryable(err: &libimg_core::ImgError) -> bool {
-    match err {
-        libimg_core::ImgError::IoError { io_kind, .. } => matches!(
-            io_kind,
-            libimg_core::IoErrorKind::TimedOut
-                | libimg_core::IoErrorKind::Interrupted
-                | libimg_core::IoErrorKind::UnexpectedEof
-                | libimg_core::IoErrorKind::Other
-        ),
-        _ => false,
+impl TempStage {
+    pub fn write(&mut self, chunk: &[u8]) -> ImgResult<()> {
+        let map = |e: io::Error| to_img_io(e.kind().into(), e.to_string(), Some(self.written));
+        self.tmp.write_all(chunk).map_err(map)?;
+        self.written = self.written.saturating_add(chunk.len() as u64);
+        Ok(())
+    }
+    pub fn flush(&mut self, sync: bool) -> ImgResult<()> {
+        let r = self.tmp.flush();
+        let r = if sync {
+            r.and_then(|()| self.tmp.as_file().sync_data())
+        } else {
+            r
+        };
+        r.map_err(|e| to_img_io(e.kind().into(), e.to_string(), Some(self.written)))
+    }
+    pub fn check_len(&self, key: &RelPath, expected: u64) -> Result<()> {
+        if self.written != expected {
+            let m = format!("{key}: expected {expected}, got {}", self.written);
+            return Err(TransferError::SizeMismatch(m));
+        }
+        Ok(())
     }
 }
