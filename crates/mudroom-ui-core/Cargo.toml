@@ -1,0 +1,27 @@
+[package]
+name = "mudroom-ui-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.93"
+description = "Pure-Rust wasm32-clean view-model, live plan preview, and async backend trait for Mudroom UI"
+
+[dependencies]
+chrono.workspace = true
+mudroom-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libimg-core.workspace = true
+libimg-io.workspace = true
+mudroom-transport.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

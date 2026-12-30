@@ -5,6 +5,8 @@ members = [
     "crates/mudroom-catalog",
     "crates/mudroom-transport",
     "crates/mudroom-cli",
+    "crates/mudroom-ui-core",
+    "crates/mudroom-ui",
 ]
 
 [workspace.package]
@@ -29,6 +31,12 @@ libimg-core = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e4598
 libimg-io = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
 mudroom-core = { version = "0.1.0", path = "crates/mudroom-core" }
 mudroom-transport = { version = "0.1.0", path = "crates/mudroom-transport" }
+mudroom-ui-core = { version = "0.1.0", path = "crates/mudroom-ui-core" }
+eframe = "0.38.1"
+egui = "0.38.1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
 notify = "8.2"
 percent-encoding = "2.3"
 regex = "1.13"

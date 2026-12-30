@@ -1,0 +1,781 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use libimg_core::ImgResult;
+use libimg_io::ByteSource;
+use mudroom_core::{
+    CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig, RelPath,
+    ResourcePreset, TransferMode, TransferPlan,
+};
+use mudroom_transport::{ListingResult, OpenedStream, SourceEndpoint, open_dest_with};
+use mudroom_ui_core::{
+    BackendEvent, DoctorRequest, EndpointHealthStatus, EnvVarPresence, LaneStatus, LayoutMode,
+    LocalBackend, MOBILE_BREAKPOINT_PX, PlanRowAction, PreviewBackend, TOUCH_TARGET_MIN_PX,
+    TransferBackendRequest, TransferRunState, TransportUiBackend, UiState,
+    check_endpoint_credential_isolation, evaluate_doctor_with_lookup,
+};
+use tempfile::TempDir;
+
+#[test]
+fn layout_breakpoint_switches_desktop_and_compact_mobile() {
+    assert_eq!(
+        LayoutMode::from_viewport_width(390.0),
+        LayoutMode::CompactMobile
+    );
+    assert_eq!(
+        LayoutMode::from_viewport_width(MOBILE_BREAKPOINT_PX - 0.1),
+        LayoutMode::CompactMobile
+    );
+    assert_eq!(
+        LayoutMode::from_viewport_width(MOBILE_BREAKPOINT_PX),
+        LayoutMode::Desktop
+    );
+    assert_eq!(LayoutMode::from_viewport_width(1440.0), LayoutMode::Desktop);
+    assert_eq!(
+        LayoutMode::from_viewport_width(f32::NAN),
+        LayoutMode::Desktop
+    );
+
+    assert!(LayoutMode::CompactMobile.is_compact());
+    assert_eq!(LayoutMode::CompactMobile.grid_columns(), 1);
+    assert!(LayoutMode::CompactMobile.button_min_height() >= TOUCH_TARGET_MIN_PX);
+    assert!(!LayoutMode::Desktop.is_compact());
+    assert_eq!(LayoutMode::Desktop.grid_columns(), 2);
+}
+
+#[test]
+fn live_plan_preview_validates_all_11_schemes_and_updates_at_zero_ms() {
+    let backend = PreviewBackend::new();
+    let mut state = UiState::new(&backend);
+
+    assert!(state.validation.is_valid());
+    assert_eq!(state.preview.planned_count, 3);
+    assert_eq!(state.preview.ignored_count, 1);
+
+    let all_schemes = [
+        "file:///Volumes/Archive/Raw",
+        "http://nas.local:8080/raw",
+        "https://cdn.example.com/raw",
+        "smb://nas.local/photos",
+        "sftp://alice@nas.local/photos",
+        "s3://bucket/prefix",
+        "gs://bucket/prefix",
+        "az://account/container/prefix",
+        "gdrive://my-drive/Raw",
+        "dropbox://root/Raw",
+        "box://0/Raw",
+        "onedrive://me/Raw",
+    ];
+    state.route.dest_inputs = all_schemes.iter().map(|s| (*s).to_owned()).collect();
+    state.recompute_live_preview();
+    assert!(state.validation.is_valid());
+    assert_eq!(state.validation.destinations.len(), all_schemes.len());
+
+    // Changing template immediately updates resolved destinations without backend calls.
+    state.set_template("{blake3_8}/{stem}.{ext_lower}".to_owned());
+    assert!(state.preview.error.is_none());
+    let first_transfer = state
+        .preview
+        .rows
+        .iter()
+        .find(|r| r.action == PlanRowAction::Transfer)
+        .expect("transfer row");
+    assert!(first_transfer.hash_pending);
+    assert!(
+        first_transfer.resolved_dests[0]
+            .dest_key
+            .as_str()
+            .starts_with("00000000/")
+    );
+
+    // Changing ignore glob moves previously ignored .THM into planned transfers.
+    state.set_ignore(String::new());
+    assert_eq!(state.preview.ignored_count, 0);
+    assert_eq!(state.preview.planned_count, 4);
+
+    // Collision policy and throttle validation.
+    state.set_collision(CollisionPolicy::AutoSuffix);
+    assert!(state.validation.is_valid());
+    state.set_max_mbps("50MB/s".to_owned());
+    state.set_max_iops("500".to_owned());
+    assert_eq!(state.validation.max_mbps, Ok(Some(50)));
+    assert_eq!(state.validation.max_iops, Ok(Some(500)));
+    assert!(state.validation.is_valid());
+
+    // Invalid template surfaces clear error without panicking.
+    state.set_template("/absolute/bad/{unknown}".to_owned());
+    assert!(state.validation.template_error.is_some());
+    assert!(state.preview.error.is_some());
+}
+
+#[test]
+fn doctor_never_leaks_secret_values_and_checks_auth_accurately() {
+    let req = DoctorRequest {
+        source: "sftp://alice:super-secret-value@nas.local/raw".to_owned(),
+        destinations: vec![
+            "s3://bucket/prefix".to_owned(),
+            "gdrive://my-drive/Photos".to_owned(),
+            "smb://alice@nas.local/photos".to_owned(),
+            "invalid-uri".to_owned(),
+        ],
+        bearer_token_env: Some("MUDROOM_HTTP_TOKEN".to_owned()),
+        ..Default::default()
+    };
+
+    // Partial OAuth2 (only client_id_env set) must NOT mark gdrive Ready.
+    let summary = evaluate_doctor_with_lookup(&req, |name| {
+        if matches!(
+            name,
+            "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" | "MUDROOM_GDRIVE_CLIENT_ID"
+        ) {
+            EnvVarPresence::Set
+        } else {
+            EnvVarPresence::Unset
+        }
+    });
+
+    assert_eq!(summary.total_count, 5);
+    assert_eq!(summary.ready_count, 1); // only s3://
+    assert_eq!(
+        summary.endpoints[0].status,
+        EndpointHealthStatus::InvalidUri
+    );
+    assert!(summary.endpoints[0].uri.contains("alice:***@nas.local"));
+    assert_eq!(summary.endpoints[1].scheme, Some(EndpointScheme::S3));
+    assert_eq!(summary.endpoints[1].status, EndpointHealthStatus::Ready);
+    assert_eq!(
+        summary.endpoints[2].status,
+        EndpointHealthStatus::MissingEnv
+    );
+    // SMB with URI user and no password_env must warn, never report guest/anonymous.
+    assert_eq!(summary.endpoints[3].status, EndpointHealthStatus::Warning);
+    assert!(!summary.endpoints[3].detail.contains("Guest"));
+
+    let json = serde_json::to_string(&summary).unwrap();
+    assert!(json.contains("AWS_ACCESS_KEY_ID"));
+    assert!(json.contains("MUDROOM_GDRIVE_TOKEN"));
+    assert!(json.contains("MUDROOM_GDRIVE_REFRESH_TOKEN"));
+    assert!(!json.contains("super-secret-value"));
+
+    // Complete default OAuth2 refresh env marks gdrive Ready.
+    let oauth_ok = evaluate_doctor_with_lookup(&req, |name| {
+        if matches!(
+            name,
+            "MUDROOM_GDRIVE_CLIENT_ID"
+                | "MUDROOM_GDRIVE_CLIENT_SECRET"
+                | "MUDROOM_GDRIVE_REFRESH_TOKEN"
+        ) {
+            EnvVarPresence::Set
+        } else {
+            EnvVarPresence::Unset
+        }
+    });
+    assert_eq!(oauth_ok.endpoints[2].status, EndpointHealthStatus::Ready);
+
+    // SFTP with key_passphrase_env alone (no key_path, no use_agent, no password_env) is MissingEnv.
+    let mut sftp_req = DoctorRequest {
+        source: "sftp://alice@nas.local/raw".to_owned(),
+        ..Default::default()
+    };
+    sftp_req.nas.sftp.use_agent = false;
+    sftp_req.nas.sftp.key_passphrase_env = Some("CARGO_MANIFEST_DIR".to_owned());
+    let sftp_doc = evaluate_doctor_with_lookup(&sftp_req, |_| EnvVarPresence::Set);
+    assert_eq!(
+        sftp_doc.endpoints[0].status,
+        EndpointHealthStatus::MissingEnv
+    );
+
+    // LocalBackend::doctor_summary against a real set env var never leaks its value.
+    let mut real_req = DoctorRequest {
+        source: "file:///tmp/src".to_owned(),
+        destinations: vec!["http://example.com/ingest".to_owned()],
+        bearer_token_env: Some("CARGO_MANIFEST_DIR".to_owned()),
+        ..Default::default()
+    };
+    real_req.cloud.s3.access_key_env = "CARGO_MANIFEST_DIR".to_owned();
+    let backend = LocalBackend::new();
+    let real_summary = backend.doctor_summary(&real_req);
+    assert_eq!(
+        real_summary.endpoints[1].status,
+        EndpointHealthStatus::Ready
+    );
+    assert_eq!(
+        real_summary.endpoints[1].env_vars[0].presence,
+        EnvVarPresence::Set
+    );
+    let real_json = serde_json::to_string(&real_summary).unwrap();
+    assert!(real_json.contains("CARGO_MANIFEST_DIR"));
+    assert!(real_json.contains("\"set\""));
+    assert!(!real_json.contains(env!("CARGO_MANIFEST_DIR")));
+}
+
+#[test]
+fn cross_origin_credential_isolation_rejects_shared_secrets_across_origins() {
+    let az1 = EndpointUri::parse("az://acct1/raw").unwrap();
+    let az2 = EndpointUri::parse("az://acct2/raw").unwrap();
+    let cloud = CloudConfig::default();
+    let mut nas = NasConfig::default();
+
+    let err = check_endpoint_credential_isolation(
+        &az1,
+        std::slice::from_ref(&az2),
+        &cloud,
+        &nas,
+        None,
+        |_| false,
+    )
+    .unwrap_err();
+    assert!(err.contains("Azure"));
+
+    // Distinct SFTP origins with shared password_env must fail.
+    let sftp1 = EndpointUri::parse("sftp://nas1.local/raw").unwrap();
+    let sftp2 = EndpointUri::parse("sftp://nas2.local/raw").unwrap();
+    nas.sftp.password_env = Some("SFTP_PW".to_owned());
+    let err = check_endpoint_credential_isolation(
+        &sftp1,
+        std::slice::from_ref(&sftp2),
+        &cloud,
+        &nas,
+        None,
+        |_| false,
+    )
+    .unwrap_err();
+    assert!(err.contains("SFTP"));
+
+    // Distinct SMB origins with shared password_env must fail.
+    let smb1 = EndpointUri::parse("smb://nas1.local/photos").unwrap();
+    let smb2 = EndpointUri::parse("smb://nas2.local/photos").unwrap();
+    nas.sftp.password_env = None;
+    nas.smb.password_env = Some("SMB_PW".to_owned());
+    let err = check_endpoint_credential_isolation(
+        &smb1,
+        std::slice::from_ref(&smb2),
+        &cloud,
+        &nas,
+        None,
+        |_| false,
+    )
+    .unwrap_err();
+    assert!(err.contains("SMB"));
+
+    // Distinct HTTP origins with bearer_token_env must fail.
+    let h1 = EndpointUri::parse("https://a.example.com/in").unwrap();
+    let h2 = EndpointUri::parse("https://b.example.com/out").unwrap();
+    nas.smb.password_env = None;
+    let err = check_endpoint_credential_isolation(
+        &h1,
+        std::slice::from_ref(&h2),
+        &cloud,
+        &nas,
+        Some("HTTP_TOK"),
+        |_| false,
+    )
+    .unwrap_err();
+    assert!(err.contains("HTTP"));
+
+    // LocalBackend::start_transfer enforces the guard before spawning (env-independent HTTP check).
+    let mut backend = LocalBackend::new();
+    let req = TransferBackendRequest {
+        source: h1,
+        destinations: vec![h2],
+        mode: TransferMode::Copy,
+        transform: Default::default(),
+        transport: ResourcePreset::Balanced.config(),
+        cloud,
+        nas,
+        bearer_token_env: Some("HTTP_TOK".to_owned()),
+        db_path: None,
+        resume: false,
+        entries: None,
+    };
+    assert!(backend.start_transfer(req).is_err());
+}
+
+#[test]
+fn scan_and_plan_preserves_fingerprints_for_resume_skip() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    let db_path = tmp.path().join("seen.db");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(src_dir.join("IMG_0001.CR3"), vec![7u8; 4096]).unwrap();
+
+    let mut backend = LocalBackend::new();
+    let mut state = UiState::new(&backend);
+    state.set_source(format!("file://{}", src_dir.display()));
+    state.route.dest_inputs = vec![format!("file://{}", dst_dir.display())];
+    state.set_template("{stem}.{ext_lower}".to_owned());
+    state.route.db_path_input = db_path.to_string_lossy().into_owned();
+    state.route.resume = true;
+
+    // 1. Initial transfer records completion in SeenStore.
+    state.request_start_transfer(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state.is_active() && Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.snapshot.state, TransferRunState::Completed);
+    assert_eq!(state.snapshot.files_succeeded, 1);
+
+    // 2. Run Scan & Plan (puts IMG_0001.CR3 in plan.skipped) -> Start Copy must still skip it.
+    state.request_plan(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state.is_active() && Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.preview.already_completed_count, 1);
+    assert_eq!(state.preview.planned_count, 0);
+    assert!(
+        state.source_entries[0].0.has_fingerprint(),
+        "skipped EntryMeta from Scan & Plan must retain fingerprint for Resume"
+    );
+
+    state.request_start_transfer(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state.is_active() && Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.snapshot.state, TransferRunState::Completed);
+    assert_eq!(state.snapshot.files_succeeded, 1);
+    assert_eq!(state.snapshot.files_failed, 0);
+    assert_eq!(state.snapshot.bytes_read, 0);
+    assert_eq!(state.snapshot.telemetry.kernel_copies, 0);
+    assert_eq!(state.snapshot.telemetry.streamed_reads, 0);
+    assert_eq!(state.snapshot.telemetry.striped_reads, 0);
+    assert_eq!(state.snapshot.telemetry.buffered_fallbacks, 0);
+}
+
+#[test]
+fn cancelling_plan_and_stale_events_never_deadlock_or_corrupt_state() {
+    let mut backend = PreviewBackend::new();
+    let mut state = UiState::new(&backend);
+    state.set_source("file:///Volumes/CardA".to_owned());
+    state.route.dest_inputs = vec!["file:///Volumes/DestA".to_owned()];
+
+    state.request_plan(&mut backend);
+    let cancelled_job = state.active_job_id.expect("plan job id");
+    state.request_cancel(&mut backend);
+    assert_eq!(state.snapshot.state, TransferRunState::Cancelling);
+
+    // Even when Planned arrives from the worker after cancel, Cancelling resolves cleanly to Cancelled.
+    state.poll_backend(&mut backend);
+    assert!(state.active_job_id.is_none());
+    assert_eq!(state.snapshot.state, TransferRunState::Cancelled);
+
+    // Stale mismatched job_id events (or Progress when active_job_id is None) are ignored.
+    let other_src = EndpointUri::parse("file:///Volumes/CardB").unwrap();
+    state.apply_backend_event(BackendEvent::Planned {
+        job_id: cancelled_job + 99,
+        plan: TransferPlan {
+            source: other_src,
+            mode: TransferMode::Copy,
+            items: Vec::new(),
+            skipped: Vec::new(),
+            total_known_bytes: 0,
+        },
+        entries: Vec::new(),
+        is_sample: false,
+    });
+    assert_eq!(state.snapshot.state, TransferRunState::Cancelled);
+    assert!(state.using_sample_entries);
+}
+
+#[test]
+fn failed_destination_lane_reports_partial_error_never_done() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    let ok_dst = tmp.path().join("ok_dst");
+    let bad_dst_file = tmp.path().join("not_a_dir");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&ok_dst).unwrap();
+    std::fs::write(src_dir.join("IMG_0001.CR3"), vec![1u8; 2048]).unwrap();
+    // FileEndpoint rejects a destination URI pointing at an existing regular file.
+    std::fs::write(&bad_dst_file, b"regular file").unwrap();
+
+    let mut backend = LocalBackend::new();
+    let mut state = UiState::new(&backend);
+    state.set_source(format!("file://{}", src_dir.display()));
+    state.route.dest_inputs = vec![
+        format!("file://{}", ok_dst.display()),
+        format!("file://{}", bad_dst_file.display()),
+    ];
+    state.set_template("{stem}.{ext_lower}".to_owned());
+    state.request_start_transfer(&mut backend);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state.is_active() && Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(state.snapshot.state, TransferRunState::Failed);
+    assert_eq!(state.snapshot.files_failed, 1);
+    assert_eq!(state.snapshot.lanes.len(), 2);
+    assert_eq!(state.snapshot.lanes[0].status, LaneStatus::Done);
+    assert_eq!(state.snapshot.lanes[1].status, LaneStatus::PartialError);
+    assert!(state.snapshot.lanes[1].files_failed >= 1);
+    assert!(state.snapshot.lanes[1].last_error.is_some());
+    assert!(!state.snapshot.recent_errors.is_empty());
+}
+
+#[test]
+fn local_backend_plan_and_fanout_transfer_and_move_succeed() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    let dst1_dir = tmp.path().join("dst1");
+    let dst2_dir = tmp.path().join("dst2");
+    std::fs::create_dir_all(src_dir.join("DCIM")).unwrap();
+    std::fs::create_dir_all(&dst1_dir).unwrap();
+    std::fs::create_dir_all(&dst2_dir).unwrap();
+
+    std::fs::write(src_dir.join("DCIM/A.RAW"), vec![7u8; 4096]).unwrap();
+    std::fs::write(src_dir.join("DCIM/B.RAW"), vec![9u8; 8192]).unwrap();
+    std::fs::write(src_dir.join("DCIM/A.THM"), b"thumb").unwrap();
+
+    let mut backend = LocalBackend::new();
+    let mut state = UiState::new(&backend);
+    state.set_source(format!("file://{}", src_dir.display()));
+    state.route.dest_inputs = vec![
+        format!("file://{}", dst1_dir.display()),
+        format!("file://{}", dst2_dir.display()),
+    ];
+    state.set_template("{src_dir}/{stem}.{ext_lower}".to_owned());
+    state.set_ignore("*.THM".to_owned());
+
+    // Non-blocking plan
+    state.request_plan(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state == TransferRunState::Planning && Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.preview.planned_count, 2);
+    assert_eq!(state.preview.ignored_count, 1);
+
+    // Non-blocking Move transfer (deletes source only after both dests commit)
+    state.set_mode(TransferMode::Move);
+    state.request_start_transfer(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state.is_active() && Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.snapshot.state, TransferRunState::Completed);
+    assert_eq!(state.snapshot.files_succeeded, 2);
+    assert_eq!(state.snapshot.files_failed, 0);
+    assert_eq!(state.snapshot.lanes.len(), 2);
+    assert!(
+        state
+            .snapshot
+            .lanes
+            .iter()
+            .all(|l| l.status == LaneStatus::Done && l.files_done == 2)
+    );
+
+    assert!(dst1_dir.join("DCIM/A.raw").exists());
+    assert!(dst2_dir.join("DCIM/B.raw").exists());
+    assert!(!src_dir.join("DCIM/A.RAW").exists());
+    assert!(!src_dir.join("DCIM/B.RAW").exists());
+    // Ignored .THM must remain untouched on source in Move mode.
+    assert!(src_dir.join("DCIM/A.THM").exists());
+}
+
+struct SlowSource {
+    uri: EndpointUri,
+    entries: Vec<EntryMeta>,
+    chunk_delay: Duration,
+    started: Arc<AtomicBool>,
+}
+
+impl SourceEndpoint for SlowSource {
+    fn uri(&self) -> &EndpointUri {
+        &self.uri
+    }
+
+    fn concurrency(&self) -> usize {
+        1
+    }
+
+    fn list(&self, _if_none_match: Option<&str>) -> mudroom_core::Result<ListingResult> {
+        Ok(ListingResult::Entries {
+            entries: self.entries.clone(),
+            etag: None,
+        })
+    }
+
+    fn stat(&self, key: &RelPath) -> mudroom_core::Result<Option<EntryMeta>> {
+        Ok(self.entries.iter().find(|e| e.key == key.as_str()).cloned())
+    }
+
+    fn open_stream(&self, key: &RelPath) -> mudroom_core::Result<OpenedStream> {
+        let meta = self
+            .entries
+            .iter()
+            .find(|e| e.key == key.as_str())
+            .cloned()
+            .expect("known entry");
+        let total = meta.size_bytes.unwrap_or(512 * 1024) as usize;
+        Ok(OpenedStream {
+            reader: Box::new(SlowReader {
+                remaining: total,
+                delay: self.chunk_delay,
+                started: Arc::clone(&self.started),
+            }),
+            meta,
+        })
+    }
+
+    fn open_random(&self, _key: &RelPath) -> mudroom_core::Result<Arc<dyn ByteSource>> {
+        struct Unseekable;
+        impl ByteSource for Unseekable {
+            fn len(&self) -> Option<u64> {
+                None
+            }
+            fn is_seekable(&self) -> bool {
+                false
+            }
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> ImgResult<usize> {
+                Ok(0)
+            }
+        }
+        Ok(Arc::new(Unseekable))
+    }
+}
+
+struct SlowReader {
+    remaining: usize,
+    delay: Duration,
+    started: Arc<AtomicBool>,
+}
+
+impl Read for SlowReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.started.store(true, Ordering::Relaxed);
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        thread::sleep(self.delay);
+        let n = buf.len().min(32 * 1024).min(self.remaining);
+        buf[..n].fill(0x5a);
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn local_backend_streams_30hz_progress_without_blocking_and_cancels_mid_flight() {
+    let tmp = TempDir::new().unwrap();
+    let dst_dir = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let src_uri = EndpointUri::parse("file:///simulated-slow-card").unwrap();
+    let dst_uri = EndpointUri::parse(&format!("file://{}", dst_dir.display())).unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let slow_src = Arc::new(SlowSource {
+        uri: src_uri.clone(),
+        entries: vec![EntryMeta {
+            key: "BIG_RAW.CR3".to_owned(),
+            size_bytes: Some(8 * 1024 * 1024),
+            ..Default::default()
+        }],
+        chunk_delay: Duration::from_millis(20),
+        started: Arc::clone(&started),
+    });
+
+    let mut backend = LocalBackend::with_openers(
+        Arc::new(move |_, _, _, _| Ok(Arc::clone(&slow_src) as Arc<dyn SourceEndpoint>)),
+        Arc::new(open_dest_with),
+    );
+
+    let mut transport = ResourcePreset::Quiet.config();
+    transport.chunk_size = 64 * 1024;
+    transport.stripe_threshold_bytes = 512 * 1024 * 1024; // force streaming SlowReader
+
+    let req = TransferBackendRequest {
+        source: src_uri,
+        destinations: vec![dst_uri],
+        mode: TransferMode::Copy,
+        transform: Default::default(),
+        transport,
+        cloud: Default::default(),
+        nas: Default::default(),
+        bearer_token_env: None,
+        db_path: None,
+        resume: false,
+        entries: None,
+    };
+
+    let t0 = Instant::now();
+    let job_id = backend.start_transfer(req).unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "start_transfer must return immediately without blocking UI thread"
+    );
+
+    let mut progress_count = 0usize;
+    let wait_progress = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_progress {
+        for ev in backend.poll_progress() {
+            if let BackendEvent::Progress(snap) = ev {
+                assert_eq!(snap.job_id, job_id);
+                assert_eq!(snap.state, TransferRunState::Running);
+                progress_count += 1;
+            }
+        }
+        if started.load(Ordering::Relaxed) && progress_count >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        progress_count >= 2,
+        "expected >= 2 coalesced 30 Hz progress snapshots before cancel"
+    );
+
+    let cancel_t0 = Instant::now();
+    backend.cancel(job_id);
+    assert!(
+        cancel_t0.elapsed() < Duration::from_millis(50),
+        "cancel must not block UI thread"
+    );
+
+    let mut finished = None;
+    let wait_done = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_done {
+        for ev in backend.poll_progress() {
+            if let BackendEvent::Finished { snapshot, .. } = ev {
+                finished = Some(snapshot);
+            }
+        }
+        if finished.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let snap = finished.expect("finished snapshot after cancel");
+    assert_eq!(snap.state, TransferRunState::Cancelled);
+    assert!(!dst_dir.join("BIG_RAW.CR3").exists());
+}
+
+#[test]
+fn local_backend_immediate_cancel_before_engine_init_and_unknown_size_live_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let dst_dir = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    let db_path = tmp.path().join("seen.db");
+
+    let src_uri = EndpointUri::parse("file:///slow-init").unwrap();
+    let dst_uri = EndpointUri::parse(&format!("file://{}", dst_dir.display())).unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let slow_src = Arc::new(SlowSource {
+        uri: src_uri.clone(),
+        entries: vec![EntryMeta {
+            key: "UNKNOWN_SIZE.CR3".to_owned(),
+            size_bytes: None,
+            ..Default::default()
+        }],
+        chunk_delay: Duration::from_millis(25),
+        started: Arc::clone(&started),
+    });
+
+    // 1. Verify unknown-size streaming surfaces live bytes_read > 1 during active Progress.
+    let mut transport = ResourcePreset::Quiet.config();
+    transport.chunk_size = 64 * 1024;
+    transport.stripe_threshold_bytes = 512 * 1024 * 1024;
+    let src_clone = Arc::clone(&slow_src);
+    let mut backend_live = LocalBackend::with_openers(
+        Arc::new(move |_, _, _, _| Ok(Arc::clone(&src_clone) as Arc<dyn SourceEndpoint>)),
+        Arc::new(open_dest_with),
+    );
+    let req_live = TransferBackendRequest {
+        source: src_uri.clone(),
+        destinations: vec![dst_uri.clone()],
+        mode: TransferMode::Copy,
+        transform: Default::default(),
+        transport: transport.clone(),
+        cloud: Default::default(),
+        nas: Default::default(),
+        bearer_token_env: None,
+        db_path: None,
+        resume: false,
+        entries: None,
+    };
+    backend_live.start_transfer(req_live).unwrap();
+    let mut saw_live_bytes = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        for ev in backend_live.poll_progress() {
+            match ev {
+                BackendEvent::Progress(s) if s.bytes_read > 1 => saw_live_bytes = true,
+                BackendEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        if saw_live_bytes {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_live_bytes,
+        "unknown-size transfer must report live bytes_read > 1 before completion"
+    );
+
+    // 2. Verify immediate cancel before engine/SeenStore setup finishes cancels cleanly.
+    let mut backend = LocalBackend::with_openers(
+        Arc::new(move |_, _, _, _| {
+            thread::sleep(Duration::from_millis(60));
+            Ok(Arc::clone(&slow_src) as Arc<dyn SourceEndpoint>)
+        }),
+        Arc::new(open_dest_with),
+    );
+
+    let req = TransferBackendRequest {
+        source: src_uri,
+        destinations: vec![dst_uri],
+        mode: TransferMode::Copy,
+        transform: Default::default(),
+        transport,
+        cloud: Default::default(),
+        nas: Default::default(),
+        bearer_token_env: None,
+        db_path: Some(db_path.to_string_lossy().into_owned()),
+        resume: true,
+        entries: None,
+    };
+
+    let t0 = Instant::now();
+    let job_id = backend.start_transfer(req).unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "start_transfer must not block on SQLite/SlabPool init"
+    );
+
+    // Cancel immediately while worker is still sleeping in open_source.
+    backend.cancel(job_id);
+    let mut finished = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in backend.poll_progress() {
+            if let BackendEvent::Finished { snapshot, .. } = ev {
+                finished = Some(snapshot);
+            }
+        }
+        if finished.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let snap = finished.expect("finished snapshot after immediate cancel");
+    assert_eq!(snap.state, TransferRunState::Cancelled);
+}

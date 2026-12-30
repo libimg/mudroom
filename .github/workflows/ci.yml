@@ -61,6 +61,19 @@ jobs:
       - name: Run verifier mutation self-tests
         run: python3 verifiers/test_verifiers.py
 
+      - name: Verify pure mudroom-ui-core modules contain no std I/O, FS, net, thread, env, or process imports
+        run: |
+          if grep -rnE '\bstd::(fs|net|io|thread|process|env)\b|SystemTime::now|Instant::now' \
+            crates/mudroom-ui-core/src/{backend,doctor,layout,lib,plan,state}.rs; then
+            echo "error: core/wasm modules must remain strictly zero-I/O" >&2
+            exit 1
+          fi
+
+      - name: Check UI crates on wasm32-unknown-unknown
+        run: |
+          cargo check --locked -p mudroom-ui-core --target wasm32-unknown-unknown
+          cargo check --locked -p mudroom-ui --target wasm32-unknown-unknown
+
       - name: Run workspace clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

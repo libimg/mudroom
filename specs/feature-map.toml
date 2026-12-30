@@ -647,20 +647,58 @@ l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
 l2_ui = "na"
 l3_e2e = "na"
 
-# --- Planned / active parallel waves (updated on rebase when landed) ---
+# --- UI crates (mudroom-ui-core + mudroom-ui) ---
+
+[[feature]]
+id = "crate.mudroom-ui-core"
+title = "Zero-I/O headless UI controller, 0 ms plan preview, doctor preflight, and async LocalBackend"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-ui-core",
+  "crates/mudroom-ui-core/Cargo.toml",
+  "crates/mudroom-ui-core/src/lib.rs",
+  "crates/mudroom-ui-core/src/backend.rs",
+  "crates/mudroom-ui-core/src/doctor.rs",
+  "crates/mudroom-ui-core/src/layout.rs",
+  "crates/mudroom-ui-core/src/local_backend.rs",
+  "crates/mudroom-ui-core/src/plan.rs",
+  "crates/mudroom-ui-core/src/state.rs",
+]
+owner_ref = "crates/mudroom-ui-core"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/ci.yml"]
 
 [[feature]]
 id = "crate.mudroom-ui"
-title = "Pure-Rust wgpu Desktop, Mobile-responsive, and wasm32 PWA UI (mudroom-ui-core + mudroom-ui)"
+title = "Pure-Rust wgpu Desktop, Mobile-responsive, and wasm32 PWA UI"
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 1
-paths = ["docs/SPEC.md"]
+paths = [
+  "crates/mudroom-ui",
+  "crates/mudroom-ui/Cargo.toml",
+  "crates/mudroom-ui/README.md",
+  "crates/mudroom-ui/src/lib.rs",
+  "crates/mudroom-ui/src/main.rs",
+  "crates/mudroom-ui/src/app.rs",
+  "crates/mudroom-ui/src/theme.rs",
+  "crates/mudroom-ui/src/web.rs",
+  "crates/mudroom-ui/pwa/index.html",
+  "crates/mudroom-ui/pwa/manifest.webmanifest",
+  "crates/mudroom-ui/pwa/sw.js",
+  "crates/mudroom-ui/pwa/build-wasm.sh",
+  "crates/mudroom-ui/pwa/icon.svg",
+]
 owner_ref = "crates/mudroom-ui"
-notes = "Wave 1 in flight; update paths, status = 'implemented', and test_layers once merged."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
-l3_e2e = "missing"
+l1_unit = ["crates/mudroom-ui/src/app.rs"]
+l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l3_e2e = [".github/workflows/ci.yml"]

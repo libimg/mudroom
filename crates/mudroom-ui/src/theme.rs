@@ -1,0 +1,138 @@
+use egui::{Color32, CornerRadius, Margin, Stroke, Style, Visuals};
+use mudroom_ui_core::{EndpointHealthStatus, LaneStatus, PlanRowAction, TransferRunState};
+
+/// Semantic color palette adapted for high-contrast darkroom (default) and daylight modes.
+#[derive(Debug, Clone, Copy)]
+pub struct MudroomPalette {
+    pub bg: Color32,
+    pub surface: Color32,
+    pub soft: Color32,
+    pub border: Color32,
+    pub fg: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub err: Color32,
+}
+
+impl MudroomPalette {
+    pub const fn dark() -> Self {
+        Self {
+            bg: Color32::from_rgb(13, 17, 23),
+            surface: Color32::from_rgb(22, 27, 34),
+            soft: Color32::from_rgb(28, 33, 41),
+            border: Color32::from_rgb(48, 54, 61),
+            fg: Color32::from_rgb(230, 237, 243),
+            muted: Color32::from_rgb(139, 148, 158),
+            accent: Color32::from_rgb(88, 166, 255),
+            ok: Color32::from_rgb(63, 185, 80),
+            warn: Color32::from_rgb(210, 153, 34),
+            err: Color32::from_rgb(248, 81, 73),
+        }
+    }
+
+    pub const fn light() -> Self {
+        Self {
+            bg: Color32::from_rgb(246, 248, 250),
+            surface: Color32::from_rgb(255, 255, 255),
+            soft: Color32::from_rgb(240, 243, 246),
+            border: Color32::from_rgb(208, 215, 222),
+            fg: Color32::from_rgb(31, 35, 40),
+            muted: Color32::from_rgb(99, 108, 118),
+            accent: Color32::from_rgb(9, 105, 218),
+            ok: Color32::from_rgb(26, 127, 55),
+            warn: Color32::from_rgb(154, 103, 0),
+            err: Color32::from_rgb(207, 34, 46),
+        }
+    }
+
+    pub const fn for_mode(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+
+    pub const fn run_state_color(self, state: TransferRunState) -> Color32 {
+        match state {
+            TransferRunState::Idle => self.muted,
+            TransferRunState::Planning | TransferRunState::Running => self.accent,
+            TransferRunState::Cancelling => self.warn,
+            TransferRunState::Completed => self.ok,
+            TransferRunState::Cancelled => self.warn,
+            TransferRunState::Failed => self.err,
+        }
+    }
+
+    pub const fn lane_status_color(self, status: LaneStatus) -> Color32 {
+        match status {
+            LaneStatus::Pending => self.muted,
+            LaneStatus::Active => self.accent,
+            LaneStatus::Done => self.ok,
+            LaneStatus::PartialError => self.err,
+            LaneStatus::Cancelled => self.warn,
+        }
+    }
+
+    pub const fn health_color(self, status: EndpointHealthStatus) -> Color32 {
+        match status {
+            EndpointHealthStatus::Ready => self.ok,
+            EndpointHealthStatus::Warning => self.warn,
+            EndpointHealthStatus::MissingEnv | EndpointHealthStatus::InvalidUri => self.err,
+        }
+    }
+
+    pub const fn plan_action_color(self, action: PlanRowAction) -> Color32 {
+        match action {
+            PlanRowAction::Transfer => self.ok,
+            PlanRowAction::IgnoredByGlob => self.warn,
+            PlanRowAction::AlreadyCompleted => self.muted,
+        }
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+    let pal = MudroomPalette::for_mode(dark_mode);
+    let mut visuals = if dark_mode {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    visuals.panel_fill = pal.bg;
+    visuals.window_fill = pal.surface;
+    visuals.extreme_bg_color = pal.soft;
+    visuals.faint_bg_color = pal.soft;
+    visuals.widgets.noninteractive.bg_fill = pal.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.fg);
+    visuals.widgets.inactive.bg_fill = pal.soft;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, pal.accent);
+    visuals.selection.bg_fill = pal.accent.linear_multiply(0.25);
+    visuals.selection.stroke = Stroke::new(1.0, pal.accent);
+
+    let mut style = Style {
+        visuals,
+        ..Default::default()
+    };
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    let theme = if dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(theme);
+    ctx.set_style_of(theme, style);
+}
+
+pub fn card_frame(pal: MudroomPalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.surface)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+}
