@@ -725,6 +725,7 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
                     )
                     .unwrap(),
                     rel_path: RelPath::parse("IMG_9001.CR3").unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(12_345_678),
                     mtime_ns: None,

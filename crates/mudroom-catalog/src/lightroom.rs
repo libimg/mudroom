@@ -250,6 +250,8 @@ fn import_lrcat_conn(
     // First resolve each `AgLibraryFile.id_local` -> `(AssetId, RelPath, disk_sidecar, EndpointUri, Option<u64>, Option<String>)`.
     struct ResolvedFile {
         asset_id: AssetId,
+        is_surrogate: bool,
+        external_id: Option<String>,
         rel_path: RelPath,
         endpoint_uri: EndpointUri,
         present: bool,
@@ -314,12 +316,12 @@ fn import_lrcat_conn(
             report,
         )?;
 
-        let asset_id = match (
+        let (asset_id, is_surrogate) = match (
             physical_id,
             sidecar_xmp.as_ref().and_then(|(_, s)| s.asset_id),
         ) {
-            (Some(id), _) => id,
-            (None, Some(id)) => id,
+            (Some(id), _) => (id, false),
+            (None, Some(id)) => (id, false),
             (None, None) => {
                 let db_asset_id = images_by_root_file
                     .get(&file.id_local)
@@ -337,7 +339,7 @@ fn import_lrcat_conn(
                             .and_then(|hex| AssetId::from_hex(hex).ok())
                     });
                 if let Some(id) = db_asset_id {
-                    id
+                    (id, false)
                 } else {
                     let surrogate_key = if !file.id_global.is_empty() {
                         format!("{}:{}", file.id_global, rel_path)
@@ -352,7 +354,7 @@ fn import_lrcat_conn(
                         path: Some(rel_path.to_string()),
                         message: "original media offline on disk; assigned deterministic offline surrogate ID until bytes are materialized".to_owned(),
                     });
-                    id
+                    (id, true)
                 }
             }
         };
@@ -361,10 +363,13 @@ fn import_lrcat_conn(
         *stem_counts.entry(stem_key.clone()).or_default() += 1;
 
         let format = (!file.extension.is_empty()).then(|| file.extension.to_ascii_uppercase());
+        let external_id = (!file.id_global.is_empty()).then(|| file.id_global.clone());
         resolved_files.insert(
             file.id_local,
             ResolvedFile {
                 asset_id,
+                is_surrogate,
+                external_id,
                 rel_path,
                 endpoint_uri: root_uri,
                 present,
@@ -534,6 +539,7 @@ fn import_lrcat_conn(
             let location = LocationBinding {
                 endpoint_uri: rf.endpoint_uri.clone(),
                 rel_path: rf.rel_path.clone(),
+                role: crate::model::LocationRole::Original,
                 present: rf.present,
                 byte_len: rf.byte_len,
                 mtime_ns: None,
@@ -557,6 +563,32 @@ fn import_lrcat_conn(
                 },
                 &merged_sidecar,
             )?;
+            if rf.is_surrogate {
+                crate::common::mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+            }
+            let mut fp = mudroom_core::CaptureFingerprint {
+                original_filename: Some(rf.rel_path.file_name().to_owned()),
+                camera_make: merged_sidecar.metadata.camera_make.clone(),
+                camera_model: merged_sidecar.metadata.camera_model.clone(),
+                external_id: rf.external_id.clone(),
+                ..mudroom_core::CaptureFingerprint::default()
+            };
+            if let Some(ref ct) = merged_sidecar.metadata.capture_time {
+                fp.set_capture_time_str(ct);
+            }
+            crate::matching::enrich_fingerprint_from_xmp(&mut fp, &merged_sidecar);
+            fp.sanitize();
+            if !fp.is_empty() {
+                let ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::SetCaptureFingerprint {
+                        asset_id,
+                        fingerprint: fp,
+                    },
+                )?;
+                state.apply_event(&ev)?;
+            }
             report.assets_processed += 1;
             if is_new {
                 report.assets_created += 1;

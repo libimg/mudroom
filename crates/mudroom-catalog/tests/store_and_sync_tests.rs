@@ -59,6 +59,7 @@ fn sample_events(act: &str) -> (Vec<CatalogEvent>, AssetId, AssetId) {
                 binding: LocationBinding {
                     endpoint_uri: ep.clone(),
                     rel_path: RelPath::parse("day1/DSC_0001.NEF").unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(42_000_000),
                     mtime_ns: Some(1_700_000_000_000_000_000),
@@ -191,6 +192,7 @@ fn sample_events(act: &str) -> (Vec<CatalogEvent>, AssetId, AssetId) {
                 binding: LocationBinding {
                     endpoint_uri: ep,
                     rel_path: RelPath::parse("day3/R0004200.JPG").unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(8_500_000),
                     mtime_ns: None,
@@ -550,6 +552,8 @@ fn postgres_ddl_url_redaction_and_secret_hygiene() {
         "CREATE TABLE IF NOT EXISTS tags",
         "CREATE TABLE IF NOT EXISTS variants",
         "CREATE TABLE IF NOT EXISTS collections",
+        "CREATE TABLE IF NOT EXISTS asset_aliases",
+        "CREATE TABLE IF NOT EXISTS link_suggestions",
         "USING GIN (crdt_state)",
         "USING GIN (segments)",
         "USING GIN (edit_delta)",
@@ -1226,6 +1230,7 @@ fn search_dsl_three_backend_parity_geo_time_provenance_person_and_fts_safety() {
                 binding: LocationBinding {
                     endpoint_uri: ep_nas.clone(),
                     rel_path: RelPath::parse("kyoto/DSCF0001.RAF").unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(40_000_000),
                     mtime_ns: None,
@@ -1242,6 +1247,7 @@ fn search_dsl_three_backend_parity_geo_time_provenance_person_and_fts_safety() {
                 binding: LocationBinding {
                     endpoint_uri: ep_s3.clone(),
                     rel_path: RelPath::parse("kyoto/DSCF0001.RAF").unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(40_000_000),
                     mtime_ns: None,
@@ -1366,6 +1372,7 @@ fn search_dsl_three_backend_parity_geo_time_provenance_person_and_fts_safety() {
                 binding: LocationBinding {
                     endpoint_uri: ep_nas,
                     rel_path: RelPath::parse("tokyo/DSC_0099.NEF").unwrap(),
+                    role: Default::default(),
                     present: false,
                     byte_len: Some(32_000_000),
                     mtime_ns: None,

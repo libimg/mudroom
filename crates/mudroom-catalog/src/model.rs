@@ -4,6 +4,7 @@ use std::{
     str::FromStr,
 };
 
+pub use mudroom_core::{ArtifactRole, CaptureFingerprint, LocationRole};
 use mudroom_core::{AssetId, CmpOp, EndpointUri, ProvenanceQual, RelPath, parse_timestamp_utc_ms};
 use serde::{Deserialize, Serialize};
 
@@ -593,6 +594,9 @@ pub struct LocationBinding {
     pub endpoint_uri: EndpointUri,
     /// Traversal-jailed relative path under `endpoint_uri`.
     pub rel_path: RelPath,
+    /// Semantic role of this binding (`Original`, `BackupCopy`, `SmartPreview`, `PreviewCache`).
+    #[serde(default)]
+    pub role: LocationRole,
     /// Whether the bytes are currently observed present at this binding.
     pub present: bool,
     /// Optional observed byte length.
@@ -1456,10 +1460,14 @@ impl TypedTagEntry {
     }
 }
 
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Content-addressed canonical asset record resolved from [`crate::crdt::CatalogState`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
-    /// Content-addressed `blake3` digest of the original file bytes.
+    /// Content-addressed `blake3` digest of the original file bytes (or surrogate ID while offline).
     pub id: AssetId,
     /// Original byte size when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1470,6 +1478,12 @@ pub struct Asset {
     /// Companion pair/burst grouping key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_key: Option<PairKey>,
+    /// True when `id` is a temporary offline surrogate awaiting original bytes promotion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_surrogate: bool,
+    /// Content-independent capture & perceptual fingerprint for cross-ingest matching.
+    #[serde(default, skip_serializing_if = "CaptureFingerprint::is_empty")]
+    pub fingerprint: CaptureFingerprint,
     /// Canonical MWG/IPTC/XMP metadata.
     pub metadata: AssetMetadata,
     /// Known physical replica bindings across endpoints.
@@ -1478,6 +1492,218 @@ pub struct Asset {
     /// Non-destructive edit variants keyed by [`VariantId`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variants: BTreeMap<VariantId, Variant>,
+}
+
+impl Asset {
+    /// Returns `true` when at least one `Original` or `BackupCopy` location is currently present.
+    pub fn has_present_original(&self) -> bool {
+        self.locations
+            .iter()
+            .any(|loc| loc.present && loc.role.is_original_tier())
+    }
+
+    /// Returns `true` when no full original (`Original` or `BackupCopy`) is currently present
+    /// (even if `SmartPreview` / `PreviewCache` locations are attached).
+    pub fn is_offline(&self) -> bool {
+        !self.has_present_original()
+    }
+}
+
+pub(crate) fn truncate_clean_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_owned()
+}
+
+/// Tombstone redirect mapping an offline surrogate or preview-only [`AssetId`] to its canonical
+/// content-addressed `blake3` [`AssetId`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetAlias {
+    /// Retired surrogate or preview-only asset ID.
+    pub from_id: AssetId,
+    /// Canonical target `blake3` asset ID.
+    pub to_id: AssetId,
+    /// Optional human/system promotion rationale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AssetAlias {
+    /// Validates that `from_id != to_id` and `reason` contains no control characters.
+    pub fn validate(&self) -> Result<()> {
+        if self.from_id == self.to_id {
+            return Err(CatalogError::invalid_field(
+                "asset_alias.to_id",
+                "from_id and to_id must be distinct",
+            ));
+        }
+        if let Some(ref r) = self.reason {
+            check_clean_text("asset_alias.reason", r, 512)?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolution lifecycle status of a Tier 3 [`LinkSuggestion`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkSuggestionStatus {
+    /// Awaiting user confirmation or rejection.
+    #[default]
+    Pending,
+    /// Confirmed and applied to the catalog.
+    Confirmed,
+    /// Explicitly rejected by user; suppressed on future scans.
+    Rejected,
+}
+
+impl LinkSuggestionStatus {
+    /// Canonical lowercase representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+impl fmt::Display for LinkSuggestionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LinkSuggestionStatus {
+    type Err = CatalogError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "confirmed" => Ok(Self::Confirmed),
+            "rejected" => Ok(Self::Rejected),
+            other => Err(CatalogError::invalid_field(
+                "link_suggestion.status",
+                format!("unknown status '{other}'"),
+            )),
+        }
+    }
+}
+
+/// Proposed mutation when a Tier 3 [`LinkSuggestion`] is confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkActionKind {
+    /// Promote an offline surrogate `target_asset_id` to canonical `incoming_asset_id`.
+    PromoteSurrogate,
+    /// Attach `incoming_location` (preview/backup/original) onto existing `target_asset_id`.
+    AttachLocation,
+}
+
+impl LinkActionKind {
+    /// Canonical lowercase representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PromoteSurrogate => "promote_surrogate",
+            Self::AttachLocation => "attach_location",
+        }
+    }
+}
+
+impl fmt::Display for LinkActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LinkActionKind {
+    type Err = CatalogError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "promote_surrogate" => Ok(Self::PromoteSurrogate),
+            "attach_location" => Ok(Self::AttachLocation),
+            other => Err(CatalogError::invalid_field(
+                "link_suggestion.action",
+                format!("unknown action '{other}'"),
+            )),
+        }
+    }
+}
+
+/// Tier 3 ambiguous or lower-confidence cross-ingest link candidate requiring user confirmation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkSuggestion {
+    /// Deterministic suggestion identifier (`ls-<16hex>`).
+    pub id: String,
+    /// Proposed link/promotion action.
+    pub action: LinkActionKind,
+    /// Existing catalog asset ID (surrogate or canonical target).
+    pub target_asset_id: AssetId,
+    /// Incoming file `blake3` asset ID.
+    pub incoming_asset_id: AssetId,
+    /// Incoming physical location binding.
+    pub incoming_location: LocationBinding,
+    /// Incoming capture fingerprint.
+    #[serde(default, skip_serializing_if = "CaptureFingerprint::is_empty")]
+    pub incoming_fingerprint: CaptureFingerprint,
+    /// Normalized match confidence in `0.0..=1.0`.
+    pub confidence: f32,
+    /// Human-readable rationale explaining matching signals or tie ambiguity.
+    pub rationale: String,
+    /// Current suggestion status (`pending`, `confirmed`, `rejected`).
+    #[serde(default)]
+    pub status: LinkSuggestionStatus,
+}
+
+impl LinkSuggestion {
+    /// Computes a deterministic `ls-<16hex>` identifier for a candidate link pair and path.
+    pub fn deterministic_id(
+        action: LinkActionKind,
+        target_asset_id: AssetId,
+        incoming_asset_id: AssetId,
+        location: &LocationBinding,
+    ) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"mudroom:link-suggestion:v1\0");
+        h.update(action.as_str().as_bytes());
+        h.update(b"\0");
+        h.update(target_asset_id.to_hex().as_bytes());
+        h.update(b"\0");
+        h.update(incoming_asset_id.to_hex().as_bytes());
+        h.update(b"\0");
+        h.update(location.endpoint_uri.as_str().as_bytes());
+        h.update(b"\0");
+        h.update(location.rel_path.as_str().as_bytes());
+        let hex = h.finalize().to_hex();
+        format!("ls-{}", &hex[..16])
+    }
+
+    /// Validates suggestion fields and finite confidence in `0.0..=1.0`.
+    pub fn validate(&self) -> Result<()> {
+        check_clean_text("link_suggestion.id", &self.id, 128)?;
+        check_clean_text("link_suggestion.rationale", &self.rationale, 1024)?;
+        if !self.confidence.is_finite() || !(0.0..=1.0).contains(&self.confidence) {
+            return Err(CatalogError::invalid_field(
+                "link_suggestion.confidence",
+                format!("must be finite in 0.0..=1.0, got {}", self.confidence),
+            ));
+        }
+        self.incoming_fingerprint.validate().map_err(|e| {
+            CatalogError::invalid_field("link_suggestion.fingerprint", e.to_string())
+        })?;
+        Ok(())
+    }
 }
 
 /// Semantic role of a collection node in the catalog hierarchy.

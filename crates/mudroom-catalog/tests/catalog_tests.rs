@@ -168,6 +168,7 @@ fn three_way_model_decouples_locations_tags_collections_and_variants() {
                 binding: LocationBinding {
                     endpoint_uri: nvme.clone(),
                     rel_path: rel("2026-12-29/IMG_0001.CR3"),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(48_000_000),
                     mtime_ns: Some(1_700_000_000),
@@ -183,6 +184,7 @@ fn three_way_model_decouples_locations_tags_collections_and_variants() {
                 binding: LocationBinding {
                     endpoint_uri: nas.clone(),
                     rel_path: rel("archive/IMG_0001.CR3"),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(48_000_000),
                     mtime_ns: None,
@@ -198,6 +200,7 @@ fn three_way_model_decouples_locations_tags_collections_and_variants() {
                 binding: LocationBinding {
                     endpoint_uri: s3.clone(),
                     rel_path: rel("kyoto/IMG_0001.CR3"),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(48_000_000),
                     mtime_ns: None,
@@ -418,6 +421,7 @@ fn crdt_merge_satisfies_commutativity_associativity_idempotency_and_tombstones()
                 binding: LocationBinding {
                     endpoint_uri: uri("smb://nas/raw"),
                     rel_path: rel("a1.raf"),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(1000),
                     mtime_ns: None,
@@ -1143,6 +1147,7 @@ fn canonical_snapshot_full_roundtrip_with_locations_items_variants_and_tombstone
                 binding: LocationBinding {
                     endpoint_uri: uri("file:///nvme/shoots"),
                     rel_path: rel("2026/DSC00042.ARW"),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(60_000_000),
                     mtime_ns: Some(1_700_000_123),
@@ -1158,6 +1163,7 @@ fn canonical_snapshot_full_roundtrip_with_locations_items_variants_and_tombstone
                 binding: LocationBinding {
                     endpoint_uri: uri("s3://backup-bucket/raw"),
                     rel_path: rel("2026/DSC00042.ARW"),
+                    role: Default::default(),
                     present: false,
                     byte_len: None,
                     mtime_ns: None,

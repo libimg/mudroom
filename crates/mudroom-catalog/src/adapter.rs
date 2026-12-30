@@ -683,9 +683,9 @@ impl CatalogImporter for XmpSidecarAdapter {
                 format = probe.format;
             }
 
-            let asset_id = match (hashed_id, sidecar.asset_id) {
-                (Some(h), _) => h,
-                (None, Some(id)) => id,
+            let (asset_id, is_surrogate) = match (hashed_id, sidecar.asset_id) {
+                (Some(h), _) => (h, false),
+                (None, Some(id)) => (id, false),
                 (None, None) => {
                     let id = crate::common::offline_surrogate_id("xmp", rel.as_str());
                     report.push_diagnostic(FieldDiagnostic {
@@ -695,13 +695,14 @@ impl CatalogImporter for XmpSidecarAdapter {
                         path: Some(rel.to_string()),
                         message: "no physical media or mudroom:Blake3 in sidecar; assigned deterministic offline surrogate ID".to_owned(),
                     });
-                    id
+                    (id, true)
                 }
             };
 
             let location = endpoint_uri.map(|ep| LocationBinding {
                 endpoint_uri: ep,
                 rel_path: media_rel,
+                role: crate::model::LocationRole::Original,
                 present: media_present,
                 byte_len,
                 mtime_ns: None,
@@ -723,6 +724,9 @@ impl CatalogImporter for XmpSidecarAdapter {
                 },
                 &sidecar,
             )?;
+            if is_surrogate {
+                crate::common::mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+            }
             report.assets_processed += 1;
             if is_new {
                 report.assets_created += 1;

@@ -9,6 +9,7 @@ description = "Distributed canonical catalog model, HLC/CRDT merge engine, lossl
 
 [dependencies]
 blake3.workspace = true
+libimg-codec.workspace = true
 libimg-core.workspace = true
 libimg-io.workspace = true
 mudroom-core.workspace = true

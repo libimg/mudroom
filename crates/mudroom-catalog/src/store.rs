@@ -18,18 +18,18 @@ pub use crate::model::tokenize_search_text;
 use crate::{
     crdt::{
         AssetCrdt, CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp,
-        CatalogState, CollectionCrdt, HlcTimestamp, append_actor_event_ndjson, read_actor_shards,
-        write_actor_shard,
+        CatalogState, CollectionCrdt, HlcTimestamp, LinkSuggestionCrdt, LwwRegister,
+        append_actor_event_ndjson, read_actor_shards, write_actor_shard,
     },
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
-        ActorId, Asset, AssetFieldKind, AssetKey, CollectionId, CollectionKind, ColorLabel, Flag,
-        KeywordMatchMode, NumberOp, ProvenanceKind, Rating, SmartPredicate, TagPath, TagValue,
-        build_asset_search_haystack, haversine_meters, project_asset_typed_tags,
+        ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, CollectionId, CollectionKind,
+        ColorLabel, Flag, KeywordMatchMode, NumberOp, ProvenanceKind, Rating, SmartPredicate,
+        TagPath, TagValue, build_asset_search_haystack, haversine_meters, project_asset_typed_tags,
     },
 };
 
-const STORE_SCHEMA_VERSION: &str = "2";
+const STORE_SCHEMA_VERSION: &str = "3";
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 10_000;
 
@@ -145,6 +145,22 @@ CREATE TABLE IF NOT EXISTS actor_watermarks (
     wall_ms INTEGER NOT NULL,
     logical INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS asset_aliases (
+    from_id TEXT PRIMARY KEY,
+    to_id TEXT NOT NULL,
+    reason TEXT,
+    alias_crdt_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_aliases_to_id ON asset_aliases (to_id);
+CREATE TABLE IF NOT EXISTS link_suggestions (
+    suggestion_id TEXT PRIMARY KEY,
+    target_asset_id TEXT NOT NULL,
+    incoming_asset_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    suggestion_crdt_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_link_suggestions_status ON link_suggestions (status);
 CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(
     asset_id UNINDEXED,
     asset_hex,
@@ -428,7 +444,7 @@ impl SqliteCatalogStore {
                     [STORE_SCHEMA_VERSION],
                 )?;
             }
-            Some("1") => {
+            Some("1") | Some("2") => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let has_cat_id: Option<String> = tx
                     .query_row(
@@ -642,6 +658,11 @@ pub(crate) fn op_kind_name(op: &CatalogOp) -> &'static str {
         CatalogOp::RemoveCollectionItem { .. } => "remove_collection_item",
         CatalogOp::SetTypedTag { .. } => "set_typed_tag",
         CatalogOp::EditTypedTagProvenance { .. } => "edit_typed_tag_provenance",
+        CatalogOp::SetAssetSurrogate { .. } => "set_asset_surrogate",
+        CatalogOp::SetCaptureFingerprint { .. } => "set_capture_fingerprint",
+        CatalogOp::PromoteAsset { .. } => "promote_asset",
+        CatalogOp::ProposeLinkSuggestion { .. } => "propose_link_suggestion",
+        CatalogOp::ResolveLinkSuggestion { .. } => "resolve_link_suggestion",
     }
 }
 
@@ -744,6 +765,28 @@ fn load_state_tx(conn: &Connection) -> Result<CatalogState> {
         }
     }
 
+    {
+        let mut stmt = conn.prepare("SELECT from_id, alias_crdt_json FROM asset_aliases")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (from_hex, json) = row?;
+            let key = AssetKey::from_hex(&from_hex)?;
+            let reg: LwwRegister<AssetAlias> = serde_json::from_str(&json)?;
+            state.aliases.insert(key, reg);
+        }
+    }
+
+    {
+        let mut stmt =
+            conn.prepare("SELECT suggestion_id, suggestion_crdt_json FROM link_suggestions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (sid, json) = row?;
+            let ls: LinkSuggestionCrdt = serde_json::from_str(&json)?;
+            state.link_suggestions.insert(sid, ls);
+        }
+    }
+
     Ok(state)
 }
 
@@ -761,7 +804,49 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
     conn.execute("DELETE FROM tags", [])?;
     conn.execute("DELETE FROM locations", [])?;
     conn.execute("DELETE FROM assets", [])?;
+    conn.execute("DELETE FROM asset_aliases", [])?;
+    conn.execute("DELETE FROM link_suggestions", [])?;
     conn.execute("DELETE FROM actor_watermarks", [])?;
+
+    {
+        let mut alias_stmt = conn.prepare(
+            "INSERT INTO asset_aliases (from_id, to_id, reason, alias_crdt_json) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (from_key, reg) in &state.aliases {
+            let json = serde_json::to_string(reg)?;
+            alias_stmt.execute(params![
+                from_key.as_asset_id().to_hex(),
+                reg.value.to_id.to_hex(),
+                reg.value.reason.as_deref(),
+                json
+            ])?;
+        }
+    }
+
+    {
+        let mut ls_stmt = conn.prepare(
+            "INSERT INTO link_suggestions (suggestion_id, target_asset_id, incoming_asset_id, status, confidence, suggestion_crdt_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for (sid, ls_crdt) in &state.link_suggestions {
+            let (target_hex, inc_hex, status_str, conf) = if let Some(resolved) = ls_crdt.resolve()
+            {
+                (
+                    resolved.target_asset_id.to_hex(),
+                    resolved.incoming_asset_id.to_hex(),
+                    resolved.status.as_str(),
+                    f64::from(resolved.confidence),
+                )
+            } else {
+                let status_str = ls_crdt
+                    .resolution
+                    .as_ref()
+                    .map_or("pending", |r| r.value.as_str());
+                (String::new(), String::new(), status_str, 0.0)
+            };
+            let json = serde_json::to_string(ls_crdt)?;
+            ls_stmt.execute(params![sid, target_hex, inc_hex, status_str, conf, json])?;
+        }
+    }
 
     {
         let mut wm_stmt = conn.prepare(
@@ -2262,10 +2347,22 @@ impl CatalogCheckout {
 
     /// Appends a single validated event to `events/<actor>.ndjson` and the local SQLite cache.
     pub fn record_local_event(&self, event: &CatalogEvent) -> Result<()> {
-        event.validate()?;
-        let _ = append_actor_event_ndjson(&self.events_dir(), event)?;
+        self.record_local_events(std::slice::from_ref(event))
+    }
+
+    /// Appends a batch of local events to the actor's NDJSON shard and updates the SQLite cache.
+    pub fn record_local_events(&self, events: &[CatalogEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        for event in events {
+            event.validate()?;
+        }
+        for event in events {
+            let _ = append_actor_event_ndjson(&self.events_dir(), event)?;
+        }
         let cache = self.open_or_rebuild_cache()?;
-        let _ = cache.append_events(std::slice::from_ref(event))?;
+        let _ = cache.append_events(events)?;
         Ok(())
     }
 

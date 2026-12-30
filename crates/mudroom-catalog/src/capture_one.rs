@@ -24,9 +24,10 @@ use crate::{
     common::{
         ImportedAssetInfo, apply_sidecar_to_state, asset_export_rel_path, dir_endpoint_uri,
         export_assets_to_xmp_dir, file_uri_to_local_string, hash_file_blake3,
-        load_best_sidecar_for_asset, make_event, normalize_color_label_for_policy, now_unix_ms,
-        offline_surrogate_id, open_sqlite_readonly, probe_xmp_paired_media, sanitize_rel_path,
-        sqlite_table_columns, sqlite_table_exists, write_sqlite_copy_verified,
+        load_best_sidecar_for_asset, make_event, mark_asset_surrogate,
+        normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id, open_sqlite_readonly,
+        probe_xmp_paired_media, sanitize_rel_path, sqlite_table_columns, sqlite_table_exists,
+        write_sqlite_copy_verified,
     },
     crdt::{CatalogOp, CatalogState, HlcClock},
     error::{CatalogError, Result, read_limited_string, write_atomic},
@@ -894,6 +895,7 @@ fn import_eip_file(
     let loc = LocationBinding {
         endpoint_uri: ep,
         rel_path: rel.clone(),
+        role: crate::model::LocationRole::Original,
         present: true,
         byte_len: Some(raw_len),
         mtime_ns: None,
@@ -1050,6 +1052,7 @@ fn import_single_cos_xml(
         },
         &sidecar,
     )?;
+    mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
     let mut variant = existing_or_master_variant(&state, asset_id);
     apply_cos_onto_variant(&mut variant, &cos, opts.policy.parametric_edits);
     let ev = make_event(
@@ -1123,9 +1126,10 @@ fn import_c1_session_or_dir(
             let probe = probe_xmp_paired_media(&xp, &xmp_rel, &sidecar)?;
             let media_rel = probe.media_rel;
             let fmt = probe.format;
-            let asset_id = sidecar
-                .asset_id
-                .unwrap_or_else(|| offline_surrogate_id("c1", media_rel.as_str()));
+            let (asset_id, is_surrogate) = match sidecar.asset_id {
+                Some(id) => (id, false),
+                None => (offline_surrogate_id("c1", media_rel.as_str()), true),
+            };
             let pseudo_media = root.join(media_rel.as_str());
             let cos_opt = find_cos_for_media(root, &pseudo_media)?;
             apply_cos_and_c1_policy(
@@ -1143,6 +1147,7 @@ fn import_c1_session_or_dir(
             let loc = LocationBinding {
                 endpoint_uri: ep.clone(),
                 rel_path: media_rel,
+                role: crate::model::LocationRole::Original,
                 present: false,
                 byte_len: None,
                 mtime_ns: None,
@@ -1163,6 +1168,9 @@ fn import_c1_session_or_dir(
                 },
                 &sidecar,
             )?;
+            if is_surrogate {
+                mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+            }
             if let Some(cos) = cos_opt {
                 let mut variant = existing_or_master_variant(&state, asset_id);
                 apply_cos_onto_variant(&mut variant, &cos, opts.policy.parametric_edits);
@@ -1246,6 +1254,7 @@ fn import_c1_session_or_dir(
         let loc = LocationBinding {
             endpoint_uri: ep.clone(),
             rel_path: rel.clone(),
+            role: crate::model::LocationRole::Original,
             present: true,
             byte_len: Some(byte_len),
             mtime_ns: None,
@@ -1619,10 +1628,10 @@ fn import_c1_db_conn(
         let mut sidecar = disk_xmp.or(eip_xmp).unwrap_or_default();
 
         let uid_asset_id = AssetId::from_hex(img.uid.trim()).ok();
-        let asset_id = match (physical_id, sidecar.asset_id, uid_asset_id) {
-            (Some(id), _, _) => id,
-            (None, Some(id), _) => id,
-            (None, None, Some(id)) => id,
+        let (asset_id, is_surrogate) = match (physical_id, sidecar.asset_id, uid_asset_id) {
+            (Some(id), _, _) => (id, false),
+            (None, Some(id), _) => (id, false),
+            (None, None, Some(id)) => (id, false),
             (None, None, None) => {
                 let key = if !img.uid.is_empty() {
                     format!("{}:{rel_path}", img.uid)
@@ -1639,7 +1648,7 @@ fn import_c1_db_conn(
                         "Capture One media offline; assigned deterministic offline surrogate ID"
                             .to_owned(),
                 });
-                id
+                (id, true)
             }
         };
 
@@ -1701,6 +1710,7 @@ fn import_c1_db_conn(
         let binding = LocationBinding {
             endpoint_uri,
             rel_path: rel_path.clone(),
+            role: crate::model::LocationRole::Original,
             present,
             byte_len,
             mtime_ns: None,
@@ -1722,6 +1732,9 @@ fn import_c1_db_conn(
             },
             &sidecar,
         )?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
 
         // Record variants (master + virtual copies).
         let mut master_ref = VariantRef {

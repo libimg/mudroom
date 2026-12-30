@@ -955,6 +955,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
             binding: mudroom_catalog::LocationBinding {
                 endpoint_uri: EndpointUri::parse("file:///nas/kyoto").unwrap(),
                 rel_path: mudroom_core::RelPath::parse("DSCF0001.RAF").unwrap(),
+                role: Default::default(),
                 present: true,
                 byte_len: Some(25_000_000),
                 mtime_ns: None,
@@ -1127,4 +1128,387 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     let reloaded_snap =
         mudroom_catalog::CanonicalCatalogSnapshot::read_from_file(&snap_file).unwrap();
     assert_eq!(reloaded_snap.exported_at, None);
+}
+
+fn make_uncompressed_rgb_tiff(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    assert_eq!(rgb.len(), (w * h * 3) as usize);
+    let mut out = Vec::new();
+    // Little-endian TIFF header: II, 42, IFD0 at offset 8.
+    out.extend_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
+    let num_entries: u16 = 9;
+    let ifd_start = 8usize;
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let bps_offset = (ifd_start + ifd_size) as u32;
+    let strip_offset = bps_offset + 6;
+    let strip_bytes = rgb.len() as u32;
+
+    out.extend_from_slice(&num_entries.to_le_bytes());
+    let mut push_tag = |tag: u16, ty: u16, count: u32, val_or_off: u32| {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&val_or_off.to_le_bytes());
+    };
+    push_tag(256, 4, 1, w); // ImageWidth
+    push_tag(257, 4, 1, h); // ImageLength
+    push_tag(258, 3, 3, bps_offset); // BitsPerSample = [8, 8, 8]
+    push_tag(259, 3, 1, 1); // Compression = None
+    push_tag(262, 3, 1, 2); // Photometric = RGB
+    push_tag(273, 4, 1, strip_offset); // StripOffsets
+    push_tag(277, 3, 1, 3); // SamplesPerPixel = 3
+    push_tag(278, 4, 1, h); // RowsPerStrip
+    push_tag(279, 4, 1, strip_bytes); // StripByteCounts
+    out.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+
+    for _ in 0..3 {
+        out.extend_from_slice(&8u16.to_le_bytes());
+    }
+    out.extend_from_slice(rgb);
+    out
+}
+
+#[test]
+fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let co_dir = tmp.path().join("checkout");
+    let media_dir = tmp.path().join("media");
+    let moved_dir = tmp.path().join("moved_media");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::create_dir_all(&moved_dir).unwrap();
+
+    // 1. Create offline checkout
+    let co = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(&co_dir)
+        .args(["--offline", "--catalog-id", "ingest-cli", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        co.status.success(),
+        "{}",
+        String::from_utf8_lossy(&co.stderr)
+    );
+
+    // Synthesize 24x16 gradient TIFF (original) + brightness-shifted TIFF (smart preview)
+    let w = 24u32;
+    let h = 16u32;
+    let mut rgb_a = Vec::with_capacity((w * h * 3) as usize);
+    let mut rgb_b = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let v = (((x * 9 + y * 5) % 180) as u8).saturating_add(10);
+            rgb_a.extend_from_slice(&[v, v / 2, (200 - v) / 3]);
+            let v2 = v.saturating_add(15);
+            rgb_b.extend_from_slice(&[v2, v2 / 2, (200 - v) / 3]);
+        }
+    }
+    let tiff_a = make_uncompressed_rgb_tiff(w, h, &rgb_a);
+    let tiff_b = make_uncompressed_rgb_tiff(w, h, &rgb_b);
+    let orig_file = media_dir.join("IMG_1001.tif");
+    let preview_file = moved_dir.join("IMG_1001_preview.tif");
+    fs::write(&orig_file, &tiff_a).unwrap();
+    fs::write(&preview_file, &tiff_b).unwrap();
+    let id_a = AssetId(blake3::hash(&tiff_a));
+
+    // 2. Dry-run ingest does not mutate checkout
+    let dry = Command::new(bin())
+        .args(["catalog", "ingest"])
+        .arg(&co_dir)
+        .arg(&orig_file)
+        .args(["--root"])
+        .arg(&media_dir)
+        .args(["--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_v: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_v["assets_created"], 1);
+    let checkout_after_dry = mudroom_catalog::CatalogCheckout::open(&co_dir, None).unwrap();
+    assert_eq!(
+        checkout_after_dry
+            .load_canonical_state()
+            .unwrap()
+            .0
+            .active_assets()
+            .len(),
+        0
+    );
+
+    // 3. Live ingest original
+    let live = Command::new(bin())
+        .args(["catalog", "ingest"])
+        .arg(&co_dir)
+        .arg(&orig_file)
+        .args(["--root"])
+        .arg(&media_dir)
+        .args(["--role", "original", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let live_v: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(live_v["assets_created"], 1);
+
+    // 4. Ingest perceptually matching smart-preview -> Tier 2 auto-links onto id_a
+    let prev = Command::new(bin())
+        .args(["catalog", "ingest"])
+        .arg(&co_dir)
+        .arg(&preview_file)
+        .args(["--root"])
+        .arg(&moved_dir)
+        .args(["--role", "smart-preview", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        prev.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prev.stderr)
+    );
+    let prev_v: serde_json::Value = serde_json::from_slice(&prev.stdout).unwrap();
+    assert_eq!(prev_v["auto_linked"], 1);
+    let state_after_prev = mudroom_catalog::CatalogCheckout::open(&co_dir, None)
+        .unwrap()
+        .load_canonical_state()
+        .unwrap()
+        .0;
+    assert_eq!(state_after_prev.active_assets().len(), 1);
+    assert_eq!(state_after_prev.get_asset(id_a).unwrap().locations.len(), 2);
+
+    // 5. Seed an offline surrogate on a canonical JSON file and test `promote`, `relink`, and `link list`
+    let canon_file = tmp.path().join("canon.mudroom.cat.json");
+    let surr_id = AssetId(blake3::hash(b"offline-surrogate-cli"));
+    let target_id = AssetId(blake3::hash(&tiff_a));
+    let mut st = mudroom_catalog::CatalogState::new("cli-relink").unwrap();
+    let mut clk = HlcClock::new(ActorId::parse("seed").unwrap(), 1_700_000_000_000);
+    st.apply_events(&[
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: surr_id,
+                byte_len: None,
+                format: Some("TIF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_002),
+            CatalogOp::SetAssetSurrogate {
+                asset_id: surr_id,
+                is_surrogate: true,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_003),
+            CatalogOp::UpsertLocation {
+                asset_id: surr_id,
+                binding: mudroom_catalog::LocationBinding {
+                    endpoint_uri: EndpointUri::parse("file:///missing").unwrap(),
+                    rel_path: mudroom_core::RelPath::parse("IMG_1001.tif").unwrap(),
+                    role: Default::default(),
+                    present: false,
+                    byte_len: None,
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    mudroom_catalog::CanonicalCatalogSnapshot::new(st, None)
+        .unwrap()
+        .write_to_file(&canon_file)
+        .unwrap();
+
+    // `mud catalog promote`
+    let prom = Command::new(bin())
+        .args(["catalog", "promote"])
+        .arg(&canon_file)
+        .args([
+            "--from",
+            &surr_id.to_hex()[..12],
+            "--to",
+            &target_id.to_hex(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        prom.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prom.stderr)
+    );
+    let prom_v: serde_json::Value = serde_json::from_slice(&prom.stdout).unwrap();
+    assert_eq!(prom_v["from_id"], surr_id.to_hex());
+    assert_eq!(prom_v["to_id"], target_id.to_hex());
+
+    // `mud catalog relink --replace-missing`
+    let relink = Command::new(bin())
+        .args(["catalog", "relink"])
+        .arg(&canon_file)
+        .arg(&media_dir)
+        .args(["--replace-missing", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        relink.status.success(),
+        "{}",
+        String::from_utf8_lossy(&relink.stderr)
+    );
+    let relink_v: serde_json::Value = serde_json::from_slice(&relink.stdout).unwrap();
+    assert_eq!(relink_v["relinked_locations"], 1);
+
+    // `mud catalog link list --status all`
+    let link_list = Command::new(bin())
+        .args(["catalog", "link"])
+        .arg(&canon_file)
+        .args(["list", "--status", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        link_list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link_list.stderr)
+    );
+    let link_v: serde_json::Value = serde_json::from_slice(&link_list.stdout).unwrap();
+    assert_eq!(link_v["total"], 0);
+
+    // 6. Test `mud catalog link confirm` / `reject` + `--max-hamming` bounds validation
+    let bad_ham = Command::new(bin())
+        .args(["catalog", "ingest"])
+        .arg(&canon_file)
+        .arg(&media_dir)
+        .args(["--max-hamming", "65"])
+        .output()
+        .unwrap();
+    assert!(!bad_ham.status.success());
+
+    let mut st2 = mudroom_catalog::CatalogState::new("cli-link-resolve").unwrap();
+    let mut clk2 = HlcClock::new(ActorId::parse("seed").unwrap(), 1_700_000_000_000);
+    let canon_t = AssetId(blake3::hash(b"cli-link-target"));
+    let sug_inc = AssetId(blake3::hash(b"cli-link-incoming"));
+    let loc_b = mudroom_catalog::LocationBinding {
+        endpoint_uri: EndpointUri::parse("file:///media").unwrap(),
+        rel_path: mudroom_core::RelPath::parse("IMG_9999.jpg").unwrap(),
+        role: mudroom_core::LocationRole::BackupCopy,
+        present: true,
+        byte_len: Some(42),
+        mtime_ns: None,
+        sidecar_path: None,
+        sidecar_blake3: None,
+    };
+    let sid_confirm = mudroom_catalog::LinkSuggestion::deterministic_id(
+        mudroom_catalog::LinkActionKind::AttachLocation,
+        canon_t,
+        sug_inc,
+        &loc_b,
+    );
+    st2.apply_events(&[
+        CatalogEvent::new(
+            clk2.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: canon_t,
+                byte_len: Some(100),
+                format: Some("PNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk2.tick(1_700_000_000_002),
+            CatalogOp::ProposeLinkSuggestion {
+                suggestion: mudroom_catalog::LinkSuggestion {
+                    id: sid_confirm.clone(),
+                    action: mudroom_catalog::LinkActionKind::AttachLocation,
+                    target_asset_id: canon_t,
+                    incoming_asset_id: sug_inc,
+                    incoming_location: loc_b,
+                    incoming_fingerprint: Default::default(),
+                    confidence: 0.72,
+                    rationale: "cli confirm test".to_owned(),
+                    status: mudroom_catalog::LinkSuggestionStatus::Pending,
+                },
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let link_cat = tmp.path().join("link_cli.mudroom.cat.json");
+    mudroom_catalog::CanonicalCatalogSnapshot::new(st2, None)
+        .unwrap()
+        .write_to_file(&link_cat)
+        .unwrap();
+
+    let conf_out = Command::new(bin())
+        .args(["catalog", "link"])
+        .arg(&link_cat)
+        .args(["confirm", &sid_confirm, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        conf_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&conf_out.stderr)
+    );
+    let conf_v: serde_json::Value = serde_json::from_slice(&conf_out.stdout).unwrap();
+    assert_eq!(conf_v["status"], "confirmed");
+
+    // 7. Relative-path CLI ingest (`./rel_media`) discovers paired `.xmp` sidecar & DocumentID (P1.6)
+    let rel_root = tmp.path().join("rel_cli_media");
+    fs::create_dir_all(&rel_root).unwrap();
+    let rel_img = rel_root.join("REL_001.png");
+    fs::write(&rel_img, &tiff_a).unwrap();
+    fs::write(
+        rel_root.join("REL_001.png.xmp"),
+        "<?xmp packet=\"\"?>
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">
+  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">
+    <rdf:Description rdf:about=\"\" xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">
+      <xmpMM:DocumentID>uuid:cli-rel-doc</xmpMM:DocumentID>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>",
+    )
+    .unwrap();
+    let rel_cat = tmp.path().join("rel_cat.mudroom.cat.json");
+    mudroom_catalog::CanonicalCatalogSnapshot::new(
+        mudroom_catalog::CatalogState::new("rel-cli").unwrap(),
+        None,
+    )
+    .unwrap()
+    .write_to_file(&rel_cat)
+    .unwrap();
+    let rel_ing = Command::new(bin())
+        .current_dir(tmp.path())
+        .args([
+            "catalog",
+            "ingest",
+            "./rel_cat.mudroom.cat.json",
+            "./rel_cli_media",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rel_ing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rel_ing.stderr)
+    );
+    let rel_snap = mudroom_catalog::CanonicalCatalogSnapshot::read_from_file(&rel_cat).unwrap();
+    let rel_asset = &rel_snap.state.active_assets()[0];
+    assert!(rel_asset.locations[0].sidecar_path.is_some());
+    assert_eq!(
+        rel_asset.fingerprint.xmp_document_id.as_deref(),
+        Some("uuid:cli-rel-doc")
+    );
 }

@@ -34,6 +34,7 @@ paths = [
   "crates/mudroom-core/Cargo.toml",
   "crates/mudroom-core/src/lib.rs",
   "crates/mudroom-core/src/domain.rs",
+  "crates/mudroom-core/src/fingerprint.rs",
   "crates/mudroom-core/src/transform.rs",
   "crates/mudroom-core/src/schema.rs",
   "crates/mudroom-core/src/search_dsl.rs",
@@ -103,6 +104,22 @@ owner_ref = "crates/mudroom-core"
 notes = "Parses boolean expressions, namespaces, ranges, geo radius, and provenance qualifiers; runs identically on native + wasm32."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-core/src/search_dsl.rs", "crates/mudroom-catalog/tests/store_and_sync_tests.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+
+[[feature]]
+id = "core.fingerprint"
+title = "Zero-I/O CaptureFingerprint, LocationRole, and deterministic 64-bit dHash/pHash perceptual hashes"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-core/src/fingerprint.rs"]
+owner_ref = "crates/mudroom-core"
+notes = "Pure-Rust zero-I/O perceptual hashing and capture fingerprint primitives; wasm32-clean."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-core/src/fingerprint.rs", "crates/mudroom-catalog/tests/matching_and_promotion_tests.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
@@ -586,7 +603,7 @@ l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
 id = "cli.catalog"
-title = "mud catalog inspect, init, convert, merge, verify, search, checkout, and sync across all 6 ecosystem formats"
+title = "mud catalog inspect, init, convert, merge, verify, search, tag, checkout, sync, ingest, relink, link, and promote"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -925,6 +942,21 @@ paths = ["crates/mudroom-catalog/src/postgres_store.rs"]
 owner_ref = "crates/mudroom-catalog"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-catalog/tests/store_and_sync_tests.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+
+[[feature]]
+id = "catalog.matching"
+title = "3-tier perceptual + EXIF matching, incremental ingest, broken-location relink, surrogate alias promotion, and Tier 3 link suggestions"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/matching.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/matching_and_promotion_tests.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 

@@ -13,8 +13,8 @@ use crate::{
         ImportedAssetInfo, NS_PHOTOSHOP, PASSTHROUGH_XMP_FOREIGN_KEY, XmpForeignEnvelope,
         apply_sidecar_to_state, collect_xmp_files_in_dir, dir_endpoint_uri,
         existing_or_master_variant, export_assets_to_xmp_dir, foreign_scalar_value,
-        hash_file_blake3, load_best_sidecar_for_asset, make_event, non_empty_parent,
-        normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id,
+        hash_file_blake3, load_best_sidecar_for_asset, make_event, mark_asset_surrogate,
+        non_empty_parent, normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id,
         probe_xmp_paired_media, remove_foreign_attr, remove_foreign_children, sanitize_rel_path,
         upsert_foreign_attr,
     },
@@ -247,9 +247,9 @@ fn import_pm_sidecars(
             media_rel = r;
         }
 
-        let asset_id = match (hashed_id, sidecar.asset_id) {
-            (Some(h), _) => h,
-            (None, Some(id)) => id,
+        let (asset_id, is_surrogate) = match (hashed_id, sidecar.asset_id) {
+            (Some(h), _) => (h, false),
+            (None, Some(id)) => (id, false),
             (None, None) => {
                 // Hash sidecar's paired path if present, otherwise deterministic surrogate.
                 if let Some(ref p) = disk_path
@@ -257,7 +257,7 @@ fn import_pm_sidecars(
                     && let Some(parent) = p.parent()
                     && let Ok((id, _)) = hash_file_blake3(&parent.join(media_rel.file_name()))
                 {
-                    id
+                    (id, false)
                 } else {
                     let id = offline_surrogate_id("photo_mechanic", media_rel.as_str());
                     report.push_diagnostic(FieldDiagnostic {
@@ -267,7 +267,7 @@ fn import_pm_sidecars(
                         path: Some(rel.to_string()),
                         message: "no physical media or mudroom:Blake3; assigned deterministic offline surrogate ID".to_owned(),
                     });
-                    id
+                    (id, true)
                 }
             }
         };
@@ -275,6 +275,7 @@ fn import_pm_sidecars(
         let location = endpoint_uri.map(|ep| LocationBinding {
             endpoint_uri: ep,
             rel_path: media_rel,
+            role: crate::model::LocationRole::Original,
             present: media_present,
             byte_len,
             mtime_ns: None,
@@ -296,6 +297,9 @@ fn import_pm_sidecars(
             },
             &sidecar,
         )?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
 
         let mut ctx = PmApplyCtx {
             state: &mut state,

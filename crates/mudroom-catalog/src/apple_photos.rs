@@ -15,9 +15,9 @@ use crate::{
     common::{
         ImportedAssetInfo, apply_sidecar_to_state, asset_export_rel_path, collect_xmp_files_in_dir,
         dir_endpoint_uri, existing_or_master_variant, export_assets_to_xmp_dir, hash_file_blake3,
-        load_best_sidecar_for_asset, make_event, non_empty_parent, now_unix_ms,
-        offline_surrogate_id, open_sqlite_readonly, probe_xmp_paired_media, sanitize_rel_path,
-        sqlite_table_columns, sqlite_table_exists,
+        load_best_sidecar_for_asset, make_event, mark_asset_surrogate, non_empty_parent,
+        now_unix_ms, offline_surrogate_id, open_sqlite_readonly, probe_xmp_paired_media,
+        sanitize_rel_path, sqlite_table_columns, sqlite_table_exists,
     },
     crdt::{CatalogOp, CatalogState, DEFAULT_MAX_SNAPSHOT_BYTES, HlcClock},
     error::{CatalogError, Result, read_limited_string, write_atomic},
@@ -387,15 +387,19 @@ fn import_apple_xmp_pairs(
             media_rel = r;
         }
 
-        let asset_id = match (hashed_id, sidecar.asset_id) {
-            (Some(h), _) => h,
-            (None, Some(id)) => id,
-            (None, None) => offline_surrogate_id("apple_photos", media_rel.as_str()),
+        let (asset_id, is_surrogate) = match (hashed_id, sidecar.asset_id) {
+            (Some(h), _) => (h, false),
+            (None, Some(id)) => (id, false),
+            (None, None) => (
+                offline_surrogate_id("apple_photos", media_rel.as_str()),
+                true,
+            ),
         };
 
         let location = endpoint_uri.map(|ep| LocationBinding {
             endpoint_uri: ep,
             rel_path: media_rel.clone(),
+            role: crate::model::LocationRole::Original,
             present: media_present,
             byte_len,
             mtime_ns: None,
@@ -416,6 +420,9 @@ fn import_apple_xmp_pairs(
             },
             &sidecar,
         )?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
 
         if let Some(ref xmp_file) = disk_path
             && let Some(aae_xml) = find_aae_beside_media(xmp_file.parent(), &media_rel)?
@@ -528,14 +535,14 @@ fn import_manifest(
             },
             None => None,
         };
-        let asset_id = match (
+        let (asset_id, is_surrogate) = match (
             physical_id,
             manifest_id,
             sidecar_xmp.as_ref().and_then(|(_, s)| s.asset_id),
         ) {
-            (Some(id), _, _) => id,
-            (None, Some(id), _) => id,
-            (None, None, Some(id)) => id,
+            (Some(id), _, _) => (id, false),
+            (None, Some(id), _) => (id, false),
+            (None, None, Some(id)) => (id, false),
             (None, None, None) => {
                 let key = entry
                     .uuid
@@ -551,7 +558,7 @@ fn import_manifest(
                     message: "original media offline; assigned deterministic offline surrogate ID"
                         .to_owned(),
                 });
-                id
+                (id, true)
             }
         };
 
@@ -581,6 +588,7 @@ fn import_manifest(
         let location = endpoint_uri.clone().map(|ep| LocationBinding {
             endpoint_uri: ep,
             rel_path: rel_path.clone(),
+            role: crate::model::LocationRole::Original,
             present,
             byte_len,
             mtime_ns: None,
@@ -599,6 +607,9 @@ fn import_manifest(
             },
         )?;
         state.apply_event(&ev)?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
 
         if let Some((_, ref sc)) = sidecar_xmp {
             apply_sidecar_to_state(
@@ -914,7 +925,9 @@ fn import_photos_sqlite(
             (false, None, None)
         };
 
-        let asset_id = physical_id.unwrap_or_else(|| {
+        let (asset_id, is_surrogate) = if let Some(id) = physical_id {
+            (id, false)
+        } else {
             let key = row
                 .uuid
                 .as_deref()
@@ -928,8 +941,8 @@ fn import_photos_sqlite(
                 path: Some(rel_path.to_string()),
                 message: "original media offline in .photoslibrary; assigned deterministic offline surrogate ID".to_owned(),
             });
-            id
-        });
+            (id, true)
+        };
         pk_to_asset.insert(row.pk, asset_id);
 
         let (stem, ext) = rel_path.stem_and_ext();
@@ -962,6 +975,7 @@ fn import_photos_sqlite(
         let location = LocationBinding {
             endpoint_uri: endpoint_uri.clone(),
             rel_path: rel_path.clone(),
+            role: crate::model::LocationRole::Original,
             present,
             byte_len,
             mtime_ns: None,
@@ -980,6 +994,9 @@ fn import_photos_sqlite(
             },
         )?;
         state.apply_event(&ev)?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
         let ev = make_event(
             &mut clock,
             now_ms,

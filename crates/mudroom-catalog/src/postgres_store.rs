@@ -30,12 +30,12 @@ use url::Url;
 use crate::{
     crdt::{
         AssetCrdt, CanonicalCatalogSnapshot, CatalogEvent, CatalogState, CollectionCrdt,
-        DEFAULT_MAX_NDJSON_BYTES, DEFAULT_MAX_SNAPSHOT_BYTES, HlcTimestamp, decode_events_ndjson,
-        encode_events_ndjson,
+        DEFAULT_MAX_NDJSON_BYTES, DEFAULT_MAX_SNAPSHOT_BYTES, HlcTimestamp, LinkSuggestionCrdt,
+        LwwRegister, decode_events_ndjson, encode_events_ndjson,
     },
     error::{CatalogError, Result},
     model::{
-        ActorId, AssetFieldKind, AssetKey, CollectionId, CollectionKind, ColorLabel,
+        ActorId, AssetAlias, AssetFieldKind, AssetKey, CollectionId, CollectionKind, ColorLabel,
         KeywordMatchMode, NumberOp, ProvenanceKind, Rating, SmartPredicate, TagPath, TagValue,
         project_asset_typed_tags,
     },
@@ -47,7 +47,7 @@ use crate::{
     },
 };
 
-const PG_SCHEMA_VERSION: i32 = 1;
+const PG_SCHEMA_VERSION: i32 = 2;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -218,6 +218,26 @@ pub const POSTGRES_SCHEMA_STATEMENTS: &[&str] = &[
         logical BIGINT NOT NULL,
         PRIMARY KEY (catalog_id, actor_id)
     )",
+    "CREATE TABLE IF NOT EXISTS asset_aliases (
+        catalog_id TEXT NOT NULL,
+        from_id TEXT NOT NULL,
+        to_id TEXT NOT NULL,
+        reason TEXT,
+        crdt_state JSONB NOT NULL,
+        PRIMARY KEY (catalog_id, from_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_pg_asset_aliases_to ON asset_aliases (catalog_id, to_id)",
+    "CREATE TABLE IF NOT EXISTS link_suggestions (
+        catalog_id TEXT NOT NULL,
+        suggestion_id TEXT NOT NULL,
+        target_asset_id TEXT NOT NULL,
+        incoming_asset_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        crdt_state JSONB NOT NULL,
+        PRIMARY KEY (catalog_id, suggestion_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_pg_link_suggestions_status ON link_suggestions (catalog_id, status)",
 ];
 
 /// Combined PostgreSQL schema script joining [`POSTGRES_SCHEMA_STATEMENTS`] with semicolons.
@@ -640,7 +660,9 @@ impl PostgresCatalogStore {
                 let row = client
                     .query_one(
                         "INSERT INTO catalog_meta (catalog_id, schema_version) VALUES ($1, $2)
-                         ON CONFLICT (catalog_id) DO UPDATE SET updated_at = NOW()
+                         ON CONFLICT (catalog_id) DO UPDATE
+                         SET schema_version = GREATEST(catalog_meta.schema_version, EXCLUDED.schema_version),
+                             updated_at = NOW()
                          RETURNING schema_version",
                         &[&cfg.catalog_id, &PG_SCHEMA_VERSION],
                     )
@@ -734,7 +756,47 @@ async fn load_state_pg_tx(
         );
     }
 
-    if state.assets.is_empty() && state.collections.is_empty() {
+    let alias_rows = tx
+        .query(
+            "SELECT from_id, crdt_state FROM asset_aliases WHERE catalog_id = $1",
+            &[&catalog_id],
+        )
+        .await
+        .map_err(|e| map_pg("query Postgres asset_aliases", e))?;
+    for row in alias_rows {
+        let from_hex: String = row
+            .try_get(0)
+            .map_err(|e| map_pg("read alias from_id", e))?;
+        let reg_val: Json<LwwRegister<AssetAlias>> = row
+            .try_get(1)
+            .map_err(|e| map_pg("read alias crdt_state", e))?;
+        state
+            .aliases
+            .insert(AssetKey::from_hex(&from_hex)?, reg_val.0);
+    }
+
+    let ls_rows = tx
+        .query(
+            "SELECT suggestion_id, crdt_state FROM link_suggestions WHERE catalog_id = $1",
+            &[&catalog_id],
+        )
+        .await
+        .map_err(|e| map_pg("query Postgres link_suggestions", e))?;
+    for row in ls_rows {
+        let sid: String = row
+            .try_get(0)
+            .map_err(|e| map_pg("read suggestion_id", e))?;
+        let ls_val: Json<LinkSuggestionCrdt> = row
+            .try_get(1)
+            .map_err(|e| map_pg("read suggestion crdt_state", e))?;
+        state.link_suggestions.insert(sid, ls_val.0);
+    }
+
+    if state.assets.is_empty()
+        && state.collections.is_empty()
+        && state.aliases.is_empty()
+        && state.link_suggestions.is_empty()
+    {
         let ev_rows = tx
             .query(
                 "SELECT payload FROM catalog_events WHERE catalog_id = $1 ORDER BY wall_ms ASC, logical ASC, actor_id ASC",
@@ -775,12 +837,61 @@ async fn write_state_pg_tx(
         "tags",
         "locations",
         "assets",
+        "asset_aliases",
+        "link_suggestions",
         "actor_watermarks",
     ] {
         let sql = format!("DELETE FROM {table} WHERE catalog_id = $1");
         tx.execute(&sql, &[&cid])
             .await
             .map_err(|e| map_pg(&format!("clear Postgres {table}"), e))?;
+    }
+
+    for (from_key, reg) in &state.aliases {
+        let from_hex = from_key.as_asset_id().to_hex();
+        let to_hex = reg.value.to_id.to_hex();
+        let reason = reg.value.reason.as_deref();
+        let crdt_json = Json(reg);
+        tx.execute(
+            "INSERT INTO asset_aliases (catalog_id, from_id, to_id, reason, crdt_state)
+             VALUES ($1, $2, $3, $4, $5)",
+            &[&cid, &from_hex, &to_hex, &reason, &crdt_json],
+        )
+        .await
+        .map_err(|e| map_pg("insert Postgres asset_alias", e))?;
+    }
+
+    for (sid, ls_crdt) in &state.link_suggestions {
+        let (target_hex, inc_hex, status_str, conf) = if let Some(resolved) = ls_crdt.resolve() {
+            (
+                resolved.target_asset_id.to_hex(),
+                resolved.incoming_asset_id.to_hex(),
+                resolved.status.as_str(),
+                resolved.confidence,
+            )
+        } else {
+            let status_str = ls_crdt
+                .resolution
+                .as_ref()
+                .map_or("pending", |r| r.value.as_str());
+            (String::new(), String::new(), status_str, 0.0f32)
+        };
+        let crdt_json = Json(ls_crdt);
+        tx.execute(
+            "INSERT INTO link_suggestions (catalog_id, suggestion_id, target_asset_id, incoming_asset_id, status, confidence, crdt_state)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &cid,
+                &sid,
+                &target_hex,
+                &inc_hex,
+                &status_str,
+                &conf,
+                &crdt_json,
+            ],
+        )
+        .await
+        .map_err(|e| map_pg("insert Postgres link_suggestion", e))?;
     }
 
     for (actor, ts) in &state.actor_watermarks {
@@ -2202,7 +2313,9 @@ pub fn sync_with_events(
     let local_after = local_store.load_state()?;
     let remote_after = remote_store.load_state()?;
     let converged = local_after.active_assets() == remote_after.active_assets()
-        && local_after.active_collections() == remote_after.active_collections();
+        && local_after.active_collections() == remote_after.active_collections()
+        && local_after.aliases == remote_after.aliases
+        && local_after.link_suggestions == remote_after.link_suggestions;
 
     let catalog_id = if !remote_after.catalog_id.is_empty() {
         remote_after.catalog_id.clone()

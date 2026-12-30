@@ -10,12 +10,14 @@ use mudroom_catalog::{
     CatalogFormat, CatalogOp, CatalogPredicateQuery, CatalogState, CatalogStore,
     CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, ColorLabelPolicy,
     ConversionPolicy, ConversionReport, ExportOptions, FidelityTier, Flag, FolderCollectionPolicy,
-    HlcClock, ImportOptions, ParametricEditPolicy, PgParam, PickRejectPolicy, PostgresCatalogStore,
-    PostgresHubConfig, ProjectedTagSource, Rating, RejectReason, SearchSort, SidecarConflictPolicy,
+    HlcClock, ImportOptions, IngestOptions, LinkSuggestionStatus, LocationRole, MatchOptions,
+    ParametricEditPolicy, PgParam, PickRejectPolicy, PostgresCatalogStore, PostgresHubConfig,
+    ProjectedTagSource, Rating, RejectReason, RelinkOptions, SearchSort, SidecarConflictPolicy,
     SidecarNaming, SmartPredicate, SqliteCatalogStore, TagKey, TagKind, TagPath, TagProvenance,
     TagValue, TransportCatalogStore, TypedTagProvenanceAction, VirtualCopyPolicy,
     build_postgres_predicate_sql, convert_catalog, explain_sqlite_predicate_sql,
-    import_with_format, project_asset_typed_tags, redact_uri_credentials, sync_with_events,
+    import_with_format, ingest_paths_into_state, project_asset_typed_tags, promote_asset_in_state,
+    redact_uri_credentials, relink_catalog_paths, resolve_link_suggestion, sync_with_events,
 };
 use mudroom_core::{
     AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, parse_query,
@@ -67,6 +69,14 @@ pub(crate) enum CatalogCmd {
     Checkout(CheckoutArgs),
     /// Bidirectionally sync a local checkout with a Postgres or Transport hub using HLC/CRDT events.
     Sync(SyncArgs),
+    /// Incrementally ingest local media files or folders into a checkout or canonical catalog with 3-tier matching.
+    Ingest(IngestArgs),
+    /// Scan search roots to relink offline/missing asset locations and promote offline surrogates.
+    Relink(RelinkArgs),
+    /// List, confirm, or reject Tier 3 ambiguous/fuzzy link suggestions.
+    Link(LinkArgs),
+    /// Manually promote an offline surrogate or preview asset ID to a canonical blake3 asset ID.
+    Promote(PromoteArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -652,6 +662,140 @@ pub(crate) struct SyncArgs {
     cfg: ConfigArgs,
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum LocationRoleArg {
+    #[default]
+    Original,
+    BackupCopy,
+    SmartPreview,
+    PreviewCache,
+}
+
+impl From<LocationRoleArg> for LocationRole {
+    fn from(v: LocationRoleArg) -> Self {
+        match v {
+            LocationRoleArg::Original => Self::Original,
+            LocationRoleArg::BackupCopy => Self::BackupCopy,
+            LocationRoleArg::SmartPreview => Self::SmartPreview,
+            LocationRoleArg::PreviewCache => Self::PreviewCache,
+        }
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct IngestArgs {
+    /// Target Mudroom checkout directory or canonical .mudroom.cat.json file.
+    catalog: PathBuf,
+    /// Media files or directories to ingest.
+    #[arg(required = true)]
+    paths: Vec<PathBuf>,
+    /// Semantic location role assigned to ingested files.
+    #[arg(long, value_enum, default_value_t = LocationRoleArg::Original)]
+    role: LocationRoleArg,
+    /// Explicit endpoint URI override (defaults to `file://<root>`).
+    #[arg(long)]
+    endpoint_uri: Option<String>,
+    /// Root directory used to compute relative paths for ingested files.
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Maximum 64-bit Hamming distance for perceptual Tier 2 auto-matching (0..=64).
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(0..=64))]
+    max_hamming: u32,
+    /// Capture timestamp tolerance in milliseconds for exact-shot matching (>= 0).
+    #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(i64).range(0..))]
+    time_tolerance_ms: i64,
+    /// Do not create standalone assets for Tier 3 ambiguous files (emit suggestions only).
+    #[arg(long)]
+    no_create_on_ambiguous: bool,
+    /// Preview matching and ingest actions without writing to the catalog.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, default_value = "mudroom-cli")]
+    actor: String,
+}
+
+#[derive(Args)]
+pub(crate) struct RelinkArgs {
+    /// Target Mudroom checkout directory or canonical .mudroom.cat.json file.
+    catalog: PathBuf,
+    /// Directories or files to scan for missing/offline assets.
+    #[arg(required = true)]
+    search_roots: Vec<PathBuf>,
+    /// Semantic location role assigned to relinked files.
+    #[arg(long, value_enum, default_value_t = LocationRoleArg::Original)]
+    role: LocationRoleArg,
+    /// Remove previously missing (present=false) bindings on relinked assets.
+    #[arg(long)]
+    replace_missing: bool,
+    /// Maximum 64-bit Hamming distance for perceptual Tier 2 auto-matching (0..=64).
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(0..=64))]
+    max_hamming: u32,
+    /// Capture timestamp tolerance in milliseconds for exact-shot matching (>= 0).
+    #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(i64).range(0..))]
+    time_tolerance_ms: i64,
+    /// Preview relink actions without writing to the catalog.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, default_value = "mudroom-cli")]
+    actor: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum LinkStatusFilterArg {
+    #[default]
+    Pending,
+    Confirmed,
+    Rejected,
+    All,
+}
+
+#[derive(Args)]
+pub(crate) struct LinkArgs {
+    /// Target Mudroom checkout directory or canonical .mudroom.cat.json file.
+    catalog: PathBuf,
+    #[arg(long, default_value = "mudroom-cli")]
+    actor: String,
+    #[command(subcommand)]
+    cmd: LinkCmd,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum LinkCmd {
+    /// List Tier 3 link suggestions.
+    List {
+        /// Status filter (`pending`, `confirmed`, `rejected`, or `all`).
+        #[arg(long, value_enum, default_value_t = LinkStatusFilterArg::Pending)]
+        status: LinkStatusFilterArg,
+    },
+    /// Confirm a pending Tier 3 link suggestion and apply its promotion/location binding.
+    Confirm {
+        /// Suggestion identifier (e.g. `ls-...`).
+        id: String,
+    },
+    /// Reject a pending Tier 3 link suggestion so future scans suppress it.
+    Reject {
+        /// Suggestion identifier (e.g. `ls-...`).
+        id: String,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct PromoteArgs {
+    /// Target Mudroom checkout directory or canonical .mudroom.cat.json file.
+    catalog: PathBuf,
+    /// Existing surrogate/preview asset ID or unambiguous hex prefix.
+    #[arg(long)]
+    from: String,
+    /// Canonical target 64-char blake3 hex asset ID (or existing asset prefix).
+    #[arg(long)]
+    to: String,
+    /// Optional human/system promotion rationale.
+    #[arg(long)]
+    reason: Option<String>,
+    #[arg(long, default_value = "mudroom-cli")]
+    actor: String,
+}
+
 #[derive(Serialize)]
 struct InspectReport {
     format: CatalogFormat,
@@ -778,6 +922,10 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
             );
             cmd_sync(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
         }
+        CatalogCmd::Ingest(a) => cmd_ingest(a, json),
+        CatalogCmd::Relink(a) => cmd_relink(a, json),
+        CatalogCmd::Link(a) => cmd_link(a, json),
+        CatalogCmd::Promote(a) => cmd_promote(a, json),
     }
 }
 
@@ -2200,6 +2348,226 @@ fn cmd_sync(a: SyncArgs, json: bool) -> Result<()> {
                 rep.local_collections,
                 rep.converged,
             ))
+        );
+    })
+}
+
+fn mutate_writable_catalog_batch<T>(
+    catalog_path: &Path,
+    dry_run: bool,
+    f: impl FnOnce(&mut CatalogState) -> Result<(Vec<CatalogEvent>, T)>,
+) -> Result<(CatalogState, T)> {
+    let is_checkout = catalog_path.is_dir()
+        && catalog_path
+            .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
+            .is_file();
+    if is_checkout {
+        let checkout = CatalogCheckout::open(catalog_path, None)?;
+        let (mut state, _) = checkout.load_canonical_state()?;
+        let (events, value) = f(&mut state)?;
+        if !dry_run && !events.is_empty() {
+            checkout.record_local_events(&events)?;
+        }
+        return Ok((state, value));
+    }
+    if catalog_path.is_file() {
+        let snap = CanonicalCatalogSnapshot::read_from_file(catalog_path)?;
+        let mut state = snap.state;
+        let (events, value) = f(&mut state)?;
+        if !dry_run && !events.is_empty() {
+            let out_snap = CanonicalCatalogSnapshot::new(state.clone(), None)?;
+            out_snap.write_to_file(catalog_path)?;
+        }
+        return Ok((state, value));
+    }
+    bail!(
+        "target '{}' is neither a Mudroom checkout directory nor a canonical .mudroom.cat.json file",
+        catalog_path.display()
+    );
+}
+
+fn cmd_ingest(a: IngestArgs, json: bool) -> Result<()> {
+    let actor = ActorId::parse(&a.actor)?;
+    let endpoint_uri = a
+        .endpoint_uri
+        .as_deref()
+        .map(EndpointUri::parse)
+        .transpose()?;
+    let opts = IngestOptions {
+        role: a.role.into(),
+        endpoint_uri,
+        root_dir: a.root,
+        match_opts: MatchOptions {
+            max_hamming: a.max_hamming,
+            capture_time_tolerance_ms: a.time_tolerance_ms,
+        },
+        create_new_on_ambiguous: !a.no_create_on_ambiguous,
+        dry_run: a.dry_run,
+    };
+    let (_, report) = mutate_writable_catalog_batch(&a.catalog, a.dry_run, |state| {
+        Ok(ingest_paths_into_state(state, &actor, &a.paths, &opts)?)
+    })?;
+    emit(json, &report, || {
+        println!(
+            "ingest scanned={} created={} exact={} promoted={} auto_linked={} suggestions={} dry_run={}",
+            report.files_scanned,
+            report.assets_created,
+            report.exact_matches,
+            report.surrogates_promoted,
+            report.auto_linked,
+            report.suggestions_created,
+            a.dry_run
+        );
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
+    })
+}
+
+fn cmd_relink(a: RelinkArgs, json: bool) -> Result<()> {
+    let actor = ActorId::parse(&a.actor)?;
+    let opts = RelinkOptions {
+        role: a.role.into(),
+        match_opts: MatchOptions {
+            max_hamming: a.max_hamming,
+            capture_time_tolerance_ms: a.time_tolerance_ms,
+        },
+        replace_missing: a.replace_missing,
+        dry_run: a.dry_run,
+    };
+    let (_, report) = mutate_writable_catalog_batch(&a.catalog, a.dry_run, |state| {
+        Ok(relink_catalog_paths(state, &actor, &a.search_roots, &opts)?)
+    })?;
+    emit(json, &report, || {
+        println!(
+            "relink scanned={} relinked={} exact={} promoted={} suggestions={} dry_run={}",
+            report.files_scanned,
+            report.relinked_locations,
+            report.exact_matches,
+            report.surrogates_promoted,
+            report.suggestions_created,
+            a.dry_run
+        );
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
+    })
+}
+
+#[derive(Serialize)]
+struct LinkListReport {
+    catalog_id: String,
+    total: usize,
+    suggestions: Vec<mudroom_catalog::LinkSuggestion>,
+}
+
+#[derive(Serialize)]
+struct LinkResolveReport {
+    catalog_id: String,
+    suggestion_id: String,
+    status: LinkSuggestionStatus,
+}
+
+fn cmd_link(a: LinkArgs, json: bool) -> Result<()> {
+    let actor = ActorId::parse(&a.actor)?;
+    match a.cmd {
+        LinkCmd::List { status } => {
+            let state = load_state_from_writable_target(&a.catalog)?;
+            let wanted = match status {
+                LinkStatusFilterArg::Pending => Some(LinkSuggestionStatus::Pending),
+                LinkStatusFilterArg::Confirmed => Some(LinkSuggestionStatus::Confirmed),
+                LinkStatusFilterArg::Rejected => Some(LinkSuggestionStatus::Rejected),
+                LinkStatusFilterArg::All => None,
+            };
+            let suggestions: Vec<_> = state
+                .link_suggestions()
+                .into_iter()
+                .filter(|s| wanted.is_none_or(|w| s.status == w))
+                .collect();
+            let rep = LinkListReport {
+                catalog_id: state.catalog_id,
+                total: suggestions.len(),
+                suggestions,
+            };
+            emit(json, &rep, || {
+                println!(
+                    "link_suggestions catalog_id={} total={}",
+                    rep.catalog_id, rep.total
+                );
+                for s in &rep.suggestions {
+                    println!(
+                        "  {} [{}] {} target={} incoming={} conf={:.2} {}",
+                        s.id,
+                        s.status,
+                        s.action,
+                        s.target_asset_id.short_hex_8(),
+                        s.incoming_asset_id.short_hex_8(),
+                        s.confidence,
+                        s.rationale
+                    );
+                }
+            })
+        }
+        LinkCmd::Confirm { id } => {
+            let (after, _) = mutate_writable_catalog_batch(&a.catalog, false, |state| {
+                let evs = resolve_link_suggestion(state, &actor, &id, true)?;
+                Ok((evs, ()))
+            })?;
+            let rep = LinkResolveReport {
+                catalog_id: after.catalog_id,
+                suggestion_id: id,
+                status: LinkSuggestionStatus::Confirmed,
+            };
+            emit(json, &rep, || {
+                println!("link {} -> {}", rep.suggestion_id, rep.status);
+            })
+        }
+        LinkCmd::Reject { id } => {
+            let (after, _) = mutate_writable_catalog_batch(&a.catalog, false, |state| {
+                let evs = resolve_link_suggestion(state, &actor, &id, false)?;
+                Ok((evs, ()))
+            })?;
+            let rep = LinkResolveReport {
+                catalog_id: after.catalog_id,
+                suggestion_id: id,
+                status: LinkSuggestionStatus::Rejected,
+            };
+            emit(json, &rep, || {
+                println!("link {} -> {}", rep.suggestion_id, rep.status);
+            })
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PromoteReport {
+    catalog_id: String,
+    from_id: String,
+    to_id: String,
+}
+
+fn cmd_promote(a: PromoteArgs, json: bool) -> Result<()> {
+    let actor = ActorId::parse(&a.actor)?;
+    let (after, (from_id, to_id)) = mutate_writable_catalog_batch(&a.catalog, false, |state| {
+        let from_id = resolve_asset_by_prefix(state, &a.from)?;
+        let to_id = if a.to.trim().len() == 64 {
+            AssetId::from_hex(a.to.trim())?
+        } else {
+            resolve_asset_by_prefix(state, &a.to)?
+        };
+        let evs = promote_asset_in_state(state, &actor, from_id, to_id, a.reason.clone())?;
+        Ok((evs, (from_id, to_id)))
+    })?;
+    let rep = PromoteReport {
+        catalog_id: after.catalog_id,
+        from_id: from_id.to_hex(),
+        to_id: to_id.to_hex(),
+    };
+    emit(json, &rep, || {
+        println!(
+            "promoted {} -> {}",
+            from_id.short_hex_8(),
+            to_id.short_hex_8()
         );
     })
 }

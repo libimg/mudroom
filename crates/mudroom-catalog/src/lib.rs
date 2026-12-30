@@ -11,6 +11,7 @@ pub mod darktable;
 pub mod digikam;
 pub mod error;
 pub mod lightroom;
+pub mod matching;
 pub mod model;
 pub mod photo_mechanic;
 pub mod postgres_store;
@@ -47,13 +48,21 @@ pub use digikam::{
 };
 pub use error::{CatalogError, Result};
 pub use lightroom::{LightroomAdapter, NS_CRS};
+pub use matching::{
+    IngestActionKind, IngestItemReport, IngestOptions, IngestReport, MatchCandidate, MatchOptions,
+    MatchOutcome, ProbedMediaFile, RelinkOptions, effective_asset_fingerprint,
+    enrich_fingerprint_from_xmp, ingest_paths_into_state, match_fingerprint_against_state,
+    probe_media_file, promote_asset_in_state, relink_catalog_paths, resolve_link_suggestion,
+    score_candidate,
+};
 pub use model::{
-    ActorId, Asset, AssetFieldKind, AssetKey, AssetMetadata, Collection, CollectionId,
+    ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, AssetMetadata, Collection, CollectionId,
     CollectionKind, CollectionRole, ColorLabel, CropRect, CurvePoint, EditDelta, Flag, GpsCoords,
-    IptcCore, KeywordMatchMode, LocationBinding, LocationKey, NumberOp, Orientation, PairKey,
-    PairKind, ProjectedTagSource, ProjectedTypedTag, ProvenanceKind, Rating, RejectReason,
-    SmartPredicate, TagKey, TagKind, TagPath, TagProvenance, TagValue, TypedTagEntry, Variant,
-    VariantId, VariantRef, project_asset_typed_tags,
+    IptcCore, KeywordMatchMode, LinkActionKind, LinkSuggestion, LinkSuggestionStatus,
+    LocationBinding, LocationKey, LocationRole, NumberOp, Orientation, PairKey, PairKind,
+    ProjectedTagSource, ProjectedTypedTag, ProvenanceKind, Rating, RejectReason, SmartPredicate,
+    TagKey, TagKind, TagPath, TagProvenance, TagValue, TypedTagEntry, Variant, VariantId,
+    VariantRef, project_asset_typed_tags,
 };
 pub use photo_mechanic::{
     NS_PHOTOMECHANIC, PhotoMechanicAdapter, photo_mechanic_color_from_urgency,

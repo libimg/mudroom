@@ -484,6 +484,7 @@ fn lightroom_xmp_export_guards_raw_jpeg_collisions_and_preserves_foreign_crs() {
                 binding: mudroom_catalog::LocationBinding {
                     endpoint_uri: ep.clone(),
                     rel_path: mudroom_core::RelPath::parse(rel_s).unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(100),
                     mtime_ns: None,
@@ -1075,6 +1076,7 @@ fn regression_edge_cases_for_c1_lr_smart_collections_spaces_and_variants() {
             binding: mudroom_catalog::LocationBinding {
                 endpoint_uri: ep,
                 rel_path: mudroom_core::RelPath::parse("Day 1/IMG_10.CR3").unwrap(),
+                role: Default::default(),
                 present: true,
                 byte_len: Some(12),
                 mtime_ns: None,

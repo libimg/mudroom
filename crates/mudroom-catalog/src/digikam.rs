@@ -17,11 +17,11 @@ use crate::{
         ImportedAssetInfo, apply_sidecar_to_state, asset_export_rel_path, collect_xmp_files_in_dir,
         dir_endpoint_uri, existing_or_master_variant, export_assets_to_xmp_dir,
         extract_foreign_child_rdf_list, find_foreign_child_xml, foreign_scalar_value,
-        hash_file_blake3, load_best_sidecar_for_asset, make_event, non_empty_parent,
-        normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id, open_sqlite_readonly,
-        probe_xmp_paired_media, remove_foreign_attr, remove_foreign_children, sanitize_rel_path,
-        sqlite_table_columns, sqlite_table_exists, upsert_foreign_attr, wrap_foreign_child_xml,
-        write_sqlite_copy_verified,
+        hash_file_blake3, load_best_sidecar_for_asset, make_event, mark_asset_surrogate,
+        non_empty_parent, normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id,
+        open_sqlite_readonly, probe_xmp_paired_media, remove_foreign_attr, remove_foreign_children,
+        sanitize_rel_path, sqlite_table_columns, sqlite_table_exists, upsert_foreign_attr,
+        wrap_foreign_child_xml, write_sqlite_copy_verified,
     },
     crdt::{CatalogOp, CatalogState, HlcClock},
     error::{CatalogError, Result, read_limited_string},
@@ -440,9 +440,9 @@ fn import_digikam_sidecars(
             media_rel = r;
         }
 
-        let asset_id = match (hashed_id, sidecar.asset_id) {
-            (Some(h), _) => h,
-            (None, Some(id)) => id,
+        let (asset_id, is_surrogate) = match (hashed_id, sidecar.asset_id) {
+            (Some(h), _) => (h, false),
+            (None, Some(id)) => (id, false),
             (None, None) => {
                 let id = offline_surrogate_id("digikam", media_rel.as_str());
                 report.push_diagnostic(FieldDiagnostic {
@@ -452,13 +452,14 @@ fn import_digikam_sidecars(
                     path: Some(rel.to_string()),
                     message: "no physical media or mudroom:Blake3; assigned deterministic offline surrogate ID".to_owned(),
                 });
-                id
+                (id, true)
             }
         };
 
         let location = endpoint_uri.map(|ep| LocationBinding {
             endpoint_uri: ep,
             rel_path: media_rel,
+            role: crate::model::LocationRole::Original,
             present: media_present,
             byte_len,
             mtime_ns: None,
@@ -480,6 +481,9 @@ fn import_digikam_sidecars(
             },
             &sidecar,
         )?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
         let mut ctx = DkApplyCtx {
             state: &mut state,
             clock: &mut clock,
@@ -631,12 +635,12 @@ fn import_digikam_db(
             None => None,
         };
 
-        let asset_id = match (
+        let (asset_id, is_surrogate) = match (
             physical_id,
             sidecar_xmp.as_ref().and_then(|(_, s)| s.asset_id),
         ) {
-            (Some(id), _) => id,
-            (None, Some(id)) => id,
+            (Some(id), _) => (id, false),
+            (None, Some(id)) => (id, false),
             (None, None) => {
                 let key = img
                     .unique_hash
@@ -652,7 +656,7 @@ fn import_digikam_db(
                     path: Some(rel_path.to_string()),
                     message: "original media offline on disk; assigned deterministic offline surrogate ID".to_owned(),
                 });
-                id
+                (id, true)
             }
         };
 
@@ -661,6 +665,7 @@ fn import_digikam_db(
         let location = LocationBinding {
             endpoint_uri,
             rel_path: rel_path.clone(),
+            role: crate::model::LocationRole::Original,
             present,
             byte_len,
             mtime_ns: None,
@@ -679,6 +684,9 @@ fn import_digikam_db(
             },
         )?;
         state.apply_event(&ev)?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
         let ev = make_event(
             &mut clock,
             now_ms,

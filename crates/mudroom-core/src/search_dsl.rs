@@ -1017,6 +1017,9 @@ fn parse_timestamp_spec(raw: &str, span: TextSpan) -> Result<ParsedTimestamp, Se
         return Ok(ParsedTimestamp::Exact(dt.timestamp_millis()));
     }
     for fmt in [
+        "%Y:%m:%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
         "%Y:%m:%d %H:%M:%S",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M:%S",

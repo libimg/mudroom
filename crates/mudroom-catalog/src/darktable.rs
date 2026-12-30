@@ -17,10 +17,10 @@ use crate::{
         ImportedAssetInfo, PASSTHROUGH_XMP_FOREIGN_KEY, XmpForeignEnvelope, apply_iptc_to_sidecar,
         apply_sidecar_to_state, asset_export_rel_path, collect_xmp_files_in_dir, dir_endpoint_uri,
         export_assets_to_xmp_dir, extract_foreign_child_rdf_list, extract_iptc_from_sidecar,
-        find_foreign_child_xml, hash_file_blake3, make_event, non_empty_parent,
-        normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id, open_sqlite_readonly,
-        probe_xmp_paired_media, remove_foreign_children, sanitize_rel_path, sqlite_table_columns,
-        sqlite_table_exists, upsert_foreign_attr, write_sqlite_copy_verified,
+        find_foreign_child_xml, hash_file_blake3, make_event, mark_asset_surrogate,
+        non_empty_parent, normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id,
+        open_sqlite_readonly, probe_xmp_paired_media, remove_foreign_children, sanitize_rel_path,
+        sqlite_table_columns, sqlite_table_exists, upsert_foreign_attr, write_sqlite_copy_verified,
     },
     crdt::{CatalogOp, CatalogState, HlcClock},
     error::{CatalogError, Result, read_limited_string, write_atomic},
@@ -590,9 +590,9 @@ fn import_darktable_sidecars(
             media_rel = r;
         }
 
-        let asset_id = match (hashed_id, sidecar.asset_id) {
-            (Some(h), _) => h,
-            (None, Some(id)) => id,
+        let (asset_id, is_surrogate) = match (hashed_id, sidecar.asset_id) {
+            (Some(h), _) => (h, false),
+            (None, Some(id)) => (id, false),
             (None, None) => {
                 let id = offline_surrogate_id("darktable", media_rel.as_str());
                 report.push_diagnostic(FieldDiagnostic {
@@ -602,7 +602,7 @@ fn import_darktable_sidecars(
                     path: Some(rel.to_string()),
                     message: "no physical media or mudroom:Blake3; assigned deterministic offline surrogate ID".to_owned(),
                 });
-                id
+                (id, true)
             }
         };
         media_rel_to_asset.insert(media_rel.clone(), asset_id);
@@ -610,6 +610,7 @@ fn import_darktable_sidecars(
         let location = endpoint_uri.map(|ep| LocationBinding {
             endpoint_uri: ep,
             rel_path: media_rel.clone(),
+            role: crate::model::LocationRole::Original,
             present: media_present,
             byte_len,
             mtime_ns: None,
@@ -660,6 +661,9 @@ fn import_darktable_sidecars(
             },
             &clean_sidecar,
         )?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
         report.assets_processed += 1;
         if is_new {
             report.assets_created += 1;
@@ -671,11 +675,13 @@ fn import_darktable_sidecars(
     // Attach `_NN` duplicate virtual copy sidecars to their master asset.
     for ((rel, xml, _disk_path, _ep), master_media_rel, dup_num) in duplicates {
         let sidecar = XmpSidecar::parse(&xml)?;
+        let mut used_surrogate = false;
         let asset_id = if let Some(id) = media_rel_to_asset.get(&master_media_rel).copied() {
             id
         } else if let Some(id) = sidecar.asset_id {
             id
         } else {
+            used_surrogate = true;
             offline_surrogate_id("darktable", master_media_rel.as_str())
         };
         if !state.assets.contains_key(&AssetKey(asset_id)) {
@@ -690,6 +696,9 @@ fn import_darktable_sidecars(
                 },
             )?;
             state.apply_event(&ev)?;
+            if used_surrogate {
+                crate::common::mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+            }
             report.assets_processed += 1;
             report.assets_created += 1;
         }
@@ -824,12 +833,12 @@ fn import_darktable_db(
             None
         };
 
-        let asset_id = match (
+        let (asset_id, is_surrogate) = match (
             physical_id,
             master_sidecar.as_ref().and_then(|(_, _, s)| s.asset_id),
         ) {
-            (Some(id), _) => id,
-            (None, Some(id)) => id,
+            (Some(id), _) => (id, false),
+            (None, Some(id)) => (id, false),
             (None, None) => {
                 let id = offline_surrogate_id("darktable", &format!("{folder_str}/{filename}"));
                 report.push_diagnostic(FieldDiagnostic {
@@ -839,7 +848,7 @@ fn import_darktable_db(
                     path: Some(rel_path.to_string()),
                     message: "original media offline on disk; assigned deterministic offline surrogate ID".to_owned(),
                 });
-                id
+                (id, true)
             }
         };
 
@@ -848,6 +857,7 @@ fn import_darktable_db(
         let location = LocationBinding {
             endpoint_uri,
             rel_path: rel_path.clone(),
+            role: crate::model::LocationRole::Original,
             present,
             byte_len,
             mtime_ns: None,
@@ -868,6 +878,9 @@ fn import_darktable_db(
             },
         )?;
         state.apply_event(&ev)?;
+        if is_surrogate {
+            mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+        }
         let ev = make_event(
             &mut clock,
             now_ms,

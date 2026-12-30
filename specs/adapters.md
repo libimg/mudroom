@@ -340,3 +340,15 @@ Because no two photo-catalog ecosystems share identical data models, star-topolo
 - **Default judgment call:**
   1. **Never mutate `.photoslibrary`:** `Photos.sqlite` opens strictly read-only with lock checks; `ApplePhotosAdapter::export` fails closed on `.photoslibrary` or `.sqlite` targets and exports exclusively to offline bundle directories (`apple_photos_manifest.json` + `.xmp` sidecars + preserved `.aae` files).
   2. `isFavorite` maps approximately (`A`) to/from `Flag::Pick` (or `rating >= 4` on export) and `isHidden` maps approximately (`A`) to/from `Flag::Reject`, while exact stars and color labels remain preserved in companion `.xmp` sidecars and `.aae` files pass through verbatim (`P`).
+
+## 3. Cross-Ingest Matching, Perceptual Fingerprints, & Late Original Linking
+
+When catalogs are imported offline (`.lrcat`, `.xmp`, `.photoslibrary`) or photos arrive across multiple ingest paths (originals, backup copies, Smart Previews, re-encoded JPEGs), Mudroom reconciles identity through three deterministic layers:
+
+1. **Artifact & Location Roles (`LocationRole`):** Each `LocationBinding` carries `Original`, `BackupCopy`, `SmartPreview`, or `PreviewCache`. Preview/proxy roles never masquerade as full original bytes (`Asset::has_present_original()`, `Asset::is_offline()`).
+2. **Capture & Perceptual Fingerprints (`CaptureFingerprint`):** Pure-Rust, `wasm32`-clean `dHash` (`9x8`) and DCT `pHash` (`32x32` -> `8x8` AC median) 64-bit hashes are paired with `original_filename`, `capture_time_utc`, `camera_make`, `camera_model`, `camera_serial`, `xmpMM:DocumentID` / `OriginalDocumentID`, and foreign `external_id`.
+3. **3-Tier Matching & Safe Promotion (`mudroom-catalog::matching`):**
+   - **Tier 1 (Exact `blake3`):** Attaches duplicate/moved replicas (`BackupCopy` / `Original`) onto the existing canonical `AssetId`.
+   - **Tier 2 (Unambiguous Auto-Match):** Matches unique `xmpMM:DocumentID`/`external_id`, strong perceptual agreement (`dHash`/`pHash` Hamming `<= 8` without timestamp/camera conflict), or unique `(filename/stem + capture_time_utc ± 2s)` against an offline surrogate (`is_surrogate = true`). Offline surrogates promote atomically via `CatalogOp::PromoteAsset`, recording a commutative `AssetAlias` tombstone so CRDT sync converges without resurrecting retired surrogate IDs or losing ratings, tags, collections, or variants.
+   - **Tier 3 (Ambiguous / Burst Ties):** Ties (`< 0.15` confidence margin) or fuzzy candidates never auto-merge; they emit `LinkSuggestion` (`pending` / `confirmed` / `rejected`) for explicit CLI confirmation (`mud catalog link list|confirm|reject`, `mud catalog ingest`, `mud catalog relink`, `mud catalog promote`).
+

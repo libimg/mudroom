@@ -1052,6 +1052,7 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
                 binding: LocationBinding {
                     endpoint_uri: EndpointUri::parse("file:///Volumes/WorkNVMe").unwrap(),
                     rel_path: RelPath::parse("2026/IMG_0001.CR3").unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(42_000_000),
                     mtime_ns: None,
@@ -1071,6 +1072,7 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
                     )
                     .unwrap(),
                     rel_path: RelPath::parse("2026/IMG_0001.CR3").unwrap(),
+                    role: Default::default(),
                     present: false,
                     byte_len: Some(42_000_000),
                     mtime_ns: None,
@@ -1112,6 +1114,7 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
                 binding: LocationBinding {
                     endpoint_uri: EndpointUri::parse("file:///Volumes/WorkNVMe").unwrap(),
                     rel_path: RelPath::parse("2026/IMG_0002.JPG").unwrap(),
+                    role: Default::default(),
                     present: true,
                     byte_len: Some(12_000_000),
                     mtime_ns: None,

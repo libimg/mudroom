@@ -3444,6 +3444,7 @@ name = "mudroom-catalog"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "libimg-codec",
  "libimg-core",
  "libimg-io",
  "mudroom-core",

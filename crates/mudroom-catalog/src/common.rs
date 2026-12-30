@@ -164,6 +164,23 @@ pub(crate) fn offline_surrogate_id(kind: &str, key: &str) -> AssetId {
     AssetId(hasher.finalize())
 }
 
+pub(crate) fn mark_asset_surrogate(
+    state: &mut CatalogState,
+    clock: &mut HlcClock,
+    now_ms: i64,
+    asset_id: AssetId,
+) -> Result<()> {
+    let ev = make_event(
+        clock,
+        now_ms,
+        CatalogOp::SetAssetSurrogate {
+            asset_id,
+            is_surrogate: true,
+        },
+    )?;
+    state.apply_event(&ev)
+}
+
 pub(crate) fn sanitize_rel_path(raw: &str) -> Result<RelPath> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_matches('/');
@@ -807,6 +824,25 @@ pub(crate) fn apply_sidecar_to_state(
 
     if let Some(binding) = location {
         apply(CatalogOp::UpsertLocation { asset_id, binding })?;
+    }
+
+    let mut fp = mudroom_core::CaptureFingerprint::default();
+    if let Some(ref ct) = m.capture_time {
+        fp.set_capture_time_str(ct);
+    }
+    if fp.camera_make.is_none() {
+        fp.camera_make.clone_from(&m.camera_make);
+    }
+    if fp.camera_model.is_none() {
+        fp.camera_model.clone_from(&m.camera_model);
+    }
+    crate::matching::enrich_fingerprint_from_xmp(&mut fp, sidecar);
+    fp.sanitize();
+    if !fp.is_empty() {
+        apply(CatalogOp::SetCaptureFingerprint {
+            asset_id,
+            fingerprint: fp,
+        })?;
     }
 
     if !sidecar.variants.is_empty() {

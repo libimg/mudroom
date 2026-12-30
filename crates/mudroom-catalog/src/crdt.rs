@@ -5,16 +5,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mudroom_core::{AssetId, EndpointUri, RelPath};
+use mudroom_core::{AssetId, CaptureFingerprint, EndpointUri, LocationRole, RelPath};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
-        ActorId, Asset, AssetKey, AssetMetadata, Collection, CollectionId, CollectionKind,
-        CollectionRole, ColorLabel, EditDelta, Flag, GpsCoords, IptcCore, LocationBinding,
-        LocationKey, Orientation, PairKey, Rating, RejectReason, SmartPredicate, TagKey, TagPath,
-        TagProvenance, TagValue, TypedTagEntry, Variant, VariantId, VariantRef,
+        ActorId, Asset, AssetAlias, AssetKey, AssetMetadata, Collection, CollectionId,
+        CollectionKind, CollectionRole, ColorLabel, EditDelta, Flag, GpsCoords, IptcCore,
+        LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey, Orientation, PairKey,
+        Rating, RejectReason, SmartPredicate, TagKey, TagPath, TagProvenance, TagValue,
+        TypedTagEntry, Variant, VariantId, VariantRef,
     },
 };
 
@@ -213,6 +214,9 @@ fn set_reg<T: PartialEq + Serialize>(dst: &mut Option<LwwRegister<T>>, value: T,
 /// Stored physical location state inside an asset's location CRDT map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocationState {
+    /// Semantic role (`Original`, `BackupCopy`, `SmartPreview`, `PreviewCache`).
+    #[serde(default)]
+    pub role: LocationRole,
     /// Whether bytes were observed present.
     pub present: bool,
     /// Optional byte length.
@@ -232,12 +236,195 @@ pub struct LocationState {
 impl From<&LocationBinding> for LocationState {
     fn from(b: &LocationBinding) -> Self {
         Self {
+            role: b.role,
             present: b.present,
             byte_len: b.byte_len,
             mtime_ns: b.mtime_ns,
             sidecar_path: b.sidecar_path.clone(),
             sidecar_blake3: b.sidecar_blake3,
         }
+    }
+}
+
+/// Per-field CRDT registers for [`CaptureFingerprint`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureFingerprintCrdt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_filename: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_time_utc: Option<LwwRegister<Option<i64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_make: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_model: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_serial: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pixel_width: Option<LwwRegister<Option<u32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pixel_height: Option<LwwRegister<Option<u32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xmp_document_id: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xmp_original_document_id: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dhash_64: Option<LwwRegister<Option<u64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phash_64: Option<LwwRegister<Option<u64>>>,
+}
+
+impl CaptureFingerprintCrdt {
+    fn is_empty(&self) -> bool {
+        self.original_filename.is_none()
+            && self.capture_time_utc.is_none()
+            && self.camera_make.is_none()
+            && self.camera_model.is_none()
+            && self.camera_serial.is_none()
+            && self.pixel_width.is_none()
+            && self.pixel_height.is_none()
+            && self.xmp_document_id.is_none()
+            && self.xmp_original_document_id.is_none()
+            && self.external_id.is_none()
+            && self.dhash_64.is_none()
+            && self.phash_64.is_none()
+    }
+
+    fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.original_filename, &other.original_filename);
+        merge_opt_reg(&mut self.capture_time_utc, &other.capture_time_utc);
+        merge_opt_reg(&mut self.camera_make, &other.camera_make);
+        merge_opt_reg(&mut self.camera_model, &other.camera_model);
+        merge_opt_reg(&mut self.camera_serial, &other.camera_serial);
+        merge_opt_reg(&mut self.pixel_width, &other.pixel_width);
+        merge_opt_reg(&mut self.pixel_height, &other.pixel_height);
+        merge_opt_reg(&mut self.xmp_document_id, &other.xmp_document_id);
+        merge_opt_reg(
+            &mut self.xmp_original_document_id,
+            &other.xmp_original_document_id,
+        );
+        merge_opt_reg(&mut self.external_id, &other.external_id);
+        merge_opt_reg(&mut self.dhash_64, &other.dhash_64);
+        merge_opt_reg(&mut self.phash_64, &other.phash_64);
+    }
+
+    fn apply_non_none(&mut self, fp: &CaptureFingerprint, ts: &HlcTimestamp) {
+        if fp.original_filename.is_some() {
+            set_reg(
+                &mut self.original_filename,
+                fp.original_filename.clone(),
+                ts.clone(),
+            );
+        }
+        if fp.capture_time_utc.is_some() {
+            set_reg(&mut self.capture_time_utc, fp.capture_time_utc, ts.clone());
+        }
+        if fp.camera_make.is_some() {
+            set_reg(&mut self.camera_make, fp.camera_make.clone(), ts.clone());
+        }
+        if fp.camera_model.is_some() {
+            set_reg(&mut self.camera_model, fp.camera_model.clone(), ts.clone());
+        }
+        if fp.camera_serial.is_some() {
+            set_reg(
+                &mut self.camera_serial,
+                fp.camera_serial.clone(),
+                ts.clone(),
+            );
+        }
+        if fp.pixel_width.is_some() {
+            set_reg(&mut self.pixel_width, fp.pixel_width, ts.clone());
+        }
+        if fp.pixel_height.is_some() {
+            set_reg(&mut self.pixel_height, fp.pixel_height, ts.clone());
+        }
+        if fp.xmp_document_id.is_some() {
+            set_reg(
+                &mut self.xmp_document_id,
+                fp.xmp_document_id.clone(),
+                ts.clone(),
+            );
+        }
+        if fp.xmp_original_document_id.is_some() {
+            set_reg(
+                &mut self.xmp_original_document_id,
+                fp.xmp_original_document_id.clone(),
+                ts.clone(),
+            );
+        }
+        if fp.external_id.is_some() {
+            set_reg(&mut self.external_id, fp.external_id.clone(), ts.clone());
+        }
+        if fp.dhash_64.is_some() {
+            set_reg(&mut self.dhash_64, fp.dhash_64, ts.clone());
+        }
+        if fp.phash_64.is_some() {
+            set_reg(&mut self.phash_64, fp.phash_64, ts.clone());
+        }
+    }
+
+    fn resolve(&self) -> CaptureFingerprint {
+        CaptureFingerprint {
+            original_filename: self
+                .original_filename
+                .as_ref()
+                .and_then(|r| r.value.clone()),
+            capture_time_utc: self.capture_time_utc.as_ref().and_then(|r| r.value),
+            camera_make: self.camera_make.as_ref().and_then(|r| r.value.clone()),
+            camera_model: self.camera_model.as_ref().and_then(|r| r.value.clone()),
+            camera_serial: self.camera_serial.as_ref().and_then(|r| r.value.clone()),
+            pixel_width: self.pixel_width.as_ref().and_then(|r| r.value),
+            pixel_height: self.pixel_height.as_ref().and_then(|r| r.value),
+            xmp_document_id: self.xmp_document_id.as_ref().and_then(|r| r.value.clone()),
+            xmp_original_document_id: self
+                .xmp_original_document_id
+                .as_ref()
+                .and_then(|r| r.value.clone()),
+            external_id: self.external_id.as_ref().and_then(|r| r.value.clone()),
+            dhash_64: self.dhash_64.as_ref().and_then(|r| r.value),
+            phash_64: self.phash_64.as_ref().and_then(|r| r.value),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.resolve()
+            .validate()
+            .map_err(|e| CatalogError::invalid_field("capture_fingerprint", e.to_string()))
+    }
+}
+
+/// CRDT state for a Tier 3 [`LinkSuggestion`] keeping resolution status independent of proposals.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkSuggestionCrdt {
+    /// Proposed link candidate (`None` if `ResolveLinkSuggestion` arrived before `ProposeLinkSuggestion`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<LwwRegister<LinkSuggestion>>,
+    /// Explicit user decision (`Confirmed` / `Rejected`), overriding `Pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<LwwRegister<LinkSuggestionStatus>>,
+}
+
+impl LinkSuggestionCrdt {
+    fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.proposal, &other.proposal);
+        merge_opt_reg(&mut self.resolution, &other.resolution);
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(ref p) = self.proposal {
+            p.value.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self) -> Option<LinkSuggestion> {
+        let mut s = self.proposal.as_ref()?.value.clone();
+        if let Some(ref res) = self.resolution {
+            s.status = res.value;
+        }
+        Some(s)
     }
 }
 
@@ -634,6 +821,29 @@ impl TypedTagProvenanceAction {
     }
 }
 
+fn merge_surrogate_reg(slot: &mut Option<LwwRegister<bool>>, inc: &Option<LwwRegister<bool>>) {
+    let Some(inc_reg) = inc else {
+        return;
+    };
+    match slot {
+        None => *slot = Some(inc_reg.clone()),
+        Some(cur) => {
+            // Verified canonical (`false`) strictly dominates surrogate (`true`) so an offline
+            // import can never downgrade a promoted/canonical asset, while preserving associativity.
+            match (cur.value, inc_reg.value) {
+                (false, true) => {}
+                (true, false) => *cur = inc_reg.clone(),
+                _ => cur.merge(inc_reg.clone()),
+            }
+        }
+    }
+}
+
+fn set_surrogate_reg(slot: &mut Option<LwwRegister<bool>>, is_surrogate: bool, ts: HlcTimestamp) {
+    let inc = Some(LwwRegister::new(is_surrogate, ts));
+    merge_surrogate_reg(slot, &inc);
+}
+
 /// Per-field CRDT state for a content-addressed [`Asset`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -675,6 +885,12 @@ pub struct AssetCrdt {
     pub gps: Option<LwwRegister<Option<GpsCoords>>>,
     #[serde(skip_serializing_if = "IptcCoreCrdt::is_empty")]
     pub iptc: IptcCoreCrdt,
+    /// True when this asset ID is an unverified offline surrogate awaiting original bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_surrogate: Option<LwwRegister<bool>>,
+    /// Per-field capture & perceptual fingerprint registers.
+    #[serde(default, skip_serializing_if = "CaptureFingerprintCrdt::is_empty")]
+    pub fingerprint: CaptureFingerprintCrdt,
     /// Tag membership map with per-tag tombstone (`true` = tagged, `false` = removed).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<TagPath, LwwRegister<bool>>,
@@ -731,6 +947,8 @@ impl AssetCrdt {
         merge_opt_reg(&mut self.orientation, &other.orientation);
         merge_opt_reg(&mut self.gps, &other.gps);
         self.iptc.merge(&other.iptc);
+        merge_surrogate_reg(&mut self.is_surrogate, &other.is_surrogate);
+        self.fingerprint.merge(&other.fingerprint);
         for (tag, reg) in &other.tags {
             match self.tags.get_mut(tag) {
                 Some(cur) => cur.merge(reg.clone()),
@@ -776,6 +994,7 @@ impl AssetCrdt {
         {
             g.validate()?;
         }
+        self.fingerprint.validate()?;
         for v in self.variants.values() {
             v.validate()?;
         }
@@ -813,6 +1032,7 @@ impl AssetCrdt {
                 r.value.as_ref().map(|st| LocationBinding {
                     endpoint_uri: k.endpoint_uri.clone(),
                     rel_path: k.rel_path.clone(),
+                    role: st.role,
                     present: st.present,
                     byte_len: st.byte_len,
                     mtime_ns: st.mtime_ns,
@@ -831,6 +1051,8 @@ impl AssetCrdt {
             byte_len: self.byte_len.as_ref().and_then(|r| r.value),
             format: self.format.as_ref().and_then(|r| r.value.clone()),
             pair_key: self.pair_key.as_ref().and_then(|r| r.value.clone()),
+            is_surrogate: self.is_surrogate.as_ref().is_some_and(|r| r.value),
+            fingerprint: self.fingerprint.resolve(),
             metadata: AssetMetadata {
                 rating: self.rating.as_ref().map_or(Rating::UNRATED, |r| r.value),
                 flag: self.flag.as_ref().map_or(Flag::None, |r| r.value),
@@ -1206,6 +1428,43 @@ pub enum CatalogOp {
         /// Provenance transition action.
         action: TypedTagProvenanceAction,
     },
+    /// Marks whether an asset ID is an unverified offline surrogate (`true`) or canonical (`false`).
+    SetAssetSurrogate {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Whether the asset ID is a temporary offline surrogate.
+        is_surrogate: bool,
+    },
+    /// Sets non-empty fields of [`CaptureFingerprint`] onto an asset.
+    SetCaptureFingerprint {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Capture and perceptual fingerprint payload.
+        fingerprint: CaptureFingerprint,
+    },
+    /// Atomically promotes an offline surrogate / preview-only `from_id` to canonical `blake3` `to_id`,
+    /// recording an alias tombstone so older replicas converge rather than resurrecting `from_id`.
+    PromoteAsset {
+        /// Retired surrogate or preview-only asset ID.
+        from_id: AssetId,
+        /// Canonical `blake3` asset ID.
+        to_id: AssetId,
+        /// Optional promotion rationale.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Emits a Tier 3 ambiguous/fuzzy link suggestion for user confirmation.
+    ProposeLinkSuggestion {
+        /// Link suggestion payload.
+        suggestion: LinkSuggestion,
+    },
+    /// Confirms or rejects a pending Tier 3 link suggestion.
+    ResolveLinkSuggestion {
+        /// Suggestion identifier (`ls-<16hex>`).
+        suggestion_id: String,
+        /// Resolution status (`Confirmed` or `Rejected`).
+        status: LinkSuggestionStatus,
+    },
 }
 
 impl CatalogOp {
@@ -1216,6 +1475,41 @@ impl CatalogOp {
                 pair_key: Some(pk), ..
             } => pk.validate(),
             Self::SetCaptureInfo { gps: Some(g), .. } => g.validate(),
+            Self::SetCaptureFingerprint { fingerprint, .. } => fingerprint
+                .validate()
+                .map_err(|e| CatalogError::invalid_field("capture_fingerprint", e.to_string())),
+            Self::PromoteAsset {
+                from_id,
+                to_id,
+                reason,
+            } => AssetAlias {
+                from_id: *from_id,
+                to_id: *to_id,
+                reason: reason.clone(),
+            }
+            .validate(),
+            Self::ProposeLinkSuggestion { suggestion } => suggestion.validate(),
+            Self::ResolveLinkSuggestion {
+                suggestion_id,
+                status,
+            } => {
+                if suggestion_id.trim().is_empty()
+                    || suggestion_id.len() > 128
+                    || suggestion_id.chars().any(char::is_control)
+                {
+                    return Err(CatalogError::invalid_field(
+                        "suggestion_id",
+                        "must be 1..=128 bytes without control characters",
+                    ));
+                }
+                if *status == LinkSuggestionStatus::Pending {
+                    return Err(CatalogError::invalid_field(
+                        "suggestion_status",
+                        "cannot resolve link suggestion to Pending",
+                    ));
+                }
+                Ok(())
+            }
             Self::UpsertVariant { variant, .. } => variant.validate(),
             Self::SetTypedTag {
                 value, provenance, ..
@@ -1302,6 +1596,12 @@ pub struct CatalogState {
     /// Assets keyed by validated `blake3` [`AssetKey`].
     #[serde(default)]
     pub assets: BTreeMap<AssetKey, AssetCrdt>,
+    /// Surrogate-to-canonical promotion aliases keyed by retired `from_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<AssetKey, LwwRegister<AssetAlias>>,
+    /// Tier 3 link suggestions keyed by deterministic `ls-<16hex>` ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub link_suggestions: BTreeMap<String, LinkSuggestionCrdt>,
     /// Hierarchical collections keyed by [`CollectionId`].
     #[serde(default)]
     pub collections: BTreeMap<CollectionId, CollectionCrdt>,
@@ -1323,6 +1623,8 @@ impl CatalogState {
         Ok(Self {
             catalog_id,
             assets: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            link_suggestions: BTreeMap::new(),
             collections: BTreeMap::new(),
             actor_watermarks: BTreeMap::new(),
         })
@@ -1338,6 +1640,32 @@ impl CatalogState {
         }
         for a in self.assets.values() {
             a.validate()?;
+        }
+        for (k, reg) in &self.aliases {
+            if k.as_asset_id() != reg.value.from_id {
+                return Err(CatalogError::invalid_field(
+                    "aliases",
+                    format!(
+                        "alias key '{}' does not match from_id '{}'",
+                        k, reg.value.from_id
+                    ),
+                ));
+            }
+            reg.value.validate()?;
+        }
+        for (sid, ls) in &self.link_suggestions {
+            if let Some(ref prop) = ls.proposal
+                && sid != &prop.value.id
+            {
+                return Err(CatalogError::invalid_field(
+                    "link_suggestions",
+                    format!(
+                        "suggestion key '{sid}' does not match proposal id '{}'",
+                        prop.value.id
+                    ),
+                ));
+            }
+            ls.validate()?;
         }
         for c in self.collections.values() {
             c.validate()?;
@@ -1383,7 +1711,8 @@ impl CatalogState {
                 format,
                 pair_key,
             } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 if byte_len.is_some() {
                     set_reg(&mut a.byte_len, *byte_len, ts.clone());
@@ -1396,26 +1725,31 @@ impl CatalogState {
                 }
             }
             CatalogOp::DeleteAsset { asset_id } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, false, ts);
             }
             CatalogOp::SetRating { asset_id, rating } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.rating, *rating, ts);
             }
             CatalogOp::SetFlag { asset_id, flag } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.flag, *flag, ts);
             }
             CatalogOp::SetColorLabel { asset_id, label } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.color_label, label.clone(), ts);
             }
             CatalogOp::SetTitle { asset_id, title } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.title, title.clone(), ts);
             }
@@ -1423,17 +1757,20 @@ impl CatalogState {
                 asset_id,
                 description,
             } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.description, description.clone(), ts);
             }
             CatalogOp::SetCreator { asset_id, creator } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.creator, creator.clone(), ts);
             }
             CatalogOp::SetRights { asset_id, rights } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.rights, rights.clone(), ts);
             }
@@ -1446,7 +1783,8 @@ impl CatalogState {
                 orientation,
                 gps,
             } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 set_reg(&mut a.capture_time, capture_time.clone(), ts.clone());
                 set_reg(&mut a.camera_make, camera_make.clone(), ts.clone());
@@ -1456,12 +1794,14 @@ impl CatalogState {
                 set_reg(&mut a.gps, *gps, ts);
             }
             CatalogOp::SetIptc { asset_id, iptc } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 a.iptc.apply(iptc, &ts);
             }
             CatalogOp::AddTag { asset_id, tag } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 let inc = LwwRegister::new(true, ts);
                 match a.tags.get_mut(tag) {
@@ -1472,7 +1812,8 @@ impl CatalogState {
                 }
             }
             CatalogOp::RemoveTag { asset_id, tag } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 let inc = LwwRegister::new(false, ts);
                 match a.tags.get_mut(tag) {
                     Some(cur) => cur.merge(inc),
@@ -1487,7 +1828,8 @@ impl CatalogState {
                 value,
                 provenance,
             } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 match provenance {
                     TagProvenance::Auto {
                         model,
@@ -1538,7 +1880,8 @@ impl CatalogState {
                 key,
                 action,
             } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 match action {
                     TypedTagProvenanceAction::Confirm { actor_id, value } => {
                         set_reg(&mut a.active, true, ts.clone());
@@ -1582,7 +1925,8 @@ impl CatalogState {
                 }
             }
             CatalogOp::UpsertLocation { asset_id, binding } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 let key = binding.key();
                 let inc = LwwRegister::new(Some(LocationState::from(binding)), ts);
@@ -1594,7 +1938,8 @@ impl CatalogState {
                 }
             }
             CatalogOp::RemoveLocation { asset_id, key } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 let inc = LwwRegister::new(None, ts);
                 match a.locations.get_mut(key) {
                     Some(cur) => cur.merge(inc),
@@ -1604,7 +1949,8 @@ impl CatalogState {
                 }
             }
             CatalogOp::UpsertVariant { asset_id, variant } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 let vc = a.variants.entry(variant.id.clone()).or_default();
                 set_reg(&mut vc.active, true, ts.clone());
@@ -1630,7 +1976,8 @@ impl CatalogState {
                 asset_id,
                 variant_id,
             } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 let vc = a.variants.entry(variant_id.clone()).or_default();
                 set_reg(&mut vc.active, false, ts);
             }
@@ -1640,7 +1987,8 @@ impl CatalogState {
                 namespace,
                 payload,
             } => {
-                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
                 let vc = a.variants.entry(variant_id.clone()).or_default();
                 if payload.is_some() {
                     set_reg(&mut a.active, true, ts.clone());
@@ -1679,6 +2027,10 @@ impl CatalogState {
                 item,
                 order_key,
             } => {
+                let norm_item = VariantRef {
+                    asset_id: self.resolve_alias_id(item.asset_id),
+                    variant_id: item.variant_id.clone(),
+                };
                 let c = self.collections.entry(collection_id.clone()).or_default();
                 set_reg(&mut c.active, true, ts.clone());
                 let norm_order = if *order_key == 0.0 { 0.0 } else { *order_key };
@@ -1688,10 +2040,10 @@ impl CatalogState {
                     }),
                     ts,
                 );
-                match c.items.get_mut(item) {
+                match c.items.get_mut(&norm_item) {
                     Some(cur) => cur.merge(inc),
                     None => {
-                        c.items.insert(item.clone(), inc);
+                        c.items.insert(norm_item, inc);
                     }
                 }
             }
@@ -1699,17 +2051,181 @@ impl CatalogState {
                 collection_id,
                 item,
             } => {
+                let norm_item = VariantRef {
+                    asset_id: self.resolve_alias_id(item.asset_id),
+                    variant_id: item.variant_id.clone(),
+                };
                 let c = self.collections.entry(collection_id.clone()).or_default();
                 let inc = LwwRegister::new(None, ts);
-                match c.items.get_mut(item) {
+                match c.items.get_mut(&norm_item) {
                     Some(cur) => cur.merge(inc),
                     None => {
-                        c.items.insert(item.clone(), inc);
+                        c.items.insert(norm_item, inc);
+                    }
+                }
+            }
+            CatalogOp::SetAssetSurrogate {
+                asset_id,
+                is_surrogate,
+            } => {
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
+                set_surrogate_reg(&mut a.is_surrogate, *is_surrogate, ts);
+            }
+            CatalogOp::SetCaptureFingerprint {
+                asset_id,
+                fingerprint,
+            } => {
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                a.fingerprint.apply_non_none(fingerprint, &ts);
+            }
+            CatalogOp::PromoteAsset {
+                from_id,
+                to_id,
+                reason,
+            } => {
+                if *to_id != *from_id {
+                    let alias = AssetAlias {
+                        from_id: *from_id,
+                        to_id: *to_id,
+                        reason: reason.clone(),
+                    };
+                    let inc = LwwRegister::new(alias, ts.clone());
+                    let won = match self.aliases.get_mut(&AssetKey(*from_id)) {
+                        Some(cur) => {
+                            cur.merge(inc);
+                            cur.value.to_id == *to_id
+                        }
+                        None => {
+                            self.aliases.insert(AssetKey(*from_id), inc);
+                            true
+                        }
+                    };
+                    if won {
+                        let canonical_to = self.resolve_alias_id(*to_id);
+                        if canonical_to != *from_id {
+                            self.migrate_alias_in_place(*from_id, canonical_to, &ts);
+                        }
+                    }
+                }
+            }
+            CatalogOp::ProposeLinkSuggestion { suggestion } => {
+                let mut normalized = suggestion.clone();
+                normalized.target_asset_id = self.resolve_alias_id(normalized.target_asset_id);
+                let sid = normalized.id.clone();
+                let entry = self.link_suggestions.entry(sid).or_default();
+                set_reg(&mut entry.proposal, normalized, ts);
+            }
+            CatalogOp::ResolveLinkSuggestion {
+                suggestion_id,
+                status,
+            } => {
+                let entry = self
+                    .link_suggestions
+                    .entry(suggestion_id.clone())
+                    .or_default();
+                set_reg(&mut entry.resolution, *status, ts);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves any recorded promotion alias chain (`from_id -> ... -> canonical_id`).
+    ///
+    /// If concurrent merges introduce a cycle, deterministically breaks the cycle using the
+    /// newest HLC timestamp edge in the cycle (tie-breaking on `from_id`) so every member
+    /// resolves to the same canonical [`AssetId`] regardless of arrival order.
+    pub fn resolve_alias_id(&self, id: AssetId) -> AssetId {
+        let mut cur = id;
+        let mut visited: Vec<(AssetId, &LwwRegister<AssetAlias>)> = Vec::new();
+        let max_steps = self.aliases.len().saturating_add(1).max(16);
+        for _ in 0..max_steps {
+            let Some(reg) = self.aliases.get(&AssetKey(cur)) else {
+                break;
+            };
+            if let Some(pos) = visited.iter().position(|(seen, _)| *seen == cur) {
+                let cycle = &visited[pos..];
+                if let Some((_, winner)) = cycle.iter().max_by(|(ka, ra), (kb, rb)| {
+                    ra.ts
+                        .cmp(&rb.ts)
+                        .then_with(|| AssetKey(*ka).cmp(&AssetKey(*kb)))
+                }) {
+                    return winner.value.to_id;
+                }
+                break;
+            }
+            visited.push((cur, reg));
+            cur = reg.value.to_id;
+        }
+        cur
+    }
+
+    fn migrate_alias_in_place(&mut self, from_id: AssetId, to_id: AssetId, ts: &HlcTimestamp) {
+        if from_id == to_id {
+            return;
+        }
+        if let Some(old_asset) = self.assets.remove(&AssetKey(from_id)) {
+            match self.assets.get_mut(&AssetKey(to_id)) {
+                Some(target) => target.merge(&old_asset),
+                None => {
+                    self.assets.insert(AssetKey(to_id), old_asset);
+                }
+            }
+        }
+        let target = self.assets.entry(AssetKey(to_id)).or_default();
+        set_surrogate_reg(&mut target.is_surrogate, false, ts.clone());
+
+        // Rewrite any static collection memberships referencing `from_id` -> `to_id` commutatively.
+        for col in self.collections.values_mut() {
+            let keys_to_move: Vec<VariantRef> = col
+                .items
+                .keys()
+                .filter(|vref| vref.asset_id == from_id)
+                .cloned()
+                .collect();
+            for old_vref in keys_to_move {
+                if let Some(reg) = col.items.remove(&old_vref) {
+                    let new_vref = VariantRef {
+                        asset_id: to_id,
+                        variant_id: old_vref.variant_id,
+                    };
+                    match col.items.get_mut(&new_vref) {
+                        Some(cur) => cur.merge(reg),
+                        None => {
+                            col.items.insert(new_vref, reg);
+                        }
                     }
                 }
             }
         }
-        Ok(())
+
+        // Rewrite pending link suggestions pointing at `from_id` to `to_id`.
+        for ls in self.link_suggestions.values_mut() {
+            if let Some(ref mut prop) = ls.proposal
+                && prop.value.target_asset_id == from_id
+            {
+                prop.value.target_asset_id = to_id;
+            }
+        }
+    }
+
+    fn normalize_aliases_after_merge(&mut self) {
+        let pairs: Vec<(AssetId, AssetId, HlcTimestamp)> = self
+            .aliases
+            .values()
+            .map(|r| {
+                (
+                    r.value.from_id,
+                    self.resolve_alias_id(r.value.to_id),
+                    r.ts.clone(),
+                )
+            })
+            .collect();
+        for (from_id, to_id, ts) in pairs {
+            self.migrate_alias_in_place(from_id, to_id, &ts);
+        }
     }
 
     /// Applies a slice of events atomically and deterministically (order-independent, idempotent).
@@ -1745,6 +2261,22 @@ impl CatalogState {
                 }
             }
         }
+        for (from_key, other_alias) in &other.aliases {
+            match self.aliases.get_mut(from_key) {
+                Some(cur) => cur.merge(other_alias.clone()),
+                None => {
+                    self.aliases.insert(*from_key, other_alias.clone());
+                }
+            }
+        }
+        for (sid, other_ls) in &other.link_suggestions {
+            match self.link_suggestions.get_mut(sid) {
+                Some(cur) => cur.merge(other_ls),
+                None => {
+                    self.link_suggestions.insert(sid.clone(), other_ls.clone());
+                }
+            }
+        }
         for (cid, other_col) in &other.collections {
             match self.collections.get_mut(cid) {
                 Some(cur) => cur.merge(other_col),
@@ -1757,6 +2289,7 @@ impl CatalogState {
             self.record_watermark(ts);
             let _ = actor;
         }
+        self.normalize_aliases_after_merge();
     }
 
     /// Pure functional merge returning a new combined [`CatalogState`].
@@ -1766,9 +2299,25 @@ impl CatalogState {
         out
     }
 
-    /// Resolves a single active [`Asset`] by [`AssetId`].
+    /// Resolves a single active [`Asset`] by [`AssetId`], following any promotion aliases.
     pub fn get_asset(&self, id: AssetId) -> Option<Asset> {
-        self.assets.get(&AssetKey(id))?.resolve(id)
+        let canon = self.resolve_alias_id(id);
+        self.assets.get(&AssetKey(canon))?.resolve(canon)
+    }
+
+    /// Resolves all Tier 3 [`LinkSuggestion`]s ordered deterministically by ID.
+    pub fn link_suggestions(&self) -> Vec<LinkSuggestion> {
+        self.link_suggestions
+            .values()
+            .filter_map(LinkSuggestionCrdt::resolve)
+            .collect()
+    }
+
+    /// Resolves a single [`LinkSuggestion`] by ID.
+    pub fn get_link_suggestion(&self, id: &str) -> Option<LinkSuggestion> {
+        self.link_suggestions
+            .get(id)
+            .and_then(LinkSuggestionCrdt::resolve)
     }
 
     /// Resolves all active (non-tombstoned) assets in deterministic `blake3` key order.
@@ -1868,6 +2417,24 @@ impl CatalogState {
                     pair_key: asset.pair_key.clone(),
                 },
             )?);
+            if asset.is_surrogate {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetAssetSurrogate {
+                        asset_id: asset.id,
+                        is_surrogate: true,
+                    },
+                )?);
+            }
+            if !asset.fingerprint.is_empty() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetCaptureFingerprint {
+                        asset_id: asset.id,
+                        fingerprint: asset.fingerprint.clone(),
+                    },
+                )?);
+            }
             let m = &asset.metadata;
             if m.rating != Rating::UNRATED {
                 events.push(CatalogEvent::new(
@@ -2038,6 +2605,37 @@ impl CatalogState {
                         },
                     )?);
                 }
+            }
+        }
+        for reg in self.aliases.values() {
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::PromoteAsset {
+                    from_id: reg.value.from_id,
+                    to_id: reg.value.to_id,
+                    reason: reg.value.reason.clone(),
+                },
+            )?);
+        }
+        for (sid, ls_crdt) in &self.link_suggestions {
+            if let Some(ref prop) = ls_crdt.proposal {
+                let mut base = prop.value.clone();
+                base.status = LinkSuggestionStatus::Pending;
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::ProposeLinkSuggestion { suggestion: base },
+                )?);
+            }
+            if let Some(ref res) = ls_crdt.resolution
+                && res.value != LinkSuggestionStatus::Pending
+            {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::ResolveLinkSuggestion {
+                        suggestion_id: sid.clone(),
+                        status: res.value,
+                    },
+                )?);
             }
         }
         Ok(events)
