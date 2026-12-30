@@ -9,8 +9,9 @@ use crate::backend::{
     BackendEvent, PlanBackendRequest, TransferBackendRequest, TransferRunState, TransferSnapshot,
     TransportUiBackend,
 };
+use crate::catalog::CatalogUiState;
 use crate::doctor::{DoctorRequest, DoctorSummary};
-use crate::layout::{LayoutMode, MobileTab};
+use crate::layout::{CatalogMobileTab, LayoutMode, MobileTab, UiMode};
 use crate::plan::{PlanPreview, build_plan_preview, from_transfer_plan, sample_entries};
 
 /// Split comma/newline separated ignore globs cleanly.
@@ -259,7 +260,10 @@ pub struct UiState {
     pub using_sample_entries: bool,
     pub active_job_id: Option<u64>,
     pub layout_mode: LayoutMode,
+    pub ui_mode: UiMode,
     pub mobile_tab: MobileTab,
+    pub catalog_mobile_tab: CatalogMobileTab,
+    pub catalog: CatalogUiState,
     pub dark_mode: bool,
     pub last_error: Option<String>,
 }
@@ -287,7 +291,10 @@ impl Default for UiState {
             using_sample_entries: true,
             active_job_id: None,
             layout_mode: LayoutMode::Desktop,
+            ui_mode: UiMode::Transport,
             mobile_tab: MobileTab::Route,
+            catalog_mobile_tab: CatalogMobileTab::Browse,
+            catalog: CatalogUiState::default(),
             dark_mode: true,
             last_error: None,
         }
@@ -322,7 +329,10 @@ impl UiState {
             using_sample_entries: true,
             active_job_id: None,
             layout_mode: LayoutMode::Desktop,
+            ui_mode: UiMode::Transport,
             mobile_tab: MobileTab::Route,
+            catalog_mobile_tab: CatalogMobileTab::Browse,
+            catalog: CatalogUiState::default(),
             dark_mode: true,
             last_error: None,
         };
@@ -527,8 +537,93 @@ impl UiState {
         }
     }
 
+    pub fn request_load_catalog(
+        &mut self,
+        backend: &mut dyn TransportUiBackend,
+        rebuild_cache: bool,
+    ) {
+        self.catalog.last_error = None;
+        match self
+            .catalog
+            .build_open_request(rebuild_cache)
+            .and_then(|req| backend.load_catalog(req))
+        {
+            Ok(job_id) => {
+                self.catalog.active_job_id = Some(job_id);
+                self.catalog.busy = true;
+                self.catalog.status_message = "Opening catalog...".to_owned();
+            }
+            Err(e) => {
+                self.catalog.busy = false;
+                self.catalog.last_error = Some(e);
+            }
+        }
+    }
+
+    pub fn request_search_catalog(&mut self, backend: &mut dyn TransportUiBackend) {
+        self.catalog.last_error = None;
+        match self
+            .catalog
+            .build_search_request()
+            .and_then(|req| backend.search_catalog(req))
+        {
+            Ok(job_id) => {
+                self.catalog.active_job_id = Some(job_id);
+                self.catalog.busy = true;
+                self.catalog.status_message = "Searching catalog...".to_owned();
+            }
+            Err(e) => {
+                self.catalog.busy = false;
+                self.catalog.last_error = Some(e);
+            }
+        }
+    }
+
+    pub fn request_convert_catalog(&mut self, backend: &mut dyn TransportUiBackend) {
+        self.catalog.last_error = None;
+        match self
+            .catalog
+            .build_convert_request()
+            .and_then(|req| backend.convert_catalog(req))
+        {
+            Ok(job_id) => {
+                self.catalog.active_job_id = Some(job_id);
+                self.catalog.busy = true;
+                self.catalog.status_message = if self.catalog.dry_run {
+                    "Running conversion dry-run...".to_owned()
+                } else {
+                    "Converting catalog...".to_owned()
+                };
+            }
+            Err(e) => {
+                self.catalog.busy = false;
+                self.catalog.last_error = Some(e);
+            }
+        }
+    }
+
+    pub fn request_sync_catalog(&mut self, backend: &mut dyn TransportUiBackend) {
+        self.catalog.last_error = None;
+        match self
+            .catalog
+            .build_sync_request()
+            .and_then(|req| backend.sync_catalog(req))
+        {
+            Ok(job_id) => {
+                self.catalog.active_job_id = Some(job_id);
+                self.catalog.busy = true;
+                self.catalog.status_message = "Syncing checkout with hub...".to_owned();
+            }
+            Err(e) => {
+                self.catalog.busy = false;
+                self.catalog.last_error = Some(e);
+            }
+        }
+    }
+
     pub fn poll_backend(&mut self, backend: &mut dyn TransportUiBackend) {
         let mut refresh_doctor = false;
+        let mut auto_load_catalog = false;
         for ev in backend.poll_progress() {
             if matches!(ev, BackendEvent::RouteLoaded(_))
                 && !self.route_dirty
@@ -536,10 +631,19 @@ impl UiState {
             {
                 refresh_doctor = true;
             }
+            if matches!(ev, BackendEvent::CatalogConfigured { .. })
+                && self.catalog.catalog_path.trim().is_empty()
+                && self.catalog.active_job_id.is_none()
+            {
+                auto_load_catalog = true;
+            }
             self.apply_backend_event(ev);
         }
         if refresh_doctor {
             self.refresh_doctor(backend);
+        }
+        if auto_load_catalog {
+            self.request_load_catalog(backend, false);
         }
     }
 
@@ -624,8 +728,151 @@ impl UiState {
                     self.recompute_live_preview();
                 }
             }
+            BackendEvent::CatalogConfigured { catalog_path } => {
+                if self.catalog.catalog_path.trim().is_empty()
+                    && self.catalog.active_job_id.is_none()
+                    && !catalog_path.trim().is_empty()
+                {
+                    self.catalog.catalog_path = catalog_path;
+                    self.ui_mode = UiMode::Catalog;
+                }
+            }
+            BackendEvent::CatalogLoaded {
+                job_id,
+                catalog_id,
+                backend,
+                hits,
+                facets,
+                checkout_status,
+            } => {
+                if self.catalog.active_job_id != Some(job_id) {
+                    return;
+                }
+                self.catalog.active_job_id = None;
+                self.catalog.busy = false;
+                self.catalog.last_error = None;
+                self.catalog.catalog_id = Some(catalog_id);
+                self.catalog.backend_label = Some(backend);
+                self.catalog.search_elapsed_us = None;
+                if let Some(st) = &checkout_status {
+                    if self.catalog.sync_hub_uri.trim().is_empty()
+                        && let Some(hub) = &st.hub_uri
+                    {
+                        self.catalog.sync_hub_uri = hub.clone();
+                    }
+                    if self.catalog.pg_password_env.trim().is_empty()
+                        && let Some(env_name) = &st.pg_password_env
+                    {
+                        self.catalog.pg_password_env = env_name.clone();
+                    }
+                }
+                self.catalog.checkout_status = checkout_status;
+                self.catalog.facets = facets;
+                self.catalog.hits = hits;
+                sync_selected_asset(&mut self.catalog);
+                self.catalog.status_message = format!(
+                    "Loaded {} asset(s) ({} total in catalog)",
+                    self.catalog.hits.len(),
+                    self.catalog.facets.total_assets
+                );
+            }
+            BackendEvent::CatalogSearchResults {
+                job_id,
+                catalog_id,
+                backend,
+                query: _,
+                total,
+                elapsed_us,
+                hits,
+                facets,
+            } => {
+                if self.catalog.active_job_id != Some(job_id) {
+                    return;
+                }
+                self.catalog.active_job_id = None;
+                self.catalog.busy = false;
+                self.catalog.last_error = None;
+                self.catalog.catalog_id = Some(catalog_id);
+                self.catalog.backend_label = Some(backend);
+                self.catalog.search_elapsed_us = Some(elapsed_us);
+                if let Some(f) = facets {
+                    self.catalog.facets = f;
+                }
+                self.catalog.hits = hits;
+                sync_selected_asset(&mut self.catalog);
+                self.catalog.status_message = format!("Found {total} hit(s) in {elapsed_us} us");
+            }
+            BackendEvent::CatalogConverted { job_id, report } => {
+                if self.catalog.active_job_id != Some(job_id) {
+                    return;
+                }
+                self.catalog.active_job_id = None;
+                self.catalog.busy = false;
+                self.catalog.last_error = None;
+                self.catalog.status_message = format!(
+                    "Converted {} -> {} (dry_run={}): {} asset(s), L={} A={} P={}",
+                    report.source_format,
+                    report.target_format,
+                    report.dry_run,
+                    report.assets_processed,
+                    report.lossless_count,
+                    report.approximate_count,
+                    report.passthrough_count,
+                );
+                self.catalog.last_report = Some(report);
+            }
+            BackendEvent::CatalogSynced {
+                job_id,
+                sync,
+                checkout_status,
+                hits,
+                facets,
+            } => {
+                if self.catalog.active_job_id != Some(job_id) {
+                    return;
+                }
+                self.catalog.active_job_id = None;
+                self.catalog.busy = false;
+                self.catalog.last_error = None;
+                self.catalog.catalog_id = Some(sync.catalog_id.clone());
+                self.catalog.checkout_status = checkout_status;
+                self.catalog.facets = facets;
+                self.catalog.hits = hits;
+                sync_selected_asset(&mut self.catalog);
+                self.catalog.status_message = format!(
+                    "Synced with {} (pushed {}, pulled {}, pending {}, converged={})",
+                    sync.hub_uri,
+                    sync.pushed_events,
+                    sync.pulled_events,
+                    sync.pending_local_events,
+                    sync.converged
+                );
+                self.catalog.last_sync = Some(sync);
+            }
+            BackendEvent::CatalogFailed {
+                job_id,
+                operation,
+                error,
+            } => {
+                if self.catalog.active_job_id != Some(job_id) {
+                    return;
+                }
+                self.catalog.active_job_id = None;
+                self.catalog.busy = false;
+                self.catalog.last_error = Some(error.clone());
+                self.catalog.status_message = format!("{operation} failed: {error}");
+            }
         }
     }
+}
+
+fn sync_selected_asset(cat: &mut CatalogUiState) {
+    if let Some(sel) = &cat.selected_asset_id
+        && cat.hits.iter().any(|h| &h.asset_id == sel)
+    {
+        return;
+    }
+    cat.selected_asset_id = cat.hits.first().map(|h| h.asset_id.clone());
 }
 
 fn non_empty(s: &str) -> Option<String> {

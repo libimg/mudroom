@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
+use mudroom_catalog::{CatalogCheckout, redact_uri_credentials};
 use mudroom_core::{CloudConfig, MudroomConfig, NasConfig, validate_env_name};
 use mudroom_ui_core::{
-    BackendEvent, DoctorRequest, DoctorSummary, LocalBackend, PROGRESS_COALESCE_INTERVAL_MS,
+    BackendEvent, CatalogConvertRequest, CatalogOpenRequest, CatalogSearchRequest,
+    CatalogSyncRequest, DoctorRequest, DoctorSummary, LocalBackend, PROGRESS_COALESCE_INTERVAL_MS,
     PlanBackendRequest, RouteBuilderState, TransferBackendRequest, TransportUiBackend,
 };
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -53,6 +55,9 @@ pub(crate) struct UiArgs {
     /// Optional env var holding a bearer token required on `/api/*` requests.
     #[arg(long)]
     pub auth_token_env: Option<String>,
+    /// Optional catalog file, directory, or checkout to pre-open in Catalog mode.
+    #[arg(long)]
+    pub catalog: Option<PathBuf>,
     #[command(flatten)]
     pub cfg: ConfigArgs,
 }
@@ -60,9 +65,10 @@ pub(crate) struct UiArgs {
 pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
     let loaded = load_cfg(&args.cfg)?;
     let default_route = RouteBuilderState::from_mudroom_config(&loaded.config);
+    let initial_catalog = args.catalog.map(|p| p.display().to_string());
 
     if !args.web {
-        return mudroom_ui::run_native_with_route(default_route)
+        return mudroom_ui::run_native_with_route_and_catalog(default_route, initial_catalog)
             .map_err(|e| anyhow!("mudroom native UI failed: {e}"));
     }
 
@@ -83,6 +89,7 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
         pwa_dir: pwa_dir.clone(),
         mudroom_config: loaded.config,
         default_route,
+        default_catalog: initial_catalog,
         auth_token,
         auth_token_env: args.auth_token_env.clone(),
     })?;
@@ -224,6 +231,7 @@ pub(crate) struct WebServerConfig {
     pub pwa_dir: PathBuf,
     pub mudroom_config: MudroomConfig,
     pub default_route: RouteBuilderState,
+    pub default_catalog: Option<String>,
     pub auth_token: Option<Arc<str>>,
     pub auth_token_env: Option<String>,
 }
@@ -307,6 +315,7 @@ struct ServerState {
     backend: Mutex<LocalBackend>,
     mudroom_config: MudroomConfig,
     default_route: RouteBuilderState,
+    default_catalog: Option<String>,
     auth_token: Option<Arc<str>>,
     auth_token_env: Option<String>,
     job_redactors: Mutex<HashMap<u64, Redactor>>,
@@ -326,13 +335,18 @@ impl WebUiServer {
             .ok_or_else(|| anyhow!("failed to resolve bound socket address"))?;
         let server = Arc::new(server);
         let shutdown = Arc::new(AtomicBool::new(false));
+        let backend = LocalBackend::new().with_configs(
+            cfg.mudroom_config.cloud.clone(),
+            cfg.mudroom_config.nas.clone(),
+        );
 
         let state = Arc::new(ServerState {
             bound_addr: addr,
             pwa_root,
-            backend: Mutex::new(LocalBackend::new()),
+            backend: Mutex::new(backend),
             mudroom_config: cfg.mudroom_config,
             default_route: cfg.default_route,
+            default_catalog: cfg.default_catalog,
             auth_token: cfg.auth_token,
             auth_token_env: cfg.auth_token_env,
             job_redactors: Mutex::new(HashMap::new()),
@@ -417,14 +431,54 @@ fn build_redactor(
     }
 }
 
+fn build_catalog_redactor(
+    state: &ServerState,
+    pg_password_env: Option<&str>,
+    catalog_path: Option<&str>,
+) -> Redactor {
+    let mut extra_envs: Vec<String> = vec!["PGPASSWORD".to_owned()];
+    if let Some(auth_env) = state.auth_token_env.as_deref() {
+        extra_envs.push(auth_env.to_owned());
+    }
+    if let Some(env_name) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
+        extra_envs.push(env_name.to_owned());
+    }
+    if let Some(path) = catalog_path.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(co) = CatalogCheckout::open(path, None)
+        && let Some(m_env) = co.manifest().pg_password_env.as_deref()
+    {
+        extra_envs.push(m_env.to_owned());
+    }
+    let extra_refs: Vec<&str> = extra_envs.iter().map(String::as_str).collect();
+    let lookup = |k: &str| std::env::var(k).ok();
+    Redactor::from_parts(
+        &state.mudroom_config.cloud,
+        &state.mudroom_config.nas,
+        None,
+        &extra_refs,
+        &lookup,
+    )
+}
+
+fn scrub_catalog_str(redactor: &Redactor, input: &str) -> String {
+    redactor.scrub(&redact_uri_credentials(input))
+}
+
 fn event_job_id(ev: &BackendEvent) -> Option<(u64, bool)> {
     match ev {
         BackendEvent::Planned { job_id, .. }
         | BackendEvent::PlanCancelled { job_id }
         | BackendEvent::PlanFailed { job_id, .. }
-        | BackendEvent::Finished { job_id, .. } => Some((*job_id, true)),
+        | BackendEvent::Finished { job_id, .. }
+        | BackendEvent::CatalogLoaded { job_id, .. }
+        | BackendEvent::CatalogSearchResults { job_id, .. }
+        | BackendEvent::CatalogConverted { job_id, .. }
+        | BackendEvent::CatalogSynced { job_id, .. }
+        | BackendEvent::CatalogFailed { job_id, .. } => Some((*job_id, true)),
         BackendEvent::Progress(snap) => Some((snap.job_id, false)),
-        BackendEvent::DoctorUpdated(_) | BackendEvent::RouteLoaded(_) => None,
+        BackendEvent::DoctorUpdated(_)
+        | BackendEvent::RouteLoaded(_)
+        | BackendEvent::CatalogConfigured { .. } => None,
     }
 }
 
@@ -696,6 +750,164 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             };
             let _ = req.respond(resp);
         }
+        (Method::Get, "/api/catalog/config") => {
+            let _ = req.respond(json_response(
+                200,
+                &serde_json::json!({
+                    "catalog_path": state.default_catalog,
+                }),
+            ));
+        }
+        (Method::Post, "/api/catalog/open") => {
+            let base_redactor = build_catalog_redactor(state, None, None);
+            let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
+                Ok(open_req) => {
+                    let redactor = build_catalog_redactor(
+                        state,
+                        open_req.pg_password_env.as_deref(),
+                        Some(&open_req.catalog_path),
+                    );
+                    if let Err(msg) = validate_pg_password_env(open_req.pg_password_env.as_deref())
+                    {
+                        error_json(400, scrub_catalog_str(&redactor, &msg))
+                    } else {
+                        let handle = {
+                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                            backend.catalog_handle()
+                        };
+                        match handle.open(&open_req) {
+                            Ok(mut out) => {
+                                if let Some(st) = &mut out.checkout_status
+                                    && let Some(hub) = &mut st.hub_uri
+                                {
+                                    *hub = scrub_catalog_str(&redactor, hub);
+                                }
+                                json_response(200, &out)
+                            }
+                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                        }
+                    }
+                }
+                Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/catalog/search") => {
+            let base_redactor = build_catalog_redactor(state, None, None);
+            let resp = match read_json_body::<CatalogSearchRequest>(&mut req, MAX_JSON_BODY_BYTES) {
+                Ok(search_req) => {
+                    let redactor = build_catalog_redactor(
+                        state,
+                        search_req.pg_password_env.as_deref(),
+                        Some(&search_req.catalog_path),
+                    );
+                    if let Err(msg) =
+                        validate_pg_password_env(search_req.pg_password_env.as_deref())
+                    {
+                        error_json(400, scrub_catalog_str(&redactor, &msg))
+                    } else {
+                        let handle = {
+                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                            backend.catalog_handle()
+                        };
+                        match handle.search(&search_req) {
+                            Ok(out) => json_response(200, &out),
+                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                        }
+                    }
+                }
+                Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/catalog/facets") => {
+            let base_redactor = build_catalog_redactor(state, None, None);
+            let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
+                Ok(open_req) => {
+                    let redactor = build_catalog_redactor(
+                        state,
+                        open_req.pg_password_env.as_deref(),
+                        Some(&open_req.catalog_path),
+                    );
+                    if let Err(msg) = validate_pg_password_env(open_req.pg_password_env.as_deref())
+                    {
+                        error_json(400, scrub_catalog_str(&redactor, &msg))
+                    } else {
+                        let handle = {
+                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                            backend.catalog_handle()
+                        };
+                        match handle.facets(&open_req) {
+                            Ok(facets) => json_response(200, &facets),
+                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                        }
+                    }
+                }
+                Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/catalog/convert") => {
+            let redactor = build_catalog_redactor(state, None, None);
+            let resp = match read_json_body::<CatalogConvertRequest>(&mut req, MAX_JSON_BODY_BYTES)
+            {
+                Ok(conv_req) => {
+                    let handle = {
+                        let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                        backend.catalog_handle()
+                    };
+                    match handle.convert(&conv_req) {
+                        Ok(mut summary) => {
+                            for d in &mut summary.diagnostics {
+                                d.message = scrub_catalog_str(&redactor, &d.message);
+                            }
+                            for w in &mut summary.warnings {
+                                *w = scrub_catalog_str(&redactor, w);
+                            }
+                            json_response(200, &summary)
+                        }
+                        Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                    }
+                }
+                Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/catalog/sync") => {
+            let base_redactor = build_catalog_redactor(state, None, None);
+            let resp = match read_json_body::<CatalogSyncRequest>(&mut req, MAX_JSON_BODY_BYTES) {
+                Ok(sync_req) => {
+                    let redactor = build_catalog_redactor(
+                        state,
+                        sync_req.pg_password_env.as_deref(),
+                        Some(&sync_req.catalog_path),
+                    );
+                    if let Err(msg) = validate_pg_password_env(sync_req.pg_password_env.as_deref())
+                    {
+                        error_json(400, scrub_catalog_str(&redactor, &msg))
+                    } else {
+                        let handle = {
+                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                            backend.catalog_handle()
+                        };
+                        match handle.sync(&sync_req) {
+                            Ok(mut out) => {
+                                out.sync.hub_uri = scrub_catalog_str(&redactor, &out.sync.hub_uri);
+                                if let Some(st) = &mut out.checkout_status
+                                    && let Some(hub) = &mut st.hub_uri
+                                {
+                                    *hub = scrub_catalog_str(&redactor, hub);
+                                }
+                                json_response(200, &out)
+                            }
+                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                        }
+                    }
+                }
+                Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
+            };
+            let _ = req.respond(resp);
+        }
         (Method::Get, "/api/events") => {
             handle_sse_stream(req, state);
         }
@@ -709,6 +921,13 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let _ = req.respond(error_json(405, "method not allowed"));
         }
     }
+}
+
+fn validate_pg_password_env(env_name: Option<&str>) -> std::result::Result<(), String> {
+    if let Some(name) = env_name.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_env_name(name).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn validate_endpoint_configs(
@@ -989,7 +1208,41 @@ fn scrub_backend_event(ev: &mut BackendEvent, redactor: &Redactor) {
         BackendEvent::Planned { .. }
         | BackendEvent::PlanCancelled { .. }
         | BackendEvent::DoctorUpdated(_)
-        | BackendEvent::RouteLoaded(_) => {}
+        | BackendEvent::RouteLoaded(_)
+        | BackendEvent::CatalogConfigured { .. } => {}
+        BackendEvent::CatalogLoaded {
+            checkout_status, ..
+        } => {
+            if let Some(st) = checkout_status
+                && let Some(hub) = &mut st.hub_uri
+            {
+                *hub = scrub_catalog_str(redactor, hub);
+            }
+        }
+        BackendEvent::CatalogSearchResults { .. } => {}
+        BackendEvent::CatalogConverted { report, .. } => {
+            for d in &mut report.diagnostics {
+                d.message = scrub_catalog_str(redactor, &d.message);
+            }
+            for w in &mut report.warnings {
+                *w = scrub_catalog_str(redactor, w);
+            }
+        }
+        BackendEvent::CatalogSynced {
+            sync,
+            checkout_status,
+            ..
+        } => {
+            sync.hub_uri = scrub_catalog_str(redactor, &sync.hub_uri);
+            if let Some(st) = checkout_status
+                && let Some(hub) = &mut st.hub_uri
+            {
+                *hub = scrub_catalog_str(redactor, hub);
+            }
+        }
+        BackendEvent::CatalogFailed { error, .. } => {
+            *error = scrub_catalog_str(redactor, error);
+        }
     }
 }
 

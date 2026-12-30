@@ -3,6 +3,7 @@
 //! and non-blocking backend abstraction for the Mudroom Transport UI.
 
 pub mod backend;
+pub mod catalog;
 pub mod doctor;
 pub mod layout;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,6 +13,7 @@ pub mod remote_backend;
 pub mod state;
 
 pub use backend::*;
+pub use catalog::*;
 pub use doctor::*;
 pub use layout::*;
 #[cfg(not(target_arch = "wasm32"))]

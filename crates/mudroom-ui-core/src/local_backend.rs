@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -8,9 +9,18 @@ use std::time::{Duration, Instant};
 
 use libimg_core::ImgResult;
 use libimg_io::{ByteSink, ByteSource, CancellationToken, SlabPoolStats};
+use mudroom_catalog::{
+    ActorId, Asset, CatalogCheckout, CatalogCheckoutStatus, CatalogFormat, CatalogSearchHit,
+    CatalogSearchQuery, CatalogState, CatalogStore, CheckoutMode, CollectionKind,
+    ConversionDirection, ConversionReport, ExportOptions, FidelityTier, Flag, ImportOptions,
+    PostgresCatalogStore, PostgresHubConfig, SqliteCatalogStore, TransportCatalogStore,
+    convert_catalog as run_convert_catalog, import_with_format, redact_uri_credentials,
+    sync_with_events,
+};
 use mudroom_core::{
     AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig,
     PathTransform, RelPath, Result as MudroomResult, TransferError, TransferStatus,
+    validate_env_name,
 };
 use mudroom_transport::{
     BatchTransferRequest, CommitOutcome, DestEndpoint, HttpConfig, ListingResult, OpenedRandom,
@@ -22,6 +32,13 @@ use crate::backend::{
     BackendEvent, DestLaneProgress, LaneStatus, MAX_RECENT_ERRORS, PROGRESS_COALESCE_INTERVAL_MS,
     PlanBackendRequest, PoolTelemetry, TransferBackendRequest, TransferErrorEntry,
     TransferRunState, TransferSnapshot, TransportUiBackend,
+};
+use crate::catalog::{
+    CatalogAssetRow, CatalogCheckoutMode, CatalogCheckoutUiStatus, CatalogConversionSummary,
+    CatalogConvertRequest, CatalogDiagnosticRow, CatalogFacetEntry, CatalogFacets,
+    CatalogFidelityTier, CatalogFormatUi, CatalogJudgmentCallRow, CatalogLocationSummary,
+    CatalogOpenRequest, CatalogOpenResponse, CatalogSearchRequest, CatalogSearchResponse,
+    CatalogSyncRequest, CatalogSyncResponse, CatalogSyncSummary, CatalogVariantSummary,
 };
 use crate::doctor::{
     DoctorRequest, DoctorSummary, EnvVarPresence, check_endpoint_credential_isolation,
@@ -93,8 +110,27 @@ impl JobCancelHandle {
     }
 }
 
+/// Cached opened catalog state + disposable SQLite FTS5 index for fast repeat searches.
+struct CachedCatalog {
+    key: String,
+    state: CatalogState,
+    store: SqliteCatalogStore,
+    checkout_status: Option<CatalogCheckoutUiStatus>,
+}
+
+/// Thread-safe handle allowing HTTP handlers or background workers to execute catalog
+/// open/search/convert/sync without holding the [`LocalBackend`] mutex.
+#[derive(Clone)]
+pub struct CatalogEngineHandle {
+    cache: Arc<Mutex<Option<CachedCatalog>>>,
+    cloud: CloudConfig,
+    nas: NasConfig,
+}
+
 /// Non-blocking local backend running [`TransportEngine`] on background worker threads
 /// and publishing coalesced 30 Hz progress snapshots without blocking the UI thread.
+type RepaintCallback = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 pub struct LocalBackend {
     next_id: u64,
     tx: SyncSender<BackendEvent>,
@@ -103,6 +139,10 @@ pub struct LocalBackend {
     cancellations: Arc<Mutex<HashMap<u64, Arc<JobCancelHandle>>>>,
     open_source: SourceOpener,
     open_dest: DestOpener,
+    catalog_cache: Arc<Mutex<Option<CachedCatalog>>>,
+    cloud: CloudConfig,
+    nas: NasConfig,
+    repaint_cb: RepaintCallback,
 }
 
 impl Default for LocalBackend {
@@ -126,6 +166,32 @@ impl LocalBackend {
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             open_source,
             open_dest,
+            catalog_cache: Arc::new(Mutex::new(None)),
+            cloud: CloudConfig::default(),
+            nas: NasConfig::default(),
+            repaint_cb: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_configs(mut self, cloud: CloudConfig, nas: NasConfig) -> Self {
+        self.cloud = cloud;
+        self.nas = nas;
+        self
+    }
+
+    /// Returns a cloneable catalog handle that runs without holding the backend lock.
+    pub fn catalog_handle(&self) -> CatalogEngineHandle {
+        CatalogEngineHandle {
+            cache: Arc::clone(&self.catalog_cache),
+            cloud: self.cloud.clone(),
+            nas: self.nas.clone(),
+        }
+    }
+
+    fn wake_ui(repaint_cb: &RepaintCallback) {
+        let cb = repaint_cb.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(cb) = cb {
+            cb();
         }
     }
 }
@@ -235,6 +301,140 @@ impl TransportUiBackend for LocalBackend {
 
     fn doctor_summary(&self, req: &DoctorRequest) -> DoctorSummary {
         evaluate_doctor_with_lookup(req, env_var_presence)
+    }
+
+    fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.repaint_cb.lock().unwrap_or_else(|p| p.into_inner()) = Some(cb);
+    }
+
+    fn load_catalog(&mut self, req: CatalogOpenRequest) -> Result<u64, String> {
+        if let Some(env_name) = req
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_env_name(env_name).map_err(|e| e.to_string())?;
+        }
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let tx = self.tx.clone();
+        let handle = self.catalog_handle();
+        let repaint = Arc::clone(&self.repaint_cb);
+        thread::spawn(move || {
+            let ev = match handle.open(&req) {
+                Ok(resp) => BackendEvent::CatalogLoaded {
+                    job_id,
+                    catalog_id: resp.catalog_id,
+                    backend: resp.backend,
+                    hits: resp.hits,
+                    facets: resp.facets,
+                    checkout_status: resp.checkout_status,
+                },
+                Err(error) => BackendEvent::CatalogFailed {
+                    job_id,
+                    operation: "open".to_owned(),
+                    error,
+                },
+            };
+            let _ = tx.send(ev);
+            Self::wake_ui(&repaint);
+        });
+        Ok(job_id)
+    }
+
+    fn search_catalog(&mut self, req: CatalogSearchRequest) -> Result<u64, String> {
+        if let Some(env_name) = req
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_env_name(env_name).map_err(|e| e.to_string())?;
+        }
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let tx = self.tx.clone();
+        let handle = self.catalog_handle();
+        let repaint = Arc::clone(&self.repaint_cb);
+        thread::spawn(move || {
+            let ev = match handle.search(&req) {
+                Ok(resp) => BackendEvent::CatalogSearchResults {
+                    job_id,
+                    catalog_id: resp.catalog_id,
+                    backend: resp.backend,
+                    query: resp.query,
+                    total: resp.total,
+                    elapsed_us: resp.elapsed_us,
+                    hits: resp.hits,
+                    facets: resp.facets,
+                },
+                Err(error) => BackendEvent::CatalogFailed {
+                    job_id,
+                    operation: "search".to_owned(),
+                    error,
+                },
+            };
+            let _ = tx.send(ev);
+            Self::wake_ui(&repaint);
+        });
+        Ok(job_id)
+    }
+
+    fn convert_catalog(&mut self, req: CatalogConvertRequest) -> Result<u64, String> {
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let tx = self.tx.clone();
+        let handle = self.catalog_handle();
+        let repaint = Arc::clone(&self.repaint_cb);
+        thread::spawn(move || {
+            let ev = match handle.convert(&req) {
+                Ok(report) => BackendEvent::CatalogConverted { job_id, report },
+                Err(error) => BackendEvent::CatalogFailed {
+                    job_id,
+                    operation: "convert".to_owned(),
+                    error,
+                },
+            };
+            let _ = tx.send(ev);
+            Self::wake_ui(&repaint);
+        });
+        Ok(job_id)
+    }
+
+    fn sync_catalog(&mut self, req: CatalogSyncRequest) -> Result<u64, String> {
+        if let Some(env_name) = req
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_env_name(env_name).map_err(|e| e.to_string())?;
+        }
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let tx = self.tx.clone();
+        let handle = self.catalog_handle();
+        let repaint = Arc::clone(&self.repaint_cb);
+        thread::spawn(move || {
+            let ev = match handle.sync(&req) {
+                Ok(resp) => BackendEvent::CatalogSynced {
+                    job_id,
+                    sync: resp.sync,
+                    checkout_status: resp.checkout_status,
+                    hits: resp.hits,
+                    facets: resp.facets,
+                },
+                Err(error) => BackendEvent::CatalogFailed {
+                    job_id,
+                    operation: "sync".to_owned(),
+                    error,
+                },
+            };
+            let _ = tx.send(ev);
+            Self::wake_ui(&repaint);
+        });
+        Ok(job_id)
     }
 }
 
@@ -1161,5 +1361,898 @@ impl StagedSink for ObservedSink {
             inner.abort();
         }
         self.mark_finished();
+    }
+}
+
+fn cache_key_for(catalog_path: &str, hub_uri: Option<&str>) -> String {
+    let p = catalog_path.trim();
+    if !p.is_empty() {
+        format!("path:{p}")
+    } else {
+        format!("hub:{}", hub_uri.map(str::trim).unwrap_or_default())
+    }
+}
+
+fn default_catalog_id(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_end_matches(".mudroom.cat").trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mudroom")
+        .to_owned()
+}
+
+fn infer_target_format(path: &Path) -> Result<CatalogFormat, String> {
+    if !path.exists() && path.extension().is_none() {
+        return Ok(CatalogFormat::Xmp);
+    }
+    CatalogFormat::infer_from_path(path).map_err(|e| redact_uri_credentials(&e.to_string()))
+}
+
+fn to_catalog_format(fmt: CatalogFormatUi) -> CatalogFormat {
+    match fmt {
+        CatalogFormatUi::Canonical => CatalogFormat::Canonical,
+        CatalogFormatUi::Lightroom => CatalogFormat::Lightroom,
+        CatalogFormatUi::CaptureOne => CatalogFormat::CaptureOne,
+        CatalogFormatUi::Darktable => CatalogFormat::Darktable,
+        CatalogFormatUi::DigiKam => CatalogFormat::DigiKam,
+        CatalogFormatUi::PhotoMechanic => CatalogFormat::PhotoMechanic,
+        CatalogFormatUi::ApplePhotos => CatalogFormat::ApplePhotos,
+        CatalogFormatUi::Xmp => CatalogFormat::Xmp,
+    }
+}
+
+fn to_ui_fidelity(tier: FidelityTier) -> CatalogFidelityTier {
+    match tier {
+        FidelityTier::Lossless => CatalogFidelityTier::Lossless,
+        FidelityTier::Approximate => CatalogFidelityTier::Approximate,
+        FidelityTier::Passthrough => CatalogFidelityTier::Passthrough,
+    }
+}
+
+fn to_ui_checkout_mode(mode: CheckoutMode) -> CatalogCheckoutMode {
+    match mode {
+        CheckoutMode::Online => CatalogCheckoutMode::Online,
+        CheckoutMode::Offline => CatalogCheckoutMode::Offline,
+    }
+}
+
+fn checkout_status_to_ui(
+    st: &CatalogCheckoutStatus,
+    pg_password_env: Option<&str>,
+) -> CatalogCheckoutUiStatus {
+    CatalogCheckoutUiStatus {
+        catalog_id: st.catalog_id.clone(),
+        source_kind: "checkout".to_owned(),
+        mode: to_ui_checkout_mode(st.mode),
+        actor_id: Some(st.actor_id.to_string()),
+        hub_uri: st.hub_uri.as_deref().map(redact_uri_credentials),
+        pg_password_env: pg_password_env.map(ToOwned::to_owned),
+        pending_local_events: st.pending_local_events,
+        total_events: st.total_events,
+        assets: st.assets,
+        collections: st.collections,
+        cache_present: st.cache_present,
+    }
+}
+
+fn summarize_edit(
+    delta: &mudroom_catalog::EditDelta,
+    foreign: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(ev) = delta.ev_delta {
+        parts.push(format!("EV {ev:+.2}"));
+    }
+    if let Some(wb) = delta.wb_temp_k {
+        parts.push(format!("WB {wb:.0}K"));
+    }
+    if let Some(c) = delta.contrast {
+        parts.push(format!("Contrast {c:+.0}"));
+    }
+    if let Some(s) = delta.saturation {
+        parts.push(format!("Sat {s:+.0}"));
+    }
+    if delta.crop.is_some() {
+        parts.push("Crop".to_owned());
+    }
+    if !foreign.is_empty() {
+        let keys: Vec<&str> = foreign.keys().map(String::as_str).collect();
+        parts.push(format!("passthrough:[{}]", keys.join(",")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn collections_for_asset_map(state: &CatalogState) -> HashMap<AssetId, Vec<String>> {
+    let assets = state.active_assets();
+    let cols = state.active_collections();
+    let mut map: HashMap<AssetId, Vec<String>> = HashMap::new();
+    for col in cols {
+        match &col.kind {
+            CollectionKind::Static { items } => {
+                let mut seen = HashSet::new();
+                for item in items {
+                    if seen.insert(item.asset_id) {
+                        map.entry(item.asset_id).or_default().push(col.name.clone());
+                    }
+                }
+            }
+            CollectionKind::Smart { query } => {
+                for asset in &assets {
+                    if query.matches(asset) {
+                        map.entry(asset.id).or_default().push(col.name.clone());
+                    }
+                }
+            }
+            CollectionKind::Container => {}
+        }
+    }
+    map
+}
+
+fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAssetRow {
+    let mut filenames = Vec::new();
+    let mut seen_fn = BTreeSet::new();
+    let mut locations = Vec::with_capacity(asset.locations.len());
+    for loc in &asset.locations {
+        let fname = loc.rel_path.file_name().to_owned();
+        if !fname.is_empty() && seen_fn.insert(fname.clone()) {
+            filenames.push(fname);
+        }
+        let endpoint = redact_uri_credentials(loc.endpoint_uri.as_str());
+        let rel_path = loc.rel_path.to_string();
+        let raw = format!("{endpoint}/{rel_path}");
+        locations.push(CatalogLocationSummary {
+            endpoint,
+            rel_path,
+            present: loc.present,
+            raw,
+        });
+    }
+    let short_id = asset.id.short_hex_8();
+    let primary_filename = filenames
+        .first()
+        .cloned()
+        .unwrap_or_else(|| short_id.clone());
+
+    let mut variants: Vec<CatalogVariantSummary> = asset
+        .variants
+        .values()
+        .map(|v| CatalogVariantSummary {
+            variant_id: v.id.to_string(),
+            name: v.name.clone(),
+            is_master: v.is_master,
+            look_profile_id: v.look_profile_id.clone(),
+            edit_summary: summarize_edit(&v.edit_delta, &v.foreign_passthrough),
+        })
+        .collect();
+    if variants.is_empty() {
+        variants.push(CatalogVariantSummary {
+            variant_id: "master".to_owned(),
+            name: Some("Master".to_owned()),
+            is_master: true,
+            look_profile_id: None,
+            edit_summary: None,
+        });
+    }
+
+    CatalogAssetRow {
+        asset_id: asset.id.to_hex(),
+        short_id,
+        filenames,
+        primary_filename,
+        title: asset.metadata.title.clone(),
+        description: asset.metadata.description.clone(),
+        rating: asset.metadata.rating.as_i8(),
+        flag: asset.metadata.flag.as_str().to_owned(),
+        color_label: asset
+            .metadata
+            .color_label
+            .as_ref()
+            .map(|c| c.as_str().to_owned()),
+        tags: asset
+            .metadata
+            .tags
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect(),
+        collections: col_names.to_vec(),
+        locations,
+        variants,
+        camera_make: asset.metadata.camera_make.clone(),
+        camera_model: asset.metadata.camera_model.clone(),
+        lens: asset.metadata.lens.clone(),
+        capture_time: asset.metadata.capture_time.clone(),
+        format: asset.format.clone(),
+        byte_len: asset.byte_len,
+        score,
+    }
+}
+
+fn hit_to_row(
+    hit: &CatalogSearchHit,
+    asset_map: Option<&HashMap<AssetId, &Asset>>,
+    col_map: Option<&HashMap<AssetId, Vec<String>>>,
+) -> CatalogAssetRow {
+    if let Some(assets) = asset_map
+        && let Some(asset) = assets.get(&hit.asset_id)
+    {
+        let cols = col_map
+            .and_then(|m| m.get(&hit.asset_id))
+            .map_or(&[][..], Vec::as_slice);
+        return asset_to_row(asset, cols, hit.score);
+    }
+
+    let short_id = hit.asset_id.short_hex_8();
+    let primary_filename = hit
+        .filenames
+        .first()
+        .cloned()
+        .unwrap_or_else(|| short_id.clone());
+    let locations = hit
+        .locations
+        .iter()
+        .map(|raw| {
+            let clean = redact_uri_credentials(raw);
+            let (endpoint, rel_path) = if let Some((ep, rel)) = clean.rsplit_once('/') {
+                (ep.to_owned(), rel.to_owned())
+            } else {
+                (clean.clone(), String::new())
+            };
+            CatalogLocationSummary {
+                endpoint,
+                rel_path,
+                present: true,
+                raw: clean,
+            }
+        })
+        .collect();
+    CatalogAssetRow {
+        asset_id: hit.asset_id.to_hex(),
+        short_id,
+        filenames: hit.filenames.clone(),
+        primary_filename,
+        title: hit.title.clone(),
+        description: hit.description.clone(),
+        rating: hit.rating.as_i8(),
+        flag: hit.flag.as_str().to_owned(),
+        color_label: hit.color_label.as_ref().map(|c| c.as_str().to_owned()),
+        tags: hit.tags.iter().map(|t| t.as_str().to_owned()).collect(),
+        collections: hit.collections.clone(),
+        locations,
+        variants: vec![CatalogVariantSummary {
+            variant_id: "master".to_owned(),
+            name: Some("Master".to_owned()),
+            is_master: true,
+            look_profile_id: None,
+            edit_summary: None,
+        }],
+        camera_make: hit.camera_make.clone(),
+        camera_model: hit.camera_model.clone(),
+        lens: hit.lens.clone(),
+        capture_time: None,
+        format: None,
+        byte_len: None,
+        score: hit.score,
+    }
+}
+
+fn hits_from_state(state: &CatalogState, limit: usize) -> Vec<CatalogAssetRow> {
+    let col_map = collections_for_asset_map(state);
+    state
+        .active_assets()
+        .into_iter()
+        .take(limit)
+        .map(|asset| {
+            let cols = col_map.get(&asset.id).map_or(&[][..], Vec::as_slice);
+            asset_to_row(&asset, cols, 0.0)
+        })
+        .collect()
+}
+
+fn build_facets_from_state(state: &CatalogState) -> CatalogFacets {
+    let assets = state.active_assets();
+    let cols = state.active_collections();
+
+    let mut loc_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for asset in &assets {
+        let mut per_asset_loc: BTreeMap<String, bool> = BTreeMap::new();
+        for loc in &asset.locations {
+            let ep = redact_uri_credentials(loc.endpoint_uri.as_str());
+            let entry = per_asset_loc.entry(ep).or_insert(false);
+            if loc.present {
+                *entry = true;
+            }
+        }
+        for (ep, any_present) in per_asset_loc {
+            let entry = loc_counts.entry(ep).or_insert((0, 0));
+            entry.0 += 1;
+            if any_present {
+                entry.1 += 1;
+            }
+        }
+        for tag in &asset.metadata.tags {
+            *tag_counts.entry(tag.as_str().to_owned()).or_insert(0) += 1;
+        }
+    }
+
+    let mut locations: Vec<CatalogFacetEntry> = loc_counts
+        .into_iter()
+        .map(|(name, (count, online_count))| CatalogFacetEntry {
+            name,
+            count,
+            online_count,
+        })
+        .collect();
+    locations.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
+    let mut tags: Vec<CatalogFacetEntry> = tag_counts
+        .into_iter()
+        .map(|(name, count)| CatalogFacetEntry {
+            name,
+            count,
+            online_count: count,
+        })
+        .collect();
+    tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
+    let mut collections: Vec<CatalogFacetEntry> = cols
+        .iter()
+        .map(|col| {
+            let count = match &col.kind {
+                CollectionKind::Static { items } => items
+                    .iter()
+                    .map(|i| i.asset_id)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                CollectionKind::Smart { query } => {
+                    assets.iter().filter(|a| query.matches(a)).count()
+                }
+                CollectionKind::Container => 0,
+            };
+            CatalogFacetEntry {
+                name: col.name.clone(),
+                count,
+                online_count: count,
+            }
+        })
+        .collect();
+    collections.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
+    CatalogFacets {
+        total_assets: assets.len(),
+        total_collections: cols.len(),
+        locations,
+        tags,
+        collections,
+    }
+}
+
+fn is_postgres_uri(uri: &str) -> bool {
+    let low = uri.trim().to_ascii_lowercase();
+    low.starts_with("postgres://") || low.starts_with("postgresql://")
+}
+
+fn open_remote_hub(
+    uri: &str,
+    catalog_id: &str,
+    pg_password_env: Option<&str>,
+    cloud: &CloudConfig,
+    nas: &NasConfig,
+    readonly: bool,
+) -> Result<(Box<dyn CatalogStore>, String), String> {
+    if let Some(env_name) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_env_name(env_name).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+    }
+    let redacted = redact_uri_credentials(uri);
+    if is_postgres_uri(uri) {
+        let pg_cfg = PostgresHubConfig::parse(uri, catalog_id, pg_password_env)
+            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        let store = if readonly {
+            PostgresCatalogStore::connect_readonly(pg_cfg)
+        } else {
+            PostgresCatalogStore::connect(pg_cfg)
+        }
+        .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        Ok((Box::new(store), redacted))
+    } else {
+        let ep = EndpointUri::parse(uri).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        let store =
+            TransportCatalogStore::open_with(&ep, catalog_id, &HttpConfig::default(), cloud, nas)
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        Ok((Box::new(store), redacted))
+    }
+}
+
+fn collect_diagnostics(report: &ConversionReport, out: &mut Vec<CatalogDiagnosticRow>) {
+    let dir = match report.direction {
+        ConversionDirection::Import => "import",
+        ConversionDirection::Export => "export",
+    };
+    for d in &report.diagnostics {
+        out.push(CatalogDiagnosticRow {
+            direction: dir.to_owned(),
+            tier: to_ui_fidelity(d.tier),
+            field: d.field.clone(),
+            asset_id: d.asset_id.map(|id| id.short_hex_8()),
+            path: d.path.clone(),
+            message: redact_uri_credentials(&d.message),
+        });
+    }
+}
+
+fn summarize_star_conversion(
+    rep: mudroom_catalog::StarConversionReport,
+    dry_run: bool,
+) -> CatalogConversionSummary {
+    let mut diagnostics = Vec::new();
+    collect_diagnostics(&rep.import, &mut diagnostics);
+    collect_diagnostics(&rep.export, &mut diagnostics);
+
+    let lossless_count = rep.import.count_tier(FidelityTier::Lossless)
+        + rep.export.count_tier(FidelityTier::Lossless);
+    let approximate_count = rep.import.count_tier(FidelityTier::Approximate)
+        + rep.export.count_tier(FidelityTier::Approximate);
+    let passthrough_count = rep.import.count_tier(FidelityTier::Passthrough)
+        + rep.export.count_tier(FidelityTier::Passthrough);
+
+    let mut judgment_calls = Vec::new();
+    let mut seen_jc = BTreeSet::new();
+    for jc in rep
+        .import
+        .judgment_calls
+        .iter()
+        .chain(rep.export.judgment_calls.iter())
+    {
+        let key = format!("{}:{}", jc.topic, jc.decision);
+        if seen_jc.insert(key) {
+            judgment_calls.push(CatalogJudgmentCallRow {
+                topic: jc.topic.clone(),
+                policy_choice: jc.decision.clone(),
+                fidelity: to_ui_fidelity(jc.tier),
+                note: jc.rationale.clone(),
+            });
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    for c in rep
+        .import
+        .conflicts
+        .iter()
+        .chain(rep.export.conflicts.iter())
+    {
+        conflicts.push(format!("{}: {}", c.target, c.message));
+    }
+    let mut warnings = Vec::new();
+    for w in rep.import.warnings.iter().chain(rep.export.warnings.iter()) {
+        warnings.push(redact_uri_credentials(w));
+    }
+
+    CatalogConversionSummary {
+        source_format: rep.source_format.as_str().to_owned(),
+        target_format: rep.target_format.as_str().to_owned(),
+        catalog_id: rep.catalog_id,
+        dry_run,
+        assets_processed: rep.import.assets_processed.max(rep.export.assets_processed),
+        assets_created: rep.export.assets_created,
+        assets_updated: rep.export.assets_updated,
+        assets_skipped: rep.export.assets_skipped,
+        collections_processed: rep
+            .import
+            .collections_processed
+            .max(rep.export.collections_processed),
+        sidecars_written: rep.export.sidecars_written,
+        lossless_count,
+        approximate_count,
+        passthrough_count,
+        diagnostics,
+        judgment_calls,
+        conflicts,
+        warnings,
+    }
+}
+
+impl CatalogEngineHandle {
+    pub fn open(&self, req: &CatalogOpenRequest) -> Result<CatalogOpenResponse, String> {
+        if let Some(env_name) = req
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_env_name(env_name).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        }
+        let raw_path = req.catalog_path.trim();
+        let hub_opt = req
+            .hub_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (state, store, backend, checkout_status) = if !raw_path.is_empty() {
+            let path = Path::new(raw_path);
+            if path.is_dir() && path.join(mudroom_catalog::CATALOG_MANIFEST_NAME).is_file() {
+                let checkout = CatalogCheckout::open(path, None)
+                    .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                let store = if req.rebuild_cache {
+                    checkout.rebuild_cache()
+                } else {
+                    checkout.open_or_rebuild_cache()
+                }
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                let (state, _) = checkout
+                    .load_canonical_state()
+                    .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                let st = checkout
+                    .status()
+                    .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                let ui_st =
+                    checkout_status_to_ui(&st, checkout.manifest().pg_password_env.as_deref());
+                (state, store, "sqlite_fts5".to_owned(), Some(ui_st))
+            } else {
+                let fmt = CatalogFormat::infer_from_path(path)
+                    .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                let actor = ActorId::parse("mudroom-ui").map_err(|e| e.to_string())?;
+                let cat_id = default_catalog_id(path);
+                let mut opts = ImportOptions::new(actor, cat_id);
+                opts.ignore_locks = req.ignore_locks;
+                let imported = import_with_format(fmt, path, &opts)
+                    .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                let store = SqliteCatalogStore::open_in_memory()
+                    .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                store
+                    .rebuild_from_state(&imported.state)
+                    .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                (
+                    imported.state,
+                    store,
+                    format!("{} (sqlite_fts5)", fmt.as_str()),
+                    None,
+                )
+            }
+        } else if let Some(hub_uri) = hub_opt {
+            let (remote, _) = open_remote_hub(
+                hub_uri,
+                "mudroom",
+                req.pg_password_env.as_deref(),
+                &self.cloud,
+                &self.nas,
+                true,
+            )?;
+            let state = remote
+                .load_state()
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            let store = SqliteCatalogStore::open_in_memory()
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            store
+                .rebuild_from_state(&state)
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            let backend_name = if is_postgres_uri(hub_uri) {
+                "postgres (sqlite_fts5)"
+            } else {
+                "transport (sqlite_fts5)"
+            };
+            (state, store, backend_name.to_owned(), None)
+        } else {
+            return Err("specify a catalog path or hub URI".to_owned());
+        };
+
+        let catalog_id = state.catalog_id.clone();
+        let facets = build_facets_from_state(&state);
+        let hits = hits_from_state(&state, 200);
+        let key = cache_key_for(raw_path, hub_opt);
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(CachedCatalog {
+                key,
+                state,
+                store,
+                checkout_status: checkout_status.clone(),
+            });
+        }
+
+        Ok(CatalogOpenResponse {
+            catalog_id,
+            backend,
+            hits,
+            facets,
+            checkout_status,
+        })
+    }
+
+    pub fn facets(&self, req: &CatalogOpenRequest) -> Result<CatalogFacets, String> {
+        let key = cache_key_for(&req.catalog_path, req.hub_uri.as_deref());
+        {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.key == key
+                && !req.rebuild_cache
+            {
+                return Ok(build_facets_from_state(&cached.state));
+            }
+        }
+        Ok(self.open(req)?.facets)
+    }
+
+    pub fn search(&self, req: &CatalogSearchRequest) -> Result<CatalogSearchResponse, String> {
+        if let Some(env_name) = req
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_env_name(env_name).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        }
+        let started = Instant::now();
+        let raw_path = req.catalog_path.trim();
+        let hub_opt = req
+            .hub_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let key = cache_key_for(raw_path, hub_opt);
+
+        let flag = req
+            .flag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Flag::from_str)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let effective_limit = req.limit.clamp(1, 10_000);
+        let query = CatalogSearchQuery {
+            text: req.query.clone(),
+            min_rating: req.min_rating,
+            flag,
+            color_label: req
+                .color_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            tag: req
+                .tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            collection: req
+                .collection
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            limit: if req.location.is_some() {
+                (effective_limit * 5).clamp(200, 10_000)
+            } else {
+                effective_limit
+            },
+        };
+
+        // Ensure cache is warm for the target path/hub.
+        let need_open = {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            !guard.as_ref().is_some_and(|c| c.key == key)
+        };
+        if need_open {
+            self.open(&CatalogOpenRequest {
+                catalog_path: raw_path.to_owned(),
+                hub_uri: hub_opt.map(ToOwned::to_owned),
+                pg_password_env: req.pg_password_env.clone(),
+                ignore_locks: req.ignore_locks,
+                rebuild_cache: false,
+            })?;
+        }
+
+        let (catalog_id, backend, mut rows, facets) = {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let cached = guard
+                .as_ref()
+                .ok_or_else(|| "catalog cache unavailable".to_owned())?;
+            let raw_hits = cached
+                .store
+                .search_with_query(&query)
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            let active = cached.state.active_assets();
+            let asset_map: HashMap<AssetId, &Asset> = active.iter().map(|a| (a.id, a)).collect();
+            let col_map = collections_for_asset_map(&cached.state);
+            let rows: Vec<CatalogAssetRow> = raw_hits
+                .iter()
+                .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map)))
+                .collect();
+            let backend_name = if cached.checkout_status.is_some() {
+                "sqlite_fts5".to_owned()
+            } else {
+                "cached_sqlite_fts5".to_owned()
+            };
+            (
+                cached.state.catalog_id.clone(),
+                backend_name,
+                rows,
+                Some(build_facets_from_state(&cached.state)),
+            )
+        };
+
+        if let Some(loc_filter) = req
+            .location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rows.retain(|row| {
+                row.locations
+                    .iter()
+                    .any(|l| l.endpoint == loc_filter || l.raw.contains(loc_filter))
+            });
+            rows.truncate(effective_limit);
+        }
+
+        let total = rows.len();
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(CatalogSearchResponse {
+            catalog_id,
+            backend,
+            query: req.query.clone(),
+            total,
+            elapsed_us,
+            hits: rows,
+            facets,
+        })
+    }
+
+    pub fn convert(&self, req: &CatalogConvertRequest) -> Result<CatalogConversionSummary, String> {
+        let src = Path::new(req.src_path.trim());
+        let dst = Path::new(req.dst_path.trim());
+        if req.src_path.trim().is_empty() {
+            return Err("source catalog path is required".to_owned());
+        }
+        if req.dst_path.trim().is_empty() && !req.dry_run {
+            return Err("destination catalog path is required".to_owned());
+        }
+        let src_fmt = match req.from_fmt {
+            Some(f) => to_catalog_format(f),
+            None => CatalogFormat::infer_from_path(src)
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?,
+        };
+        let dst_fmt = match req.to_fmt {
+            Some(f) => to_catalog_format(f),
+            None => infer_target_format(dst)?,
+        };
+        let actor = ActorId::parse("mudroom-ui").map_err(|e| e.to_string())?;
+        let mut import_opts = ImportOptions::new(actor, default_catalog_id(src));
+        import_opts.ignore_locks = req.ignore_locks;
+        import_opts.include_lossless_diagnostics = true;
+
+        let export_opts = ExportOptions {
+            dry_run: req.dry_run,
+            allow_db_copy_write: req.allow_db_copy_write,
+            include_lossless_diagnostics: true,
+            ..ExportOptions::default()
+        };
+
+        let (_, report) =
+            run_convert_catalog(src_fmt, src, dst_fmt, dst, &import_opts, &export_opts)
+                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+
+        Ok(summarize_star_conversion(report, req.dry_run))
+    }
+
+    pub fn sync(&self, req: &CatalogSyncRequest) -> Result<CatalogSyncResponse, String> {
+        if let Some(env_name) = req
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_env_name(env_name).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        }
+        let raw_path = req.catalog_path.trim();
+        if raw_path.is_empty() {
+            return Err("checkout directory path is required to sync".to_owned());
+        }
+        let mut checkout = CatalogCheckout::open(raw_path, None)
+            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        if let Some(env_name) = checkout
+            .manifest()
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_env_name(env_name).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        }
+
+        let hub_uri = req
+            .hub_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(checkout.manifest().hub_uri.as_deref())
+            .ok_or_else(|| "no hub URI configured in checkout manifest; pass hub_uri".to_owned())?
+            .to_owned();
+        let pg_env = req
+            .pg_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(checkout.manifest().pg_password_env.as_deref())
+            .map(str::to_owned);
+
+        if is_postgres_uri(&hub_uri) && hub_uri.contains("[REDACTED]") && pg_env.is_none() {
+            return Err(format!(
+                "manifest hub URI '{}' has redacted credentials; specify pg_password_env or full hub_uri",
+                redact_uri_credentials(&hub_uri)
+            ));
+        }
+
+        let cache = checkout
+            .rebuild_cache()
+            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        let (remote, redacted_hub) = open_remote_hub(
+            &hub_uri,
+            &checkout.manifest().catalog_id,
+            pg_env.as_deref(),
+            &self.cloud,
+            &self.nas,
+            false,
+        )?;
+        let detail = sync_with_events(&cache, remote.as_ref())
+            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        checkout
+            .record_synced(
+                &detail.pushed_events,
+                &detail.pulled_events,
+                &detail.remote_watermarks,
+            )
+            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+
+        let status_after = checkout
+            .status()
+            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        let (state, _) = checkout
+            .load_canonical_state()
+            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+        let ui_status = checkout_status_to_ui(
+            &status_after,
+            checkout.manifest().pg_password_env.as_deref(),
+        );
+        let facets = build_facets_from_state(&state);
+        let hits = hits_from_state(&state, 200);
+        let rep = detail.report;
+
+        let sync_summary = CatalogSyncSummary {
+            hub_uri: redacted_hub,
+            mode: to_ui_checkout_mode(status_after.mode),
+            catalog_id: rep.catalog_id,
+            pushed_events: rep.pushed_events,
+            pulled_events: rep.pulled_events,
+            pending_local_events: status_after.pending_local_events,
+            local_assets: rep.local_assets,
+            remote_assets: rep.remote_assets,
+            local_collections: rep.local_collections,
+            remote_collections: rep.remote_collections,
+            converged: rep.converged,
+        };
+
+        let key = cache_key_for(raw_path, None);
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(CachedCatalog {
+                key,
+                state,
+                store: cache,
+                checkout_status: Some(ui_status.clone()),
+            });
+        }
+
+        Ok(CatalogSyncResponse {
+            sync: sync_summary,
+            checkout_status: Some(ui_status),
+            hits,
+            facets,
+        })
     }
 }

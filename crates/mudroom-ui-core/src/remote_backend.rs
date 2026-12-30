@@ -8,6 +8,10 @@ use crate::backend::{
     BackendEvent, PlanBackendRequest, TransferBackendRequest, TransferRunState, TransferSnapshot,
     TransportUiBackend,
 };
+use crate::catalog::{
+    CatalogConversionSummary, CatalogConvertRequest, CatalogOpenRequest, CatalogOpenResponse,
+    CatalogSearchRequest, CatalogSearchResponse, CatalogSyncRequest, CatalogSyncResponse,
+};
 use crate::doctor::{DoctorRequest, DoctorSummary, EnvVarPresence, evaluate_doctor_with_lookup};
 use crate::state::RouteBuilderState;
 
@@ -143,9 +147,16 @@ fn event_job_id(ev: &BackendEvent) -> Option<u64> {
         BackendEvent::Planned { job_id, .. }
         | BackendEvent::PlanCancelled { job_id }
         | BackendEvent::PlanFailed { job_id, .. }
-        | BackendEvent::Finished { job_id, .. } => Some(*job_id),
+        | BackendEvent::Finished { job_id, .. }
+        | BackendEvent::CatalogLoaded { job_id, .. }
+        | BackendEvent::CatalogSearchResults { job_id, .. }
+        | BackendEvent::CatalogConverted { job_id, .. }
+        | BackendEvent::CatalogSynced { job_id, .. }
+        | BackendEvent::CatalogFailed { job_id, .. } => Some(*job_id),
         BackendEvent::Progress(snap) => Some(snap.job_id),
-        BackendEvent::DoctorUpdated(_) | BackendEvent::RouteLoaded(_) => None,
+        BackendEvent::DoctorUpdated(_)
+        | BackendEvent::RouteLoaded(_)
+        | BackendEvent::CatalogConfigured { .. } => None,
     }
 }
 
@@ -337,6 +348,7 @@ impl RemoteHttpBackend {
         }
         let sse_url = self.endpoint("/api/events");
         let cfg_url = self.endpoint("/api/config");
+        let cat_cfg_url = self.endpoint("/api/catalog/config");
         let shared = Arc::clone(&self.shared);
         let shutdown = Arc::clone(&self.shutdown);
         let token = self.auth_token.clone();
@@ -344,15 +356,35 @@ impl RemoteHttpBackend {
         #[cfg(target_arch = "wasm32")]
         {
             wasm_impl::start_sse(self.sse_instance_id, sse_url, Arc::clone(&shared));
-            wasm_impl::fetch_initial_config(cfg_url, token, shared);
+            wasm_impl::fetch_initial_config(cfg_url, token.clone(), Arc::clone(&shared));
+            wasm_impl::fetch_catalog_config(cat_cfg_url, token, shared);
             let _ = shutdown;
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             native_impl::start_sse_thread(sse_url, token.clone(), Arc::clone(&shared), shutdown);
-            native_impl::fetch_initial_config(cfg_url, token, shared);
+            native_impl::fetch_initial_config(cfg_url, token.clone(), Arc::clone(&shared));
+            native_impl::fetch_catalog_config(cat_cfg_url, token, shared);
         }
+    }
+
+    fn spawn_catalog_post(
+        &self,
+        path: &str,
+        local_id: u64,
+        op: CatalogOpKind,
+        payload_res: Result<String, String>,
+    ) {
+        let url = self.endpoint(path);
+        let token = self.auth_token.clone();
+        let shared = Arc::clone(&self.shared);
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_impl::post_catalog(url, token, local_id, op, payload_res, shared);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        native_impl::post_catalog(url, token, local_id, op, payload_res, shared);
     }
 
     fn spawn_post_plan(&self, local_id: u64, req: PlanBackendRequest) {
@@ -481,6 +513,174 @@ impl TransportUiBackend for RemoteHttpBackend {
         let mut st = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         st.wake_cb = Some(cb);
     }
+
+    fn load_catalog(&mut self, req: CatalogOpenRequest) -> Result<u64, String> {
+        self.ensure_started();
+        self.next_id += 1;
+        let local_id = self.next_id;
+        let payload = serde_json::to_string(&req).map_err(|e| e.to_string());
+        self.spawn_catalog_post("/api/catalog/open", local_id, CatalogOpKind::Open, payload);
+        Ok(local_id)
+    }
+
+    fn search_catalog(&mut self, req: CatalogSearchRequest) -> Result<u64, String> {
+        self.ensure_started();
+        self.next_id += 1;
+        let local_id = self.next_id;
+        let payload = serde_json::to_string(&req).map_err(|e| e.to_string());
+        self.spawn_catalog_post(
+            "/api/catalog/search",
+            local_id,
+            CatalogOpKind::Search,
+            payload,
+        );
+        Ok(local_id)
+    }
+
+    fn convert_catalog(&mut self, req: CatalogConvertRequest) -> Result<u64, String> {
+        self.ensure_started();
+        self.next_id += 1;
+        let local_id = self.next_id;
+        let payload = serde_json::to_string(&req).map_err(|e| e.to_string());
+        self.spawn_catalog_post(
+            "/api/catalog/convert",
+            local_id,
+            CatalogOpKind::Convert,
+            payload,
+        );
+        Ok(local_id)
+    }
+
+    fn sync_catalog(&mut self, req: CatalogSyncRequest) -> Result<u64, String> {
+        self.ensure_started();
+        self.next_id += 1;
+        let local_id = self.next_id;
+        let payload = serde_json::to_string(&req).map_err(|e| e.to_string());
+        self.spawn_catalog_post("/api/catalog/sync", local_id, CatalogOpKind::Sync, payload);
+        Ok(local_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CatalogOpKind {
+    Open,
+    Search,
+    Convert,
+    Sync,
+}
+
+impl CatalogOpKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Search => "search",
+            Self::Convert => "convert",
+            Self::Sync => "sync",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogConfigResponse {
+    catalog_path: Option<String>,
+}
+
+fn handle_catalog_config_response(
+    shared: &Arc<Mutex<RemoteSharedState>>,
+    res: Result<(u16, String), String>,
+) {
+    if let Ok((status, body)) = res
+        && (200..300).contains(&status)
+        && let Ok(parsed) = serde_json::from_str::<CatalogConfigResponse>(&body)
+        && let Some(path) = parsed.catalog_path
+        && !path.trim().is_empty()
+    {
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        st.push_event(BackendEvent::CatalogConfigured { catalog_path: path });
+    }
+}
+
+fn handle_catalog_post_response(
+    shared: &Arc<Mutex<RemoteSharedState>>,
+    local_id: u64,
+    op: CatalogOpKind,
+    res: Result<(u16, String), String>,
+) {
+    let ev = match res {
+        Ok((status, body)) if (200..300).contains(&status) => match op {
+            CatalogOpKind::Open => match serde_json::from_str::<CatalogOpenResponse>(&body) {
+                Ok(r) => BackendEvent::CatalogLoaded {
+                    job_id: local_id,
+                    catalog_id: r.catalog_id,
+                    backend: r.backend,
+                    hits: r.hits,
+                    facets: r.facets,
+                    checkout_status: r.checkout_status,
+                },
+                Err(e) => BackendEvent::CatalogFailed {
+                    job_id: local_id,
+                    operation: op.label().to_owned(),
+                    error: format!("invalid catalog open JSON: {e}"),
+                },
+            },
+            CatalogOpKind::Search => match serde_json::from_str::<CatalogSearchResponse>(&body) {
+                Ok(r) => BackendEvent::CatalogSearchResults {
+                    job_id: local_id,
+                    catalog_id: r.catalog_id,
+                    backend: r.backend,
+                    query: r.query,
+                    total: r.total,
+                    elapsed_us: r.elapsed_us,
+                    hits: r.hits,
+                    facets: r.facets,
+                },
+                Err(e) => BackendEvent::CatalogFailed {
+                    job_id: local_id,
+                    operation: op.label().to_owned(),
+                    error: format!("invalid catalog search JSON: {e}"),
+                },
+            },
+            CatalogOpKind::Convert => {
+                match serde_json::from_str::<CatalogConversionSummary>(&body) {
+                    Ok(report) => BackendEvent::CatalogConverted {
+                        job_id: local_id,
+                        report,
+                    },
+                    Err(e) => BackendEvent::CatalogFailed {
+                        job_id: local_id,
+                        operation: op.label().to_owned(),
+                        error: format!("invalid catalog convert JSON: {e}"),
+                    },
+                }
+            }
+            CatalogOpKind::Sync => match serde_json::from_str::<CatalogSyncResponse>(&body) {
+                Ok(r) => BackendEvent::CatalogSynced {
+                    job_id: local_id,
+                    sync: r.sync,
+                    checkout_status: r.checkout_status,
+                    hits: r.hits,
+                    facets: r.facets,
+                },
+                Err(e) => BackendEvent::CatalogFailed {
+                    job_id: local_id,
+                    operation: op.label().to_owned(),
+                    error: format!("invalid catalog sync JSON: {e}"),
+                },
+            },
+        },
+        Ok((status, body)) => BackendEvent::CatalogFailed {
+            job_id: local_id,
+            operation: op.label().to_owned(),
+            error: parse_error_body(status, &body),
+        },
+        Err(err) => BackendEvent::CatalogFailed {
+            job_id: local_id,
+            operation: op.label().to_owned(),
+            error: err,
+        },
+    };
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    st.push_event(ev);
 }
 
 fn handle_doctor_response(
@@ -515,9 +715,10 @@ mod native_impl {
     use ureq::config::RedirectAuthHeaders;
 
     use super::{
-        BackendEvent, DoctorRequest, JobKind, PlanBackendRequest, RemoteSharedState,
-        RouteBuilderState, TransferBackendRequest, handle_doctor_response,
-        handle_job_post_response, join_endpoint,
+        BackendEvent, CatalogOpKind, DoctorRequest, JobKind, PlanBackendRequest, RemoteSharedState,
+        RouteBuilderState, TransferBackendRequest, handle_catalog_config_response,
+        handle_catalog_post_response, handle_doctor_response, handle_job_post_response,
+        join_endpoint,
     };
 
     fn http_agent() -> Agent {
@@ -587,6 +788,34 @@ mod native_impl {
                 let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
                 st.push_event(BackendEvent::RouteLoaded(Box::new(route)));
             }
+        });
+    }
+
+    pub(super) fn fetch_catalog_config(
+        url: String,
+        token: Option<String>,
+        shared: Arc<Mutex<RemoteSharedState>>,
+    ) {
+        thread::spawn(move || {
+            let res = get_json(&url, token.as_deref());
+            handle_catalog_config_response(&shared, res);
+        });
+    }
+
+    pub(super) fn post_catalog(
+        url: String,
+        token: Option<String>,
+        local_id: u64,
+        op: CatalogOpKind,
+        payload_res: Result<String, String>,
+        shared: Arc<Mutex<RemoteSharedState>>,
+    ) {
+        thread::spawn(move || {
+            let res = match payload_res {
+                Ok(payload) => post_json(&url, token.as_deref(), &payload),
+                Err(e) => Err(e),
+            };
+            handle_catalog_post_response(&shared, local_id, op, res);
         });
     }
 
@@ -738,9 +967,10 @@ mod wasm_impl {
     use wasm_bindgen_futures::{JsFuture, spawn_local};
 
     use super::{
-        BackendEvent, DoctorRequest, JobKind, PlanBackendRequest, RemoteSharedState,
-        RouteBuilderState, TransferBackendRequest, handle_doctor_response,
-        handle_job_post_response, join_endpoint,
+        BackendEvent, CatalogOpKind, DoctorRequest, JobKind, PlanBackendRequest, RemoteSharedState,
+        RouteBuilderState, TransferBackendRequest, handle_catalog_config_response,
+        handle_catalog_post_response, handle_doctor_response, handle_job_post_response,
+        join_endpoint,
     };
 
     static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -851,6 +1081,34 @@ mod wasm_impl {
                 let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
                 st.push_event(BackendEvent::RouteLoaded(Box::new(route)));
             }
+        });
+    }
+
+    pub(super) fn fetch_catalog_config(
+        url: String,
+        token: Option<String>,
+        shared: Arc<Mutex<RemoteSharedState>>,
+    ) {
+        spawn_local(async move {
+            let res = fetch_text("GET", &url, token.as_deref(), None).await;
+            handle_catalog_config_response(&shared, res);
+        });
+    }
+
+    pub(super) fn post_catalog(
+        url: String,
+        token: Option<String>,
+        local_id: u64,
+        op: CatalogOpKind,
+        payload_res: Result<String, String>,
+        shared: Arc<Mutex<RemoteSharedState>>,
+    ) {
+        spawn_local(async move {
+            let res = match payload_res {
+                Ok(payload) => fetch_text("POST", &url, token.as_deref(), Some(&payload)).await,
+                Err(e) => Err(e),
+            };
+            handle_catalog_post_response(&shared, local_id, op, res);
         });
     }
 

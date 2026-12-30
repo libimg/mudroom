@@ -6,6 +6,11 @@ use mudroom_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{
+    CatalogAssetRow, CatalogCheckoutUiStatus, CatalogConversionSummary, CatalogConvertRequest,
+    CatalogFacets, CatalogOpenRequest, CatalogSearchRequest, CatalogSyncRequest,
+    CatalogSyncSummary,
+};
 use crate::doctor::{DoctorRequest, DoctorSummary, EnvVarPresence, evaluate_doctor_with_lookup};
 use crate::plan::{build_plan_preview, sample_entries};
 use crate::state::RouteBuilderState;
@@ -205,6 +210,43 @@ pub enum BackendEvent {
     },
     DoctorUpdated(DoctorSummary),
     RouteLoaded(Box<RouteBuilderState>),
+    CatalogConfigured {
+        catalog_path: String,
+    },
+    CatalogLoaded {
+        job_id: u64,
+        catalog_id: String,
+        backend: String,
+        hits: Vec<CatalogAssetRow>,
+        facets: CatalogFacets,
+        checkout_status: Option<CatalogCheckoutUiStatus>,
+    },
+    CatalogSearchResults {
+        job_id: u64,
+        catalog_id: String,
+        backend: String,
+        query: String,
+        total: usize,
+        elapsed_us: u64,
+        hits: Vec<CatalogAssetRow>,
+        facets: Option<CatalogFacets>,
+    },
+    CatalogConverted {
+        job_id: u64,
+        report: CatalogConversionSummary,
+    },
+    CatalogSynced {
+        job_id: u64,
+        sync: CatalogSyncSummary,
+        checkout_status: Option<CatalogCheckoutUiStatus>,
+        hits: Vec<CatalogAssetRow>,
+        facets: CatalogFacets,
+    },
+    CatalogFailed {
+        job_id: u64,
+        operation: String,
+        error: String,
+    },
 }
 
 /// Non-blocking backend boundary for planning, executing, cancelling, and diagnosing
@@ -232,6 +274,26 @@ pub trait TransportUiBackend: Send {
 
     /// Registers an optional repaint callback triggered when async events arrive.
     fn set_repaint_callback(&mut self, _cb: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Opens or reloads a catalog file, checkout directory, or remote hub asynchronously.
+    fn load_catalog(&mut self, _req: CatalogOpenRequest) -> Result<u64, String> {
+        Err("Catalog backend unavailable".to_owned())
+    }
+
+    /// Executes an FTS5 / hub faceted search asynchronously.
+    fn search_catalog(&mut self, _req: CatalogSearchRequest) -> Result<u64, String> {
+        Err("Catalog backend unavailable".to_owned())
+    }
+
+    /// Runs star-topology conversion across all 8 catalog formats asynchronously.
+    fn convert_catalog(&mut self, _req: CatalogConvertRequest) -> Result<u64, String> {
+        Err("Catalog backend unavailable".to_owned())
+    }
+
+    /// Bidirectionally syncs a local `CatalogCheckout` with a Postgres or Transport hub asynchronously.
+    fn sync_catalog(&mut self, _req: CatalogSyncRequest) -> Result<u64, String> {
+        Err("Catalog backend unavailable".to_owned())
+    }
 }
 
 /// Pure-Rust `wasm32`-compatible preview backend used by the browser PWA until
@@ -298,5 +360,24 @@ impl TransportUiBackend for PreviewBackend {
 
     fn supports_live_transfer(&self) -> bool {
         false
+    }
+
+    fn load_catalog(&mut self, _req: CatalogOpenRequest) -> Result<u64, String> {
+        Err(
+            "Browser/PWA preview mode: connect to a host daemon for live catalog operations"
+                .to_owned(),
+        )
+    }
+
+    fn search_catalog(&mut self, _req: CatalogSearchRequest) -> Result<u64, String> {
+        Err("Browser/PWA preview mode: connect to a host daemon for live catalog search".to_owned())
+    }
+
+    fn convert_catalog(&mut self, _req: CatalogConvertRequest) -> Result<u64, String> {
+        Err("Browser/PWA preview mode: connect to a host daemon for catalog conversion".to_owned())
+    }
+
+    fn sync_catalog(&mut self, _req: CatalogSyncRequest) -> Result<u64, String> {
+        Err("Browser/PWA preview mode: connect to a host daemon for catalog sync".to_owned())
     }
 }

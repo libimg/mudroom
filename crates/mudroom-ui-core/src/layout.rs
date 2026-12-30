@@ -48,6 +48,26 @@ impl LayoutMode {
     }
 }
 
+/// Top-level workspace mode in Mudroom UI (`Transport` vs `Catalog`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    #[default]
+    Transport,
+    Catalog,
+}
+
+impl UiMode {
+    pub const ALL: [Self; 2] = [Self::Transport, Self::Catalog];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Transport => "Transport",
+            Self::Catalog => "Catalog",
+        }
+    }
+}
+
 /// Active primary tab when rendering in [`LayoutMode::CompactMobile`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +88,30 @@ impl MobileTab {
             Self::Plan => "Plan",
             Self::Telemetry => "Telemetry",
             Self::Doctor => "Doctor",
+        }
+    }
+}
+
+/// Active sub-tab when rendering [`UiMode::Catalog`] in [`LayoutMode::CompactMobile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogMobileTab {
+    #[default]
+    Browse,
+    Facets,
+    Inspect,
+    Convert,
+}
+
+impl CatalogMobileTab {
+    pub const ALL: [Self; 4] = [Self::Browse, Self::Facets, Self::Inspect, Self::Convert];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Browse => "Browse",
+            Self::Facets => "Facets",
+            Self::Inspect => "Inspect",
+            Self::Convert => "Convert",
         }
     }
 }

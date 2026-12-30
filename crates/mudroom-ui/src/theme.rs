@@ -1,5 +1,8 @@
 use egui::{Color32, CornerRadius, Margin, Stroke, Style, Visuals};
-use mudroom_ui_core::{EndpointHealthStatus, LaneStatus, PlanRowAction, TransferRunState};
+use mudroom_ui_core::{
+    CatalogCheckoutMode, CatalogFidelityTier, EndpointHealthStatus, LaneStatus, PlanRowAction,
+    TransferRunState,
+};
 
 /// Semantic color palette adapted for high-contrast darkroom (default) and daylight modes.
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +92,34 @@ impl MudroomPalette {
             PlanRowAction::Transfer => self.ok,
             PlanRowAction::IgnoredByGlob => self.warn,
             PlanRowAction::AlreadyCompleted => self.muted,
+        }
+    }
+
+    pub const fn fidelity_color(self, tier: CatalogFidelityTier) -> Color32 {
+        match tier {
+            CatalogFidelityTier::Lossless => self.ok,
+            CatalogFidelityTier::Approximate => self.warn,
+            CatalogFidelityTier::Passthrough => self.accent,
+        }
+    }
+
+    pub const fn checkout_mode_color(self, mode: CatalogCheckoutMode, pending: usize) -> Color32 {
+        match mode {
+            CatalogCheckoutMode::Online if pending == 0 => self.ok,
+            CatalogCheckoutMode::Online | CatalogCheckoutMode::Offline => self.warn,
+        }
+    }
+
+    pub fn color_label_swatch(self, label: &str) -> Color32 {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "red" => Color32::from_rgb(235, 87, 87),
+            "orange" => Color32::from_rgb(242, 153, 74),
+            "yellow" => Color32::from_rgb(242, 201, 76),
+            "green" => Color32::from_rgb(39, 174, 96),
+            "blue" => Color32::from_rgb(47, 128, 237),
+            "pink" => Color32::from_rgb(235, 108, 178),
+            "purple" | "magenta" => Color32::from_rgb(155, 81, 224),
+            _ => self.muted,
         }
     }
 }

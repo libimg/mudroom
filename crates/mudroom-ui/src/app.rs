@@ -5,9 +5,11 @@ use egui::{Align, CornerRadius, Layout, ProgressBar, RichText, Stroke, Ui};
 use mudroom_core::{CollisionPolicy, EndpointScheme, ResourcePreset, TransferMode};
 use mudroom_ui_core::{
     EndpointHealthStatus, LayoutMode, MobileTab, PROGRESS_COALESCE_INTERVAL_MS, PlanRowAction,
-    RouteBuilderState, TransportUiBackend, UiState, endpoint_category, endpoint_scheme_label,
+    RouteBuilderState, TransportUiBackend, UiMode, UiState, endpoint_category,
+    endpoint_scheme_label,
 };
 
+use crate::catalog_panel::{render_catalog_mobile_tabs, render_catalog_workspace};
 use crate::theme::{MudroomPalette, apply_theme, card_frame};
 
 const TEMPLATE_PRESETS: &[(&str, &str)] = &[
@@ -63,11 +65,25 @@ impl MudroomApp {
     pub fn new_with_route(
         ctx: &egui::Context,
         route: RouteBuilderState,
+        backend: Box<dyn TransportUiBackend>,
+    ) -> Self {
+        Self::new_with_route_and_catalog(ctx, route, None, backend)
+    }
+
+    pub fn new_with_route_and_catalog(
+        ctx: &egui::Context,
+        route: RouteBuilderState,
+        catalog_path: Option<String>,
         mut backend: Box<dyn TransportUiBackend>,
     ) -> Self {
         let repaint_ctx = ctx.clone();
         backend.set_repaint_callback(Arc::new(move || repaint_ctx.request_repaint()));
-        let state = UiState::from_route(route, &*backend);
+        let mut state = UiState::from_route(route, &*backend);
+        if let Some(path) = catalog_path.filter(|p| !p.trim().is_empty()) {
+            state.catalog.catalog_path = path;
+            state.ui_mode = UiMode::Catalog;
+            state.request_load_catalog(&mut *backend, false);
+        }
         apply_theme(ctx, state.dark_mode);
         Self {
             state,
@@ -96,54 +112,84 @@ impl MudroomApp {
                 if !short_height {
                     self.render_header(ui, pal);
                     ui.add_space(6.0);
-                    if let Some(err) = self.state.last_error.clone() {
+                    if self.state.ui_mode == UiMode::Transport
+                        && let Some(err) = self.state.last_error.clone()
+                    {
                         self.render_error_banner(ui, pal, &err);
                         ui.add_space(6.0);
                     }
                     if self.state.layout_mode.is_compact() {
-                        self.render_mobile_tabs(ui, pal);
+                        match self.state.ui_mode {
+                            UiMode::Transport => self.render_mobile_tabs(ui, pal),
+                            UiMode::Catalog => render_catalog_mobile_tabs(ui, &mut self.state, pal),
+                        }
                         ui.add_space(6.0);
                     }
                 }
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                         if short_height {
                             self.render_header(ui, pal);
                             ui.add_space(6.0);
-                            if let Some(err) = self.state.last_error.clone() {
+                            if self.state.ui_mode == UiMode::Transport
+                                && let Some(err) = self.state.last_error.clone()
+                            {
                                 self.render_error_banner(ui, pal, &err);
                                 ui.add_space(6.0);
                             }
                             if self.state.layout_mode.is_compact() {
-                                self.render_mobile_tabs(ui, pal);
+                                match self.state.ui_mode {
+                                    UiMode::Transport => self.render_mobile_tabs(ui, pal),
+                                    UiMode::Catalog => {
+                                        render_catalog_mobile_tabs(ui, &mut self.state, pal);
+                                    }
+                                }
                                 ui.add_space(6.0);
                             }
                         }
 
-                        if self.state.layout_mode.is_compact() {
-                            match self.state.mobile_tab {
-                                MobileTab::Route => self.render_route_panel(ui, pal),
-                                MobileTab::Plan => self.render_plan_panel(ui, pal),
-                                MobileTab::Telemetry => self.render_telemetry_panel(ui, pal),
-                                MobileTab::Doctor => self.render_doctor_panel(ui, pal),
+                        match self.state.ui_mode {
+                            UiMode::Catalog => {
+                                render_catalog_workspace(
+                                    ui,
+                                    &mut self.state,
+                                    &mut *self.backend,
+                                    pal,
+                                );
+                                if self.state.layout_mode.is_compact() {
+                                    ui.add_space(56.0);
+                                }
                             }
-                            ui.add_space(56.0);
-                        } else {
-                            self.render_route_panel(ui, pal);
-                            ui.add_space(8.0);
-                            self.render_plan_panel(ui, pal);
-                            ui.add_space(8.0);
-                            if wide_two_col {
-                                ui.columns(2, |cols| {
-                                    self.render_telemetry_panel(&mut cols[0], pal);
-                                    self.render_doctor_panel(&mut cols[1], pal);
-                                });
-                            } else {
-                                self.render_telemetry_panel(ui, pal);
-                                ui.add_space(8.0);
-                                self.render_doctor_panel(ui, pal);
+                            UiMode::Transport => {
+                                if self.state.layout_mode.is_compact() {
+                                    match self.state.mobile_tab {
+                                        MobileTab::Route => self.render_route_panel(ui, pal),
+                                        MobileTab::Plan => self.render_plan_panel(ui, pal),
+                                        MobileTab::Telemetry => {
+                                            self.render_telemetry_panel(ui, pal);
+                                        }
+                                        MobileTab::Doctor => self.render_doctor_panel(ui, pal),
+                                    }
+                                    ui.add_space(56.0);
+                                } else {
+                                    self.render_route_panel(ui, pal);
+                                    ui.add_space(8.0);
+                                    self.render_plan_panel(ui, pal);
+                                    ui.add_space(8.0);
+                                    if wide_two_col {
+                                        ui.columns(2, |cols| {
+                                            self.render_telemetry_panel(&mut cols[0], pal);
+                                            self.render_doctor_panel(&mut cols[1], pal);
+                                        });
+                                    } else {
+                                        self.render_telemetry_panel(ui, pal);
+                                        ui.add_space(8.0);
+                                        self.render_doctor_panel(ui, pal);
+                                    }
+                                }
                             }
                         }
                     });
@@ -157,73 +203,109 @@ impl MudroomApp {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Mudroom Transport")
+                    RichText::new("Mudroom")
                         .strong()
                         .size(16.0)
                         .color(pal.accent),
                 );
-                ui.separator();
-
-                // Copy vs Move selector
-                let mut mode = self.state.route.mode;
-                if ui
-                    .add_sized([72.0, min_h], egui::Button::selectable(mode == TransferMode::Copy, "Copy"))
-                    .clicked()
-                {
-                    mode = TransferMode::Copy;
-                }
-                if ui
-                    .add_sized([72.0, min_h], egui::Button::selectable(mode == TransferMode::Move, "Move"))
-                    .clicked()
-                {
-                    mode = TransferMode::Move;
-                }
-                if mode != self.state.route.mode {
-                    self.state.set_mode(mode);
-                }
-
-                // Preset selector
-                let mut preset = self.state.route.preset;
-                egui::ComboBox::from_id_salt("preset_combo")
-                    .selected_text(format!("Preset: {}", preset_label(preset)))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut preset, ResourcePreset::Quiet, "Quiet (32 MiB)");
-                        ui.selectable_value(
-                            &mut preset,
-                            ResourcePreset::Balanced,
-                            "Balanced (256 MiB)",
-                        );
-                        ui.selectable_value(
-                            &mut preset,
-                            ResourcePreset::Ludicrous,
-                            "Ludicrous (512 MiB)",
-                        );
-                    });
-                if preset != self.state.route.preset {
-                    self.state.set_preset(preset);
-                }
-
-                // Doctor status badge
-                let ready = self.state.doctor.ready_count;
-                let total = self.state.doctor.total_count;
-                let doc_color = if ready == total && total > 0 {
-                    pal.ok
-                } else {
-                    pal.warn
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!("Doctor: {ready}/{total} Ready")).color(doc_color),
+                for mode in UiMode::ALL {
+                    let selected = self.state.ui_mode == mode;
+                    if ui
+                        .add_sized(
+                            [78.0, min_h],
+                            egui::Button::selectable(selected, RichText::new(mode.label()).strong()),
                         )
-                        .min_size(egui::vec2(0.0, if compact { min_h } else { 0.0 })),
-                    )
-                    .clicked()
-                {
-                    self.state.refresh_doctor(&*self.backend);
-                    if compact {
-                        self.state.mobile_tab = MobileTab::Doctor;
+                        .clicked()
+                    {
+                        self.state.ui_mode = mode;
                     }
+                }
+                if !compact {
+                    ui.separator();
+                }
+
+                if self.state.ui_mode == UiMode::Transport {
+                    // Copy vs Move selector
+                    let mut mode = self.state.route.mode;
+                    if ui
+                        .add_sized(
+                            [72.0, min_h],
+                            egui::Button::selectable(mode == TransferMode::Copy, "Copy"),
+                        )
+                        .clicked()
+                    {
+                        mode = TransferMode::Copy;
+                    }
+                    if ui
+                        .add_sized(
+                            [72.0, min_h],
+                            egui::Button::selectable(mode == TransferMode::Move, "Move"),
+                        )
+                        .clicked()
+                    {
+                        mode = TransferMode::Move;
+                    }
+                    if mode != self.state.route.mode {
+                        self.state.set_mode(mode);
+                    }
+
+                    // Preset selector
+                    let mut preset = self.state.route.preset;
+                    egui::ComboBox::from_id_salt("preset_combo")
+                        .selected_text(format!("Preset: {}", preset_label(preset)))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut preset,
+                                ResourcePreset::Quiet,
+                                "Quiet (32 MiB)",
+                            );
+                            ui.selectable_value(
+                                &mut preset,
+                                ResourcePreset::Balanced,
+                                "Balanced (256 MiB)",
+                            );
+                            ui.selectable_value(
+                                &mut preset,
+                                ResourcePreset::Ludicrous,
+                                "Ludicrous (512 MiB)",
+                            );
+                        });
+                    if preset != self.state.route.preset {
+                        self.state.set_preset(preset);
+                    }
+
+                    // Doctor status badge
+                    let ready = self.state.doctor.ready_count;
+                    let total = self.state.doctor.total_count;
+                    let doc_color = if ready == total && total > 0 {
+                        pal.ok
+                    } else {
+                        pal.warn
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("Doctor: {ready}/{total} Ready"))
+                                    .color(doc_color),
+                            )
+                            .min_size(egui::vec2(0.0, if compact { min_h } else { 0.0 })),
+                        )
+                        .clicked()
+                    {
+                        self.state.refresh_doctor(&*self.backend);
+                        if compact {
+                            self.state.mobile_tab = MobileTab::Doctor;
+                        }
+                    }
+                } else {
+                    let cat_badge = if let Some(st) = &self.state.catalog.checkout_status {
+                        st.badge_text()
+                    } else if let Some(cid) = &self.state.catalog.catalog_id {
+                        format!("{cid} ({})", self.state.catalog.facets.total_assets)
+                    } else {
+                        "Catalog Ready".to_owned()
+                    };
+                    ui.label(RichText::new(cat_badge).small().color(pal.muted));
                 }
 
                 // Layout & Theme controls
@@ -244,7 +326,8 @@ impl MudroomApp {
                 }
             });
 
-            if self.state.route.mode == TransferMode::Move {
+            if self.state.ui_mode == UiMode::Transport && self.state.route.mode == TransferMode::Move
+            {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("Move mode: source removal is gated on blake3 commit across all destinations.")
@@ -1025,14 +1108,14 @@ impl MudroomApp {
 impl eframe::App for MudroomApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.state.poll_backend(&mut *self.backend);
-        if self.state.snapshot.state.is_active() {
+        if self.state.snapshot.state.is_active() || self.state.catalog.busy {
             ctx.request_repaint_after(Duration::from_millis(PROGRESS_COALESCE_INTERVAL_MS));
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
-        if self.state.snapshot.state.is_active() {
+        if self.state.snapshot.state.is_active() || self.state.catalog.busy {
             ui.ctx()
                 .request_repaint_after(Duration::from_millis(PROGRESS_COALESCE_INTERVAL_MS));
         }
@@ -1214,6 +1297,196 @@ mod tests {
                     assert!(
                         min_x >= -0.5 && max_x <= w + 1.0,
                         "{label} ({w}x{h}, tab={tab:?}) overflowed horizontally: min_x={min_x}, max_x={max_x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_mode_renders_cleanly_across_desktop_tablet_and_mobile_viewports() {
+        use mudroom_ui_core::{
+            CatalogAssetRow, CatalogCheckoutMode, CatalogCheckoutUiStatus,
+            CatalogConversionSummary, CatalogDiagnosticRow, CatalogFacetEntry, CatalogFacets,
+            CatalogFidelityTier, CatalogJudgmentCallRow, CatalogLocationSummary, CatalogMobileTab,
+            CatalogVariantSummary, UiMode,
+        };
+
+        let mut app = MudroomApp::new(Box::new(PreviewBackend::new()));
+        app.state.ui_mode = UiMode::Catalog;
+        app.state.catalog.catalog_path = "/Volumes/Archive/wedding.mudroom.cat.json".to_owned();
+        app.state.catalog.catalog_id = Some("wedding-2026".to_owned());
+        app.state.catalog.backend_label = Some("sqlite_fts5".to_owned());
+        app.state.catalog.converter_open = true;
+        app.state.catalog.sync_hub_uri = "postgres://studio@db.local:5432/mudroom".to_owned();
+        app.state.catalog.pg_password_env = "MUDROOM_PG_PASSWORD".to_owned();
+        app.state.catalog.checkout_status = Some(CatalogCheckoutUiStatus {
+            catalog_id: "wedding-2026".to_owned(),
+            source_kind: "checkout".to_owned(),
+            mode: CatalogCheckoutMode::Offline,
+            actor_id: Some("mbp-field".to_owned()),
+            hub_uri: Some("postgres://studio@db.local:5432/mudroom".to_owned()),
+            pg_password_env: Some("MUDROOM_PG_PASSWORD".to_owned()),
+            pending_local_events: 3,
+            total_events: 42,
+            assets: 2,
+            collections: 1,
+            cache_present: true,
+        });
+        app.state.catalog.facets = CatalogFacets {
+            total_assets: 2,
+            total_collections: 1,
+            locations: vec![CatalogFacetEntry {
+                name: "file:///Volumes/WorkNVMe".to_owned(),
+                count: 2,
+                online_count: 1,
+            }],
+            tags: vec![CatalogFacetEntry {
+                name: "Trip|Japan|Kyoto".to_owned(),
+                count: 2,
+                online_count: 2,
+            }],
+            collections: vec![CatalogFacetEntry {
+                name: "Selects".to_owned(),
+                count: 1,
+                online_count: 1,
+            }],
+        };
+        let row = CatalogAssetRow {
+            asset_id: "aa".repeat(32),
+            short_id: "aaaaaaaa".to_owned(),
+            filenames: vec!["IMG_0001.CR3".to_owned()],
+            primary_filename: "IMG_0001.CR3".to_owned(),
+            title: Some("Kyoto Dawn".to_owned()),
+            description: Some("Sunrise over temple".to_owned()),
+            rating: 5,
+            flag: "pick".to_owned(),
+            color_label: Some("Blue".to_owned()),
+            tags: vec!["Trip|Japan|Kyoto".to_owned()],
+            collections: vec!["Selects".to_owned()],
+            locations: vec![
+                CatalogLocationSummary {
+                    endpoint: "file:///Volumes/WorkNVMe".to_owned(),
+                    rel_path: "2026/IMG_0001.CR3".to_owned(),
+                    present: true,
+                    raw: "file:///Volumes/WorkNVMe/2026/IMG_0001.CR3".to_owned(),
+                },
+                CatalogLocationSummary {
+                    endpoint: "smb://nas.local/raw".to_owned(),
+                    rel_path: "2026/IMG_0001.CR3".to_owned(),
+                    present: false,
+                    raw: "smb://nas.local/raw/2026/IMG_0001.CR3".to_owned(),
+                },
+            ],
+            variants: vec![CatalogVariantSummary {
+                variant_id: "master".to_owned(),
+                name: Some("Master".to_owned()),
+                is_master: true,
+                look_profile_id: None,
+                edit_summary: Some("EV +0.50".to_owned()),
+            }],
+            camera_make: Some("Canon".to_owned()),
+            camera_model: Some("EOS R5".to_owned()),
+            lens: Some("RF 28-70mm F2".to_owned()),
+            capture_time: Some("2026-12-30T06:00:00Z".to_owned()),
+            format: Some("CR3".to_owned()),
+            byte_len: Some(42_000_000),
+            score: 0.0,
+        };
+        app.state.catalog.selected_asset_id = Some(row.asset_id.clone());
+        app.state.catalog.hits = vec![row];
+        app.state.catalog.last_report = Some(CatalogConversionSummary {
+            source_format: "lightroom".to_owned(),
+            target_format: "capture_one".to_owned(),
+            catalog_id: "wedding-2026".to_owned(),
+            dry_run: true,
+            assets_processed: 2,
+            assets_created: 2,
+            assets_updated: 0,
+            assets_skipped: 0,
+            collections_processed: 1,
+            sidecars_written: 2,
+            lossless_count: 5,
+            approximate_count: 2,
+            passthrough_count: 1,
+            diagnostics: vec![
+                CatalogDiagnosticRow {
+                    direction: "import".to_owned(),
+                    tier: CatalogFidelityTier::Lossless,
+                    field: "xmp:Rating".to_owned(),
+                    asset_id: Some("aaaaaaaa".to_owned()),
+                    path: Some("IMG_0001.CR3".to_owned()),
+                    message: "exact 5-star rating mapped".to_owned(),
+                },
+                CatalogDiagnosticRow {
+                    direction: "export".to_owned(),
+                    tier: CatalogFidelityTier::Approximate,
+                    field: "crs:Exposure2012".to_owned(),
+                    asset_id: Some("aaaaaaaa".to_owned()),
+                    path: None,
+                    message: "parametric EV mapped approximately".to_owned(),
+                },
+            ],
+            judgment_calls: vec![CatalogJudgmentCallRow {
+                topic: "color_labels".to_owned(),
+                policy_choice: "canonical_vocabulary".to_owned(),
+                fidelity: CatalogFidelityTier::Approximate,
+                note: "5-color Lightroom labels mapped to canonical palette".to_owned(),
+            }],
+            conflicts: Vec::new(),
+            warnings: Vec::new(),
+        });
+
+        let ctx = egui::Context::default();
+        let screen_cases = [
+            ("mobile-portrait-se", 375.0_f32, 667.0_f32, true),
+            ("mobile-portrait-15", 390.0_f32, 844.0_f32, true),
+            ("mobile-landscape", 844.0_f32, 390.0_f32, false),
+            ("tablet-portrait", 768.0_f32, 1024.0_f32, false),
+            ("tablet-landscape", 1024.0_f32, 768.0_f32, false),
+            ("desktop-laptop", 1280.0_f32, 800.0_f32, false),
+            ("desktop-wide", 1440.0_f32, 900.0_f32, false),
+            ("desktop-ultrawide", 2560.0_f32, 1080.0_f32, false),
+        ];
+
+        for (label, w, h, expected_compact) in screen_cases {
+            for dark in [true, false] {
+                app.state.dark_mode = dark;
+                let tabs = if expected_compact {
+                    CatalogMobileTab::ALL.as_slice()
+                } else {
+                    &[CatalogMobileTab::Browse]
+                };
+                for &tab in tabs {
+                    app.state.catalog_mobile_tab = tab;
+                    let mut min_x = f32::MAX;
+                    let mut max_x = f32::MIN;
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, h),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        app.render_ui(ui);
+                        let r = ui.min_rect();
+                        min_x = r.min.x;
+                        max_x = r.max.x;
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(
+                        app.state.layout_mode.is_compact(),
+                        expected_compact,
+                        "{label} compact mismatch"
+                    );
+                    assert!(
+                        !output.shapes.is_empty(),
+                        "{label} ({w}x{h}) emitted no shapes"
+                    );
+                    assert!(
+                        min_x >= -0.5 && max_x <= w + 1.0,
+                        "{label} ({w}x{h}, catalog_tab={tab:?}) overflowed horizontally: min_x={min_x}, max_x={max_x}"
                     );
                 }
             }

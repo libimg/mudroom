@@ -58,12 +58,12 @@ SFTP_PW=... cargo run -p mudroom-cli -- copy sftp://alice@nas.local/photos \
 SMB_PW=... cargo run -p mudroom-cli -- copy file:///path/to/card \
   "smb://WORKGROUP;alice@nas.local/photos/2026" --smb-password-env SMB_PW
 
-# Launch the native wgpu GPU UI (pre-populated from discovered .mudroom.toml)
-cargo run -p mudroom-cli -- ui
+# Launch the native wgpu GPU UI (pre-populated from discovered .mudroom.toml; optional --catalog)
+cargo run -p mudroom-cli -- ui --catalog /path/to/catalog
 
 # Build the wasm32 PWA bundle and serve it with live HTTP/SSE backend API on http://127.0.0.1:7878/
 bash crates/mudroom-ui/pwa/build-wasm.sh
-cargo run -p mudroom-cli -- ui --web --open
+cargo run -p mudroom-cli -- ui --web --catalog /path/to/catalog --open
 ```
 
 ## Configuration & Preflight (`doctor`)

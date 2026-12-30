@@ -645,3 +645,328 @@ fn cli_ui_web_sse_replays_missed_events_and_redacts_per_job_secrets() {
         "expected Last-Event-ID: 1 to skip id: 1 and replay id: 2, got: {skip_collected}"
     );
 }
+
+#[test]
+fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roundtrip() {
+    use mudroom_catalog::{
+        ActorId, CanonicalCatalogSnapshot, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState,
+        CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, Flag,
+        HlcClock, LocationBinding, Rating, TagPath, VariantRef,
+    };
+    use mudroom_core::{AssetId, EndpointUri, RelPath};
+    use mudroom_ui_core::{CatalogFormatUi, UiMode};
+
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+
+    // Seed a canonical catalog + offline checkout + file:// hub.
+    let actor = ActorId::parse("web-test-actor").unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 1_700_000_000_000);
+    let mut state = CatalogState::new("web-ui-cat").unwrap();
+    let id_a = AssetId::from_hex(&"cc".repeat(32)).unwrap();
+    let events = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_010),
+            CatalogOp::UpsertAsset {
+                asset_id: id_a,
+                byte_len: Some(12_345_678),
+                format: Some("CR3".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_020),
+            CatalogOp::SetRating {
+                asset_id: id_a,
+                rating: Rating::new(5).unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_030),
+            CatalogOp::SetFlag {
+                asset_id: id_a,
+                flag: Flag::Pick,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_040),
+            CatalogOp::SetColorLabel {
+                asset_id: id_a,
+                label: Some(ColorLabel::parse("Green").unwrap()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_050),
+            CatalogOp::SetTitle {
+                asset_id: id_a,
+                title: Some("Fuji Sunrise".to_owned()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_060),
+            CatalogOp::AddTag {
+                asset_id: id_a,
+                tag: TagPath::parse("Trip|Japan|Fuji").unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_070),
+            CatalogOp::UpsertLocation {
+                asset_id: id_a,
+                binding: LocationBinding {
+                    endpoint_uri: EndpointUri::parse("file:///Volumes/CardA").unwrap(),
+                    rel_path: RelPath::parse("IMG_9001.CR3").unwrap(),
+                    present: true,
+                    byte_len: Some(12_345_678),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_080),
+            CatalogOp::UpsertCollection {
+                id: CollectionId::parse("favorites").unwrap(),
+                name: "Favorites".to_owned(),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: 1,
+                smart_query: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_090),
+            CatalogOp::AddCollectionItem {
+                collection_id: CollectionId::parse("favorites").unwrap(),
+                item: VariantRef::master(id_a),
+                order_key: 1.0,
+            },
+        )
+        .unwrap(),
+    ];
+    state.apply_events(&events).unwrap();
+
+    let cat_json = tmp.path().join("web.mudroom.cat.json");
+    CanonicalCatalogSnapshot::new(state.clone(), None)
+        .unwrap()
+        .write_to_file(&cat_json)
+        .unwrap();
+
+    let hub_dir = tmp.path().join("hub");
+    fs::create_dir_all(&hub_dir).unwrap();
+    let hub_uri = format!("file://{}", hub_dir.display());
+    let checkout_dir = tmp.path().join("checkout");
+    CatalogCheckout::init(
+        &checkout_dir,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: state.catalog_id.clone(),
+            actor_id: actor,
+            mode: CheckoutMode::Offline,
+            hub_uri: Some(hub_uri),
+            pg_password_env: None,
+            seeded_from_hub: false,
+            force: false,
+        },
+        &state,
+        &events,
+    )
+    .unwrap();
+
+    let pg_secret = "PG_SUPER_SECRET_SENTINEL_98765";
+    let auth_token = "catalog-ui-bearer-token";
+    let cat_arg = checkout_dir.display().to_string();
+    let (_guard, base_url) = spawn_web_ui(
+        tmp.path(),
+        &pwa_dir,
+        &[
+            "--auth-token-env",
+            "MUDROOM_CATALOG_UI_TOKEN",
+            "--catalog",
+            &cat_arg,
+        ],
+        &[
+            ("MUDROOM_CATALOG_UI_TOKEN", auth_token),
+            ("MUDROOM_TEST_PG_PW", pg_secret),
+        ],
+    );
+
+    let agent = http_agent();
+
+    // 1. Security gates on /api/catalog/*: 401 unauth, 415 bad content-type, 403 cross-origin/bad-Host.
+    let unauth = agent
+        .post(&format!("{base_url}/api/catalog/open"))
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let bad_ct = agent
+        .post(&format!("{base_url}/api/catalog/open"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Content-Type", "text/plain")
+        .send("{}")
+        .unwrap();
+    assert_eq!(bad_ct.status().as_u16(), 415);
+
+    let bad_origin = agent
+        .post(&format!("{base_url}/api/catalog/convert"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Origin", "http://evil.attacker")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(bad_origin.status().as_u16(), 403);
+
+    let bad_sfs = agent
+        .post(&format!("{base_url}/api/catalog/sync"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(bad_sfs.status().as_u16(), 403);
+
+    let bound_port = base_url.rsplit(':').next().unwrap();
+    let bad_host = agent
+        .get(&format!("{base_url}/api/catalog/config"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Host", &format!("evil.attacker:{bound_port}"))
+        .call()
+        .unwrap();
+    assert_eq!(bad_host.status().as_u16(), 403);
+
+    // 2. GET /api/catalog/config returns --catalog path, and /api/catalog/facets works.
+    let mut cfg_resp = agent
+        .get(&format!("{base_url}/api/catalog/config"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .call()
+        .unwrap();
+    assert_eq!(cfg_resp.status().as_u16(), 200);
+    let cfg_json: serde_json::Value =
+        serde_json::from_str(&cfg_resp.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(cfg_json["catalog_path"], cat_arg);
+
+    let mut facets_resp = agent
+        .post(&format!("{base_url}/api/catalog/facets"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Content-Type", "application/json")
+        .send(&serde_json::json!({ "catalog_path": cat_arg }).to_string())
+        .unwrap();
+    assert_eq!(facets_resp.status().as_u16(), 200);
+    let facets_json: serde_json::Value =
+        serde_json::from_str(&facets_resp.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(facets_json["total_assets"], 1);
+    assert_eq!(facets_json["tags"][0]["name"], "Trip|Japan|Fuji");
+
+    // 3. Invalid pg_password_env rejected with 400; secret values scrubbed on failing Postgres URI.
+    let bad_pg_env = agent
+        .post(&format!("{base_url}/api/catalog/sync"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Content-Type", "application/json")
+        .send(
+            &serde_json::json!({
+                "catalog_path": cat_arg,
+                "hub_uri": "postgres://user@127.0.0.1:1/db",
+                "pg_password_env": "INVALID ENV NAME",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(bad_pg_env.status().as_u16(), 400);
+
+    let mut fail_pg_sync = agent
+        .post(&format!("{base_url}/api/catalog/sync"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Content-Type", "application/json")
+        .send(
+            &serde_json::json!({
+                "catalog_path": cat_arg,
+                "hub_uri": format!("postgres://alice:{pg_secret}@127.0.0.1:1/mudroom"),
+                "pg_password_env": "MUDROOM_TEST_PG_PW",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(fail_pg_sync.status().as_u16(), 400);
+    let fail_pg_text = fail_pg_sync.body_mut().read_to_string().unwrap();
+    assert!(
+        !fail_pg_text.contains(pg_secret),
+        "PG secret leaked in HTTP error: {fail_pg_text}"
+    );
+
+    // 4. RemoteHttpBackend end-to-end: auto-configures --catalog, loads, searches, converts (all formats dry-run & real), and syncs!
+    let mut remote = RemoteHttpBackend::new(&base_url).with_auth_token(Some(auth_token.into()));
+    let mut ui = UiState::new(&remote);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (ui.ui_mode != UiMode::Catalog || ui.catalog.hits.is_empty() || ui.catalog.busy)
+        && Instant::now() < deadline
+    {
+        ui.poll_backend(&mut remote);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(ui.ui_mode, UiMode::Catalog);
+    assert_eq!(ui.catalog.hits.len(), 1);
+    assert_eq!(ui.catalog.hits[0].primary_filename, "IMG_9001.CR3");
+
+    ui.catalog.query = "Fuji".to_owned();
+    ui.catalog.min_rating = Some(5);
+    ui.request_search_catalog(&mut remote);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut remote);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(ui.catalog.hits.len(), 1);
+
+    // Convert dry-run across formats via /api/catalog/convert
+    for target in [
+        CatalogFormatUi::Xmp,
+        CatalogFormatUi::Lightroom,
+        CatalogFormatUi::CaptureOne,
+        CatalogFormatUi::Darktable,
+        CatalogFormatUi::DigiKam,
+        CatalogFormatUi::PhotoMechanic,
+        CatalogFormatUi::ApplePhotos,
+    ] {
+        ui.catalog.convert_src = cat_json.display().to_string();
+        ui.catalog.convert_dst = tmp
+            .path()
+            .join(format!("dry-{}", target.cli_name()))
+            .display()
+            .to_string();
+        ui.catalog.from_fmt = Some(CatalogFormatUi::Canonical);
+        ui.catalog.to_fmt = Some(target);
+        ui.catalog.dry_run = true;
+        ui.request_convert_catalog(&mut remote);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ui.catalog.busy && Instant::now() < deadline {
+            ui.poll_backend(&mut remote);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rep = ui.catalog.last_report.as_ref().expect("conversion summary");
+        assert!(rep.dry_run);
+        assert_eq!(rep.assets_processed, 1);
+    }
+
+    // Real sync via /api/catalog/sync
+    ui.request_sync_catalog(&mut remote);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut remote);
+        thread::sleep(Duration::from_millis(15));
+    }
+    let sync = ui.catalog.last_sync.as_ref().expect("sync summary");
+    assert!(sync.converged);
+    assert_eq!(sync.pending_local_events, 0);
+}

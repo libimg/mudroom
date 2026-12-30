@@ -815,6 +815,7 @@ paths = [
   "crates/mudroom-ui-core/Cargo.toml",
   "crates/mudroom-ui-core/src/lib.rs",
   "crates/mudroom-ui-core/src/backend.rs",
+  "crates/mudroom-ui-core/src/catalog.rs",
   "crates/mudroom-ui-core/src/doctor.rs",
   "crates/mudroom-ui-core/src/layout.rs",
   "crates/mudroom-ui-core/src/local_backend.rs",
@@ -843,6 +844,7 @@ paths = [
   "crates/mudroom-ui/src/lib.rs",
   "crates/mudroom-ui/src/main.rs",
   "crates/mudroom-ui/src/app.rs",
+  "crates/mudroom-ui/src/catalog_panel.rs",
   "crates/mudroom-ui/src/theme.rs",
   "crates/mudroom-ui/src/web.rs",
   "crates/mudroom-ui/pwa/index.html",
@@ -893,6 +895,26 @@ paths = [
   "crates/mudroom-ui-core/src/state.rs",
 ]
 owner_ref = "crates/mudroom-ui-core"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
+l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
+
+[[feature]]
+id = "ui.catalog_workspace"
+title = "Unified Catalog & Transport workspace UI (3-way facets, virtualized grid, inspector, 8-format converter, checkout/sync)"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-ui-core/src/catalog.rs",
+  "crates/mudroom-ui/src/catalog_panel.rs",
+  "crates/mudroom-ui/src/app.rs",
+  "crates/mudroom-cli/src/ui.rs",
+]
+owner_ref = "crates/mudroom-ui"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
 l2_ui = ["crates/mudroom-ui/src/app.rs"]

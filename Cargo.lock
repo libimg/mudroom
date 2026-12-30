@@ -3554,6 +3554,7 @@ dependencies = [
  "chrono",
  "libimg-core",
  "libimg-io",
+ "mudroom-catalog",
  "mudroom-core",
  "mudroom-transport",
  "serde",

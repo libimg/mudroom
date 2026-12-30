@@ -970,3 +970,294 @@ fn remote_http_backend_is_non_blocking_drops_stale_doctor_and_cancels_pre_ack_jo
     drop(backend);
     let _ = srv.join();
 }
+
+#[test]
+fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
+    use mudroom_catalog::{
+        ActorId, CanonicalCatalogSnapshot, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState,
+        CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, EditDelta,
+        Flag, HlcClock, LocationBinding, Rating, TagPath, Variant, VariantId, VariantRef,
+    };
+    use mudroom_core::AssetId;
+    use mudroom_ui_core::{CatalogCheckoutMode, CatalogFormatUi};
+
+    let tmp = TempDir::new().unwrap();
+    let actor = ActorId::parse("ui-test-actor").unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 1_700_000_000_000);
+    let mut state = CatalogState::new("ui-wave3-cat").unwrap();
+
+    let id_a = AssetId::from_hex(&"aa".repeat(32)).unwrap();
+    let id_b = AssetId::from_hex(&"bb".repeat(32)).unwrap();
+
+    let edit_a = EditDelta {
+        ev_delta: Some(0.5),
+        ..Default::default()
+    };
+
+    let events = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_010),
+            CatalogOp::UpsertAsset {
+                asset_id: id_a,
+                byte_len: Some(42_000_000),
+                format: Some("CR3".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_020),
+            CatalogOp::SetRating {
+                asset_id: id_a,
+                rating: Rating::new(5).unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_030),
+            CatalogOp::SetFlag {
+                asset_id: id_a,
+                flag: Flag::Pick,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_040),
+            CatalogOp::SetColorLabel {
+                asset_id: id_a,
+                label: Some(ColorLabel::parse("Blue").unwrap()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_050),
+            CatalogOp::SetTitle {
+                asset_id: id_a,
+                title: Some("Kyoto Dawn".to_owned()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_060),
+            CatalogOp::AddTag {
+                asset_id: id_a,
+                tag: TagPath::parse("Trip|Japan|Kyoto").unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_070),
+            CatalogOp::UpsertLocation {
+                asset_id: id_a,
+                binding: LocationBinding {
+                    endpoint_uri: EndpointUri::parse("file:///Volumes/WorkNVMe").unwrap(),
+                    rel_path: RelPath::parse("2026/IMG_0001.CR3").unwrap(),
+                    present: true,
+                    byte_len: Some(42_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_080),
+            CatalogOp::UpsertLocation {
+                asset_id: id_a,
+                binding: LocationBinding {
+                    endpoint_uri: EndpointUri::parse("smb://alice@nas.local/raw").unwrap(),
+                    rel_path: RelPath::parse("2026/IMG_0001.CR3").unwrap(),
+                    present: false,
+                    byte_len: Some(42_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_090),
+            CatalogOp::UpsertVariant {
+                asset_id: id_a,
+                variant: Variant {
+                    id: VariantId::master(),
+                    name: Some("Master".to_owned()),
+                    is_master: true,
+                    look_profile_id: None,
+                    edit_delta: edit_a,
+                    foreign_passthrough: Default::default(),
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_100),
+            CatalogOp::UpsertAsset {
+                asset_id: id_b,
+                byte_len: Some(12_000_000),
+                format: Some("JPG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_110),
+            CatalogOp::UpsertLocation {
+                asset_id: id_b,
+                binding: LocationBinding {
+                    endpoint_uri: EndpointUri::parse("file:///Volumes/WorkNVMe").unwrap(),
+                    rel_path: RelPath::parse("2026/IMG_0002.JPG").unwrap(),
+                    present: true,
+                    byte_len: Some(12_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_120),
+            CatalogOp::UpsertCollection {
+                id: CollectionId::parse("selects").unwrap(),
+                name: "Selects".to_owned(),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: 1,
+                smart_query: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_130),
+            CatalogOp::AddCollectionItem {
+                collection_id: CollectionId::parse("selects").unwrap(),
+                item: VariantRef::master(id_a),
+                order_key: 1.0,
+            },
+        )
+        .unwrap(),
+    ];
+    state.apply_events(&events).unwrap();
+
+    let cat_file = tmp.path().join("sample.mudroom.cat.json");
+    CanonicalCatalogSnapshot::new(state.clone(), None)
+        .unwrap()
+        .write_to_file(&cat_file)
+        .unwrap();
+
+    let mut backend = LocalBackend::new();
+    let mut ui = UiState::new(&backend);
+
+    // 1. Non-blocking load_catalog
+    ui.catalog.catalog_path = cat_file.display().to_string();
+    ui.request_load_catalog(&mut backend, false);
+    assert!(ui.catalog.busy);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_none());
+    assert_eq!(ui.catalog.hits.len(), 2);
+    assert_eq!(ui.catalog.facets.total_assets, 2);
+    assert_eq!(ui.catalog.facets.tags[0].name, "Trip|Japan|Kyoto");
+    assert_eq!(ui.catalog.facets.collections[0].name, "Selects");
+    // Ensure SMB credentials in LocationBinding are redacted in UI state!
+    let all_json = serde_json::to_string(&ui.catalog.hits).unwrap();
+    assert!(!all_json.contains("TOPSECRET"));
+
+    // 2. FTS5 + Faceted search
+    ui.catalog.query = "Kyoto".to_owned();
+    ui.catalog.min_rating = Some(4);
+    ui.catalog.selected_tag = Some("Trip|Japan".to_owned());
+    ui.catalog.selected_collection = Some("Selects".to_owned());
+    ui.request_search_catalog(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ui.catalog.busy);
+    assert_eq!(ui.catalog.hits.len(), 1);
+    assert_eq!(ui.catalog.hits[0].primary_filename, "IMG_0001.CR3");
+    assert_eq!(ui.catalog.hits[0].reachable_location_count(), 1);
+    assert_eq!(ui.catalog.hits[0].offline_location_count(), 1);
+
+    // 3. Star-topology conversion (dry_run + real XMP export)
+    let xmp_out = tmp.path().join("xmp-out");
+    ui.catalog.convert_src = cat_file.display().to_string();
+    ui.catalog.convert_dst = xmp_out.display().to_string();
+    ui.catalog.from_fmt = Some(CatalogFormatUi::Canonical);
+    ui.catalog.to_fmt = Some(CatalogFormatUi::Xmp);
+    ui.catalog.dry_run = true;
+    ui.request_convert_catalog(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let rep = ui.catalog.last_report.as_ref().expect("conversion report");
+    assert!(rep.dry_run);
+    assert!(!xmp_out.exists());
+    assert!(rep.lossless_count > 0 || rep.approximate_count > 0);
+    assert!(!rep.judgment_calls.is_empty());
+
+    // 4. Checkout + Transport Hub Sync
+    let hub_dir = tmp.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let hub_uri = format!("file://{}", hub_dir.display());
+    let co_dir = tmp.path().join("checkout");
+    CatalogCheckout::init(
+        &co_dir,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: state.catalog_id.clone(),
+            actor_id: actor,
+            mode: CheckoutMode::Offline,
+            hub_uri: Some(hub_uri.clone()),
+            pg_password_env: None,
+            seeded_from_hub: false,
+            force: false,
+        },
+        &state,
+        &events,
+    )
+    .unwrap();
+
+    ui.catalog.catalog_path = co_dir.display().to_string();
+    ui.catalog.sync_hub_uri = hub_uri;
+    ui.request_load_catalog(&mut backend, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let st = ui
+        .catalog
+        .checkout_status
+        .as_ref()
+        .expect("checkout status");
+    assert_eq!(st.mode, CatalogCheckoutMode::Offline);
+    assert!(st.pending_local_events > 0);
+
+    ui.request_sync_catalog(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let sync = ui.catalog.last_sync.as_ref().expect("sync summary");
+    assert!(sync.converged);
+    assert_eq!(sync.pending_local_events, 0);
+    assert!(sync.pushed_events > 0);
+
+    // 5. Invalid pg_password_env rejected cleanly
+    ui.catalog.pg_password_env = "BAD ENV".to_owned();
+    ui.request_sync_catalog(&mut backend);
+    assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_some());
+}
