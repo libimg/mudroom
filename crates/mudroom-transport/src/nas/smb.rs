@@ -12,6 +12,7 @@ use mudroom_core::{
     SmbLocation, TransferError,
 };
 use smb::connection::EncryptionMode;
+use smb::connection::transformer::TransformPhase;
 use smb::resource::file_util::GetLen;
 use smb::{
     Client, ClientConfig, ConnectionConfig, CreateDisposition, CreateOptions, DirAccessMask,
@@ -36,6 +37,7 @@ const MAX_SMB_IO_LEN: usize = 1024 * 1024;
 const FILETIME_UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
 const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
 const STATUS_NOT_A_DIRECTORY: u32 = 0xC000_0103;
+const SMB_SETUP_SIGN_RACE_ATTEMPTS: usize = 8;
 
 struct SmbInner {
     uri: EndpointUri,
@@ -46,18 +48,26 @@ struct SmbInner {
     concurrency: usize,
     max_read_len: usize,
     max_write_len: usize,
-    tree: Arc<Tree>,
+    tree: Option<Arc<Tree>>,
     client: Option<Client>,
 }
 
 impl Drop for SmbInner {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take()
+        // `smb` async handlers spawn cleanup tasks in `Drop`; move both `tree` and `client`
+        // onto the shared NAS Tokio runtime so last-ref drops from sync callers never panic.
+        let tree = self.tree.take();
+        let client = self.client.take();
+        if (tree.is_some() || client.is_some())
             && let Ok(rt) = crate::nas::runtime()
         {
             let t = cleanup_timeout(self.timeout);
             rt.spawn(async move {
-                let _ = tokio::time::timeout(t, client.close()).await;
+                drop(tree);
+                if let Some(client) = client {
+                    let _ = tokio::time::timeout(t, client.close()).await;
+                    drop(client);
+                }
             });
         }
     }
@@ -121,7 +131,7 @@ impl SmbEndpoint {
                 .with_open_reparse_point(true);
             let args = FileCreateArgs::make_open_existing(access).with_options(opts);
             let res = inner
-                .op("smb open", inner.tree.create(&path, &args))
+                .op("smb open", inner.tree().create(&path, &args))
                 .await?;
             let file = match res {
                 Resource::File(f) => f,
@@ -155,7 +165,11 @@ impl SmbEndpoint {
             mtime_ns,
             ..Default::default()
         };
-        let src = Arc::new(SmbByteSource { inner, file, len });
+        let src = Arc::new(SmbByteSource {
+            inner,
+            file: Some(file),
+            len,
+        });
         Ok((src, meta))
     }
 
@@ -166,6 +180,21 @@ impl SmbEndpoint {
             inner.stat_path(&path, key.as_str()).await
         })?
     }
+}
+
+fn is_setup_sign_verify_race(e: &SmbError) -> bool {
+    // `smb` 0.13's `SessionSetup::_setup_loop` enqueues the final `SESSION_SETUP` frame before
+    // `make_channel` installs `session.channel`. If the server's signed `STATUS_SUCCESS` reply
+    // arrives first on `ParallelWorker::recv_task`, `verify_plain_incoming` rejects it with
+    // `"Message is required to be signed, but no channel is set up!"`, which `transform_incoming`
+    // erases (alongside `SignatureVerificationFailed`) into `TransformError { outgoing: false,
+    // phase: SignVerify, why: "Failed to verify incoming message!", .. }`. Because `te.why` is
+    // uniform across both causes, a genuine bad signature during `share_connect` also retries up to
+    // `SMB_SETUP_SIGN_RACE_ATTEMPTS` before failing closed; drop once `smb` > 0.13.0 fixes it.
+    matches!(
+        e,
+        SmbError::TranformFailed(te) if !te.outgoing && matches!(te.phase, TransformPhase::SignVerify)
+    )
 }
 
 async fn connect_smb(
@@ -198,12 +227,30 @@ async fn connect_smb(
     let share_unc = UncPath::new(&loc.host)
         .and_then(|u| u.with_share(&loc.share))
         .map_err(|e| TransferError::InvalidUri(format!("smb UNC path: {e}")))?;
-    let client = Client::new(client_cfg);
-    timed(timeout, "smb connect", async {
-        client
-            .share_connect(&share_unc, &principal, password)
-            .await
-            .map_err(|e| smb_err("smb connect", e))
+    let client = timed(timeout, "smb connect", async {
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let client = Client::new(client_cfg.clone());
+            match client
+                .share_connect(&share_unc, &principal, password.clone())
+                .await
+            {
+                Ok(()) => return Ok(client),
+                Err(e)
+                    if attempt < SMB_SETUP_SIGN_RACE_ATTEMPTS && is_setup_sign_verify_race(&e) =>
+                {
+                    let _ = tokio::time::timeout(cleanup_timeout(timeout), client.close()).await;
+                }
+                Err(e) => {
+                    let close_t = cleanup_timeout(timeout);
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(close_t, client.close()).await;
+                    });
+                    return Err(smb_err("smb connect", e));
+                }
+            }
+        }
     })
     .await?;
     let tree = timed(timeout, "smb tree", async {
@@ -238,7 +285,7 @@ async fn connect_smb(
         concurrency: cfg.concurrency.clamp(1, MAX_CONCURRENCY),
         max_read_len,
         max_write_len,
-        tree,
+        tree: Some(tree),
         client: Some(client),
     };
     if !inner.root.is_empty() {
@@ -254,6 +301,12 @@ async fn connect_smb(
 }
 
 impl SmbInner {
+    fn tree(&self) -> &Tree {
+        self.tree
+            .as_deref()
+            .expect("SmbInner tree active until Drop")
+    }
+
     async fn op<T>(
         &self,
         ctx: &str,
@@ -295,7 +348,10 @@ impl SmbInner {
             .with_synchronize(true);
         let opts = CreateOptions::new().with_open_reparse_point(true);
         let args = FileCreateArgs::make_open_existing(access).with_options(opts);
-        let res = match self.op("smb stat", self.tree.create(smb_path, &args)).await {
+        let res = match self
+            .op("smb stat", self.tree().create(smb_path, &args))
+            .await
+        {
             Ok(r) => r,
             Err(TransferError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -358,7 +414,9 @@ impl SmbInner {
         let mut cur = String::new();
         for seg in dir_smb.split('\\').filter(|s| !s.is_empty()) {
             cur = join_smb(&cur, seg);
-            let res = self.op("smb mkdir", self.tree.create(&cur, &args)).await?;
+            let res = self
+                .op("smb mkdir", self.tree().create(&cur, &args))
+                .await?;
             match res {
                 Resource::Directory(d) => {
                     let basic: Result<FileBasicInformation> =
@@ -402,7 +460,7 @@ impl SmbInner {
             .with_open_reparse_point(true);
         let args = FileCreateArgs::make_open_existing(access).with_options(opts);
         let res = self
-            .op("smb remove", self.tree.create(smb_path, &args))
+            .op("smb remove", self.tree().create(smb_path, &args))
             .await?;
         let Resource::File(f) = res else {
             self.close_resource(res).await;
@@ -445,7 +503,7 @@ impl SourceEndpoint for SmbEndpoint {
             let args = FileCreateArgs::make_list_dir();
             while let Some((dir_path, rel_prefix)) = stack.pop() {
                 let res = inner
-                    .op("smb opendir", inner.tree.create(&dir_path, &args))
+                    .op("smb opendir", inner.tree().create(&dir_path, &args))
                     .await?;
                 let Resource::Directory(dir) = res else {
                     inner.close_resource(res).await;
@@ -521,7 +579,7 @@ impl SourceEndpoint for SmbEndpoint {
             }
             let args = FileCreateArgs::make_list_dir();
             let res = inner
-                .op("smb opendir", inner.tree.create(&inner.root, &args))
+                .op("smb opendir", inner.tree().create(&inner.root, &args))
                 .await?;
             match res {
                 Resource::Directory(dir) => {
@@ -594,7 +652,7 @@ impl DestEndpoint for SmbEndpoint {
                 .with_attributes(FileAttributes::new().with_normal(true))
                 .with_options(CreateOptions::new().with_non_directory_file(true));
             let res = inner
-                .op("smb stage open", inner.tree.create(&path, &args))
+                .op("smb stage open", inner.tree().create(&path, &args))
                 .await?;
             let Resource::File(file) = res else {
                 inner.close_resource(res).await;
@@ -619,7 +677,7 @@ impl DestEndpoint for SmbEndpoint {
 
 struct SmbByteSource {
     inner: Arc<SmbInner>,
-    file: SmbFile,
+    file: Option<SmbFile>,
     len: u64,
 }
 
@@ -635,6 +693,10 @@ impl ByteSource for SmbByteSource {
         if want == 0 {
             return Ok(0);
         }
+        let file = self
+            .file
+            .as_ref()
+            .expect("SmbByteSource file active until Drop");
         let out = &mut buf[..want];
         let res = block_on(async {
             let mut done = 0usize;
@@ -642,8 +704,7 @@ impl ByteSource for SmbByteSource {
                 let step = (want - done).min(self.inner.max_read_len);
                 let pos = off + done as u64;
                 let n = timed(self.inner.timeout, "smb read", async {
-                    self.file
-                        .read_block(&mut out[done..done + step], pos, None, false)
+                    file.read_block(&mut out[done..done + step], pos, None, false)
                         .await
                         .map_err(|e| io_err("smb read", e))
                 })
@@ -661,9 +722,13 @@ impl ByteSource for SmbByteSource {
 
 impl Drop for SmbByteSource {
     fn drop(&mut self) {
+        let Some(file) = self.file.take() else {
+            return;
+        };
         let t = cleanup_timeout(self.inner.timeout);
-        let _ = block_on(async {
-            let _ = tokio::time::timeout(t, self.file.close()).await;
+        let _ = block_on(async move {
+            let _ = tokio::time::timeout(t, file.close()).await;
+            drop(file);
         });
     }
 }
@@ -808,7 +873,11 @@ impl StagedSink for SmbSink {
             && let Some(f) = self.file.take()
         {
             let inner = &self.ep.0;
-            block_on(async { inner.op("smb close", f.close()).await })??;
+            block_on(async move {
+                let r = inner.op("smb close", f.close()).await;
+                drop(f);
+                r
+            })??;
         }
         Ok(outcome)
     }
@@ -914,5 +983,44 @@ fn smb_err(ctx: &str, e: SmbError) -> TransferError {
         | SmbError::ConnectionStopped
         | SmbError::TransportError(_) => TransferError::Io(format!("{ctx}: {e}"), true),
         other => TransferError::Io(format!("{ctx}: {other}"), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smb::connection::TransformError;
+
+    #[test]
+    fn setup_sign_verify_race_predicate_matches_only_incoming_sign_verify() {
+        let race = SmbError::TranformFailed(TransformError {
+            outgoing: false,
+            phase: TransformPhase::SignVerify,
+            session_id: Some(1),
+            why: "Failed to verify incoming message!",
+            msg_id: Some(2),
+        });
+        assert!(is_setup_sign_verify_race(&race));
+
+        let outgoing = SmbError::TranformFailed(TransformError {
+            outgoing: true,
+            phase: TransformPhase::SignVerify,
+            session_id: Some(1),
+            why: "Message is required to be signed, but no channel is set up!",
+            msg_id: Some(2),
+        });
+        assert!(!is_setup_sign_verify_race(&outgoing));
+
+        let decrypt = SmbError::TranformFailed(TransformError {
+            outgoing: false,
+            phase: TransformPhase::EncryptDecrypt,
+            session_id: Some(1),
+            why: "decrypt",
+            msg_id: Some(3),
+        });
+        assert!(!is_setup_sign_verify_race(&decrypt));
+        assert!(!is_setup_sign_verify_race(
+            &SmbError::SignatureVerificationFailed
+        ));
     }
 }
