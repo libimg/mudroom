@@ -1066,7 +1066,10 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
             CatalogOp::UpsertLocation {
                 asset_id: id_a,
                 binding: LocationBinding {
-                    endpoint_uri: EndpointUri::parse("smb://alice@nas.local/raw").unwrap(),
+                    endpoint_uri: EndpointUri::parse(
+                        "https://cdn.example.com/raw?sig=TOPSECRET_SIG",
+                    )
+                    .unwrap(),
                     rel_path: RelPath::parse("2026/IMG_0001.CR3").unwrap(),
                     present: false,
                     byte_len: Some(42_000_000),
@@ -1139,6 +1142,20 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
             },
         )
         .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_140),
+            CatalogOp::UpsertCollection {
+                id: CollectionId::parse("five-stars").unwrap(),
+                name: "FiveStars".to_owned(),
+                parent_id: None,
+                role: CollectionRole::SmartAlbum,
+                sort_order: 2,
+                smart_query: Some(mudroom_catalog::SmartPredicate::RatingGte(
+                    Rating::new(5).unwrap(),
+                )),
+            },
+        )
+        .unwrap(),
     ];
     state.apply_events(&events).unwrap();
 
@@ -1165,12 +1182,28 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     assert_eq!(ui.catalog.hits.len(), 2);
     assert_eq!(ui.catalog.facets.total_assets, 2);
     assert_eq!(ui.catalog.facets.tags[0].name, "Trip|Japan|Kyoto");
-    assert_eq!(ui.catalog.facets.collections[0].name, "Selects");
-    // Ensure SMB credentials in LocationBinding are redacted in UI state!
-    let all_json = serde_json::to_string(&ui.catalog.hits).unwrap();
-    assert!(!all_json.contains("TOPSECRET"));
+    assert!(
+        ui.catalog
+            .facets
+            .collections
+            .iter()
+            .any(|c| c.name == "Selects" && c.count == 1)
+    );
+    assert!(
+        ui.catalog
+            .facets
+            .collections
+            .iter()
+            .any(|c| c.name == "FiveStars" && c.count == 1)
+    );
+    // Ensure query secrets in LocationBinding URIs are redacted in hits and facets!
+    let all_json = serde_json::to_string(&(&ui.catalog.hits, &ui.catalog.facets)).unwrap();
+    assert!(
+        !all_json.contains("TOPSECRET_SIG"),
+        "secret leaked in UI catalog state: {all_json}"
+    );
 
-    // 2. FTS5 + Faceted search
+    // 2. FTS5 + Faceted search (including Smart collection facet)
     ui.catalog.query = "Kyoto".to_owned();
     ui.catalog.min_rating = Some(4);
     ui.catalog.selected_tag = Some("Trip|Japan".to_owned());
@@ -1182,12 +1215,43 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_none());
     assert_eq!(ui.catalog.hits.len(), 1);
     assert_eq!(ui.catalog.hits[0].primary_filename, "IMG_0001.CR3");
     assert_eq!(ui.catalog.hits[0].reachable_location_count(), 1);
     assert_eq!(ui.catalog.hits[0].offline_location_count(), 1);
 
-    // 3. Star-topology conversion (dry_run + real XMP export)
+    ui.catalog.clear_filters();
+    ui.catalog.selected_collection = Some("FiveStars".to_owned());
+    ui.request_search_catalog(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_none());
+    assert_eq!(ui.catalog.hits.len(), 1);
+    assert_eq!(ui.catalog.hits[0].primary_filename, "IMG_0001.CR3");
+
+    // 3. Star-topology conversion (dry_run with empty dst_path + explicit XMP dst)
+    ui.catalog.convert_src = cat_file.display().to_string();
+    ui.catalog.convert_dst.clear();
+    ui.catalog.from_fmt = Some(CatalogFormatUi::Canonical);
+    ui.catalog.to_fmt = None;
+    ui.catalog.dry_run = true;
+    ui.request_convert_catalog(&mut backend);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ui.catalog.last_error.is_none(),
+        "empty dst dry_run failed: {:?}",
+        ui.catalog.last_error
+    );
+
     let xmp_out = tmp.path().join("xmp-out");
     ui.catalog.convert_src = cat_file.display().to_string();
     ui.catalog.convert_dst = xmp_out.display().to_string();
@@ -1206,19 +1270,39 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     assert!(rep.lossless_count > 0 || rep.approximate_count > 0);
     assert!(!rep.judgment_calls.is_empty());
 
-    // 4. Checkout + Transport Hub Sync
+    // 4. Checkout + Transport Hub Sync + switching checkouts updates hub_uri/pg_password_env
     let hub_dir = tmp.path().join("hub");
+    let hub_dir_b = tmp.path().join("hub-b");
     std::fs::create_dir_all(&hub_dir).unwrap();
+    std::fs::create_dir_all(&hub_dir_b).unwrap();
     let hub_uri = format!("file://{}", hub_dir.display());
+    let hub_uri_b = format!("file://{}", hub_dir_b.display());
     let co_dir = tmp.path().join("checkout");
+    let co_dir_b = tmp.path().join("checkout-b");
     CatalogCheckout::init(
         &co_dir,
         CheckoutInitOptions {
             cache_db_path: None,
             catalog_id: state.catalog_id.clone(),
-            actor_id: actor,
+            actor_id: actor.clone(),
             mode: CheckoutMode::Offline,
             hub_uri: Some(hub_uri.clone()),
+            pg_password_env: Some("MUDROOM_CO_A_PW".to_owned()),
+            seeded_from_hub: false,
+            force: false,
+        },
+        &state,
+        &events,
+    )
+    .unwrap();
+    CatalogCheckout::init(
+        &co_dir_b,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: state.catalog_id.clone(),
+            actor_id: actor,
+            mode: CheckoutMode::Offline,
+            hub_uri: Some(hub_uri_b.clone()),
             pg_password_env: None,
             seeded_from_hub: false,
             force: false,
@@ -1229,13 +1313,16 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     .unwrap();
 
     ui.catalog.catalog_path = co_dir.display().to_string();
-    ui.catalog.sync_hub_uri = hub_uri;
+    ui.catalog.sync_hub_uri.clear();
+    ui.catalog.pg_password_env.clear();
     ui.request_load_catalog(&mut backend, false);
     let deadline = Instant::now() + Duration::from_secs(5);
     while ui.catalog.busy && Instant::now() < deadline {
         ui.poll_backend(&mut backend);
         thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(ui.catalog.sync_hub_uri, hub_uri);
+    assert_eq!(ui.catalog.pg_password_env, "MUDROOM_CO_A_PW");
     let st = ui
         .catalog
         .checkout_status
@@ -1254,6 +1341,17 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     assert!(sync.converged);
     assert_eq!(sync.pending_local_events, 0);
     assert!(sync.pushed_events > 0);
+
+    // Switching to checkout B updates auto-filled sync_hub_uri & clears stale pg_password_env!
+    ui.catalog.catalog_path = co_dir_b.display().to_string();
+    ui.request_load_catalog(&mut backend, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ui.catalog.sync_hub_uri, hub_uri_b);
+    assert!(ui.catalog.pg_password_env.is_empty());
 
     // 5. Invalid pg_password_env rejected cleanly
     ui.catalog.pg_password_env = "BAD ENV".to_owned();

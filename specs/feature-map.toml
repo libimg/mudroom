@@ -901,8 +901,8 @@ l2_ui = ["crates/mudroom-ui/src/app.rs"]
 l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
-id = "ui.catalog_workspace"
-title = "Unified Catalog & Transport workspace UI (3-way facets, virtualized grid, inspector, 8-format converter, checkout/sync)"
+id = "ui.catalog_panel"
+title = "Unified Catalog workspace UI (3-way facets, bounded grid, inspector, 8-format converter, checkout/sync)"
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
@@ -912,10 +912,27 @@ paths = [
   "crates/mudroom-ui-core/src/catalog.rs",
   "crates/mudroom-ui/src/catalog_panel.rs",
   "crates/mudroom-ui/src/app.rs",
-  "crates/mudroom-cli/src/ui.rs",
 ]
 owner_ref = "crates/mudroom-ui"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
 l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
+
+[[feature]]
+id = "ui.catalog_api"
+title = "Catalog HTTP JSON API endpoints (/api/catalog/{config,open,search,facets,convert,sync}) with security & redaction"
+surface = "web"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-cli/src/ui.rs",
+  "crates/mudroom-ui-core/src/catalog.rs",
+]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]

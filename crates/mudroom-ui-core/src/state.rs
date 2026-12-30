@@ -631,9 +631,10 @@ impl UiState {
             {
                 refresh_doctor = true;
             }
-            if matches!(ev, BackendEvent::CatalogConfigured { .. })
+            if let BackendEvent::CatalogConfigured { catalog_path } = &ev
                 && self.catalog.catalog_path.trim().is_empty()
                 && self.catalog.active_job_id.is_none()
+                && !catalog_path.trim().is_empty()
             {
                 auto_load_catalog = true;
             }
@@ -754,16 +755,36 @@ impl UiState {
                 self.catalog.catalog_id = Some(catalog_id);
                 self.catalog.backend_label = Some(backend);
                 self.catalog.search_elapsed_us = None;
+                let prev_hub = self
+                    .catalog
+                    .checkout_status
+                    .as_ref()
+                    .and_then(|s| s.hub_uri.as_deref())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let prev_env = self
+                    .catalog
+                    .checkout_status
+                    .as_ref()
+                    .and_then(|s| s.pg_password_env.as_deref())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let sync_hub_cur = self.catalog.sync_hub_uri.trim();
+                let env_cur = self.catalog.pg_password_env.trim();
                 if let Some(st) = &checkout_status {
-                    if self.catalog.sync_hub_uri.trim().is_empty()
-                        && let Some(hub) = &st.hub_uri
-                    {
-                        self.catalog.sync_hub_uri = hub.clone();
+                    if sync_hub_cur.is_empty() || sync_hub_cur == prev_hub {
+                        self.catalog.sync_hub_uri = st.hub_uri.clone().unwrap_or_default();
                     }
-                    if self.catalog.pg_password_env.trim().is_empty()
-                        && let Some(env_name) = &st.pg_password_env
-                    {
-                        self.catalog.pg_password_env = env_name.clone();
+                    if env_cur.is_empty() || env_cur == prev_env {
+                        self.catalog.pg_password_env =
+                            st.pg_password_env.clone().unwrap_or_default();
+                    }
+                } else {
+                    if sync_hub_cur == prev_hub {
+                        self.catalog.sync_hub_uri.clear();
+                    }
+                    if env_cur == prev_env {
+                        self.catalog.pg_password_env.clear();
                     }
                 }
                 self.catalog.checkout_status = checkout_status;

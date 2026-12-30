@@ -292,33 +292,33 @@ fn render_search_bar(
         });
 
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let prev_rating = state.catalog.min_rating;
-            let rating_text = match state.catalog.min_rating {
-                None => "Rating: All".to_owned(),
-                Some(-1) => "Rating: >= -1 (All+Rej)".to_owned(),
-                Some(r) => format!("Rating: >= {r}★"),
-            };
-            egui::ComboBox::from_id_salt("catalog_min_rating")
-                .selected_text(rating_text)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.catalog.min_rating, None, "All");
-                    for r in -1_i8..=5_i8 {
-                        let lbl = match r {
-                            -1 => "-1 (Rejected+)".to_owned(),
-                            0 => "0 (Unrated+)".to_owned(),
-                            v => format!("{v}★+"),
-                        };
-                        ui.selectable_value(&mut state.catalog.min_rating, Some(r), lbl);
-                    }
-                });
-            if state.catalog.min_rating != prev_rating {
-                trigger_search = true;
-            }
+        ui.add_enabled_ui(!state.catalog.busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let prev_rating = state.catalog.min_rating;
+                let rating_text = match state.catalog.min_rating {
+                    None => "Rating: All".to_owned(),
+                    Some(-1) => "Rating: >= -1 (All+Rej)".to_owned(),
+                    Some(r) => format!("Rating: >= {r}★"),
+                };
+                egui::ComboBox::from_id_salt("catalog_min_rating")
+                    .selected_text(rating_text)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.catalog.min_rating, None, "All");
+                        for r in -1_i8..=5_i8 {
+                            let lbl = match r {
+                                -1 => "-1 (Rejected+)".to_owned(),
+                                0 => "0 (Unrated+)".to_owned(),
+                                v => format!("{v}★+"),
+                            };
+                            ui.selectable_value(&mut state.catalog.min_rating, Some(r), lbl);
+                        }
+                    });
+                if state.catalog.min_rating != prev_rating {
+                    trigger_search = true;
+                }
 
-            let prev_flag = state.catalog.selected_flag.clone();
-            let flag_label =
-                state
+                let prev_flag = state.catalog.selected_flag.clone();
+                let flag_label = state
                     .catalog
                     .selected_flag
                     .as_deref()
@@ -327,43 +327,44 @@ fn render_search_bar(
                         "reject" => "Flag: Reject",
                         _ => "Flag: None",
                     });
-            egui::ComboBox::from_id_salt("catalog_flag_filter")
-                .selected_text(flag_label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.catalog.selected_flag, None, "Any");
-                    ui.selectable_value(
-                        &mut state.catalog.selected_flag,
-                        Some("pick".to_owned()),
-                        "Pick",
-                    );
-                    ui.selectable_value(
-                        &mut state.catalog.selected_flag,
-                        Some("reject".to_owned()),
-                        "Reject",
-                    );
-                    ui.selectable_value(
-                        &mut state.catalog.selected_flag,
-                        Some("none".to_owned()),
-                        "Unflagged",
-                    );
-                });
-            if state.catalog.selected_flag != prev_flag {
-                trigger_search = true;
-            }
+                egui::ComboBox::from_id_salt("catalog_flag_filter")
+                    .selected_text(flag_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.catalog.selected_flag, None, "Any");
+                        ui.selectable_value(
+                            &mut state.catalog.selected_flag,
+                            Some("pick".to_owned()),
+                            "Pick",
+                        );
+                        ui.selectable_value(
+                            &mut state.catalog.selected_flag,
+                            Some("reject".to_owned()),
+                            "Reject",
+                        );
+                        ui.selectable_value(
+                            &mut state.catalog.selected_flag,
+                            Some("none".to_owned()),
+                            "Unflagged",
+                        );
+                    });
+                if state.catalog.selected_flag != prev_flag {
+                    trigger_search = true;
+                }
 
-            if (state.catalog.selected_location.is_some()
-                || state.catalog.selected_tag.is_some()
-                || state.catalog.selected_collection.is_some()
-                || state.catalog.min_rating.is_some()
-                || state.catalog.selected_flag.is_some()
-                || !state.catalog.query.trim().is_empty())
-                && ui
-                    .add(egui::Button::new("Clear Filters").min_size(egui::vec2(0.0, min_h)))
-                    .clicked()
-            {
-                state.catalog.clear_filters();
-                trigger_search = true;
-            }
+                if (state.catalog.selected_location.is_some()
+                    || state.catalog.selected_tag.is_some()
+                    || state.catalog.selected_collection.is_some()
+                    || state.catalog.min_rating.is_some()
+                    || state.catalog.selected_flag.is_some()
+                    || !state.catalog.query.trim().is_empty())
+                    && ui
+                        .add(egui::Button::new("Clear Filters").min_size(egui::vec2(0.0, min_h)))
+                        .clicked()
+                {
+                    state.catalog.clear_filters();
+                    trigger_search = true;
+                }
+            });
         });
 
         // Active facet chips
@@ -404,6 +405,10 @@ fn render_facets_panel(
     };
     let mut trigger_search = false;
 
+    let mut next_loc: Option<Option<String>> = None;
+    let mut next_tag: Option<Option<String>> = None;
+    let mut next_col: Option<Option<String>> = None;
+
     card_frame(pal).show(ui, |ui| {
         ui.label(RichText::new("3-Way Facets").strong().size(14.0));
         ui.label(
@@ -416,90 +421,91 @@ fn render_facets_panel(
         );
         ui.add_space(6.0);
 
-        // 1. Locations
-        ui.label(RichText::new("Locations").strong().small().color(pal.muted));
-        let locs = state.catalog.facets.locations.clone();
-        if locs.is_empty() {
-            ui.label(RichText::new("None").small().color(pal.muted));
-        } else {
-            for entry in locs.iter().take(24) {
-                let selected = state.catalog.selected_location.as_deref() == Some(&entry.name);
-                let label = format!(
-                    "{} ({}/{} online)",
-                    entry.name, entry.online_count, entry.count
-                );
-                let btn = egui::Button::selectable(selected, RichText::new(label).small())
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .min_size(egui::vec2(ui.available_width().min(280.0), min_h));
-                if ui.add(btn).clicked() {
-                    state.catalog.selected_location = if selected {
-                        None
-                    } else {
-                        Some(entry.name.clone())
-                    };
-                    trigger_search = true;
+        ui.add_enabled_ui(!state.catalog.busy, |ui| {
+            // 1. Locations
+            ui.label(RichText::new("Locations").strong().small().color(pal.muted));
+            let locs = &state.catalog.facets.locations;
+            if locs.is_empty() {
+                ui.label(RichText::new("None").small().color(pal.muted));
+            } else {
+                for entry in locs.iter().take(24) {
+                    let selected = state.catalog.selected_location.as_deref() == Some(&entry.name);
+                    let label = format!(
+                        "{} ({}/{} online)",
+                        entry.name, entry.online_count, entry.count
+                    );
+                    let btn = egui::Button::selectable(selected, RichText::new(label).small())
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .min_size(egui::vec2(ui.available_width().min(280.0), min_h));
+                    if ui.add(btn).clicked() {
+                        next_loc = Some((!selected).then(|| entry.name.clone()));
+                        trigger_search = true;
+                    }
                 }
             }
-        }
 
-        ui.add_space(6.0);
-        // 2. Hierarchical Tags
-        ui.label(
-            RichText::new("Tags (Hierarchical)")
-                .strong()
-                .small()
-                .color(pal.muted),
-        );
-        let tags = state.catalog.facets.tags.clone();
-        if tags.is_empty() {
-            ui.label(RichText::new("None").small().color(pal.muted));
-        } else {
-            for entry in tags.iter().take(32) {
-                let selected = state.catalog.selected_tag.as_deref() == Some(&entry.name);
-                let label = format!("{} ({})", entry.name, entry.count);
-                let btn = egui::Button::selectable(selected, RichText::new(label).small())
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .min_size(egui::vec2(ui.available_width().min(280.0), min_h));
-                if ui.add(btn).clicked() {
-                    state.catalog.selected_tag = if selected {
-                        None
-                    } else {
-                        Some(entry.name.clone())
-                    };
-                    trigger_search = true;
+            ui.add_space(6.0);
+            // 2. Hierarchical Tags
+            ui.label(
+                RichText::new("Tags (Hierarchical)")
+                    .strong()
+                    .small()
+                    .color(pal.muted),
+            );
+            let tags = &state.catalog.facets.tags;
+            if tags.is_empty() {
+                ui.label(RichText::new("None").small().color(pal.muted));
+            } else {
+                for entry in tags.iter().take(32) {
+                    let selected = state.catalog.selected_tag.as_deref() == Some(&entry.name);
+                    let label = format!("{} ({})", entry.name, entry.count);
+                    let btn = egui::Button::selectable(selected, RichText::new(label).small())
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .min_size(egui::vec2(ui.available_width().min(280.0), min_h));
+                    if ui.add(btn).clicked() {
+                        next_tag = Some((!selected).then(|| entry.name.clone()));
+                        trigger_search = true;
+                    }
                 }
             }
-        }
 
-        ui.add_space(6.0);
-        // 3. Collections
-        ui.label(
-            RichText::new("Collections")
-                .strong()
-                .small()
-                .color(pal.muted),
-        );
-        let cols = state.catalog.facets.collections.clone();
-        if cols.is_empty() {
-            ui.label(RichText::new("None").small().color(pal.muted));
-        } else {
-            for entry in cols.iter().take(32) {
-                let selected = state.catalog.selected_collection.as_deref() == Some(&entry.name);
-                let label = format!("{} ({})", entry.name, entry.count);
-                let btn = egui::Button::selectable(selected, RichText::new(label).small())
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .min_size(egui::vec2(ui.available_width().min(280.0), min_h));
-                if ui.add(btn).clicked() {
-                    state.catalog.selected_collection = if selected {
-                        None
-                    } else {
-                        Some(entry.name.clone())
-                    };
-                    trigger_search = true;
+            ui.add_space(6.0);
+            // 3. Collections
+            ui.label(
+                RichText::new("Collections")
+                    .strong()
+                    .small()
+                    .color(pal.muted),
+            );
+            let cols = &state.catalog.facets.collections;
+            if cols.is_empty() {
+                ui.label(RichText::new("None").small().color(pal.muted));
+            } else {
+                for entry in cols.iter().take(32) {
+                    let selected =
+                        state.catalog.selected_collection.as_deref() == Some(&entry.name);
+                    let label = format!("{} ({})", entry.name, entry.count);
+                    let btn = egui::Button::selectable(selected, RichText::new(label).small())
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .min_size(egui::vec2(ui.available_width().min(280.0), min_h));
+                    if ui.add(btn).clicked() {
+                        next_col = Some((!selected).then(|| entry.name.clone()));
+                        trigger_search = true;
+                    }
                 }
             }
-        }
+        });
     });
+
+    if let Some(v) = next_loc {
+        state.catalog.selected_location = v;
+    }
+    if let Some(v) = next_tag {
+        state.catalog.selected_tag = v;
+    }
+    if let Some(v) = next_col {
+        state.catalog.selected_collection = v;
+    }
 
     if trigger_search && !state.catalog.busy {
         state.request_search_catalog(backend);
@@ -507,6 +513,7 @@ fn render_facets_panel(
 }
 
 fn render_asset_grid(ui: &mut Ui, state: &mut UiState, pal: MudroomPalette, compact: bool) {
+    let mut clicked_asset: Option<String> = None;
     card_frame(pal).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -532,30 +539,31 @@ fn render_asset_grid(ui: &mut Ui, state: &mut UiState, pal: MudroomPalette, comp
             return;
         }
 
-        let row_h = if compact { 82.0 } else { 54.0 };
-        let hits = state.catalog.hits.clone();
         let scroll_max_h = if compact { 460.0 } else { 420.0 };
-
         let grid_w = (ui.available_width() - 4.0).max(40.0);
         egui::ScrollArea::vertical()
             .id_salt("catalog_asset_grid_scroll")
             .max_width(grid_w)
             .max_height(scroll_max_h)
             .auto_shrink([false, true])
-            .show_rows(ui, row_h, hits.len(), |ui, row_range| {
-                for row in &hits[row_range] {
+            .show(ui, |ui| {
+                for row in state.catalog.hits.iter().take(200) {
                     let selected =
                         state.catalog.selected_asset_id.as_deref() == Some(row.asset_id.as_str());
                     if render_asset_row_card(ui, row, selected, pal, compact) {
-                        state.catalog.selected_asset_id = Some(row.asset_id.clone());
-                        if compact {
-                            state.catalog_mobile_tab = CatalogMobileTab::Inspect;
-                        }
+                        clicked_asset = Some(row.asset_id.clone());
                     }
                     ui.add_space(4.0);
                 }
             });
     });
+
+    if let Some(id) = clicked_asset {
+        state.catalog.selected_asset_id = Some(id);
+        if compact {
+            state.catalog_mobile_tab = CatalogMobileTab::Inspect;
+        }
+    }
 }
 
 fn render_asset_row_card(

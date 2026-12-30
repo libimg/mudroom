@@ -42,11 +42,12 @@ pub fn run_native_with_route_and_catalog(
         "Mudroom",
         native_options,
         Box::new(move |cc| {
+            let backend = LocalBackend::new().with_configs(route.cloud.clone(), route.nas.clone());
             Ok(Box::new(MudroomApp::new_with_route_and_catalog(
                 &cc.egui_ctx,
                 route,
                 catalog_path,
-                Box::new(LocalBackend::new()),
+                Box::new(backend),
             )))
         }),
     )

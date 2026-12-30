@@ -139,6 +139,11 @@ fn is_terminal_job_event(ev: &BackendEvent) -> bool {
             | BackendEvent::PlanCancelled { .. }
             | BackendEvent::PlanFailed { .. }
             | BackendEvent::Finished { .. }
+            | BackendEvent::CatalogLoaded { .. }
+            | BackendEvent::CatalogSearchResults { .. }
+            | BackendEvent::CatalogConverted { .. }
+            | BackendEvent::CatalogSynced { .. }
+            | BackendEvent::CatalogFailed { .. }
     )
 }
 
@@ -189,6 +194,64 @@ fn remap_event_job_id(ev: BackendEvent, local_id: u64) -> BackendEvent {
                 snapshot,
             }
         }
+        BackendEvent::CatalogLoaded {
+            catalog_id,
+            backend,
+            hits,
+            facets,
+            checkout_status,
+            ..
+        } => BackendEvent::CatalogLoaded {
+            job_id: local_id,
+            catalog_id,
+            backend,
+            hits,
+            facets,
+            checkout_status,
+        },
+        BackendEvent::CatalogSearchResults {
+            catalog_id,
+            backend,
+            query,
+            total,
+            elapsed_us,
+            hits,
+            facets,
+            ..
+        } => BackendEvent::CatalogSearchResults {
+            job_id: local_id,
+            catalog_id,
+            backend,
+            query,
+            total,
+            elapsed_us,
+            hits,
+            facets,
+        },
+        BackendEvent::CatalogConverted { report, .. } => BackendEvent::CatalogConverted {
+            job_id: local_id,
+            report,
+        },
+        BackendEvent::CatalogSynced {
+            sync,
+            checkout_status,
+            hits,
+            facets,
+            ..
+        } => BackendEvent::CatalogSynced {
+            job_id: local_id,
+            sync,
+            checkout_status,
+            hits,
+            facets,
+        },
+        BackendEvent::CatalogFailed {
+            operation, error, ..
+        } => BackendEvent::CatalogFailed {
+            job_id: local_id,
+            operation,
+            error,
+        },
         other => other,
     }
 }

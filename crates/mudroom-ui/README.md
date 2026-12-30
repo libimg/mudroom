@@ -28,7 +28,7 @@ Prerequisites:
 - `rustup target add wasm32-unknown-unknown`
 - `cargo install wasm-bindgen-cli --version 0.2.131` (matching `Cargo.lock`)
 
-Build the PWA bundle into `crates/mudroom-ui/pwa/dist/` and serve it together with the live HTTP + SSE backend (`/api/doctor`, `/api/config`, `/api/plan`, `/api/transfers`, `/api/transfers/{id}/cancel`, `/api/catalog/{open,search,convert,sync}`, `/api/events`):
+Build the PWA bundle into `crates/mudroom-ui/pwa/dist/` and serve it together with the live HTTP + SSE backend (`/api/doctor`, `/api/config`, `/api/plan`, `/api/transfers`, `/api/transfers/{id}/cancel`, `/api/catalog/{config,open,search,facets,convert,sync}`, `/api/events`):
 
 ```bash
 bash crates/mudroom-ui/pwa/build-wasm.sh

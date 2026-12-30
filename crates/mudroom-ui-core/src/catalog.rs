@@ -5,14 +5,18 @@ use serde::{Deserialize, Serialize};
 
 /// Supported catalog formats in Mudroom's star-topology converter (`wasm32`-clean view-model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum CatalogFormatUi {
     Canonical,
     Lightroom,
+    #[serde(alias = "capture_one")]
     CaptureOne,
     Darktable,
+    #[serde(rename = "digikam", alias = "digi_kam", alias = "digi-kam")]
     DigiKam,
+    #[serde(alias = "photo_mechanic")]
     PhotoMechanic,
+    #[serde(alias = "apple_photos")]
     ApplePhotos,
     Xmp,
 }
@@ -73,7 +77,7 @@ impl FromStr for CatalogFormatUi {
                 Ok(Self::CaptureOne)
             }
             "darktable" | "dt" => Ok(Self::Darktable),
-            "digikam" | "dk" => Ok(Self::DigiKam),
+            "digikam" | "digi_kam" | "digi-kam" | "dk" => Ok(Self::DigiKam),
             "photo-mechanic" | "photo_mechanic" | "photomechanic" | "pm" => Ok(Self::PhotoMechanic),
             "apple-photos" | "apple_photos" | "applephotos" | "photos" => Ok(Self::ApplePhotos),
             "xmp" => Ok(Self::Xmp),
@@ -97,14 +101,6 @@ impl CatalogFidelityTier {
             Self::Lossless => "Lossless",
             Self::Approximate => "Approximate",
             Self::Passthrough => "Passthrough",
-        }
-    }
-
-    pub const fn short_code(self) -> &'static str {
-        match self {
-            Self::Lossless => "L",
-            Self::Approximate => "A",
-            Self::Passthrough => "P",
         }
     }
 }
@@ -321,9 +317,12 @@ pub struct CatalogSyncSummary {
 /// Request passed to `TransportUiBackend::load_catalog` and `POST /api/catalog/open`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogOpenRequest {
+    #[serde(default)]
     pub catalog_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pg_password_env: Option<String>,
     #[serde(default)]
@@ -346,9 +345,12 @@ pub struct CatalogOpenResponse {
 /// Request passed to `TransportUiBackend::search_catalog` and `POST /api/catalog/search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSearchRequest {
+    #[serde(default)]
     pub catalog_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pg_password_env: Option<String>,
     #[serde(default)]
@@ -380,6 +382,7 @@ impl Default for CatalogSearchRequest {
         Self {
             catalog_path: String::new(),
             hub_uri: None,
+            catalog_id: None,
             pg_password_env: None,
             query: String::new(),
             min_rating: None,
@@ -411,6 +414,7 @@ pub struct CatalogSearchResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogConvertRequest {
     pub src_path: String,
+    #[serde(default)]
     pub dst_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_fmt: Option<CatalogFormatUi>,
@@ -540,6 +544,7 @@ impl CatalogUiState {
         Ok(CatalogOpenRequest {
             catalog_path: path,
             hub_uri: hub,
+            catalog_id: None,
             pg_password_env: clean_opt(&self.pg_password_env),
             ignore_locks: self.ignore_locks,
             rebuild_cache,
@@ -555,6 +560,7 @@ impl CatalogUiState {
         Ok(CatalogSearchRequest {
             catalog_path: path,
             hub_uri: hub,
+            catalog_id: None,
             pg_password_env: clean_opt(&self.pg_password_env),
             query: self.query.trim().to_owned(),
             min_rating: self.min_rating,
@@ -579,11 +585,7 @@ impl CatalogUiState {
         }
         Ok(CatalogConvertRequest {
             src_path: src.to_owned(),
-            dst_path: if dst.is_empty() {
-                format!("{src}.dryrun")
-            } else {
-                dst.to_owned()
-            },
+            dst_path: dst.to_owned(),
             from_fmt: self.from_fmt,
             to_fmt: self.to_fmt,
             dry_run: self.dry_run,

@@ -720,7 +720,10 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
             CatalogOp::UpsertLocation {
                 asset_id: id_a,
                 binding: LocationBinding {
-                    endpoint_uri: EndpointUri::parse("file:///Volumes/CardA").unwrap(),
+                    endpoint_uri: EndpointUri::parse(
+                        "https://cdn.example.com/raw?sig=URL_SIG_SECRET",
+                    )
+                    .unwrap(),
                     rel_path: RelPath::parse("IMG_9001.CR3").unwrap(),
                     present: true,
                     byte_len: Some(12_345_678),
@@ -863,10 +866,49 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
         .send(&serde_json::json!({ "catalog_path": cat_arg }).to_string())
         .unwrap();
     assert_eq!(facets_resp.status().as_u16(), 200);
-    let facets_json: serde_json::Value =
-        serde_json::from_str(&facets_resp.body_mut().read_to_string().unwrap()).unwrap();
+    let facets_raw = facets_resp.body_mut().read_to_string().unwrap();
+    assert!(
+        !facets_raw.contains("URL_SIG_SECRET"),
+        "query secret leaked in /api/catalog/facets: {facets_raw}"
+    );
+    let facets_json: serde_json::Value = serde_json::from_str(&facets_raw).unwrap();
     assert_eq!(facets_json["total_assets"], 1);
     assert_eq!(facets_json["tags"][0]["name"], "Trip|Japan|Fuji");
+
+    // 2b. Raw HTTP POST /api/catalog/convert accepts all 8 AC2 kebab-case format strings!
+    for fmt_name in [
+        "canonical",
+        "xmp",
+        "lightroom",
+        "capture-one",
+        "darktable",
+        "digikam",
+        "photo-mechanic",
+        "apple-photos",
+    ] {
+        let dry_dst = tmp.path().join(format!("raw-dry-{fmt_name}"));
+        let mut resp = agent
+            .post(&format!("{base_url}/api/catalog/convert"))
+            .header("Authorization", &format!("Bearer {auth_token}"))
+            .header("Content-Type", "application/json")
+            .send(
+                &serde_json::json!({
+                    "src_path": cat_json.display().to_string(),
+                    "dst_path": dry_dst.display().to_string(),
+                    "from_fmt": "canonical",
+                    "to_fmt": fmt_name,
+                    "dry_run": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "convert {fmt_name} failed");
+        let body: serde_json::Value =
+            serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(body["target_format"], fmt_name);
+        assert_eq!(body["dry_run"], true);
+        assert!(!dry_dst.exists());
+    }
 
     // 3. Invalid pg_password_env rejected with 400; secret values scrubbed on failing Postgres URI.
     let bad_pg_env = agent
@@ -916,8 +958,12 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
         thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(ui.ui_mode, UiMode::Catalog);
+    assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_none());
     assert_eq!(ui.catalog.hits.len(), 1);
     assert_eq!(ui.catalog.hits[0].primary_filename, "IMG_9001.CR3");
+    let loaded_json = serde_json::to_string(&(&ui.catalog.hits, &ui.catalog.facets)).unwrap();
+    assert!(!loaded_json.contains("URL_SIG_SECRET"));
 
     ui.catalog.query = "Fuji".to_owned();
     ui.catalog.min_rating = Some(5);
@@ -927,24 +973,31 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
         ui.poll_backend(&mut remote);
         thread::sleep(Duration::from_millis(15));
     }
+    assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_none());
+    assert!(ui.catalog.search_elapsed_us.is_some());
     assert_eq!(ui.catalog.hits.len(), 1);
 
-    // Convert dry-run across formats via /api/catalog/convert
-    for target in [
-        CatalogFormatUi::Xmp,
-        CatalogFormatUi::Lightroom,
-        CatalogFormatUi::CaptureOne,
-        CatalogFormatUi::Darktable,
-        CatalogFormatUi::DigiKam,
-        CatalogFormatUi::PhotoMechanic,
-        CatalogFormatUi::ApplePhotos,
-    ] {
+    // Non-matching search query verifies empty hits + elapsed_us.
+    ui.catalog.query = "NoSuchPhotoXYZ".to_owned();
+    ui.request_search_catalog(&mut remote);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut remote);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_none());
+    assert!(ui.catalog.search_elapsed_us.is_some());
+    assert!(ui.catalog.hits.is_empty());
+
+    // Convert dry-run across all 8 formats via /api/catalog/convert
+    for target in CatalogFormatUi::ALL {
+        let dry_dst = tmp.path().join(format!("dry-{}", target.cli_name()));
+        ui.catalog.last_report = None;
+        ui.catalog.last_error = None;
         ui.catalog.convert_src = cat_json.display().to_string();
-        ui.catalog.convert_dst = tmp
-            .path()
-            .join(format!("dry-{}", target.cli_name()))
-            .display()
-            .to_string();
+        ui.catalog.convert_dst = dry_dst.display().to_string();
         ui.catalog.from_fmt = Some(CatalogFormatUi::Canonical);
         ui.catalog.to_fmt = Some(target);
         ui.catalog.dry_run = true;
@@ -954,10 +1007,40 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
             ui.poll_backend(&mut remote);
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(!ui.catalog.busy);
+        assert!(
+            ui.catalog.last_error.is_none(),
+            "convert {} failed: {:?}",
+            target.cli_name(),
+            ui.catalog.last_error
+        );
         let rep = ui.catalog.last_report.as_ref().expect("conversion summary");
         assert!(rep.dry_run);
+        assert_eq!(rep.target_format, target.cli_name());
         assert_eq!(rep.assets_processed, 1);
+        assert!(!dry_dst.exists());
     }
+
+    // Real non-dry-run export (Canonical -> XMP)
+    let real_xmp_dir = tmp.path().join("real-xmp-out");
+    ui.catalog.last_report = None;
+    ui.catalog.convert_src = cat_json.display().to_string();
+    ui.catalog.convert_dst = real_xmp_dir.display().to_string();
+    ui.catalog.from_fmt = Some(CatalogFormatUi::Canonical);
+    ui.catalog.to_fmt = Some(CatalogFormatUi::Xmp);
+    ui.catalog.dry_run = false;
+    ui.request_convert_catalog(&mut remote);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ui.catalog.busy && Instant::now() < deadline {
+        ui.poll_backend(&mut remote);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ui.catalog.busy);
+    assert!(ui.catalog.last_error.is_none());
+    let real_rep = ui.catalog.last_report.as_ref().expect("real xmp summary");
+    assert!(!real_rep.dry_run);
+    assert_eq!(real_rep.sidecars_written, 1);
+    assert!(real_xmp_dir.join("IMG_9001.xmp").is_file());
 
     // Real sync via /api/catalog/sync
     ui.request_sync_catalog(&mut remote);

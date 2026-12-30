@@ -461,7 +461,82 @@ fn build_catalog_redactor(
 }
 
 fn scrub_catalog_str(redactor: &Redactor, input: &str) -> String {
-    redactor.scrub(&redact_uri_credentials(input))
+    let mut out = redactor.scrub(&redact_uri_credentials(input));
+    for key in [
+        "sig=",
+        "signature=",
+        "x-amz-signature=",
+        "x-amz-security-token=",
+        "x-goog-signature=",
+        "access_token=",
+        "token=",
+        "sas=",
+        "secret=",
+        "client_secret=",
+    ] {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while !rest.is_empty() {
+            let lower = rest.to_ascii_lowercase();
+            if let Some(idx) = lower.find(key) {
+                let prefix_ok = idx == 0
+                    || matches!(rest.as_bytes()[idx - 1], b'?' | b'&' | b';' | b' ' | b',');
+                let val_start = idx + key.len();
+                if prefix_ok {
+                    rebuilt.push_str(&rest[..val_start]);
+                    rebuilt.push_str("[REDACTED]");
+                    let after = &rest[val_start..];
+                    let end = after
+                        .find(|c: char| {
+                            matches!(c, '&' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ')')
+                        })
+                        .unwrap_or(after.len());
+                    rest = &after[end..];
+                } else {
+                    rebuilt.push_str(&rest[..val_start]);
+                    rest = &rest[val_start..];
+                }
+            } else {
+                rebuilt.push_str(rest);
+                break;
+            }
+        }
+        out = rebuilt;
+    }
+    out
+}
+
+fn scrub_catalog_facets(redactor: &Redactor, facets: &mut mudroom_ui_core::CatalogFacets) {
+    for loc in &mut facets.locations {
+        loc.name = scrub_catalog_str(redactor, &loc.name);
+    }
+}
+
+fn scrub_catalog_hits(redactor: &Redactor, hits: &mut [mudroom_ui_core::CatalogAssetRow]) {
+    for row in hits {
+        for loc in &mut row.locations {
+            loc.endpoint = scrub_catalog_str(redactor, &loc.endpoint);
+            loc.raw = scrub_catalog_str(redactor, &loc.raw);
+        }
+    }
+}
+
+fn scrub_catalog_conversion_summary(
+    redactor: &Redactor,
+    summary: &mut mudroom_ui_core::CatalogConversionSummary,
+) {
+    for d in &mut summary.diagnostics {
+        d.message = scrub_catalog_str(redactor, &d.message);
+        if let Some(p) = &mut d.path {
+            *p = scrub_catalog_str(redactor, p);
+        }
+    }
+    for c in &mut summary.conflicts {
+        *c = scrub_catalog_str(redactor, c);
+    }
+    for w in &mut summary.warnings {
+        *w = scrub_catalog_str(redactor, w);
+    }
 }
 
 fn event_job_id(ev: &BackendEvent) -> Option<(u64, bool)> {
@@ -751,10 +826,15 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let _ = req.respond(resp);
         }
         (Method::Get, "/api/catalog/config") => {
+            let redactor = build_catalog_redactor(state, None, state.default_catalog.as_deref());
+            let clean_catalog = state
+                .default_catalog
+                .as_deref()
+                .map(|p| scrub_catalog_str(&redactor, p));
             let _ = req.respond(json_response(
                 200,
                 &serde_json::json!({
-                    "catalog_path": state.default_catalog,
+                    "catalog_path": clean_catalog,
                 }),
             ));
         }
@@ -782,6 +862,8 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                                 {
                                     *hub = scrub_catalog_str(&redactor, hub);
                                 }
+                                scrub_catalog_hits(&redactor, &mut out.hits);
+                                scrub_catalog_facets(&redactor, &mut out.facets);
                                 json_response(200, &out)
                             }
                             Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
@@ -811,7 +893,14 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                             backend.catalog_handle()
                         };
                         match handle.search(&search_req) {
-                            Ok(out) => json_response(200, &out),
+                            Ok(mut out) => {
+                                out.query = scrub_catalog_str(&redactor, &out.query);
+                                scrub_catalog_hits(&redactor, &mut out.hits);
+                                if let Some(facets) = &mut out.facets {
+                                    scrub_catalog_facets(&redactor, facets);
+                                }
+                                json_response(200, &out)
+                            }
                             Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
                         }
                     }
@@ -838,7 +927,10 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                             backend.catalog_handle()
                         };
                         match handle.facets(&open_req) {
-                            Ok(facets) => json_response(200, &facets),
+                            Ok(mut facets) => {
+                                scrub_catalog_facets(&redactor, &mut facets);
+                                json_response(200, &facets)
+                            }
                             Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
                         }
                     }
@@ -858,12 +950,7 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                     };
                     match handle.convert(&conv_req) {
                         Ok(mut summary) => {
-                            for d in &mut summary.diagnostics {
-                                d.message = scrub_catalog_str(&redactor, &d.message);
-                            }
-                            for w in &mut summary.warnings {
-                                *w = scrub_catalog_str(&redactor, w);
-                            }
+                            scrub_catalog_conversion_summary(&redactor, &mut summary);
                             json_response(200, &summary)
                         }
                         Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
@@ -898,6 +985,8 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                                 {
                                     *hub = scrub_catalog_str(&redactor, hub);
                                 }
+                                scrub_catalog_hits(&redactor, &mut out.hits);
+                                scrub_catalog_facets(&redactor, &mut out.facets);
                                 json_response(200, &out)
                             }
                             Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
@@ -1211,29 +1300,44 @@ fn scrub_backend_event(ev: &mut BackendEvent, redactor: &Redactor) {
         | BackendEvent::RouteLoaded(_)
         | BackendEvent::CatalogConfigured { .. } => {}
         BackendEvent::CatalogLoaded {
-            checkout_status, ..
+            hits,
+            facets,
+            checkout_status,
+            ..
         } => {
+            scrub_catalog_hits(redactor, hits);
+            scrub_catalog_facets(redactor, facets);
             if let Some(st) = checkout_status
                 && let Some(hub) = &mut st.hub_uri
             {
                 *hub = scrub_catalog_str(redactor, hub);
             }
         }
-        BackendEvent::CatalogSearchResults { .. } => {}
+        BackendEvent::CatalogSearchResults {
+            query,
+            hits,
+            facets,
+            ..
+        } => {
+            *query = scrub_catalog_str(redactor, query);
+            scrub_catalog_hits(redactor, hits);
+            if let Some(f) = facets {
+                scrub_catalog_facets(redactor, f);
+            }
+        }
         BackendEvent::CatalogConverted { report, .. } => {
-            for d in &mut report.diagnostics {
-                d.message = scrub_catalog_str(redactor, &d.message);
-            }
-            for w in &mut report.warnings {
-                *w = scrub_catalog_str(redactor, w);
-            }
+            scrub_catalog_conversion_summary(redactor, report);
         }
         BackendEvent::CatalogSynced {
             sync,
             checkout_status,
+            hits,
+            facets,
             ..
         } => {
             sync.hub_uri = scrub_catalog_str(redactor, &sync.hub_uri);
+            scrub_catalog_hits(redactor, hits);
+            scrub_catalog_facets(redactor, facets);
             if let Some(st) = checkout_status
                 && let Some(hub) = &mut st.hub_uri
             {
