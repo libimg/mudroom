@@ -932,6 +932,9 @@ install_from_release() {
 }
 
 activate_cargo_env() {
+  if has_cmd cargo && has_cmd rustc; then
+    return 0
+  fi
   ace_cargo_home="${CARGO_HOME:-}"
   if [ -z "${ace_cargo_home}" ] && [ -n "${HOME:-}" ]; then
     ace_cargo_home="$(strip_trailing_slashes "${HOME}")/.cargo"
@@ -949,12 +952,15 @@ activate_cargo_env() {
 
 rustc_meets_msrv() {
   rmm_ver="$(rustc --version 2>/dev/null | awk '{print $2}' || true)"
-  [ -n "${rmm_ver}" ] || return 1
+  if [ -z "${rmm_ver}" ]; then
+    printf 'none\n'
+    return 1
+  fi
   rmm_maj="${rmm_ver%%.*}"
   rmm_rest="${rmm_ver#*.}"
   rmm_min="${rmm_rest%%.*}"
-  case "${rmm_maj}" in ''|*[!0-9]*) return 1 ;; esac
-  case "${rmm_min}" in ''|*[!0-9]*) return 1 ;; esac
+  case "${rmm_maj}" in ''|*[!0-9]*) printf '%s\n' "${rmm_ver}"; return 1 ;; esac
+  case "${rmm_min}" in ''|*[!0-9]*) printf '%s\n' "${rmm_ver}"; return 1 ;; esac
   if [ "${rmm_maj}" -gt "${MUD_MIN_RUST_MAJOR}" ] || {
     [ "${rmm_maj}" -eq "${MUD_MIN_RUST_MAJOR}" ] && [ "${rmm_min}" -ge "${MUD_MIN_RUST_MINOR}" ]
   }; then
@@ -992,15 +998,22 @@ ensure_rust_toolchain() {
 
   if ! ert_old_ver="$(rustc_meets_msrv)"; then
     if [ "${ert_skip}" = "0" ] && has_cmd rustup && can_auto_install_deps; then
-      log "rustc ${ert_old_ver} is older than ${MUD_MIN_RUST_MAJOR}.${MUD_MIN_RUST_MINOR}.0; installing rustup stable..."
+      if [ "${ert_old_ver}" = "none" ]; then
+        log "No active rustc toolchain configured; installing rustup stable..."
+      else
+        log "rustc ${ert_old_ver} is older than ${MUD_MIN_RUST_MAJOR}.${MUD_MIN_RUST_MINOR}.0; installing rustup stable..."
+      fi
       rustup toolchain install stable --no-self-update \
         || die "failed to install Rust stable via rustup"
       RUSTUP_TOOLCHAIN="stable"
       export RUSTUP_TOOLCHAIN
       if ! ert_old_ver="$(rustc_meets_msrv)"; then
-        die "rustc ${ert_old_ver} is still older than ${MUD_MIN_RUST_MAJOR}.${MUD_MIN_RUST_MINOR}.0"
+        die "rustc (${ert_old_ver}) is still unavailable or older than ${MUD_MIN_RUST_MAJOR}.${MUD_MIN_RUST_MINOR}.0"
       fi
     else
+      if [ "${ert_old_ver}" = "none" ]; then
+        die "no active rustc toolchain configured (run 'rustup toolchain install stable' or pass --yes)."
+      fi
       die "rustc ${ert_old_ver} is older than required ${MUD_MIN_RUST_MAJOR}.${MUD_MIN_RUST_MINOR}.0 (run 'rustup update stable' or pass --yes)."
     fi
   fi

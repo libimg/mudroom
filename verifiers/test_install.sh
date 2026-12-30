@@ -450,7 +450,7 @@ exit 0
 SHIM
 chmod 0755 "${SHIM_DIR}/cargo" "${SHIM_DIR}/rustc"
 
-env -u CARGO_TARGET_DIR -u MUDROOM_CHANNEL -u MUDROOM_VERSION -u MUDROOM_INSTALL_DIR -u MUDROOM_SRC_DIR \
+env -u CARGO_HOME -u RUSTUP_HOME -u CARGO_TARGET_DIR -u MUDROOM_CHANNEL -u MUDROOM_VERSION -u MUDROOM_INSTALL_DIR -u MUDROOM_SRC_DIR \
   PATH="${SHIM_DIR}:${PATH}" HOME="${HEAD_HOME}" XDG_DATA_HOME="${HEAD_XDG}" \
   sh "${INSTALL_SH}" --head --git-url "file://${REMOTE_GIT}" --src-dir "${HEAD_SRC}" --dir "${HEAD_BIN}" \
   --no-modify-path --skip-deps
@@ -483,7 +483,7 @@ git -C "${REMOTE_GIT}" add README.md
 git -C "${REMOTE_GIT}" commit -q -m "commit 2"
 COMMIT_2="$(git -C "${REMOTE_GIT}" rev-parse HEAD)"
 
-env -u CARGO_TARGET_DIR -u MUDROOM_CHANNEL -u MUDROOM_VERSION -u MUDROOM_INSTALL_DIR -u MUDROOM_SRC_DIR \
+env -u CARGO_HOME -u RUSTUP_HOME -u CARGO_TARGET_DIR -u MUDROOM_CHANNEL -u MUDROOM_VERSION -u MUDROOM_INSTALL_DIR -u MUDROOM_SRC_DIR \
   PATH="${SHIM_DIR}:${PATH}" HOME="${HEAD_HOME}" XDG_DATA_HOME="${HEAD_XDG}" \
   sh "${INSTALL_SH}" --head --git-url "file://${REMOTE_GIT}" --src-dir "${HEAD_SRC}" --dir "${HEAD_BIN}" \
   --no-modify-path --skip-deps
