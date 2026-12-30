@@ -4,38 +4,67 @@ mod catalog;
 mod config;
 mod doctor;
 mod io;
+mod style;
 mod ui;
+mod upgrade;
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use mudroom_core::*;
 use mudroom_transport::*;
-use serde_json::to_string_pretty;
+
+const ROOT_EXAMPLES: &str = "\
+Examples:
+  mud io plan file:///card file:///archive --template \"{yyyy}/{mm}/{stem}.{ext_lower}\"
+  mud io copy file:///card file:///nvme file:///backup --db ./mudroom.db
+  mud catalog search \"rating:>=4 flag:pick\" --catalog ./checkout
+  mud doctor --json
+  mud ui --web --open
+  mud upgrade --release
+
+Install / update:
+  curl -fsSL https://suo.is/mud | sh";
 
 #[derive(Parser)]
 #[command(
-    name = "mudroom",
+    name = "mud",
     version,
-    about = "Media transport over libimg-io (file://, http(s)://, s3://bucket[/prefix], gs://bucket[/prefix], az://account/container[/prefix], sftp://, smb://)"
+    about = "Fast, local-first photo ingest, catalog sync, and GPU UI over libimg",
+    help_template = "{name} {version} - {about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}",
+    after_help = ROOT_EXAMPLES
 )]
 struct Cli {
+    /// Emit structured JSON output.
     #[arg(long, global = true)]
     json: bool,
+    /// Emit compact, ANSI-free agent JSON and mud.error@v1 error envelopes (or MUDROOM_AGENT=1).
+    #[arg(long, global = true)]
+    agent: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Plan, copy, move, watch, probe, inspect status, and benchmark media transport I/O.
+    #[command(display_order = 10)]
     Io(Box<io::IoArgs>),
     /// Inspect, initialize, convert, merge, verify, search, checkout, and sync photo catalogs across Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
+    #[command(display_order = 20)]
     Catalog(catalog::CatalogArgs),
-    /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
-    Doctor(doctor::DoctorArgs),
     /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
+    #[command(display_order = 30)]
     Ui(ui::UiArgs),
+    /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
+    #[command(display_order = 40)]
+    Doctor(doctor::DoctorArgs),
+    /// Upgrade mud from GitHub Releases or source HEAD, inspect status, or rollback.
+    #[command(display_order = 50)]
+    Upgrade(upgrade::UpgradeArgs),
 }
 #[derive(Args, Default)]
 pub(crate) struct CloudArgs {
@@ -277,20 +306,74 @@ pub(crate) fn parse_uri(raw: &str) -> Result<EndpointUri> {
 }
 
 pub(crate) fn emit(j: bool, v: &impl serde::Serialize, text: impl FnOnce()) -> Result<()> {
-    if j {
-        println!("{}", to_string_pretty(v)?);
+    if j || style::is_agent() {
+        style::print_json(v).map_err(|e| anyhow::anyhow!("{e}"))?;
     } else {
         text();
     }
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
-        Cmd::Io(a) => io::cmd_io(*a, cli.json),
-        Cmd::Catalog(a) => catalog::cmd_catalog(a, cli.json),
-        Cmd::Doctor(a) => doctor::cmd_doctor(a, cli.json),
-        Cmd::Ui(a) => ui::cmd_ui(a, cli.json),
+fn main() -> ExitCode {
+    style::init_from_env_args();
+    let help_theme = style::Theme::stdout();
+    let cmd = Cli::command()
+        .styles(style::clap_styles())
+        .color(help_theme.color_choice());
+
+    let matches = match cmd.try_get_matches() {
+        Ok(m) => m,
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp => {
+                let rendered = if help_theme.is_human() {
+                    err.render().ansi().to_string()
+                } else {
+                    err.render().to_string()
+                };
+                let plain = style::strip_ansi(&rendered);
+                let is_root = plain.lines().any(|l| l.starts_with("Usage: mud ["));
+                print!("{}", style::decorate_help(&rendered, help_theme, is_root));
+                return ExitCode::SUCCESS;
+            }
+            ErrorKind::DisplayVersion => {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            _ => {
+                style::emit_clap_error(&err);
+                return ExitCode::from(u8::try_from(err.exit_code().clamp(1, 255)).unwrap_or(2));
+            }
+        },
+    };
+
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(err) => {
+            style::emit_clap_error(&err);
+            return ExitCode::from(u8::try_from(err.exit_code().clamp(1, 255)).unwrap_or(2));
+        }
+    };
+
+    if cli.agent || style::env_agent_enabled() {
+        style::set_agent_mode(true);
+    }
+    if cli.json {
+        style::set_json_mode(true);
+    }
+    let json = cli.json || style::is_agent();
+
+    let res = match cli.cmd {
+        Cmd::Io(a) => io::cmd_io(*a, json),
+        Cmd::Catalog(a) => catalog::cmd_catalog(a, json),
+        Cmd::Ui(a) => ui::cmd_ui(a, json),
+        Cmd::Doctor(a) => doctor::cmd_doctor(a, json),
+        Cmd::Upgrade(a) => upgrade::cmd_upgrade(a, json),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            style::emit_error(&format!("{err:#}"), 1);
+            ExitCode::FAILURE
+        }
     }
 }

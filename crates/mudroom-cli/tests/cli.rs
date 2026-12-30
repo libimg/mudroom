@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 fn mudroom_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mudroom"))
+    Command::new(env!("CARGO_BIN_EXE_mud"))
 }
 
 #[test]
@@ -1127,19 +1127,28 @@ fn cli_copy_gdrive_to_dropbox_isolates_credentials() {
 
 #[test]
 fn cli_io_grammar_aliases_global_json_and_flat_removal() {
-    // 1. Top-level `--help` lists only `io`, `catalog`, `doctor`, `ui` (no flat transfer verbs).
+    // 1. Top-level `--help` lists grouped `Workflow` (`io`, `catalog`, `ui`) and
+    //    `Maintenance & Diagnostics` (`doctor`, `upgrade`) with no flat transfer verbs.
     let top_help = mudroom_bin().arg("--help").output().unwrap();
     assert!(top_help.status.success());
     let top_text = String::from_utf8_lossy(&top_help.stdout);
+    assert!(
+        top_text.contains("Workflow:"),
+        "missing `Workflow:` heading in:\n{top_text}"
+    );
+    assert!(
+        top_text.contains("Maintenance & Diagnostics:"),
+        "missing `Maintenance & Diagnostics:` heading in:\n{top_text}"
+    );
     let commands_section = top_text
-        .split("Commands:")
+        .split("Workflow:")
         .nth(1)
-        .expect("Commands section in --help");
+        .expect("Workflow section in --help");
     let first_tokens: Vec<&str> = commands_section
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .collect();
-    for cmd in ["io", "catalog", "doctor", "ui"] {
+    for cmd in ["io", "catalog", "ui", "doctor", "upgrade"] {
         assert!(
             first_tokens.contains(&cmd),
             "top-level --help missing `{cmd}` in:\n{commands_section}"
@@ -1160,7 +1169,7 @@ fn cli_io_grammar_aliases_global_json_and_flat_removal() {
         );
     }
 
-    // 2. `mudroom io --help` exposes all 7 transfer/IO subcommands plus `cp` and `mv` aliases.
+    // 2. `mud io --help` exposes all 7 transfer/IO subcommands plus `cp` and `mv` aliases.
     let io_help = mudroom_bin().args(["io", "--help"]).output().unwrap();
     assert!(io_help.status.success());
     let io_text = String::from_utf8_lossy(&io_help.stdout);
@@ -1183,7 +1192,7 @@ fn cli_io_grammar_aliases_global_json_and_flat_removal() {
     ] {
         assert!(
             io_tokens.contains(&sub),
-            "mudroom io --help missing `{sub}` in:\n{io_commands}"
+            "mud io --help missing `{sub}` in:\n{io_commands}"
         );
     }
     assert!(io_text.contains("[alias: cp]"), "{io_text}");

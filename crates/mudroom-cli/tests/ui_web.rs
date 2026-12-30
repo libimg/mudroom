@@ -65,7 +65,7 @@ fn spawn_web_ui(
     extra_args: &[&str],
     envs: &[(&str, &str)],
 ) -> (ChildGuard, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mudroom"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mud"));
     cmd.current_dir(cwd)
         .arg("ui")
         .arg("--web")
@@ -80,7 +80,7 @@ fn spawn_web_ui(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn mudroom ui --web");
+    let mut child = cmd.spawn().expect("spawn mud ui --web");
     let stdout = child.stdout.take().expect("piped stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -92,7 +92,7 @@ fn spawn_web_ui(
         );
         line.clear();
         let n = reader.read_line(&mut line).expect("read stdout line");
-        assert!(n > 0, "mudroom ui --web exited before printing URL");
+        assert!(n > 0, "mud ui --web exited before printing URL");
         if let Some(rest) = line.strip_prefix("Mudroom Web UI listening on ") {
             break rest.trim().trim_end_matches('/').to_owned();
         }
@@ -219,7 +219,7 @@ fn cli_ui_web_serves_pwa_assets_redacts_secrets_and_runs_remote_plan_and_transfe
     assert!(doc_body.contains("AWS_SECRET_ACCESS_KEY"));
     assert!(!doc_body.contains(sentinel));
 
-    // 3. Drive RemoteHttpBackend + UiState end-to-end against live mudroom ui --web.
+    // 3. Drive RemoteHttpBackend + UiState end-to-end against live mud ui --web.
     let mut backend = RemoteHttpBackend::new(&base_url);
     let mut state = UiState::new(&backend);
     state.set_source(format!("file://{}", src_dir.display()));
@@ -292,7 +292,7 @@ fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
     let pwa_dir = create_fixture_pwa_dir(tmp.path());
 
     // 1. Non-loopback bind without --allow-remote must fail closed.
-    let out = Command::new(env!("CARGO_BIN_EXE_mudroom"))
+    let out = Command::new(env!("CARGO_BIN_EXE_mud"))
         .current_dir(tmp.path())
         .args([
             "ui",
@@ -313,7 +313,7 @@ fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
     let empty_pwa = tmp.path().join("empty-pwa");
     fs::create_dir_all(&empty_pwa).unwrap();
     fs::write(empty_pwa.join("index.html"), "<html></html>").unwrap();
-    let out_missing = Command::new(env!("CARGO_BIN_EXE_mudroom"))
+    let out_missing = Command::new(env!("CARGO_BIN_EXE_mud"))
         .current_dir(tmp.path())
         .args(["ui", "--web", "--no-config", "--pwa-dir"])
         .arg(&empty_pwa)
@@ -478,7 +478,7 @@ fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
     assert_eq!(api_404.status().as_u16(), 404);
 
     // $MUDROOM_PWA_DIR works when --pwa-dir is omitted, and --json emits JSON startup metadata.
-    let mut cmd_env = Command::new(env!("CARGO_BIN_EXE_mudroom"));
+    let mut cmd_env = Command::new(env!("CARGO_BIN_EXE_mud"));
     cmd_env
         .current_dir(tmp.path())
         .args(["ui", "--web", "--json", "--no-config", "--port", "0"])

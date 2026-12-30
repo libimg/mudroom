@@ -8,7 +8,7 @@ rust-version = "1.95"
 description = "Thin command-line interface over the Mudroom engine crates"
 
 [[bin]]
-name = "mudroom"
+name = "mud"
 path = "src/main.rs"
 
 [dependencies]
@@ -22,12 +22,14 @@ mudroom-ui-core.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tiny_http.workspace = true
+ureq.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
-tempfile.workspace = true
-ureq.workspace = true
 
 [lints]
 workspace = true

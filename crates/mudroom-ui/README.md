@@ -22,7 +22,7 @@ cargo run -p mudroom-cli -- ui --catalog /path/to/catalog
 cargo run -p mudroom-ui
 ```
 
-## 2. Build & Serve `wasm32` Installable PWA (`mudroom ui --web`)
+## 2. Build & Serve `wasm32` Installable PWA (`mud ui --web`)
 
 Prerequisites:
 - `rustup target add wasm32-unknown-unknown`
@@ -37,7 +37,7 @@ cargo run -p mudroom-cli -- ui --web --open
 cargo run -p mudroom-cli -- ui --web --catalog /path/to/catalog --open
 ```
 
-By default `mudroom ui --web` binds strictly to `127.0.0.1:7878` (never exposing raw env-var secrets over HTTP). For LAN or Tailscale access, pass `--bind <IP> --allow-remote` and optionally protect `/api/*` with a bearer token env var:
+By default `mud ui --web` binds strictly to `127.0.0.1:7878` (never exposing raw env-var secrets over HTTP). For LAN or Tailscale access, pass `--bind <IP> --allow-remote` and optionally protect `/api/*` with a bearer token env var:
 
 ```bash
 MUDROOM_UI_TOKEN=... cargo run -p mudroom-cli -- ui --web \

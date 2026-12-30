@@ -25,11 +25,11 @@ Photography editing splits into two distinct workloads that existing tools treat
 1. **High-volume bulk & agentic editing** — Applying consistent looks, relative exposure/WB nudges, auto-levels, horizon fixes, and selective attribute syncs across **hundreds or thousands of photos** at once, with deterministic previews, bounded parallelism, atomic batch undo, and outlier-only escalation.
 2. **Focused individual photo editing** — Inspecting a single hero or outlier frame at `1:1` / `2:1` with live scopes, responsive sliders, keyboard-driven Speed-Edit ergonomics, tone curves, geometry/crop overlays, and virtual copies.
 
-`mudroom edit` unifies both workloads over **one non-destructive parametric recipe (`EditDelta` + `Variant`)** stored in HLC CRDT events and lossless `.xmp` sidecars.
+`mud edit` unifies both workloads over **one non-destructive parametric recipe (`EditDelta` + `Variant`)** stored in HLC CRDT events and lossless `.xmp` sidecars.
 
 ### 1.1 Grounding: What Exists Today vs. What This Spec Proposes
 
-To keep implementation scoping honest, this document strictly separates **currently wired workspace primitives**, **existing `libimg` engine capabilities documented in [`architecture.md`](architecture.md) §4**, and **proposed `mudroom edit` extensions**:
+To keep implementation scoping honest, this document strictly separates **currently wired workspace primitives**, **existing `libimg` engine capabilities documented in [`architecture.md`](architecture.md) §4**, and **proposed `mud edit` extensions**:
 
 | Component | Current Status | Grounded Reality & Location |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@ To keep implementation scoping honest, this document strictly separates **curren
 | Search Query DSL (`SEARCH_DSL`) & resource presets | **Implemented** in `mudroom-core` | `crates/mudroom-core/src/search_dsl.rs` + `crates/mudroom-core/src/schema.rs` (`ResourcePreset::{Quiet, Balanced, Ludicrous}`). |
 | Pure-image `libimg` RAW/GPU/Look/Style/Geometry/ContactSheet primitives | **Existing in `libimg`**, **not yet wired** into `Cargo.toml` | Documented in [`architecture.md`](architecture.md) §4 (`libimg-raw`, `libimg-store`, `libimg-wgpu`, `libimg-ops`, `libimg-agent`). Currently `Cargo.toml` wires `libimg-core`, `libimg-io`, and `libimg-codec` only (`rayon` is also not yet in `Cargo.toml`). |
 | Relative `EditPatch` resolver, CRDT `batch_id` / `undo-batch`, `EditDelta.extra` typed keys | **Proposed** (`[P0]`/`[P1]`) | Extends `mudroom-core` / `mudroom-catalog` without breaking existing `EditDelta` or `CatalogEvent` backward compatibility. |
-| `mudroom edit` CLI, parallel proxy orchestrator, scene clustering, outlier loop | **Proposed** (`[P0]`/`[P1]`) | New subcommand in `crates/mudroom-cli/src/main.rs` (`Cmd::Edit`) + batch orchestrator in `mudroom-catalog` / dedicated edit module. |
+| `mud edit` CLI, parallel proxy orchestrator, scene clustering, outlier loop | **Proposed** (`[P0]`/`[P1]`) | New subcommand in `crates/mudroom-cli/src/main.rs` (`Cmd::Edit`) + batch orchestrator in `mudroom-catalog` / dedicated edit module. |
 | Stock Mudroom Edit View (`UiMode::Edit`, loupe, scopes, 5 inspector cards, Speed-Edit) | **Proposed** (`[P2]`) | Extends `crates/mudroom-ui-core/src/layout.rs`, `crates/mudroom-ui-core/src/state.rs`, and `crates/mudroom-ui/src/app.rs`. |
 
 ---
@@ -78,7 +78,7 @@ Preserving the boundary in [`architecture.md`](architecture.md) §1 ensures `lib
 | **`LookProfile` match/solve** (`extract_look_profile`, `solve_look_profile`, `smooth_edit_deltas`) | Computes `OKLab` tonal/chromatic envelopes (`< 3 ms` on `256–512 px` linear proxy) and returns `SolveResult { delta: libimg_ops::EditDelta, residual_l, residual_c, wb_confidence, clipped_hl_pct, status: Matched \| Clamped \| Outlier, reasons: Vec<OutlierReason> }`. | Resolves hero exemplars, solves across selected query results in parallel, groups burst neighbors for `smooth_edit_deltas`, converts `libimg_ops::EditDelta` into `mudroom_catalog::EditDelta` + `look_profile_id` (see §3.2) for CRDT/XMP persistence, and routes `Clamped`/`Outlier` frames to triage. |
 | **`GeometryTransform`** (`RadialDistortion`, `Keystone`, `Homography`, `rotate_deg`, `scale`, `compute_auto_crop`) | Zero-pixel `plan_geometry`, `0 B`-heap inscribed auto-crop, `Bilinear`/`Bicubic`/`Lanczos3` single-pass resample. | Computes Mudroom-side horizon/tilt heuristics (`estimated_tilt_deg`), stores normalized `CropRect` + extended geometry params in `EditDelta`, and triggers `apply_geometry_rgba_f32` on preview/export. |
 | **`compose_contact_sheet`** | Renders deterministic `4×4` / `5×4` grids (`Fit` or `1:1 FocusCrop`) with frame-index badges and ROI metadata. | Selects per-cluster reps or outlier frames, invokes `compose_contact_sheet`, and emits sheet paths in `BatchEditReport` for human/agent inspection. |
-| **`MetadataPolicy`** (`KeepAll`, `WebSafe`, `StripAllExceptColor`) + `libimg.dag@v1` | Pure byte/image scrubbing (`scrub_exif`, `scrub_xmp_preserving_gain_map`) and multi-branch `srcset` / UltraHDR / CMYK TIFF encoding. | Consumed by **`mudroom io export` / `mudroom io publish` / `mudroom io book`**, which composes catalog `.xmp` metadata, non-destructive `EditDelta` / `StyleProfile` recipes from `mudroom edit`, and delivery/book presets into `libimg.dag@v1` graphs. |
+| **`MetadataPolicy`** (`KeepAll`, `WebSafe`, `StripAllExceptColor`) + `libimg.dag@v1` | Pure byte/image scrubbing (`scrub_exif`, `scrub_xmp_preserving_gain_map`) and multi-branch `srcset` / UltraHDR / CMYK TIFF encoding. | Consumed by **`mud io export` / `mud io publish` / `mud io book`**, which composes catalog `.xmp` metadata, non-destructive `EditDelta` / `StyleProfile` recipes from `mud edit`, and delivery/book presets into `libimg.dag@v1` graphs. |
 
 **Hard Invariant:** `libimg` crates NEVER open SQLite/Postgres catalogs, parse `SEARCH_DSL`, create `Variant` records, manage `batch_id` undo stacks, or spawn shoot-wide job schedulers.
 
@@ -88,11 +88,11 @@ Preserving the boundary in [`architecture.md`](architecture.md) §1 ensures `lib
 
 ### 3.1 Query-Driven Bulk Selection (`SEARCH_DSL` + Explicit Targets)
 
-Every bulk `mudroom edit` subcommand accepts a **target selector** evaluated deterministically before any edit runs:
+Every bulk `mud edit` subcommand accepts a **target selector** evaluated deterministically before any edit runs:
 
 1. **Unified Search DSL (`"<SEARCH_DSL>"`):** Parsed via `mudroom_core::parse_query` (`crates/mudroom-core/src/search_dsl.rs`) and executed via SQLite `WAL + FTS5` / Postgres `typed_tags` pushdown (`specs/search-and-tags.md`), e.g.:
-   - `mudroom edit apply "flag:pick rating:>=4 captured:2026-12-30T16:00:00Z..2026-12-30T18:00:00Z" --ev-rel +0.35`
-   - `mudroom edit match-look "camera:EOS_R5 -tag:bw" --from a1b2c3d4`
+   - `mud edit apply "flag:pick rating:>=4 captured:2026-12-30T16:00:00Z..2026-12-30T18:00:00Z" --ev-rel +0.35`
+   - `mud edit match-look "camera:EOS_R5 -tag:bw" --from a1b2c3d4`
 2. **Explicit Target Forms:**
    - `--assets <id1,id2,...>` (full `blake3` or unambiguous short prefix), `@selection` (UI active selection), or `--collection <id|name>`.
    - `--variant <variant_id>` (default `"master"`; when omitted on an asset with only `"master"`, targets `"master"`).
@@ -172,7 +172,7 @@ pub struct EditPatch {
      - `mudroom.detail_v1`: `{ sharpen_amount, sharpen_radius, sharpen_masking, grain_amount, grain_size, grain_seed, denoise_luma, denoise_chroma }` *(note: `denoise_luma`/`denoise_chroma` are proposed Mudroom/future controls separate from `StyleProfile` Stages 5–6)*
      - `mudroom.color_v1`: `{ hsl_bands, split_tone, oklch_curves, rgb_curves }`
      - `mudroom.look_solve_v1`: `{ solver_delta, residual_l, residual_c, wb_confidence, status }`
-4. **Foreign Passthrough Preservation:** Updating `EditDelta` via `mudroom edit` NEVER deletes `Variant.foreign_passthrough` (`crs`, `darktable`, `cos`) or unmapped `.xmp` XML subtrees (`crates/mudroom-catalog/src/xmp.rs`).
+4. **Foreign Passthrough Preservation:** Updating `EditDelta` via `mud edit` NEVER deletes `Variant.foreign_passthrough` (`crs`, `darktable`, `cos`) or unmapped `.xmp` XML subtrees (`crates/mudroom-catalog/src/xmp.rs`).
 
 ### 3.3 Virtual Copies (`--variant`) Semantics
 
@@ -180,7 +180,7 @@ Mudroom represents non-destructive variations on one `blake3` original using `Va
 
 - **`--variant <id>` (target existing or fork on creation with `--fork-from <src>`):**
   - Default when omitted: `"master"` (`is_master: true`).
-  - `--variant vc-bw --fork-from master` (or `mudroom edit variant create <SELECTOR> --name "B&W Print" --id vc-bw --from master`) clones `edit_delta` + `look_profile_id` from the source variant into a new non-master `Variant` (`is_master: false`) in `CatalogOp::UpsertVariant`.
+  - `--variant vc-bw --fork-from master` (or `mud edit variant create <SELECTOR> --name "B&W Print" --id vc-bw --from master`) clones `edit_delta` + `look_profile_id` from the source variant into a new non-master `Variant` (`is_master: false`) in `CatalogOp::UpsertVariant`.
   - Bulk edits with `--variant <id>` apply ONLY to that variant ID (creating it if `--fork-from <src>` is supplied; failing fast with a clear diagnostic if missing without `--fork-from`).
   - Multi-variant targeting (`--variant "*"` or `--all-variants`) updates every active variant on matched assets when performing global lens/horizon fixes.
 
@@ -197,7 +197,7 @@ pub struct BatchMeta {
     pub batch_id: BatchId,
     pub actor_id: ActorId,
     pub created_wall_ms: i64,
-    pub command: String,          // e.g. "mudroom edit apply \"flag:pick\" --ev-rel +0.35"
+    pub command: String,          // e.g. "mud edit apply \"flag:pick\" --ev-rel +0.35"
     pub query: Option<String>,
     pub target_variant: Option<String>,
     pub reverted_batch_id: Option<BatchId>, // Set when this batch is an undo of an earlier batch
@@ -210,17 +210,17 @@ pub struct BatchMeta {
 1. **Non-Breaking `CatalogEvent` Extension:** `CatalogEvent` (`crates/mudroom-catalog/src/crdt.rs:1276`) gains `#[serde(default, skip_serializing_if = "Option::is_none")] pub batch_id: Option<BatchId>`, plus a struct variant `CatalogOp::RecordBatchMeta { meta: BatchMeta }` (matching every existing `CatalogOp` variant and avoiding any top-level `"batch_id"` collision under `#[serde(flatten)]`). Old `CatalogEvent` entries without `batch_id` deserialize identically.
 2. **Whole-Struct `VariantCrdt.edit_delta` & `UpsertVariant` Safety:**
    - Because `VariantCrdt.edit_delta` (`crates/mudroom-catalog/src/crdt.rs:330`) is a whole-struct `LwwRegister<EditDelta>`, each batch computes and writes the full resolved `EditDelta` per `(asset_id, variant_id)`.
-   - Because `CatalogOp::UpsertVariant` (`crdt.rs`) re-stamps `asset.active = true` and merges all keys present in `variant.foreign_passthrough`, `mudroom edit` and `undo-batch` MUST: (a) emit `foreign_passthrough: BTreeMap::new()` in `UpsertVariant` (reserving `SetVariantForeignPassthrough` for foreign passthrough changes) so edits/undos never overwrite newer `SetVariantForeignPassthrough` tombstones, and (b) treat a subsequently deleted/tombstoned asset (`active == false`) or variant as a conflict during `undo-batch` rather than silently resurrecting it.
+   - Because `CatalogOp::UpsertVariant` (`crdt.rs`) re-stamps `asset.active = true` and merges all keys present in `variant.foreign_passthrough`, `mud edit` and `undo-batch` MUST: (a) emit `foreign_passthrough: BTreeMap::new()` in `UpsertVariant` (reserving `SetVariantForeignPassthrough` for foreign passthrough changes) so edits/undos never overwrite newer `SetVariantForeignPassthrough` tombstones, and (b) treat a subsequently deleted/tombstoned asset (`active == false`) or variant as a conflict during `undo-batch` rather than silently resurrecting it.
 3. **All-or-Nothing Local Commit & Cross-Checkout Batch History:**
    - `crdt.rs` and `store.rs` currently append single events; `[P1]` adds an atomic multi-event shard append (`events/*.ndjson` + `.mudroom.batches.ndjson` or `RecordBatchMeta` replay) paired with a SQLite transaction (`BEGIN IMMEDIATE`). `events/*.ndjson` remains authoritative if the disposable SQLite cache update fails afterward.
    - Before writing any `CatalogOp` during a bulk run, Mudroom validates every computed `EditDelta`. If `--fail-fast` triggers on a hard I/O or decode error before commit, **zero** catalog mutations are appended.
    - If `--best-effort` is explicitly requested, only valid updated assets commit under `batch_id` and failed items are listed in `BatchEditReport.failed`.
    - Replicating `RecordBatchMeta` (with pre-batch prior states in `.mudroom.batches.ndjson` or deterministic replay from `CanonicalCatalogSnapshot` + `events/*.ndjson`) allows any synced checkout to run `undo-batch`.
 4. **Commutative `undo-batch` (Never Delete History):**
-   - Because CRDT event logs are append-only and HLC-ordered, `mudroom edit undo --batch <batch_id>` (alias `undo-batch`) **never rewrites or truncates `events/*.ndjson`**.
+   - Because CRDT event logs are append-only and HLC-ordered, `mud edit undo --batch <batch_id>` (alias `undo-batch`) **never rewrites or truncates `events/*.ndjson`**.
    - Instead, it creates a *new* compensating batch (`undo_batch_id`, with `reverted_batch_id = Some(batch_id)`) stamped with fresh `HlcTimestamp`s that restores each `(asset_id, variant_id)`'s recorded pre-batch `Variant` state (or tombstones newly created virtual copies via `CatalogOp::RemoveVariant`).
    - **Conflict-aware safety check:** If an asset's variant was modified *after* `batch_id` by a *later* batch or manual slider edit (or tombstoned), `undo-batch` flags those conflicted assets under `--on-conflict <abort|skip|force>` (`ConflictPolicy::{Abort, Skip, Force}`, defaulting to `abort`) so newer manual hero tweaks are never silently blown away.
-   - **Redo:** Because the compensating undo batch is itself a normal `batch_id`, running `mudroom edit undo --batch <undo_batch_id>` cleanly re-applies the original batch!
+   - **Redo:** Because the compensating undo batch is itself a normal `batch_id`, running `mud edit undo --batch <undo_batch_id>` cleanly re-applies the original batch!
 
 ---
 
@@ -235,7 +235,7 @@ Bulk editing spans I/O (reading proxies, catalog queries, `.xmp` atomic writes) 
 3. **`FgGuard` Foreground Yielding:**
    - All bulk compute reads cached **Tier-1 proxies (`512–2048 px`)** from `libimg-store` (`ImageStore` / `TileSource`) using `IdleSyncPolicy` + `FgGuard` (`libimg-store`), with transport/blob fetches queued at `libimg_io::SlabPriority::Bulk`.
    - Whenever the interactive Mudroom UI loupe or viewport requests a Tier-2 `1:1` / `2:1` ROI decode or slider drag render (`libimg_io::SlabPriority::Priority` for transport + active `FgGuard` RAII guard), `FgGuard` pauses further background proxy dispatches immediately (typically `< 2 ms` yield latency) until the foreground frame finishes.
-   - Full-resolution RAW unpack/demosaic NEVER runs during bulk edit planning/solving; it runs only on explicit `--full-res` verification or when **`mudroom io export` / `mudroom io publish` / `mudroom io book`** renders final deliverables.
+   - Full-resolution RAW unpack/demosaic NEVER runs during bulk edit planning/solving; it runs only on explicit `--full-res` verification or when **`mud io export` / `mud io publish` / `mud io book`** renders final deliverables.
 
 ### 4.2 Scene/Burst Clustering + Contact-Sheet Review + Outlier-Only Triage
 
@@ -249,29 +249,29 @@ Following [`architecture.md`](architecture.md) §2 Step 3's 4-tier workflow, Mud
    - Render numbered `4×4` / `5×4` contact sheets per cluster via `libimg`'s `compose_contact_sheet` (`--contact-sheet <dir_or_file>`), letting a human or agent review an entire 300-photo shoot in ~15–20 labeled grids.
 3. **Tier 3 — Outlier-Only (`Clamped` / `Outlier`) Visual-Loop Triage (~5–10% of shoot):**
    - Mudroom flags frames where `SolveResult.status` is `Clamped` or `Outlier`, OR `clipped_fraction > threshold`, shadow crush `% > threshold`, or `|estimated_tilt_deg| > threshold`.
-   - Only flagged outliers are rendered into compact before/after contact strips (`384 px` cells) + `SolveResult` JSON (`OutlierReason` variants from `libimg_ops`: `degenerate_input`, `clamped_exposure`, `clamped_white_balance`, `clamped_tone`, `clamped_chroma`, `high_luminance_residual`, `high_chroma_residual`, `excessive_clipping`, `extreme_key`, `monochrome_mismatch`, `bimodal_mixed_lighting`, plus proposed Mudroom triage codes `horizon_tilt` and `shadow_clip`) and surfaced to `mudroom edit batch inspect --outliers-only` / UI **Agent Outliers** queue / agent visual-review loop.
-4. **Tier 4 — Non-Destructive Persist & `mudroom io` Delivery Handoff:**
-   - Approved batch edits commit atomically to CRDT `events/*.ndjson` + SQLite/Postgres cache + `.xmp` sidecars; final full-res rendering and publishing hand off cleanly to **`mudroom io export` / `mudroom io publish` / `mudroom io book`**.
+   - Only flagged outliers are rendered into compact before/after contact strips (`384 px` cells) + `SolveResult` JSON (`OutlierReason` variants from `libimg_ops`: `degenerate_input`, `clamped_exposure`, `clamped_white_balance`, `clamped_tone`, `clamped_chroma`, `high_luminance_residual`, `high_chroma_residual`, `excessive_clipping`, `extreme_key`, `monochrome_mismatch`, `bimodal_mixed_lighting`, plus proposed Mudroom triage codes `horizon_tilt` and `shadow_clip`) and surfaced to `mud edit batch inspect --outliers-only` / UI **Agent Outliers** queue / agent visual-review loop.
+4. **Tier 4 — Non-Destructive Persist & `mud io` Delivery Handoff:**
+   - Approved batch edits commit atomically to CRDT `events/*.ndjson` + SQLite/Postgres cache + `.xmp` sidecars; final full-res rendering and publishing hand off cleanly to **`mud io export` / `mud io publish` / `mud io book`**.
 
 ---
 
 ## 5. Human- and Agent-Native CLI & JSON/NDJSON Contract
 
-`mudroom edit` is designed so **humans** get crisp, predictable commands with safe dry-run previews and **coding/vision agents** get deterministic, schema-versioned machine output without scraping ANSI tables.
+`mud edit` is designed so **humans** get crisp, predictable commands with safe dry-run previews and **coding/vision agents** get deterministic, schema-versioned machine output without scraping ANSI tables.
 
-### 5.1 Command Grammar (`mudroom edit <subcommand>`)
+### 5.1 Command Grammar (`mud edit <subcommand>`)
 
 | Subcommand | Purpose | Key Flags & Arguments |
 | :--- | :--- | :--- |
-| `mudroom edit apply "<SEARCH_DSL>"` | Apply absolute/relative `EditPatch` params, `--auto-*`, or `--lut` across query matches. | `--ev`, `--ev-rel`, `--wb-temp`, `--wb-temp-rel`, `--wb-tint`, `--wb-tint-rel`, `--contrast`, `--highlights`, `--shadows`, `--whites`, `--blacks`, `--clarity`, `--vibrance`, `--saturation`, `--crop`, `--rotate`, `--auto-level`, `--auto-wb`, `--auto-horizon`, `--style`, `--lut`, `--reset [FIELDS]`, `--variant`, `--fork-from` |
-| `mudroom edit sync --from <ASSET[:VAR]> "<SEARCH_DSL>"` | Selective 1-to-N parameter sync from a hero asset/variant to query targets. | `--include <tone,wb,presence,detail,color,curve,geometry,look,all>`, `--exclude <...>`, `--mode <absolute\|relative-wb>` |
-| `mudroom edit match-look "<SEARCH_DSL>"` | Deterministic `LookProfile` solve (`solve_look_profile`) against target look or hero asset(s). | `--from <ASSET[:VAR]\|PROFILE_ID>`, `--look-file <PATH>`, `--smooth-bursts`, `--cluster-gap <DUR>`, `--max-ev-delta`, `--max-temp-delta`, `--outliers-out <PATH>` |
-| `mudroom edit fit-style` | Fit a 6-stage `StyleProfile` from `1..=64` aligned `(RAW, target)` pairs and register it. | `--pair <RAW:TARGET>...`, `--mode <static\|highlights-only\|scene-adaptive>`, `--dcp <PATH>`, `--out <STYLE_FILE>`, `--save-profile <ID>` |
-| `mudroom edit variant <op>` | Manage non-destructive virtual copies (`list`, `create`, `diff`, `delete`). | `--from <VAR>`, `--name <LABEL>`, `--id <VAR_ID>` |
-| `mudroom edit batch <op>` | Inspect past bulk batches, view outlier subsets, or render cluster contact sheets (`list`, `inspect`, `contact-sheet`). | `--batch <BATCH_ID>`, `--outliers-only`, `--grid <4x4\|5x4>`, `--out <DIR>` |
-| `mudroom edit undo` *(alias `undo-batch`)* | Atomically revert an entire `batch_id` via compensating HLC CRDT events (or redo by undoing an undo batch). | `--batch <BATCH_ID>`, `--on-conflict <abort\|skip\|force>` |
+| `mud edit apply "<SEARCH_DSL>"` | Apply absolute/relative `EditPatch` params, `--auto-*`, or `--lut` across query matches. | `--ev`, `--ev-rel`, `--wb-temp`, `--wb-temp-rel`, `--wb-tint`, `--wb-tint-rel`, `--contrast`, `--highlights`, `--shadows`, `--whites`, `--blacks`, `--clarity`, `--vibrance`, `--saturation`, `--crop`, `--rotate`, `--auto-level`, `--auto-wb`, `--auto-horizon`, `--style`, `--lut`, `--reset [FIELDS]`, `--variant`, `--fork-from` |
+| `mud edit sync --from <ASSET[:VAR]> "<SEARCH_DSL>"` | Selective 1-to-N parameter sync from a hero asset/variant to query targets. | `--include <tone,wb,presence,detail,color,curve,geometry,look,all>`, `--exclude <...>`, `--mode <absolute\|relative-wb>` |
+| `mud edit match-look "<SEARCH_DSL>"` | Deterministic `LookProfile` solve (`solve_look_profile`) against target look or hero asset(s). | `--from <ASSET[:VAR]\|PROFILE_ID>`, `--look-file <PATH>`, `--smooth-bursts`, `--cluster-gap <DUR>`, `--max-ev-delta`, `--max-temp-delta`, `--outliers-out <PATH>` |
+| `mud edit fit-style` | Fit a 6-stage `StyleProfile` from `1..=64` aligned `(RAW, target)` pairs and register it. | `--pair <RAW:TARGET>...`, `--mode <static\|highlights-only\|scene-adaptive>`, `--dcp <PATH>`, `--out <STYLE_FILE>`, `--save-profile <ID>` |
+| `mud edit variant <op>` | Manage non-destructive virtual copies (`list`, `create`, `diff`, `delete`). | `--from <VAR>`, `--name <LABEL>`, `--id <VAR_ID>` |
+| `mud edit batch <op>` | Inspect past bulk batches, view outlier subsets, or render cluster contact sheets (`list`, `inspect`, `contact-sheet`). | `--batch <BATCH_ID>`, `--outliers-only`, `--grid <4x4\|5x4>`, `--out <DIR>` |
+| `mud edit undo` *(alias `undo-batch`)* | Atomically revert an entire `batch_id` via compensating HLC CRDT events (or redo by undoing an undo batch). | `--batch <BATCH_ID>`, `--on-conflict <abort\|skip\|force>` |
 
-**Boundary with `mudroom io` (Rendering, Export, Publish, & Books):** `mudroom edit` stays strictly non-destructive (mutating CRDT `Variant` / `EditDelta` recipes, `.xmp` sidecars, and proxy contact sheets only). Final pixel rendering, multi-size `srcset` fan-out, ICC soft-proofing, `MetadataPolicy` scrubbing, web galleries, and book layout compose cleanly through **`mudroom io export`**, **`mudroom io publish`**, and **`mudroom io book`** (consuming the same `"<SEARCH_DSL>"`, `blake3` IDs, and `--variant` recipes).
+**Boundary with `mud io` (Rendering, Export, Publish, & Books):** `mud edit` stays strictly non-destructive (mutating CRDT `Variant` / `EditDelta` recipes, `.xmp` sidecars, and proxy contact sheets only). Final pixel rendering, multi-size `srcset` fan-out, ICC soft-proofing, `MetadataPolicy` scrubbing, web galleries, and book layout compose cleanly through **`mud io export`**, **`mud io publish`**, and **`mud io book`** (consuming the same `"<SEARCH_DSL>"`, `blake3` IDs, and `--variant` recipes).
 
 ### 5.2 Universal Human + Agent Flags
 
@@ -291,7 +291,7 @@ Following [`architecture.md`](architecture.md) §2 Step 3's 4-tier workflow, Mud
 {
   "schema": "mudroom.edit_plan@v1",
   "catalog_id": "cat_2026_kyoto",
-  "command": "mudroom edit match-look \"flag:pick -tag:bw\" --from a1b2c3d4 --dry-run",
+  "command": "mud edit match-look \"flag:pick -tag:bw\" --from a1b2c3d4 --dry-run",
   "dry_run": true,
   "matched_assets": 248,
   "target_variant": "master",
@@ -319,7 +319,7 @@ Following [`architecture.md`](architecture.md) §2 Step 3's 4-tier workflow, Mud
   "schema": "mudroom.batch_edit_report@v1",
   "batch_id": "b_01JGX8Z9K2M4P",
   "actor_id": "cli_studio_workstation",
-  "undo_command": "mudroom edit undo --batch b_01JGX8Z9K2M4P",
+  "undo_command": "mud edit undo --batch b_01JGX8Z9K2M4P",
   "counts": { "matched": 248, "updated": 231, "unchanged": 17, "clamped": 9, "outlier": 11, "failed": 0 },
   "clusters": [
     { "cluster_id": "cl_01", "count": 42, "contact_sheet": "/tmp/sheets/cl_01_sheet.jpg" }
@@ -490,7 +490,7 @@ Every slider uses double-click-to-reset, numeric entry on click, and right-click
    - Below `MOBILE_BREAKPOINT_PX` (`720.0`, `crates/mudroom-ui-core/src/layout.rs:5`), Mudroom switches automatically to a touch-first single-column workspace inspired by Apple Photos / Photomator / Nitro:
      - **Top 55%:** Pinned Loupe Canvas (pinch-zoom, double-tap `1:1`, two-finger tap `Before|After`, `>= 44px` (`TOUCH_TARGET_MIN_PX`) top pill bar for `Undo`, `Clip`, `Fit`).
      - **Bottom 45% Drawer:** Touch tab strip (`Adjust | Scopes | Filmstrip | Variants`). Under `Adjust`, horizontally scrollable **knob chips** (`Exp`, `Temp`, `Tint`, `Con`, `Hi`, `Sh`, `Sat`, `Crop`) select one active parameter into a full-width, `>= 44px`-tall **scrub slider track** for effortless one-thumb grading.
-   - For `wasm32` PWA builds (`crates/mudroom-ui/Cargo.toml`), pixel decoding and `StyleProfile`/`LookProfile` solves delegate over HTTP/SSE to the native `mudroom ui --web` host backend (`crates/mudroom-ui-core/src/remote_backend.rs`) while keeping `UiState` layout and `EditPatch` validation pure.
+   - For `wasm32` PWA builds (`crates/mudroom-ui/Cargo.toml`), pixel decoding and `StyleProfile`/`LookProfile` solves delegate over HTTP/SSE to the native `mud ui --web` host backend (`crates/mudroom-ui-core/src/remote_backend.rs`) while keeping `UiState` layout and `EditPatch` validation pure.
 
 ---
 
@@ -498,11 +498,11 @@ Every slider uses double-click-to-reset, numeric entry on click, and right-click
 
 ### Rollout Phases
 
-- **`[P0]` Bulk / Parallel `mudroom edit` CLI & `libimg` Workspace Wiring:**
+- **`[P0]` Bulk / Parallel `mud edit` CLI & `libimg` Workspace Wiring:**
   - Wire `rayon`, `libimg-raw`, `libimg-ops`, `libimg-store`, and `libimg-agent` into `Cargo.toml` (keeping `mudroom-core` strictly zero-I/O and `wasm32`-clean).
-  - Implement `EditPatch` resolution, `SEARCH_DSL` target selection, bounded `rayon`/`tokio` execution over Tier-1 proxies (`FgGuard`/`ResourceBudget`), scene/burst clustering, `compose_contact_sheet` output, and `mudroom edit {apply, sync, match-look, fit-style}` with `--dry-run`, `--diff`, `--explain`, `--json`/`--agent`, and `--ndjson` (handing off rendered `libimg.dag@v1` delivery to `mudroom io export` / `mudroom io publish` / `mudroom io book`).
+  - Implement `EditPatch` resolution, `SEARCH_DSL` target selection, bounded `rayon`/`tokio` execution over Tier-1 proxies (`FgGuard`/`ResourceBudget`), scene/burst clustering, `compose_contact_sheet` output, and `mud edit {apply, sync, match-look, fit-style}` with `--dry-run`, `--diff`, `--explain`, `--json`/`--agent`, and `--ndjson` (handing off rendered `libimg.dag@v1` delivery to `mud io export` / `mud io publish` / `mud io book`).
 - **`[P1]` `EditDelta` CRDT `batch_id` Grouping, Atomic `undo-batch`, & Sidecar Projection:**
-  - Add optional `batch_id` on `CatalogEvent` + `CatalogOp::RecordBatchMeta`, conflict-aware compensating `mudroom edit undo --batch <id>` (`undo-batch`), `mudroom edit variant`, `mudroom edit batch {list, inspect, contact-sheet}`, and versioned `EditDelta.extra["mudroom.*_v1"]` XMP/SQLite/Postgres persistence.
+  - Add optional `batch_id` on `CatalogEvent` + `CatalogOp::RecordBatchMeta`, conflict-aware compensating `mud edit undo --batch <id>` (`undo-batch`), `mud edit variant`, `mud edit batch {list, inspect, contact-sheet}`, and versioned `EditDelta.extra["mudroom.*_v1"]` XMP/SQLite/Postgres persistence.
 - **`[P2]` Stock Visual Editor in `mudroom-ui-core` / `mudroom-ui`:**
   - Wire `libimg-wgpu` tiled loupe rendering, `UiMode::Edit`, live Histogram/Waveform/Vectorscope scopes, Filmstrip 1-to-N selective Sync bar, the 5 collapsible inspector cards, Capture-One-style `Speed-Edit` hold-key+drag, `<720px` mobile knob drawer, and `wasm32` remote proxy parity.
 

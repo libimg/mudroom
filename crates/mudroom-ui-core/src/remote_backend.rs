@@ -339,7 +339,7 @@ fn handle_job_post_response(
     }
 }
 
-/// Asynchronous HTTP + Server-Sent Events backend talking to `mudroom ui --web`.
+/// Asynchronous HTTP + Server-Sent Events backend talking to `mud ui --web`.
 ///
 /// Works in the browser PWA (`wasm32-unknown-unknown` via `fetch` + `EventSource`)
 /// as well as from native desktop clients (`ureq` + background SSE stream).
@@ -363,7 +363,7 @@ impl Drop for RemoteHttpBackend {
 }
 
 impl RemoteHttpBackend {
-    /// Connects to a `mudroom ui --web` server at `base_url` (e.g. `http://127.0.0.1:7878` or `""` for same-origin).
+    /// Connects to a `mud ui --web` server at `base_url` (e.g. `http://127.0.0.1:7878` or `""` for same-origin).
     pub fn new(base_url: impl Into<String>) -> Self {
         Self::build(base_url.into(), None)
     }

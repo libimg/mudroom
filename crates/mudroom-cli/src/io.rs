@@ -9,9 +9,21 @@ use mudroom_transport::*;
 use serde_json::{json, to_string};
 
 use crate::config::{ConfigArgs, load_cfg};
+use crate::style::{Spinner, Theme};
 use crate::{CloudArgs, NasArgs, check_azure_accounts, emit, parse_uri};
 
+const IO_EXAMPLES: &str = "\
+Examples:
+  mud io plan file:///card file:///archive --template \"{yyyy}/{mm}/{dd}/{stem}.{ext_lower}\"
+  mud io copy file:///card file:///nvme file:///backup --db ./mudroom.db
+  mud io move file:///drop file:///archive --ignore \"*.tmp\"
+  mud io watch file:///drop file:///archive --quiescence-ms 500
+  mud io preview-remote https://example.com/photos/frame.jpg --json
+  mud io status --db ./mudroom.db
+  mud io bench --quick --iterations 3";
+
 #[derive(Args)]
+#[command(after_help = IO_EXAMPLES)]
 pub(crate) struct IoArgs {
     #[command(subcommand)]
     pub cmd: IoCmd,
@@ -363,21 +375,50 @@ fn mode_of(mv: bool) -> TransferMode {
 }
 
 fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {
+    let sp = Spinner::start_if(!j, "Planning transfer...");
     let s = Session::open(&a.c, false)?;
     let src = s.open_src()?;
     let (m, res, ph) = (mode_of(a.r#move), !a.c.no_resume, a.probe_headers);
     let p = s.eng.plan(&*src, &s.dests, &s.tx, m, res, ph)?;
+    sp.finish_clear();
     emit(j, &p, || {
+        let t = Theme::stdout();
+        let g = t.glyphs();
         let (n, sk, b) = (p.items.len(), p.skipped.len(), p.total_known_bytes);
-        println!("planned={n} skipped={sk} bytes={b}");
-        for it in &p.items {
-            let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
-            let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
-            println!("  {} -> {}", it.source_entry.key, ds.join(", "));
+        if t.is_human() {
+            println!(
+                "{} {} skipped={} bytes={}",
+                t.header("mud io plan", Some(&format!("{n} planned"))),
+                t.ok(&format!("planned={n}")),
+                t.dim(&sk.to_string()),
+                t.accent(&b.to_string()),
+            );
+            for it in &p.items {
+                let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
+                let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
+                println!(
+                    "  {} {} {}",
+                    it.source_entry.key,
+                    t.dim(g.arrow),
+                    t.accent(&ds.join(", "))
+                );
+            }
+        } else {
+            println!("planned={n} skipped={sk} bytes={b}");
+            for it in &p.items {
+                let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
+                let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
+                println!("  {} -> {}", it.source_entry.key, ds.join(", "));
+            }
         }
     })
 }
 fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
+    let label = match mode {
+        TransferMode::Copy => "Copying media...",
+        TransferMode::Move => "Moving media...",
+    };
+    let sp = Spinner::start_if(!j, label);
     let s = Session::open(&c, true)?;
     let r = s.eng.transfer_batch(BatchTransferRequest {
         source: s.open_src()?,
@@ -387,10 +428,25 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
         mode,
         resume: !c.no_resume,
     })?;
+    sp.finish_clear();
     emit(j, &r, || {
+        let t = Theme::stdout();
         let (ok, f) = (r.files_succeeded, r.files_failed);
         let (ig, b) = (r.files_ignored, r.total_bytes_read);
-        println!("ok={ok} failed={f} ignored={ig} bytes={b}");
+        if t.is_human() {
+            let (mark, status) = if f == 0 {
+                (t.ok(t.glyphs().ok), t.ok(&format!("ok={ok}")))
+            } else {
+                (t.err(t.glyphs().err), t.err(&format!("ok={ok} failed={f}")))
+            };
+            println!(
+                "{mark} {status} ignored={} bytes={}",
+                t.dim(&ig.to_string()),
+                t.accent(&b.to_string()),
+            );
+        } else {
+            println!("ok={ok} failed={f} ignored={ig} bytes={b}");
+        }
     })?;
     if r.files_failed > 0 {
         bail!("{} file(s) failed", r.files_failed);
@@ -479,6 +535,7 @@ fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
     Ok(())
 }
 fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
+    let sp = Spinner::start_if(!j, "Probing remote header...");
     let mut cfg = load_cfg(&a.cfg)?.config;
     a.cloud.apply(&mut cfg.cloud)?;
     cfg.cloud.validate()?;
@@ -494,10 +551,22 @@ fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
     let eng = TransportEngine::new(cfg.transport, None)?;
     let src = open_source_with(&base, &hc, &cfg.cloud, &cfg.nas)?;
     let r = eng.preview_remote(src, key, a.probe_bytes)?;
+    sp.finish_clear();
     emit(j, &r, || {
+        let t = Theme::stdout();
         let (k, sz, pr) = (&r.key, r.size_bytes, r.probe_bytes_read);
         let (rq, h) = (r.range_requests, &r.header_blake3_8);
-        println!("{k} size={sz:?} probed={pr} reqs={rq} blake3_8={h}");
+        if t.is_human() {
+            println!(
+                "{} {} size={sz:?} probed={} reqs={rq} blake3_8={}",
+                t.ok(t.glyphs().ok),
+                t.bold(k.as_str()),
+                t.accent(&pr.to_string()),
+                t.dim(h),
+            );
+        } else {
+            println!("{k} size={sz:?} probed={pr} reqs={rq} blake3_8={h}");
+        }
     })
 }
 fn cmd_status(a: StatusArgs, j: bool) -> Result<()> {
@@ -509,14 +578,31 @@ fn cmd_status(a: StatusArgs, j: bool) -> Result<()> {
     let rows = st.list_transfers(a.status, a.retryable_only, a.limit)?;
     let out = json!({ "db": a.db, "journal_mode": mode, "summary": s, "transfers": rows });
     emit(j, &out, || {
+        let t = Theme::stdout();
         let (db, sn, c) = (a.db.display(), s.seen_entries, s.committed);
         let (sk, f, rf) = (s.skipped, s.failed, s.retryable_failed);
-        println!(
-            "db={db} mode={mode} seen={sn} committed={c} skipped={sk} failed={f} (retry={rf})"
-        );
+        if t.is_human() {
+            println!(
+                "{} db={} mode={} seen={sn} committed={} skipped={sk} failed={} (retry={rf})",
+                t.header("mud io status", None),
+                t.accent(&db.to_string()),
+                t.code(&mode),
+                t.ok(&c.to_string()),
+                if f == 0 {
+                    t.dim("0")
+                } else {
+                    t.err(&f.to_string())
+                },
+            );
+        } else {
+            println!(
+                "db={db} mode={mode} seen={sn} committed={c} skipped={sk} failed={f} (retry={rf})"
+            );
+        }
     })
 }
 fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
+    let sp = Spinner::start_if(!j, "Running transport benchmarks...");
     let mut transport = load_cfg(&a.cfg)?.config.transport;
     a.tune.apply(&mut transport)?;
     transport.validate()?;
@@ -526,7 +612,9 @@ fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
         quick: a.quick,
         transport,
     })?;
+    sp.finish_clear();
     emit(j, &r, || {
+        let t = Theme::stdout();
         let (pr, th, cs, rm, it) = (
             r.preset,
             r.threads,
@@ -534,7 +622,15 @@ fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
             r.max_ram_bytes,
             r.iterations,
         );
-        println!("preset={pr:?} threads={th} chunk={cs} max_ram={rm} iters={it}");
+        if t.is_human() {
+            println!(
+                "{} preset={} threads={th} chunk={cs} max_ram={rm} iters={it}",
+                t.header("mud io bench", None),
+                t.code(&format!("{pr:?}")),
+            );
+        } else {
+            println!("preset={pr:?} threads={th} chunk={cs} max_ram={rm} iters={it}");
+        }
         for b in &r.cases {
             let (nm, f, by) = (&b.name, b.files, b.bytes);
             let (ms, mb, fps) = (b.median_ms, b.mb_per_s, b.files_per_s);
@@ -543,9 +639,19 @@ fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
                 (Some(t), Some(e)) => format!(" target={t} ({e:+.1}%)"),
                 _ => String::new(),
             };
-            println!(
-                "  {nm:<16} {f:>5}f {by:>10}B {ms:>7.2}ms {mb:>7.1} MB/s {fps:>7.0} f/s reuse={ru} fc={fc} stripe={st}{err}"
-            );
+            if t.is_human() {
+                println!(
+                    "  {} {f:>5}f {by:>10}B {:>7.2}ms {} {:>7.0} f/s reuse={ru} fc={fc} stripe={st}{err}",
+                    t.accent(&format!("{nm:<16}")),
+                    ms,
+                    t.ok(&format!("{mb:>7.1} MB/s")),
+                    fps,
+                );
+            } else {
+                println!(
+                    "  {nm:<16} {f:>5}f {by:>10}B {ms:>7.2}ms {mb:>7.1} MB/s {fps:>7.0} f/s reuse={ru} fc={fc} stripe={st}{err}"
+                );
+            }
         }
     })
 }

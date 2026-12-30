@@ -7,7 +7,7 @@ updated: 2026-12-30
 
 # Unified Typed-Tag Model & Search Query DSL
 
-- **Status:** `active` — Approved for Wave 1 implementation (`mudroom-core::search_dsl`, typed-tag CRDT provenance, SQLite/Postgres pushdown, and `mudroom catalog search` / `tag` CLI).
+- **Status:** `active` — Approved for Wave 1 implementation (`mudroom-core::search_dsl`, typed-tag CRDT provenance, SQLite/Postgres pushdown, and `mud catalog search` / `tag` CLI).
 - **Companion specs:** [`architecture.md`](architecture.md) (catalog & `.xmp` truth), [`people-search.md`](people-search.md) (face regions, provenance, and background passes).
 - **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs` (`TagPath`, `AssetMetadata`, `SmartPredicate`), `crates/mudroom-catalog/src/crdt.rs` (`AssetCrdt`, `CatalogOp`), `crates/mudroom-catalog/src/store.rs` (`CatalogSearchQuery`, `CatalogStore`, `SQLite FTS5`), `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`), and `crates/mudroom-ui-core/src/catalog.rs`.
 
@@ -23,7 +23,7 @@ entries), paired with **syntactic sugar** in a unified Query DSL.
 
 This yields three concrete properties:
 
-1. **One composable query language** across the Catalog search bar, CLI (`mudroom catalog search`), smart albums (`CollectionKind::Smart`), and agent queries (`person:Alice aperture:<=2.0 captured:2026-06-01..2026-06-30 -flag:reject`).
+1. **One composable query language** across the Catalog search bar, CLI (`mud catalog search`), smart albums (`CollectionKind::Smart`), and agent queries (`person:Alice aperture:<=2.0 captured:2026-06-01..2026-06-30 -flag:reject`).
 2. **One provenance & CRDT model** covering both human-curated tags and background pipeline assertions (`Auto`, `Human`, `Rejected` tombstone) so users can inspect, correct, or suppress any machine tag without background jobs clobbering edits.
 3. **One pluggable index interface** (`CatalogStore` SQLite `WAL + FTS5`, `PostgresCatalogStore`, and `wasm32`-clean in-memory query evaluation) where new capabilities (People search, EXIF facets, Geo radius, Semantic vector similarity) register a `TagSchemaProvider` and index hook without rewriting the query parser or UI shell.
 
@@ -111,8 +111,8 @@ evaluator over `Asset` either stays in `mudroom-core` or requires splitting
 | Boolean logic | `A B`, `A OR B`, `-C`, `NOT C`, `(A OR B) -C` | `And`, `Or`, `Not` (`AND` binds tighter than `OR`; whitespace = implicit `AND`) |
 
 CLI surfaces (`crates/mudroom-cli/src/catalog.rs`):
-- `mudroom catalog search` accepts the unified DSL query plus facet overrides, `--explain` (printing parsed AST, `SmartPredicate`, SQL, and redacted bound parameters), `--save-smart <name>` (refusing to overwrite non-smart collections), `--sort`, and `--format`.
-- `mudroom catalog tag` exposes `list` (`--source human|auto|rejected|canonical`), `set`, `auto`, `confirm` (`--value` optional; promotes an active tag when omitted), `reject`, and `remove`.
+- `mud catalog search` accepts the unified DSL query plus facet overrides, `--explain` (printing parsed AST, `SmartPredicate`, SQL, and redacted bound parameters), `--save-smart <name>` (refusing to overwrite non-smart collections), `--sort`, and `--format`.
+- `mud catalog tag` exposes `list` (`--source human|auto|rejected|canonical`), `set`, `auto`, `confirm` (`--value` optional; promotes an active tag when omitted), `reject`, and `remove`.
 
 ### 3.2 Canonical Shorthand Aliases
 

@@ -44,7 +44,7 @@ jobs:
             --test throughput_correctness -- --nocapture --test-threads=1 \
             | tee "${out_dir}/throughput_correctness.log"
 
-      - name: Run release mudroom io bench
+      - name: Run release mud io bench
         shell: bash
         run: |
           set -euo pipefail

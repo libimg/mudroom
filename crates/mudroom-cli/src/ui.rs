@@ -24,6 +24,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::config::{ConfigArgs, load_cfg};
 use crate::doctor::Redactor;
+use crate::style::Theme;
 
 const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
@@ -32,7 +33,15 @@ const SSE_CHANNEL_CAPACITY: usize = 256;
 const SSE_REPLAY_CAPACITY: usize = 64;
 const MAX_HTTP_WORKERS: usize = 16;
 
+const UI_EXAMPLES: &str = "\
+Examples:
+  mud ui
+  mud ui --catalog /path/to/catalog
+  mud ui --web --open
+  mud ui --web --bind 0.0.0.0 --allow-remote --auth-token-env MUDROOM_UI_TOKEN";
+
 #[derive(Args)]
+#[command(after_help = UI_EXAMPLES)]
 pub(crate) struct UiArgs {
     /// Serve the installable wasm32 PWA + HTTP/SSE backend API instead of opening a native window.
     #[arg(long)]
@@ -74,7 +83,7 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
 
     if !args.bind.is_loopback() && !args.allow_remote {
         bail!(
-            "refusing to bind `mudroom ui --web` to non-loopback address {} without --allow-remote \
+            "refusing to bind `mud ui --web` to non-loopback address {} without --allow-remote \
              (default is 127.0.0.1; for LAN/Tailscale pass --allow-remote and optionally --auth-token-env)",
             args.bind
         );
@@ -107,21 +116,47 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
             }))?
         );
     } else {
-        let _ = writeln!(std::io::stdout(), "Mudroom Web UI listening on {url}");
-        if url != format!("http://{bound}/") {
-            let _ = writeln!(std::io::stdout(), "Bound socket: {bound}");
+        let t = Theme::stdout();
+        if t.is_human() {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{} Mudroom Web UI listening on {}",
+                t.ok(t.glyphs().ok),
+                t.accent(&url)
+            );
+            if url != format!("http://{bound}/") {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "{}",
+                    t.dim(&format!("Bound socket: {bound}"))
+                );
+            }
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                t.dim(&format!("Serving PWA bundle from {}", pwa_dir.display()))
+            );
+        } else {
+            let _ = writeln!(std::io::stdout(), "Mudroom Web UI listening on {url}");
+            if url != format!("http://{bound}/") {
+                let _ = writeln!(std::io::stdout(), "Bound socket: {bound}");
+            }
+            let _ = writeln!(
+                std::io::stdout(),
+                "Serving PWA bundle from {}",
+                pwa_dir.display()
+            );
         }
-        let _ = writeln!(
-            std::io::stdout(),
-            "Serving PWA bundle from {}",
-            pwa_dir.display()
-        );
     }
     if !args.bind.is_loopback() && args.auth_token_env.is_none() {
+        let t = Theme::stderr();
         let _ = writeln!(
             std::io::stderr(),
-            "warning: serving remotely without --auth-token-env; anyone reachable on {} can trigger transfers",
-            args.bind
+            "{}",
+            t.warn_line(&format!(
+                "serving remotely without --auth-token-env; anyone reachable on {} can trigger transfers",
+                args.bind
+            ))
         );
     }
     let _ = std::io::stdout().flush();

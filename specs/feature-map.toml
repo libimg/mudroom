@@ -376,7 +376,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_co
 
 [[feature]]
 id = "crate.mudroom-cli"
-title = "Mudroom CLI binary crate and shared argument/config wiring"
+title = "Mudroom CLI binary crate (`mud`) and shared argument/config wiring"
 surface = "cli"
 category = "package"
 tier = "core_keep"
@@ -385,9 +385,54 @@ priority = 0
 paths = ["crates/mudroom-cli", "crates/mudroom-cli/Cargo.toml", "crates/mudroom-cli/src/main.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-cli/tests/doctor_config.rs"]
+l1_unit = ["crates/mudroom-cli/tests/doctor_config.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
+
+[[feature]]
+id = "cli.top_level"
+title = "mud grouped command hierarchy (Workflow: io, catalog, ui; Maintenance & Diagnostics: doctor, upgrade) and help ergonomics"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/main.rs", "crates/mudroom-cli/src/style.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
+
+[[feature]]
+id = "cli.style"
+title = "Per-stream output mode precedence, 16-color SGR Theme, Unicode/ASCII glyphs, clap styles, and RAII TTY spinner"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/style.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/style.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/style_and_upgrade.rs"]
+
+[[feature]]
+id = "cli.agent_mode"
+title = "Global --agent / MUDROOM_AGENT=1 compact JSON output and structured mud.error@v1 error envelopes"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/style.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/style.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/style_and_upgrade.rs"]
 
 [[feature]]
 id = "cli.config_discovery"
@@ -406,7 +451,7 @@ l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
 id = "cli.io"
-title = "mudroom io grouped transfer and transport I/O subcommands (plan, copy/cp, move/mv, watch, preview-remote, status, bench)"
+title = "mud io grouped transfer and transport I/O subcommands (plan, copy/cp, move/mv, watch, preview-remote, status, bench)"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -421,7 +466,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "cli.io.plan"
-title = "mudroom io plan dry-run transfer command"
+title = "mud io plan dry-run transfer command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -436,7 +481,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "cli.io.copy"
-title = "mudroom io copy (cp) 1->N verified transfer command"
+title = "mud io copy (cp) 1->N verified transfer command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -451,7 +496,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedr
 
 [[feature]]
 id = "cli.io.move"
-title = "mudroom io move (mv) copy-then-remove transfer command"
+title = "mud io move (mv) copy-then-remove transfer command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -466,7 +511,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "cli.io.watch"
-title = "mudroom io watch quiescence-gated ingest daemon command"
+title = "mud io watch quiescence-gated ingest daemon command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -481,7 +526,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "cli.io.preview-remote"
-title = "mudroom io preview-remote bounded HTTP Range header probe command"
+title = "mud io preview-remote bounded HTTP Range header probe command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -496,7 +541,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedr
 
 [[feature]]
 id = "cli.io.status"
-title = "mudroom io status read-only SQLite WAL journal inspection command"
+title = "mud io status read-only SQLite WAL journal inspection command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -511,7 +556,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "cli.io.bench"
-title = "mudroom io bench deterministic transport benchmark command"
+title = "mud io bench deterministic transport benchmark command"
 surface = "cli"
 category = "cli"
 tier = "opt_in_keep"
@@ -526,7 +571,7 @@ l3_e2e = [".github/workflows/bench.yml"]
 
 [[feature]]
 id = "cli.doctor"
-title = "mudroom doctor non-destructive config, env-var audit, and endpoint preflight command"
+title = "mud doctor non-destructive config, env-var audit, and endpoint preflight command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -541,7 +586,7 @@ l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
 id = "cli.catalog"
-title = "mudroom catalog inspect, init, convert, merge, verify, search, checkout, and sync across all 6 ecosystem formats"
+title = "mud catalog inspect, init, convert, merge, verify, search, checkout, and sync across all 6 ecosystem formats"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -556,7 +601,7 @@ l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
 id = "cli.ui"
-title = "mudroom ui native wgpu desktop window and --web PWA server command"
+title = "mud ui native wgpu desktop window and --web PWA server command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -568,6 +613,21 @@ owner_ref = "crates/mudroom-cli"
 l1_unit = ["crates/mudroom-cli/src/ui.rs", "crates/mudroom-cli/tests/ui_web.rs"]
 l2_ui = ["crates/mudroom-ui/src/app.rs"]
 l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
+
+[[feature]]
+id = "cli.upgrade"
+title = "mud upgrade self-updater (--release, --head, --version, --check, --status, --rollback, --dry-run, install.json receipt)"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/upgrade.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/upgrade.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/style_and_upgrade.rs"]
 
 # --- Maintenance, specs, and CI workflows ---
 
@@ -898,7 +958,7 @@ l3_e2e = [".github/workflows/ci.yml"]
 
 [[feature]]
 id = "ui.web_server"
-title = "tiny_http PWA static asset server and JSON/SSE transport backend API (mudroom ui --web)"
+title = "tiny_http PWA static asset server and JSON/SSE transport backend API (mud ui --web)"
 surface = "web"
 category = "service"
 tier = "core_keep"
@@ -919,7 +979,7 @@ l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
 id = "ui.remote_backend"
-title = "RemoteHttpBackend HTTP + SSE client connecting wasm32 PWA and remote native UI to mudroom ui --web"
+title = "RemoteHttpBackend HTTP + SSE client connecting wasm32 PWA and remote native UI to mud ui --web"
 surface = "web"
 category = "service"
 tier = "core_keep"

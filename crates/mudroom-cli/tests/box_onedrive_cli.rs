@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 fn mudroom_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mudroom"))
+    Command::new(env!("CARGO_BIN_EXE_mud"))
 }
 
 fn json_hdr() -> Header {

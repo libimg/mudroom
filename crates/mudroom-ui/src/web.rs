@@ -27,7 +27,7 @@ impl WebHandle {
     }
 
     /// Mounts Mudroom UI onto the target `<canvas>` element using WebGPU with WebGL2 fallback,
-    /// connected to the host `mudroom ui --web` HTTP/SSE backend on the same origin.
+    /// connected to the host `mud ui --web` HTTP/SSE backend on the same origin.
     #[wasm_bindgen]
     pub async fn start(&self, canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
         let web_options = eframe::WebOptions::default();

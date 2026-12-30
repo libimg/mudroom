@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 fn mudroom_clean(cwd: &Path, home: &Path, xdg: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mudroom"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mud"));
     cmd.current_dir(cwd);
     for k in [
         "MUDROOM_CONFIG",

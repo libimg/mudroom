@@ -24,13 +24,24 @@ use mudroom_core::{
 use mudroom_transport::HttpConfig;
 use serde::Serialize;
 
+use crate::style::{Spinner, Theme};
 use crate::{
     config::{ConfigArgs, load_cfg},
     doctor::Redactor,
     emit,
 };
 
+const CATALOG_EXAMPLES: &str = "\
+Examples:
+  mud catalog init ./shoot.mudroom.cat.json --catalog-id shoot
+  mud catalog inspect ./shoot.lrcat --ignore-locks
+  mud catalog convert ./shoot.lrcat ./out --to capture-one --dry-run
+  mud catalog search \"rating:>=4 flag:pick\" --catalog ./checkout
+  mud catalog checkout ./checkout --hub postgres://db/mudroom
+  mud catalog sync ./checkout";
+
 #[derive(Args)]
+#[command(after_help = CATALOG_EXAMPLES)]
 pub(crate) struct CatalogArgs {
     #[command(subcommand)]
     pub cmd: CatalogCmd,
@@ -347,13 +358,13 @@ pub(crate) enum SearchFormatArg {
 
 const SEARCH_HELP_EXAMPLES: &str = "\
 DSL Examples:
-  mudroom catalog search \"rating:>=4 flag:pick\" --catalog ./checkout
-  mudroom catalog search \"iso:100..<1600 f:<=2.8 camera:fuji\" --catalog ./checkout
-  mudroom catalog search \"captured:2026-06-01..2026-06-30 near:35.0116,135.7681:10km\" --catalog ./checkout
-  mudroom catalog search \"person:\\\"Alice Kim\\\" (sunset OR sunrise) -@rejected\" --catalog ./checkout
-  mudroom catalog search \"tag:Trip|Japan|*\" --catalog ./checkout --sort captured --desc --format paths
-  mudroom catalog search \"rating:>=4\" --catalog ./checkout --save-smart \"Top Picks\"
-  mudroom catalog search \"literal:weird[chars\" --raw-text --catalog ./checkout --explain";
+  mud catalog search \"rating:>=4 flag:pick\" --catalog ./checkout
+  mud catalog search \"iso:100..<1600 f:<=2.8 camera:fuji\" --catalog ./checkout
+  mud catalog search \"captured:2026-06-01..2026-06-30 near:35.0116,135.7681:10km\" --catalog ./checkout
+  mud catalog search \"person:\\\"Alice Kim\\\" (sunset OR sunrise) -@rejected\" --catalog ./checkout
+  mud catalog search \"tag:Trip|Japan|*\" --catalog ./checkout --sort captured --desc --format paths
+  mud catalog search \"rating:>=4\" --catalog ./checkout --save-smart \"Top Picks\"
+  mud catalog search \"literal:weird[chars\" --raw-text --catalog ./checkout --explain";
 
 #[derive(Args)]
 #[command(after_help = SEARCH_HELP_EXAMPLES)]
@@ -840,6 +851,7 @@ fn infer_target_format(path: &Path) -> Result<CatalogFormat> {
 }
 
 fn cmd_inspect(a: InspectArgs, json: bool) -> Result<()> {
+    let sp = Spinner::start_if(!json, "Inspecting catalog...");
     let fmt = match a.from {
         Some(f) => f,
         None => CatalogFormat::infer_from_path(&a.path)?,
@@ -852,6 +864,7 @@ fn cmd_inspect(a: InspectArgs, json: bool) -> Result<()> {
     opts.sidecar_naming = opts.policy.sidecar_naming;
 
     let out = import_with_format(fmt, &a.path, &opts)?;
+    sp.finish_clear();
     let assets = out.state.active_assets();
     let cols = out.state.active_collections();
     let variants: usize = assets.iter().map(|asst| asst.variants.len().max(1)).sum();
@@ -868,20 +881,39 @@ fn cmd_inspect(a: InspectArgs, json: bool) -> Result<()> {
     };
 
     emit(json, &summary, || {
-        println!(
-            "format={} catalog_id={} assets={} collections={} variants={} tags={} diagnostics(L={} A={} P={}) conflicts={} warnings={}",
-            summary.format,
-            summary.catalog_id,
-            summary.assets,
-            summary.collections,
-            summary.variants,
-            summary.tags,
-            summary.report.count_tier(FidelityTier::Lossless),
-            summary.report.count_tier(FidelityTier::Approximate),
-            summary.report.count_tier(FidelityTier::Passthrough),
-            summary.report.conflicts.len(),
-            summary.report.warnings.len(),
-        );
+        let t = Theme::stdout();
+        if t.is_human() {
+            println!(
+                "{} format={} catalog_id={} assets={} collections={} variants={} tags={} diagnostics(L={} A={} P={}) conflicts={} warnings={}",
+                t.header("mud catalog inspect", None),
+                t.code(&summary.format.to_string()),
+                t.accent(&summary.catalog_id),
+                t.ok(&summary.assets.to_string()),
+                summary.collections,
+                summary.variants,
+                summary.tags,
+                summary.report.count_tier(FidelityTier::Lossless),
+                summary.report.count_tier(FidelityTier::Approximate),
+                summary.report.count_tier(FidelityTier::Passthrough),
+                summary.report.conflicts.len(),
+                summary.report.warnings.len(),
+            );
+        } else {
+            println!(
+                "format={} catalog_id={} assets={} collections={} variants={} tags={} diagnostics(L={} A={} P={}) conflicts={} warnings={}",
+                summary.format,
+                summary.catalog_id,
+                summary.assets,
+                summary.collections,
+                summary.variants,
+                summary.tags,
+                summary.report.count_tier(FidelityTier::Lossless),
+                summary.report.count_tier(FidelityTier::Approximate),
+                summary.report.count_tier(FidelityTier::Passthrough),
+                summary.report.conflicts.len(),
+                summary.report.warnings.len(),
+            );
+        }
     })
 }
 
@@ -903,16 +935,21 @@ fn cmd_init(a: InitArgs, json: bool) -> Result<()> {
         schema_version: snap.schema_version,
     };
     emit(json, &rep, || {
+        let t = Theme::stdout();
         println!(
-            "initialized canonical catalog '{}' (id={}, schema_version={})",
-            rep.path.display(),
-            rep.catalog_id,
-            rep.schema_version
+            "{}",
+            t.ok_line(&format!(
+                "initialized canonical catalog '{}' (id={}, schema_version={})",
+                rep.path.display(),
+                rep.catalog_id,
+                rep.schema_version
+            ))
         );
     })
 }
 
 fn cmd_convert(a: ConvertArgs, json: bool) -> Result<()> {
+    let sp = Spinner::start_if(!json, "Converting catalog...");
     let src_fmt = match a.from {
         Some(f) => f,
         None => CatalogFormat::infer_from_path(&a.src)?,
@@ -940,28 +977,52 @@ fn cmd_convert(a: ConvertArgs, json: bool) -> Result<()> {
 
     let (_state, report) =
         convert_catalog(src_fmt, &a.src, dst_fmt, &a.dst, &import_opts, &export_opts)?;
+    sp.finish_clear();
 
     emit(json, &report, || {
-        println!(
-            "converted {} -> {} (catalog_id={}, dry_run={}): imported={}, exported_sidecars={}, diagnostics(import L/A/P={}/{}/{}, export L/A/P={}/{}/{}), judgment_calls={}",
-            report.source_format,
-            report.target_format,
-            report.catalog_id,
-            report.export.dry_run,
-            report.import.assets_processed,
-            report.export.sidecars_written,
-            report.import.count_tier(FidelityTier::Lossless),
-            report.import.count_tier(FidelityTier::Approximate),
-            report.import.count_tier(FidelityTier::Passthrough),
-            report.export.count_tier(FidelityTier::Lossless),
-            report.export.count_tier(FidelityTier::Approximate),
-            report.export.count_tier(FidelityTier::Passthrough),
-            report.export.judgment_calls.len(),
-        );
+        let t = Theme::stdout();
+        if t.is_human() {
+            println!(
+                "{} {} {} {} (catalog_id={}, dry_run={}): imported={}, exported_sidecars={}, diagnostics(import L/A/P={}/{}/{}, export L/A/P={}/{}/{}), judgment_calls={}",
+                t.ok(t.glyphs().ok),
+                t.code(&report.source_format.to_string()),
+                t.dim(t.glyphs().arrow),
+                t.code(&report.target_format.to_string()),
+                t.accent(&report.catalog_id),
+                report.export.dry_run,
+                report.import.assets_processed,
+                report.export.sidecars_written,
+                report.import.count_tier(FidelityTier::Lossless),
+                report.import.count_tier(FidelityTier::Approximate),
+                report.import.count_tier(FidelityTier::Passthrough),
+                report.export.count_tier(FidelityTier::Lossless),
+                report.export.count_tier(FidelityTier::Approximate),
+                report.export.count_tier(FidelityTier::Passthrough),
+                report.export.judgment_calls.len(),
+            );
+        } else {
+            println!(
+                "converted {} -> {} (catalog_id={}, dry_run={}): imported={}, exported_sidecars={}, diagnostics(import L/A/P={}/{}/{}, export L/A/P={}/{}/{}), judgment_calls={}",
+                report.source_format,
+                report.target_format,
+                report.catalog_id,
+                report.export.dry_run,
+                report.import.assets_processed,
+                report.export.sidecars_written,
+                report.import.count_tier(FidelityTier::Lossless),
+                report.import.count_tier(FidelityTier::Approximate),
+                report.import.count_tier(FidelityTier::Passthrough),
+                report.export.count_tier(FidelityTier::Lossless),
+                report.export.count_tier(FidelityTier::Approximate),
+                report.export.count_tier(FidelityTier::Passthrough),
+                report.export.judgment_calls.len(),
+            );
+        }
     })
 }
 
 fn cmd_merge(a: MergeArgs, json: bool) -> Result<()> {
+    let sp = Spinner::start_if(!json, "Merging catalogs...");
     let actor = ActorId::parse(&a.actor)?;
     let cat_id = a.catalog_id.unwrap_or_else(|| default_catalog_id(&a.base));
 
@@ -993,6 +1054,7 @@ fn cmd_merge(a: MergeArgs, json: bool) -> Result<()> {
     if !a.dry_run {
         snap.write_to_file(&a.out)?;
     }
+    sp.finish_clear();
 
     let rep = MergeReport {
         out: a.out,
@@ -1004,18 +1066,23 @@ fn cmd_merge(a: MergeArgs, json: bool) -> Result<()> {
         imports,
     };
     emit(json, &rep, || {
+        let t = Theme::stdout();
         println!(
-            "merged {} catalogs into '{}' (dry_run={}): assets={} collections={}",
-            rep.sources_merged,
-            rep.out.display(),
-            rep.dry_run,
-            rep.assets,
-            rep.collections
+            "{}",
+            t.ok_line(&format!(
+                "merged {} catalogs into '{}' (dry_run={}): assets={} collections={}",
+                rep.sources_merged,
+                rep.out.display(),
+                rep.dry_run,
+                rep.assets,
+                rep.collections
+            ))
         );
     })
 }
 
 fn cmd_verify(a: VerifyArgs, json: bool) -> Result<()> {
+    let sp = Spinner::start_if(!json, "Verifying catalog...");
     let fmt = match a.from {
         Some(f) => f,
         None => CatalogFormat::infer_from_path(&a.path)?,
@@ -1026,6 +1093,7 @@ fn cmd_verify(a: VerifyArgs, json: bool) -> Result<()> {
     opts.ignore_locks = a.ignore_locks;
 
     let out = import_with_format(fmt, &a.path, &opts)?;
+    sp.finish_clear();
     let validation_error = out.state.validate().err().map(|e| e.to_string());
     let valid = validation_error.is_none();
     let conflicts = out.report.conflicts.len();
@@ -1045,18 +1113,39 @@ fn cmd_verify(a: VerifyArgs, json: bool) -> Result<()> {
     };
 
     emit(json, &rep, || {
-        println!(
-            "verify ok={} format={} assets={} collections={} conflicts={} warnings={}{}",
-            rep.ok,
-            rep.format,
-            rep.assets,
-            rep.collections,
-            rep.conflicts,
-            rep.warnings,
-            rep.validation_error
-                .as_deref()
-                .map_or_else(String::new, |e| format!(" validation_error={e}")),
-        );
+        let t = Theme::stdout();
+        let status = if rep.ok {
+            t.ok(t.glyphs().ok)
+        } else {
+            t.err(t.glyphs().err)
+        };
+        if t.is_human() {
+            println!(
+                "{status} verify ok={} format={} assets={} collections={} conflicts={} warnings={}{}",
+                rep.ok,
+                t.code(&rep.format.to_string()),
+                rep.assets,
+                rep.collections,
+                rep.conflicts,
+                rep.warnings,
+                rep.validation_error
+                    .as_deref()
+                    .map_or_else(String::new, |e| format!(" validation_error={e}")),
+            );
+        } else {
+            println!(
+                "verify ok={} format={} assets={} collections={} conflicts={} warnings={}{}",
+                rep.ok,
+                rep.format,
+                rep.assets,
+                rep.collections,
+                rep.conflicts,
+                rep.warnings,
+                rep.validation_error
+                    .as_deref()
+                    .map_or_else(String::new, |e| format!(" validation_error={e}")),
+            );
+        }
     })?;
     if !rep.ok {
         bail!(
@@ -1933,6 +2022,7 @@ fn cmd_tag(a: TagArgs, json: bool) -> Result<()> {
 }
 
 fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {
+    let sp = Spinner::start_if(!json, "Creating catalog checkout...");
     let actor = ActorId::parse(&a.actor)?;
     let mode = if a.offline || a.hub.is_none() {
         CheckoutMode::Offline
@@ -2005,6 +2095,7 @@ fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {
     )?;
 
     let status = checkout.status()?;
+    sp.finish_clear();
     let rep = CheckoutReport {
         root_dir: checkout.root_dir().to_path_buf(),
         cache_db_path: status.cache_db_path,
@@ -2018,21 +2109,26 @@ fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {
         collections: status.collections,
     };
     emit(json, &rep, || {
+        let t = Theme::stdout();
         println!(
-            "checkout dir='{}' mode={} catalog_id={} actor={} assets={} collections={} pending_events={} hub={}",
-            rep.root_dir.display(),
-            rep.mode.as_str(),
-            rep.catalog_id,
-            rep.actor_id,
-            rep.assets,
-            rep.collections,
-            rep.pending_local_events,
-            rep.hub_uri.as_deref().unwrap_or("none"),
+            "{}",
+            t.ok_line(&format!(
+                "checkout dir='{}' mode={} catalog_id={} actor={} assets={} collections={} pending_events={} hub={}",
+                rep.root_dir.display(),
+                rep.mode.as_str(),
+                rep.catalog_id,
+                rep.actor_id,
+                rep.assets,
+                rep.collections,
+                rep.pending_local_events,
+                rep.hub_uri.as_deref().unwrap_or("none"),
+            ))
         );
     })
 }
 
 fn cmd_sync(a: SyncArgs, json: bool) -> Result<()> {
+    let sp = Spinner::start_if(!json, "Syncing catalog with hub...");
     let cfg = load_cfg(&a.cfg)?.config;
     let mut checkout = CatalogCheckout::open(&a.path, a.cache_db)?;
     let hub_uri = a
@@ -2071,6 +2167,7 @@ fn cmd_sync(a: SyncArgs, json: bool) -> Result<()> {
         &detail.remote_watermarks,
     )?;
     let status_after = checkout.status()?;
+    sp.finish_clear();
     let report = detail.report;
 
     let rep = SyncCliReport {
@@ -2088,17 +2185,21 @@ fn cmd_sync(a: SyncArgs, json: bool) -> Result<()> {
         converged: report.converged,
     };
     emit(json, &rep, || {
+        let t = Theme::stdout();
         println!(
-            "synced dir='{}' hub={} catalog_id={} pushed={} pulled={} pending={} assets={} collections={} converged={}",
-            rep.root_dir.display(),
-            rep.hub_uri,
-            rep.catalog_id,
-            rep.pushed_events,
-            rep.pulled_events,
-            rep.pending_local_events,
-            rep.local_assets,
-            rep.local_collections,
-            rep.converged,
+            "{}",
+            t.ok_line(&format!(
+                "synced dir='{}' hub={} catalog_id={} pushed={} pulled={} pending={} assets={} collections={} converged={}",
+                rep.root_dir.display(),
+                rep.hub_uri,
+                rep.catalog_id,
+                rep.pushed_events,
+                rep.pulled_events,
+                rep.pending_local_events,
+                rep.local_assets,
+                rep.local_collections,
+                rep.converged,
+            ))
         );
     })
 }

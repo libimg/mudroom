@@ -18,9 +18,18 @@ use mudroom_transport::{HttpConfig, HttpUploadMode, open_source_with};
 use serde::Serialize;
 
 use crate::config::{ConfigArgs, load_cfg};
+use crate::style::{Spinner, Theme};
 use crate::{CloudArgs, NasArgs, check_azure_accounts, emit, parse_uri};
 
+const DOCTOR_EXAMPLES: &str = "\
+Examples:
+  mud doctor
+  mud doctor --json
+  mud doctor --no-config file:///path/to/card sftp://alice@nas.local/photos
+  MUDROOM_CONFIG=/etc/mudroom/prod.toml mud doctor s3://archive-bucket --json";
+
 #[derive(Args)]
+#[command(after_help = DOCTOR_EXAMPLES)]
 pub(crate) struct DoctorArgs {
     /// Optional endpoint URIs (or local paths) to probe in read-only mode.
     uris: Vec<String>,
@@ -381,6 +390,7 @@ pub(crate) fn cmd_doctor(a: DoctorArgs, j: bool) -> Result<()> {
     let env_get = |k: &str| std::env::var(k).ok();
     let redactor = Redactor::from_config(&cfg, a.bearer_token_env.as_deref(), &env_get);
 
+    let sp = Spinner::start_if(!j, "Running read-only diagnostics...");
     let res = run_doctor(
         &a,
         &cfg,
@@ -390,6 +400,7 @@ pub(crate) fn cmd_doctor(a: DoctorArgs, j: bool) -> Result<()> {
         &redactor,
         &env_get,
     );
+    sp.finish_clear();
     match res {
         Ok(report) => {
             let ok = report.ok;
@@ -1132,49 +1143,121 @@ fn audit_smb(c: &SmbConfig, env: &dyn Fn(&str) -> Option<String>) -> ProviderEnv
 }
 
 fn print_text_report(r: &DoctorReport) {
+    let t = Theme::stdout();
+    let g = t.glyphs();
     let cfg_p = r
         .config_path
         .as_ref()
         .map_or_else(|| "<none>".to_owned(), |p| p.display().to_string());
-    println!(
-        "config: ok source={} path={} schema={}",
-        r.config_source, cfg_p, r.schema_version
-    );
-    for w in &r.warnings {
-        println!("warning: {w}");
-    }
-    println!("env:");
-    for p in &r.env {
-        let mode = p
-            .auth_mode
-            .map_or_else(String::new, |m| format!(" auth={m}"));
-        let vars: Vec<String> = p
-            .vars
-            .iter()
-            .map(|v| format!("{}={}", v.name, v.status.as_str()))
-            .collect();
-        let detail = p
-            .detail
-            .as_deref()
-            .map_or_else(String::new, |d| format!(" — {d}"));
+    if t.is_human() {
+        let badge = if r.ok { Some("ready") } else { None };
+        let status_mark = if r.ok { t.ok(g.ok) } else { t.err(g.err) };
         println!(
-            "  {:<9} {:<13}{} ({}){}",
-            p.provider,
-            p.status.as_str(),
-            mode,
-            vars.join(", "),
-            detail
+            "{} {status_mark} source={} path={} schema={}",
+            t.header("mud doctor", badge),
+            t.code(r.config_source),
+            t.accent(&cfg_p),
+            t.dim(&r.schema_version.to_string()),
         );
-    }
-    if !r.endpoints.is_empty() {
-        println!("endpoints:");
-        for e in &r.endpoints {
-            if e.ok {
-                let d = e.detail.as_deref().unwrap_or("ok");
-                println!("  {}  ok ({}ms) {}", e.uri, e.latency_ms, d);
-            } else {
-                let err = e.error.as_deref().unwrap_or("failed");
-                println!("  {}  FAIL ({}ms) {}", e.uri, e.latency_ms, err);
+        for w in &r.warnings {
+            println!("{}", t.warn_line(w));
+        }
+        println!("{}", t.bold("env:"));
+        for p in &r.env {
+            let padded_status = format!("{:<13}", p.status.as_str());
+            let status_styled = match p.status {
+                ProviderStatus::Configured => t.ok(&padded_status),
+                ProviderStatus::Anonymous => t.accent(&padded_status),
+                ProviderStatus::Unconfigured => t.dim(&padded_status),
+                ProviderStatus::Misconfigured => t.err(&padded_status),
+            };
+            let mode = p
+                .auth_mode
+                .map_or_else(String::new, |m| format!(" auth={m}"));
+            let vars: Vec<String> = p
+                .vars
+                .iter()
+                .map(|v| format!("{}={}", v.name, v.status.as_str()))
+                .collect();
+            let detail = p
+                .detail
+                .as_deref()
+                .map_or_else(String::new, |d| format!(" — {d}"));
+            println!(
+                "  {} {status_styled}{} ({}){}",
+                t.bold(&format!("{:<9}", p.provider)),
+                t.dim(&mode),
+                t.dim(&vars.join(", ")),
+                t.warn(&detail)
+            );
+        }
+        if !r.endpoints.is_empty() {
+            println!("{}", t.bold("endpoints:"));
+            for e in &r.endpoints {
+                if e.ok {
+                    let d = e.detail.as_deref().unwrap_or("ok");
+                    println!(
+                        "  {} {}  {} ({}ms) {}",
+                        t.ok(g.ok),
+                        t.accent(&e.uri),
+                        t.ok("ok"),
+                        e.latency_ms,
+                        t.dim(d)
+                    );
+                } else {
+                    let err = e.error.as_deref().unwrap_or("failed");
+                    println!(
+                        "  {} {}  {} ({}ms) {}",
+                        t.err(g.err),
+                        t.accent(&e.uri),
+                        t.err("FAIL"),
+                        e.latency_ms,
+                        t.err(err)
+                    );
+                }
+            }
+        }
+    } else {
+        println!(
+            "config: ok source={} path={} schema={}",
+            r.config_source, cfg_p, r.schema_version
+        );
+        for w in &r.warnings {
+            println!("warning: {w}");
+        }
+        println!("env:");
+        for p in &r.env {
+            let mode = p
+                .auth_mode
+                .map_or_else(String::new, |m| format!(" auth={m}"));
+            let vars: Vec<String> = p
+                .vars
+                .iter()
+                .map(|v| format!("{}={}", v.name, v.status.as_str()))
+                .collect();
+            let detail = p
+                .detail
+                .as_deref()
+                .map_or_else(String::new, |d| format!(" — {d}"));
+            println!(
+                "  {:<9} {:<13}{} ({}){}",
+                p.provider,
+                p.status.as_str(),
+                mode,
+                vars.join(", "),
+                detail
+            );
+        }
+        if !r.endpoints.is_empty() {
+            println!("endpoints:");
+            for e in &r.endpoints {
+                if e.ok {
+                    let d = e.detail.as_deref().unwrap_or("ok");
+                    println!("  {}  ok ({}ms) {}", e.uri, e.latency_ms, d);
+                } else {
+                    let err = e.error.as_deref().unwrap_or("failed");
+                    println!("  {}  FAIL ({}ms) {}", e.uri, e.latency_ms, err);
+                }
             }
         }
     }

@@ -7,7 +7,7 @@ updated: 2026-12-30
 
 # Mudroom — Bidirectional Catalog & Sidecar Adapters
 
-- **Status:** Wave 1 (`mudroom-catalog` canonical CRDT, lossless `.xmp`, adapter contract), Wave 2 (Lightroom Classic + Capture One bidirectional adapters, `ConversionPolicy`, `mudroom catalog` CLI), and Wave 3A (`darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos` bidirectional adapters + 6-app cross-format star-topology suite) implemented.
+- **Status:** Wave 1 (`mudroom-catalog` canonical CRDT, lossless `.xmp`, adapter contract), Wave 2 (Lightroom Classic + Capture One bidirectional adapters, `ConversionPolicy`, `mud catalog` CLI), and Wave 3A (`darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos` bidirectional adapters + 6-app cross-format star-topology suite) implemented.
 - **Companion document:** [`architecture.md`](architecture.md).
 - **Clean-room note:** All adapters must be implemented strictly from public
   specifications (Adobe XMP Parts 1–3, IPTC Photo Metadata, MWG Guidelines,

@@ -16,7 +16,7 @@ the single machine-readable inventory of every Mudroom capability across:
   `sftp://`, `smb://`).
 - `crates/mudroom-cli`: config discovery and all `Cmd` subcommands (`io`
   [`plan`, `copy`/`cp`, `move`/`mv`, `watch`, `preview-remote`, `status`,
-  `bench`], `catalog`, `doctor`, `ui`).
+  `bench`], `catalog`, `ui`, `doctor`, `upgrade`) via the `mud` binary.
 - `crates/mudroom-catalog`: distributed CRDT catalog model, HLC/NDJSON event log,
   lossless `.xmp` sidecar codec, and adapter/fidelity contract.
 - Active/planned waves (`mudroom-ui`) and GitHub Actions

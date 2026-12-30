@@ -2,7 +2,7 @@
 
 Fast, local-first, agent-friendly photo ingest and transport engine built on [`libimg`](https://github.com/libimg/libimg).
 
-> **Scope:** Mudroom delivers zero-I/O transport/path-transform primitives (`mudroom-core`), 11-backend streaming ingest/sync (`mudroom-transport`), a CRDT + `.xmp` + SQLite/Postgres catalog (`mudroom-catalog`), unified `mudroom` CLI (`mudroom-cli`), and a native `wgpu` + installable `wasm32` PWA (`mudroom-ui`); see [`specs/README.md`](specs/README.md), [`specs/architecture.md`](specs/architecture.md), and [`specs/adapters.md`](specs/adapters.md) for the living specifications.
+> **Scope:** Mudroom delivers zero-I/O transport/path-transform primitives (`mudroom-core`), 11-backend streaming ingest/sync (`mudroom-transport`), a CRDT + `.xmp` + SQLite/Postgres catalog (`mudroom-catalog`), unified `mud` CLI (`mudroom-cli`), and a native `wgpu` + installable `wasm32` PWA (`mudroom-ui`); see [`specs/README.md`](specs/README.md), [`specs/architecture.md`](specs/architecture.md), and [`specs/adapters.md`](specs/adapters.md) for the living specifications.
 
 Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure zero-I/O domain logic (`mudroom-core`), physical movement (`mudroom-transport`), and thin UI surfaces (`mudroom-cli`).
 
@@ -12,7 +12,7 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 | :--- | :--- |
 | `crates/mudroom-core` | Strictly zero-I/O transport, watcher, and transform domain types (native + `wasm32-unknown-unknown`), `.mudroom.toml` rule configuration with `ResourcePreset` (`quiet`/`balanced`/`ludicrous`), `FastCopyMode` (`auto`/`always`/`never`), strict human byte/rate parsers, and deterministic `PathTransform` with fail-closed traversal jail. |
 | `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://`, pooled `http(s)://`, vendor-SDK-free cloud adapters (`s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`) over a shared origin-pinned `ureq` REST/auth layer, and pure-Rust `sftp://` / `smb://` adapters, scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + remote `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
-| `crates/mudroom-cli` | Thin `mudroom` binary exposing `io` (`plan`, `copy` / `cp`, `move` / `mv`, `watch`, `preview-remote`, `status`, `bench`), `catalog`, `doctor`, and `ui` (`--web` for the installable `wasm32` PWA + HTTP/SSE server; `--json` across automation subcommands plus `--config` / `--no-config` auto-discovery and `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `io copy`/`io move`/`io watch`/`io bench`). |
+| `crates/mudroom-cli` | Thin `mud` binary exposing `io` (`plan`, `copy` / `cp`, `move` / `mv`, `watch`, `preview-remote`, `status`, `bench`), `catalog`, `ui` (`--web` for the installable `wasm32` PWA + HTTP/SSE server), `doctor`, and `upgrade` (`--json`/`--agent` across automation subcommands plus `--config` / `--no-config` auto-discovery and `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `io copy`/`io move`/`io watch`/`io bench`). |
 
 ## Architecture Highlights
 
@@ -68,7 +68,7 @@ cargo run -p mudroom-cli -- ui --web --catalog /path/to/catalog --open
 
 ## Configuration & Preflight (`doctor`)
 
-When `--config` is omitted (for `io plan`, `io copy`, `io move`, `io watch`, `io preview-remote`, `io bench`, and `doctor`), `mudroom` resolves configuration in strict precedence order:
+When `--config` is omitted (for `io plan`, `io copy`, `io move`, `io watch`, `io preview-remote`, `io bench`, and `doctor`), `mud` resolves configuration in strict precedence order:
 
 1. `--config <path>` — explicit CLI flag (fails closed if missing, unreadable, or invalid).
 2. `$MUDROOM_CONFIG` — if set and non-empty (fails closed if missing, unreadable, or invalid).
@@ -80,16 +80,16 @@ Pass `--no-config` to skip `$MUDROOM_CONFIG` and all auto-discovery and force bu
 
 ```bash
 # Inspect discovered config path, env-var binding status, and read-only endpoint health
-mudroom doctor --json
+mud doctor --json
 
 # Bypass $MUDROOM_CONFIG / ./.mudroom.toml and probe local + remote endpoints
-mudroom doctor --no-config file:///path/to/card sftp://alice@nas.local/photos
+mud doctor --no-config file:///path/to/card sftp://alice@nas.local/photos
 
 # Override config via environment variable
-MUDROOM_CONFIG=/etc/mudroom/prod.toml mudroom doctor s3://archive-bucket --json
+MUDROOM_CONFIG=/etc/mudroom/prod.toml mud doctor s3://archive-bucket --json
 ```
 
-`mudroom doctor` is strictly non-destructive (read-only config validation, env-var presence/absence audit without ever printing secret values, and bounded read-only endpoint probes). It exits `0` when all explicit checks pass (unconfigured optional providers are skipped) and non-zero if any explicit config or URI probe fails.
+`mud doctor` is strictly non-destructive (read-only config validation, env-var presence/absence audit without ever printing secret values, and bounded read-only endpoint probes). It exits `0` when all explicit checks pass (unconfigured optional providers are skipped) and non-zero if any explicit config or URI probe fails.
 
 ## Cloud Storage & Drive Adapters (`s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`)
 

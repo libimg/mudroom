@@ -11,7 +11,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_mudroom")
+    env!("CARGO_BIN_EXE_mud")
 }
 
 fn create_min_lrcat(dir: &Path) -> std::path::PathBuf {
@@ -51,7 +51,7 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     let cat_init = tmp.path().join("empty.mudroom.cat.json");
     let lrcat = create_min_lrcat(tmp.path());
 
-    // 1. `mudroom catalog init`
+    // 1. `mud catalog init`
     let out = Command::new(bin())
         .args(["catalog", "init"])
         .arg(&cat_init)
@@ -94,7 +94,7 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     assert_eq!(insp["format"], "lightroom");
     fs::remove_file(&lock).unwrap();
 
-    // 3. `mudroom catalog convert` dry-run + live star conversions (Lightroom -> Canonical -> Capture One -> XMP)
+    // 3. `mud catalog convert` dry-run + live star conversions (Lightroom -> Canonical -> Capture One -> XMP)
     let c1_dir = tmp.path().join("c1_xmp");
     let dry = Command::new(bin())
         .args(["catalog", "convert"])
@@ -156,7 +156,7 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     );
     assert!(c1_db.is_file());
 
-    // 4. `mudroom catalog merge` & `mudroom catalog verify`
+    // 4. `mud catalog merge` & `mud catalog verify`
     let merged = tmp.path().join("merged.mudroom.cat.json");
     let merge_out = Command::new(bin())
         .args(["catalog", "merge"])
@@ -386,7 +386,7 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     ];
     hub.append_events(&seed_events).unwrap();
 
-    // 1. `mudroom catalog checkout --hub file://... --offline`
+    // 1. `mud catalog checkout --hub file://... --offline`
     let local_dir = tmp.path().join("field-checkout");
     let co_out = Command::new(bin())
         .args(["catalog", "checkout"])
@@ -411,7 +411,7 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     assert_eq!(co_json["assets"], 1);
     assert_eq!(co_json["pending_local_events"], 0);
 
-    // 2. `mudroom catalog search` before & after deleting disposable SQLite cache
+    // 2. `mud catalog search` before & after deleting disposable SQLite cache
     let search_before = Command::new(bin())
         .args(["catalog", "search", "Kyoto", "--catalog"])
         .arg(&local_dir)
@@ -445,7 +445,7 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     let sa_json: Value = serde_json::from_slice(&search_after.stdout).unwrap();
     assert_eq!(sb_json["hits"], sa_json["hits"]);
 
-    // 3. Offline edit -> `mudroom catalog sync` -> idempotent second sync
+    // 3. Offline edit -> `mud catalog sync` -> idempotent second sync
     let mut field_clock = HlcClock::new(ActorId::parse("field-cli").unwrap(), 1_700_000_020_000);
     let aid2 = AssetId(blake3::hash(b"cli-field-new-asset-2"));
     let field_ev = CatalogEvent::new(
@@ -810,7 +810,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     let ss_v: Value = serde_json::from_slice(&save_smart.stdout).unwrap();
     assert_eq!(ss_v["saved_smart_collection"], "smart-top-picks");
 
-    // `mudroom catalog tag` auto -> list -> confirm -> set(number) -> reject -> remove + search integration
+    // `mud catalog tag` auto -> list -> confirm -> set(number) -> reject -> remove + search integration
     let pfx1 = &aid1.to_hex()[..12];
     let tag_auto = Command::new(bin())
         .args(["catalog", "tag"])
