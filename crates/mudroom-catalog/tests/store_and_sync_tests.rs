@@ -1815,4 +1815,225 @@ fn r1_regression_sqlite_v1_migration_pg_i16_canonical_tags_and_xmp() {
         .unwrap();
     assert_eq!(iso_hits.len(), 1);
     assert_eq!(iso_hits[0].asset_id, aid);
+
+    // 5. R2 P1.1 & P2.1: UTF-8 PersonMatch safety, pinned Confirm, Auto vs legacy Human kw,
+    //    tag:Place|*@human, evaluate_smart_collection with col:, captured:!=date
+    let mut r2_state = CatalogState::new("r2-edge").unwrap();
+    let r2_aid = asset_id(b"r2-utf8-person-asset");
+    let mut r2_clk = HlcClock::new(actor("ed2"), 1_700_000_000_000);
+    let mut ml_clk = HlcClock::new(actor("ml2"), 1_700_000_000_000);
+    r2_state
+        .apply_events(&[
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_010),
+                CatalogOp::UpsertAsset {
+                    asset_id: r2_aid,
+                    byte_len: Some(1024),
+                    format: Some("RAF".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_011),
+                CatalogOp::SetCaptureInfo {
+                    asset_id: r2_aid,
+                    capture_time: Some("2026-06-01T12:00:00Z".to_owned()),
+                    camera_make: None,
+                    camera_model: None,
+                    lens: None,
+                    gps: None,
+                    orientation: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_012),
+                CatalogOp::AddTag {
+                    asset_id: r2_aid,
+                    tag: TagPath::parse("street").unwrap(),
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_013),
+                CatalogOp::AddTag {
+                    asset_id: r2_aid,
+                    tag: TagPath::parse("Place|Japan").unwrap(),
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                ml_clk.tick(1_700_000_000_020),
+                CatalogOp::SetTypedTag {
+                    asset_id: r2_aid,
+                    key: TagKey::parse_user("kw.street").unwrap(),
+                    value: Some(TagValue::Keyword {
+                        value: "street".to_owned(),
+                    }),
+                    provenance: TagProvenance::Auto {
+                        model: "clip".to_owned(),
+                        model_version: "v1".to_owned(),
+                        confidence: 0.8,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_021),
+                CatalogOp::SetTypedTag {
+                    asset_id: r2_aid,
+                    key: TagKey::parse_user("person.山田太郎").unwrap(),
+                    value: Some(TagValue::Keyword {
+                        value: "山田太郎".to_owned(),
+                    }),
+                    provenance: TagProvenance::Human {
+                        actor_id: actor("ed2"),
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                ml_clk.tick(1_700_000_000_022),
+                CatalogOp::SetTypedTag {
+                    asset_id: r2_aid,
+                    key: TagKey::parse_user("person.CLUSTER:c1").unwrap(),
+                    value: Some(TagValue::Keyword {
+                        value: "CLUSTER:c1".to_owned(),
+                    }),
+                    provenance: TagProvenance::Auto {
+                        model: "face".to_owned(),
+                        model_version: "v1".to_owned(),
+                        confidence: 0.9,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                ml_clk.tick(1_700_000_000_030),
+                CatalogOp::SetTypedTag {
+                    asset_id: r2_aid,
+                    key: TagKey::parse_user("semantic.scene").unwrap(),
+                    value: Some(TagValue::Keyword {
+                        value: "beach".to_owned(),
+                    }),
+                    provenance: TagProvenance::Auto {
+                        model: "siglip".to_owned(),
+                        model_version: "v1".to_owned(),
+                        confidence: 0.7,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_040),
+                CatalogOp::EditTypedTagProvenance {
+                    asset_id: r2_aid,
+                    key: TagKey::parse_user("semantic.scene").unwrap(),
+                    action: mudroom_catalog::TypedTagProvenanceAction::Confirm {
+                        actor_id: actor("ed2"),
+                        value: TagValue::Keyword {
+                            value: "beach".to_owned(),
+                        },
+                    },
+                },
+            )
+            .unwrap(),
+            // Later Auto emission MUST NOT overwrite pinned confirmed Human tag
+            CatalogEvent::new(
+                ml_clk.tick(1_700_000_000_050),
+                CatalogOp::SetTypedTag {
+                    asset_id: r2_aid,
+                    key: TagKey::parse_user("semantic.scene").unwrap(),
+                    value: Some(TagValue::Keyword {
+                        value: "parking_lot".to_owned(),
+                    }),
+                    provenance: TagProvenance::Auto {
+                        model: "siglip".to_owned(),
+                        model_version: "v2".to_owned(),
+                        confidence: 0.99,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_060),
+                CatalogOp::UpsertCollection {
+                    id: CollectionId::parse("fav-col").unwrap(),
+                    name: "Favorites".to_owned(),
+                    parent_id: None,
+                    role: CollectionRole::Album,
+                    sort_order: 0,
+                    smart_query: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_061),
+                CatalogOp::AddCollectionItem {
+                    collection_id: CollectionId::parse("fav-col").unwrap(),
+                    item: VariantRef::master(r2_aid),
+                    order_key: 1.0,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                r2_clk.tick(1_700_000_000_062),
+                CatalogOp::UpsertCollection {
+                    id: CollectionId::parse("smart-fav").unwrap(),
+                    name: "Smart Fav".to_owned(),
+                    parent_id: None,
+                    role: CollectionRole::SmartAlbum,
+                    sort_order: 1,
+                    smart_query: SmartPredicate::parse_dsl("col:Favorites").unwrap(),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    let r2_asset = r2_state.get_asset(r2_aid).unwrap();
+    // UTF-8 person key + CLUSTER:c1 do not panic and match cleanly
+    assert!(
+        SmartPredicate::parse_dsl("person:* person:unassigned")
+            .unwrap()
+            .unwrap()
+            .matches_in(&r2_asset, &r2_state)
+    );
+    // Pinned Confirm stayed "beach" with Human provenance
+    assert_eq!(
+        r2_asset
+            .metadata
+            .typed_tags
+            .get(&TagKey::parse_user("semantic.scene").unwrap())
+            .unwrap()
+            .value,
+        TagValue::Keyword {
+            value: "beach".to_owned()
+        }
+    );
+    // Legacy Human kw tag ("street") not downgraded by Auto
+    assert!(
+        SmartPredicate::parse_dsl("tag:street@human tag:Place|*@human")
+            .unwrap()
+            .unwrap()
+            .matches_in(&r2_asset, &r2_state)
+    );
+    // captured:!=2026-06-01 excludes 2026-06-01T12:00:00Z
+    assert!(
+        !SmartPredicate::parse_dsl("captured:!=2026-06-01")
+            .unwrap()
+            .unwrap()
+            .matches_in(&r2_asset, &r2_state)
+    );
+    // evaluate_smart_collection resolves collections (`col:Favorites`)
+    assert_eq!(
+        r2_state
+            .evaluate_smart_collection(&CollectionId::parse("smart-fav").unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>(),
+        vec![r2_aid]
+    );
 }

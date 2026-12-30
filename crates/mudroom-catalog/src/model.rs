@@ -2210,7 +2210,9 @@ impl SmartPredicate {
             }),
             Self::PersonMatch { query, provenance } => {
                 let is_cluster_key = |name: &str| {
-                    name.len() >= 8 && name[..8].eq_ignore_ascii_case("cluster:")
+                    name.as_bytes()
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"cluster:"))
                 };
                 let q = query.trim().to_ascii_lowercase();
                 if q == "unassigned" {

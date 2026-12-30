@@ -162,18 +162,24 @@ pub enum SmartPredicate {
         min_confidence: Option<f32>,
         max_confidence: Option<f32>,
     },
-    TypedKeywordMatch { key: TagKey, pattern: String, mode: KeywordMatchMode },
+    KeywordMatch {
+        key: TagKey,
+        mode: KeywordMatchMode,
+        value: String,
+        provenance: Option<ProvenanceKind>,
+    },
     CopiesCmp { op: NumberOp, count: u32 },
     TextQuery(String),
     HasField(AssetFieldKind),
-    CollectionIs(CollectionId),
-    FilenameContains(String),
+    CollectionMatch(String),
+    LocationContains(String),
+    LensContains(String),
 }
 ```
 
 Every boolean clause in `ParsedQuery` compiles deterministically via
-`compile_parsed_query` into a `SmartPredicate` AST with the max-depth guard
-(`<= 32`):
+`SmartPredicate::from_parsed_query` into a `SmartPredicate` AST with the
+max-depth guard (`<= 32`):
 
 1. **Zero-cost smart albums:** `CollectionKind::Smart` stores the compiled `SmartPredicate` directly.
 2. **Exact evaluator parity:** `SmartPredicate::matches_in(&Asset, &CatalogState)` evaluates identically to SQLite/Postgres pushdown queries (`SmartPredicate::matches(&Asset)` delegates to `matches_in` with an empty state). (`wasm32` clients stay on `mudroom-core::search_dsl` or delegate `CatalogState` queries to the native backend.)

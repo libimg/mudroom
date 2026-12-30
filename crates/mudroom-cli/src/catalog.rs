@@ -1272,8 +1272,14 @@ fn sqlite_explain(
 }
 
 fn print_explain_text(ex: &SearchExplain) {
-    println!("  explain_ast: {:?}", ex.parsed_ast);
-    println!("  explain_predicate: {:?}", ex.predicate);
+    println!(
+        "  explain_ast: {}",
+        redact_uri_credentials(&format!("{:?}", ex.parsed_ast))
+    );
+    println!(
+        "  explain_predicate: {}",
+        redact_uri_credentials(&format!("{:?}", ex.predicate))
+    );
     println!("  explain_sql: {}", ex.sql);
     println!("  explain_params: {:?}", ex.params);
 }
@@ -1311,11 +1317,9 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
             (c.id.clone(), c.parent_id.clone(), c.sort_order)
         } else {
             let candidate = slugify_collection_id(name)?;
-            if let Some(clash) = existing_cols.iter().find(|c| c.id == candidate)
-                && !matches!(clash.kind, mudroom_catalog::CollectionKind::Smart { .. })
-            {
+            if let Some(clash) = existing_cols.iter().find(|c| c.id == candidate) {
                 bail!(
-                    "generated smart collection id '{}' collides with existing non-smart collection '{}'",
+                    "generated smart collection id '{}' collides with existing collection '{}'",
                     candidate,
                     clash.name
                 );

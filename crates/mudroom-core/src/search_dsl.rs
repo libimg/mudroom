@@ -1306,7 +1306,9 @@ fn parse_typed_value_expr(
             Some(format!("provide a value after `{label}:`")),
         ));
     }
-    if assume_timestamp || (namespace == "time" && name != "year" && name != "hour") {
+    if assume_timestamp
+        || (!assume_numeric && namespace == "time" && name != "year" && name != "hour")
+    {
         let parsed = parse_timestamp_spec(rhs, span)?;
         return match (op, parsed) {
             (
@@ -1370,21 +1372,7 @@ fn parse_typed_value_expr(
     }
 
     let is_finite_f64 = rhs.trim().parse::<f64>().is_ok_and(f64::is_finite);
-    if assume_numeric
-        || is_finite_f64
-        || (!matches!(op, CmpOp::Eq | CmpOp::Neq) && rhs.contains('/'))
-    {
-        let val = parse_number_expr(rhs, span, &label)?;
-        return Ok(QueryExpr::Term(QueryTerm::TypedNumberCmp {
-            namespace: namespace.to_owned(),
-            name: name.to_owned(),
-            op,
-            value: val,
-            provenance: prov,
-        }));
-    }
-
-    if !matches!(op, CmpOp::Eq | CmpOp::Neq) {
+    if assume_numeric || is_finite_f64 || !matches!(op, CmpOp::Eq | CmpOp::Neq) {
         let val = parse_number_expr(rhs, span, &label)?;
         return Ok(QueryExpr::Term(QueryTerm::TypedNumberCmp {
             namespace: namespace.to_owned(),
@@ -1847,7 +1835,19 @@ fn parse_word_expr(
                         } else {
                             ExpectedTagKind::Any
                         };
-                        return parse_typed_value_expr(&ns, name, val_raw, prov, span, expected);
+                        let effective_name = if expected != ExpectedTagKind::Any {
+                            name_lc.as_str()
+                        } else {
+                            name
+                        };
+                        return parse_typed_value_expr(
+                            &ns,
+                            effective_name,
+                            val_raw,
+                            prov,
+                            span,
+                            expected,
+                        );
                     }
                 }
             }
@@ -1906,5 +1906,70 @@ mod tests {
 
         let bad_rating = parse_query("rating:9").unwrap_err();
         assert!(bad_rating.message.contains("out of range"));
+    }
+
+    #[test]
+    fn search_dsl_r2_edge_cases_quotes_sci_notation_nan_year_and_utf8() {
+        // Whole-quoted strings containing ':' remain literal Text
+        for phrase in ["\"rating:9\"", "\"tag:street\"", "\"note:\""] {
+            let p = parse_query(phrase).unwrap();
+            assert!(
+                matches!(
+                    p.root,
+                    Some(QueryExpr::Term(QueryTerm::Text { quoted: true, .. }))
+                ),
+                "expected literal quoted Text for {phrase}, got {:?}",
+                p.root
+            );
+        }
+        // #"foo bar" parses as Tag
+        let ht = parse_query("#\"foo bar\"").unwrap();
+        assert!(matches!(
+            ht.root,
+            Some(QueryExpr::Term(QueryTerm::Tag { ref path, .. })) if path == "foo bar"
+        ));
+
+        // captured:!=2026-06-01 compiles to Not(TypedTimestampRange)
+        let neq_ts = parse_query("captured:!=2026-06-01").unwrap();
+        assert!(matches!(
+            neq_ts.root,
+            Some(QueryExpr::Not(ref inner)) if matches!(inner.as_ref(), QueryExpr::Term(QueryTerm::TypedTimestampRange { .. }))
+        ));
+
+        // shutter_s:1.0e-03..1.0e-01 compiles as TypedNumberRange
+        let sci = parse_query("shutter_s:1.0e-03..1.0e-01").unwrap();
+        assert!(matches!(
+            sci.root,
+            Some(QueryExpr::Term(QueryTerm::TypedNumberRange {
+                namespace,
+                name,
+                ..
+            })) if namespace == "exif" && name == "shutter_s"
+        ));
+
+        // geo.city:Nan & geo.place:!=US/CA parse as TypedKeyword (not NaN/fraction errors)
+        let nan_city = parse_query("geo.city:Nan geo.place:!=US/CA").unwrap();
+        assert!(matches!(nan_city.root, Some(QueryExpr::And(_))));
+
+        // -京都 tokenizes as Not(Text("京都"))
+        let utf8_neg = parse_query("-京都").unwrap();
+        assert!(matches!(
+            utf8_neg.root,
+            Some(QueryExpr::Not(ref inner)) if matches!(inner.as_ref(), QueryExpr::Term(QueryTerm::Text { text, .. }) if text == "京都")
+        ));
+
+        // time.YEAR:2026 & exif.ISO:800 normalize known schema names
+        let norm_case = parse_query("time.YEAR:2026 exif.ISO:800").unwrap();
+        let Some(QueryExpr::And(items)) = norm_case.root else {
+            panic!("expected And");
+        };
+        assert!(matches!(
+            &items[0],
+            QueryExpr::Term(QueryTerm::TypedNumberCmp { namespace, name, .. }) if namespace == "time" && name == "year"
+        ));
+        assert!(matches!(
+            &items[1],
+            QueryExpr::Term(QueryTerm::TypedNumberCmp { namespace, name, .. }) if namespace == "exif" && name == "iso"
+        ));
     }
 }

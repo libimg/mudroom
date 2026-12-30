@@ -1167,7 +1167,19 @@ fn apply_managed_scalar(
             let tags: BTreeMap<TagKey, TypedTagEntry> = serde_json::from_str(val).map_err(|e| {
                 CatalogError::invalid_field("mudroom:TypedTag", format!("bad JSON: {e}"))
             })?;
-            for entry in tags.values() {
+            for (k, entry) in &tags {
+                if k != &entry.key {
+                    return Err(CatalogError::invalid_field(
+                        "mudroom:TypedTag",
+                        format!("map key '{}' mismatches entry key '{}'", k, entry.key),
+                    ));
+                }
+                if matches!(entry.provenance, TagProvenance::Rejected { .. }) {
+                    return Err(CatalogError::invalid_field(
+                        "mudroom:TypedTag",
+                        "active TypedTag cannot carry Rejected provenance",
+                    ));
+                }
                 entry.validate()?;
             }
             sidecar.metadata.typed_tags = tags;
