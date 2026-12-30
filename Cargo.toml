@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/mudroom-core",
+    "crates/mudroom-catalog",
     "crates/mudroom-transport",
     "crates/mudroom-cli",
 ]

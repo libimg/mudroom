@@ -1,0 +1,1510 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use mudroom_core::{AssetId, EndpointUri, RelPath};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::{CatalogError, Result},
+    model::{
+        ActorId, Asset, AssetKey, AssetMetadata, Collection, CollectionId, CollectionKind,
+        CollectionRole, ColorLabel, EditDelta, Flag, GpsCoords, IptcCore, LocationBinding,
+        LocationKey, Orientation, PairKey, Rating, SmartPredicate, TagPath, Variant, VariantId,
+        VariantRef,
+    },
+};
+
+/// Current canonical `.mudroom.cat.json` interchange schema version.
+pub const CANONICAL_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum NDJSON event log payload accepted by [`decode_events_ndjson`] (64 MiB).
+pub const DEFAULT_MAX_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hybrid Logical Clock timestamp `(wall_ms, logical, actor_id)` with a strict total order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HlcTimestamp {
+    /// Physical wall clock milliseconds since Unix epoch.
+    pub wall_ms: i64,
+    /// Logical monotonic sub-millisecond counter.
+    pub logical: u32,
+    /// Globally unique actor/device identifier breaking ties deterministically.
+    pub actor_id: ActorId,
+}
+
+impl HlcTimestamp {
+    /// Constructs a new HLC timestamp.
+    pub const fn new(wall_ms: i64, logical: u32, actor_id: ActorId) -> Self {
+        Self {
+            wall_ms,
+            logical,
+            actor_id,
+        }
+    }
+}
+
+/// Monotonic Hybrid Logical Clock generator for a single actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlcClock {
+    last: HlcTimestamp,
+}
+
+impl HlcClock {
+    /// Initializes an actor clock at `initial_wall_ms`.
+    pub const fn new(actor_id: ActorId, initial_wall_ms: i64) -> Self {
+        Self {
+            last: HlcTimestamp::new(initial_wall_ms, 0, actor_id),
+        }
+    }
+
+    /// Returns the most recently emitted timestamp.
+    pub const fn last(&self) -> &HlcTimestamp {
+        &self.last
+    }
+
+    /// Advances the clock for a local event at `now_ms`.
+    pub fn tick(&mut self, now_ms: i64) -> HlcTimestamp {
+        if now_ms > self.last.wall_ms {
+            self.last.wall_ms = now_ms;
+            self.last.logical = 0;
+        } else {
+            self.last.logical = self.last.logical.saturating_add(1);
+        }
+        self.last.clone()
+    }
+
+    /// Advances the clock upon observing a `remote` HLC timestamp at local `now_ms`.
+    pub fn receive(&mut self, now_ms: i64, remote: &HlcTimestamp) -> HlcTimestamp {
+        let max_wall = now_ms.max(self.last.wall_ms).max(remote.wall_ms);
+        if max_wall == self.last.wall_ms && max_wall == remote.wall_ms {
+            self.last.logical = self.last.logical.max(remote.logical).saturating_add(1);
+        } else if max_wall == self.last.wall_ms {
+            self.last.logical = self.last.logical.saturating_add(1);
+        } else if max_wall == remote.wall_ms {
+            self.last.wall_ms = max_wall;
+            self.last.logical = remote.logical.saturating_add(1);
+        } else {
+            self.last.wall_ms = max_wall;
+            self.last.logical = 0;
+        }
+        self.last.clone()
+    }
+}
+
+/// Last-Write-Wins register tagged with an [`HlcTimestamp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LwwRegister<T> {
+    /// Stored value (`None` acts as a tombstone when `T = Option<V>`).
+    pub value: T,
+    /// Write timestamp.
+    pub ts: HlcTimestamp,
+}
+
+impl<T> LwwRegister<T> {
+    /// Creates a register at `ts`.
+    pub const fn new(value: T, ts: HlcTimestamp) -> Self {
+        Self { value, ts }
+    }
+}
+
+impl<T: PartialEq + Serialize> LwwRegister<T> {
+    /// Merges `other` into `self` deterministically (associative, commutative, idempotent).
+    pub fn merge(&mut self, other: Self) {
+        match other.ts.cmp(&self.ts) {
+            std::cmp::Ordering::Greater => *self = other,
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal if other.value != self.value => {
+                // Deterministic tie-breaker if two distinct values ever share an identical HLC.
+                let a = serde_json::to_string(&self.value).unwrap_or_default();
+                let b = serde_json::to_string(&other.value).unwrap_or_default();
+                if b > a {
+                    *self = other;
+                }
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+}
+
+fn merge_opt_reg<T: PartialEq + Serialize + Clone>(
+    dst: &mut Option<LwwRegister<T>>,
+    incoming: &Option<LwwRegister<T>>,
+) {
+    if let Some(inc) = incoming {
+        match dst {
+            Some(cur) => cur.merge(inc.clone()),
+            None => *dst = Some(inc.clone()),
+        }
+    }
+}
+
+fn set_reg<T: PartialEq + Serialize>(dst: &mut Option<LwwRegister<T>>, value: T, ts: HlcTimestamp) {
+    let inc = LwwRegister::new(value, ts);
+    match dst {
+        Some(cur) => cur.merge(inc),
+        None => *dst = Some(inc),
+    }
+}
+
+/// Stored physical location state inside an asset's location CRDT map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationState {
+    /// Whether bytes were observed present.
+    pub present: bool,
+    /// Optional byte length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
+    /// Optional modification time (Unix nanoseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<i64>,
+    /// Optional associated `.xmp` sidecar path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<RelPath>,
+    /// Optional last observed sidecar `blake3` digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_blake3: Option<AssetId>,
+}
+
+impl From<&LocationBinding> for LocationState {
+    fn from(b: &LocationBinding) -> Self {
+        Self {
+            present: b.present,
+            byte_len: b.byte_len,
+            mtime_ns: b.mtime_ns,
+            sidecar_path: b.sidecar_path.clone(),
+            sidecar_blake3: b.sidecar_blake3,
+        }
+    }
+}
+
+/// Per-field CRDT registers for [`IptcCore`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IptcCoreCrdt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headline: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rights_marked: Option<LwwRegister<Option<bool>>>,
+}
+
+impl IptcCoreCrdt {
+    fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.city, &other.city);
+        merge_opt_reg(&mut self.state, &other.state);
+        merge_opt_reg(&mut self.country, &other.country);
+        merge_opt_reg(&mut self.country_code, &other.country_code);
+        merge_opt_reg(&mut self.credit, &other.credit);
+        merge_opt_reg(&mut self.source, &other.source);
+        merge_opt_reg(&mut self.headline, &other.headline);
+        merge_opt_reg(&mut self.instructions, &other.instructions);
+        merge_opt_reg(&mut self.rights_marked, &other.rights_marked);
+    }
+
+    fn apply(&mut self, iptc: &IptcCore, ts: &HlcTimestamp) {
+        set_reg(&mut self.city, iptc.city.clone(), ts.clone());
+        set_reg(&mut self.state, iptc.state.clone(), ts.clone());
+        set_reg(&mut self.country, iptc.country.clone(), ts.clone());
+        set_reg(
+            &mut self.country_code,
+            iptc.country_code.clone(),
+            ts.clone(),
+        );
+        set_reg(&mut self.credit, iptc.credit.clone(), ts.clone());
+        set_reg(&mut self.source, iptc.source.clone(), ts.clone());
+        set_reg(&mut self.headline, iptc.headline.clone(), ts.clone());
+        set_reg(
+            &mut self.instructions,
+            iptc.instructions.clone(),
+            ts.clone(),
+        );
+        set_reg(&mut self.rights_marked, iptc.rights_marked, ts.clone());
+    }
+
+    fn resolve(&self) -> IptcCore {
+        IptcCore {
+            city: self.city.as_ref().and_then(|r| r.value.clone()),
+            state: self.state.as_ref().and_then(|r| r.value.clone()),
+            country: self.country.as_ref().and_then(|r| r.value.clone()),
+            country_code: self.country_code.as_ref().and_then(|r| r.value.clone()),
+            credit: self.credit.as_ref().and_then(|r| r.value.clone()),
+            source: self.source.as_ref().and_then(|r| r.value.clone()),
+            headline: self.headline.as_ref().and_then(|r| r.value.clone()),
+            instructions: self.instructions.as_ref().and_then(|r| r.value.clone()),
+            rights_marked: self.rights_marked.as_ref().and_then(|r| r.value),
+        }
+    }
+}
+
+/// Per-field CRDT registers for an asset [`Variant`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VariantCrdt {
+    /// Existence tombstone (`true` = present, `false` = deleted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<LwwRegister<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_master: Option<LwwRegister<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look_profile_id: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_delta: Option<LwwRegister<EditDelta>>,
+    /// Per-namespace foreign adjustment passthrough map with tombstone support.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub foreign_passthrough: BTreeMap<String, LwwRegister<Option<String>>>,
+}
+
+impl VariantCrdt {
+    fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.active, &other.active);
+        merge_opt_reg(&mut self.name, &other.name);
+        merge_opt_reg(&mut self.is_master, &other.is_master);
+        merge_opt_reg(&mut self.look_profile_id, &other.look_profile_id);
+        merge_opt_reg(&mut self.edit_delta, &other.edit_delta);
+        for (ns, reg) in &other.foreign_passthrough {
+            match self.foreign_passthrough.get_mut(ns) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.foreign_passthrough.insert(ns.clone(), reg.clone());
+                }
+            }
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.as_ref().is_none_or(|r| r.value)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(ed) = &self.edit_delta {
+            ed.value.validate()?;
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, id: VariantId) -> Option<Variant> {
+        if !self.is_active() {
+            return None;
+        }
+        let foreign_passthrough = self
+            .foreign_passthrough
+            .iter()
+            .filter_map(|(k, r)| r.value.as_ref().map(|v| (k.clone(), v.clone())))
+            .collect();
+        Some(Variant {
+            id,
+            name: self.name.as_ref().and_then(|r| r.value.clone()),
+            is_master: self.is_master.as_ref().is_some_and(|r| r.value),
+            look_profile_id: self.look_profile_id.as_ref().and_then(|r| r.value.clone()),
+            edit_delta: self
+                .edit_delta
+                .as_ref()
+                .map_or_else(EditDelta::default, |r| r.value.clone()),
+            foreign_passthrough,
+        })
+    }
+}
+
+/// Per-field CRDT state for a content-addressed [`Asset`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssetCrdt {
+    /// Existence tombstone (`true` = present, `false` = deleted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<LwwRegister<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<LwwRegister<Option<u64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_key: Option<LwwRegister<Option<PairKey>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<LwwRegister<Rating>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<LwwRegister<Flag>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_label: Option<LwwRegister<Option<ColorLabel>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator: Option<LwwRegister<Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rights: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_time: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_make: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_model: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lens: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<LwwRegister<Option<Orientation>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gps: Option<LwwRegister<Option<GpsCoords>>>,
+    #[serde(skip_serializing_if = "IptcCoreCrdt::is_empty")]
+    pub iptc: IptcCoreCrdt,
+    /// Tag membership map with per-tag tombstone (`true` = tagged, `false` = removed).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<TagPath, LwwRegister<bool>>,
+    /// Decoupled physical location bindings with per-binding tombstone (`None` = removed).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub locations: BTreeMap<LocationKey, LwwRegister<Option<LocationState>>>,
+    /// Non-destructive edit variants keyed by [`VariantId`].
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<VariantId, VariantCrdt>,
+}
+
+impl IptcCoreCrdt {
+    fn is_empty(&self) -> bool {
+        self.city.is_none()
+            && self.state.is_none()
+            && self.country.is_none()
+            && self.country_code.is_none()
+            && self.credit.is_none()
+            && self.source.is_none()
+            && self.headline.is_none()
+            && self.instructions.is_none()
+            && self.rights_marked.is_none()
+    }
+}
+
+impl AssetCrdt {
+    fn is_active(&self) -> bool {
+        self.active.as_ref().is_none_or(|r| r.value)
+    }
+
+    fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.active, &other.active);
+        merge_opt_reg(&mut self.byte_len, &other.byte_len);
+        merge_opt_reg(&mut self.format, &other.format);
+        merge_opt_reg(&mut self.pair_key, &other.pair_key);
+        merge_opt_reg(&mut self.rating, &other.rating);
+        merge_opt_reg(&mut self.flag, &other.flag);
+        merge_opt_reg(&mut self.color_label, &other.color_label);
+        merge_opt_reg(&mut self.title, &other.title);
+        merge_opt_reg(&mut self.description, &other.description);
+        merge_opt_reg(&mut self.creator, &other.creator);
+        merge_opt_reg(&mut self.rights, &other.rights);
+        merge_opt_reg(&mut self.capture_time, &other.capture_time);
+        merge_opt_reg(&mut self.camera_make, &other.camera_make);
+        merge_opt_reg(&mut self.camera_model, &other.camera_model);
+        merge_opt_reg(&mut self.lens, &other.lens);
+        merge_opt_reg(&mut self.orientation, &other.orientation);
+        merge_opt_reg(&mut self.gps, &other.gps);
+        self.iptc.merge(&other.iptc);
+        for (tag, reg) in &other.tags {
+            match self.tags.get_mut(tag) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.tags.insert(tag.clone(), reg.clone());
+                }
+            }
+        }
+        for (k, reg) in &other.locations {
+            match self.locations.get_mut(k) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.locations.insert(k.clone(), reg.clone());
+                }
+            }
+        }
+        for (vid, vc) in &other.variants {
+            match self.variants.get_mut(vid) {
+                Some(cur) => cur.merge(vc),
+                None => {
+                    self.variants.insert(vid.clone(), vc.clone());
+                }
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(pk) = &self.pair_key
+            && let Some(p) = &pk.value
+        {
+            p.validate()?;
+        }
+        if let Some(gps) = &self.gps
+            && let Some(g) = &gps.value
+        {
+            g.validate()?;
+        }
+        for v in self.variants.values() {
+            v.validate()?;
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, id: AssetId) -> Option<Asset> {
+        if !self.is_active() {
+            return None;
+        }
+        let tags: BTreeSet<TagPath> = self
+            .tags
+            .iter()
+            .filter(|(_, r)| r.value)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let locations: Vec<LocationBinding> = self
+            .locations
+            .iter()
+            .filter_map(|(k, r)| {
+                r.value.as_ref().map(|st| LocationBinding {
+                    endpoint_uri: k.endpoint_uri.clone(),
+                    rel_path: k.rel_path.clone(),
+                    present: st.present,
+                    byte_len: st.byte_len,
+                    mtime_ns: st.mtime_ns,
+                    sidecar_path: st.sidecar_path.clone(),
+                    sidecar_blake3: st.sidecar_blake3,
+                })
+            })
+            .collect();
+        let variants: BTreeMap<VariantId, Variant> = self
+            .variants
+            .iter()
+            .filter_map(|(vid, vc)| vc.resolve(vid.clone()).map(|v| (vid.clone(), v)))
+            .collect();
+        Some(Asset {
+            id,
+            byte_len: self.byte_len.as_ref().and_then(|r| r.value),
+            format: self.format.as_ref().and_then(|r| r.value.clone()),
+            pair_key: self.pair_key.as_ref().and_then(|r| r.value.clone()),
+            metadata: AssetMetadata {
+                rating: self.rating.as_ref().map_or(Rating::UNRATED, |r| r.value),
+                flag: self.flag.as_ref().map_or(Flag::None, |r| r.value),
+                color_label: self.color_label.as_ref().and_then(|r| r.value.clone()),
+                title: self.title.as_ref().and_then(|r| r.value.clone()),
+                description: self.description.as_ref().and_then(|r| r.value.clone()),
+                creator: self
+                    .creator
+                    .as_ref()
+                    .map_or_else(Vec::new, |r| r.value.clone()),
+                rights: self.rights.as_ref().and_then(|r| r.value.clone()),
+                capture_time: self.capture_time.as_ref().and_then(|r| r.value.clone()),
+                camera_make: self.camera_make.as_ref().and_then(|r| r.value.clone()),
+                camera_model: self.camera_model.as_ref().and_then(|r| r.value.clone()),
+                lens: self.lens.as_ref().and_then(|r| r.value.clone()),
+                orientation: self.orientation.as_ref().and_then(|r| r.value),
+                gps: self.gps.as_ref().and_then(|r| r.value),
+                iptc: self.iptc.resolve(),
+                tags,
+            },
+            locations,
+            variants,
+        })
+    }
+}
+
+/// Ordered entry payload for static collections.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CollectionItemState {
+    /// Deterministic fractional sort position within the collection.
+    pub order_key: f64,
+}
+
+impl CollectionItemState {
+    fn validate(&self) -> Result<()> {
+        if !self.order_key.is_finite() {
+            return Err(CatalogError::invalid_field(
+                "collection_item.order_key",
+                "must be finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-field CRDT state for a hierarchical [`Collection`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollectionCrdt {
+    /// Existence tombstone (`true` = present, `false` = deleted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<LwwRegister<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<LwwRegister<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<LwwRegister<Option<CollectionId>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<LwwRegister<CollectionRole>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<LwwRegister<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart_query: Option<LwwRegister<Option<SmartPredicate>>>,
+    /// Ordered static album items with per-item tombstones (`None` = removed).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub items: BTreeMap<VariantRef, LwwRegister<Option<CollectionItemState>>>,
+}
+
+impl CollectionCrdt {
+    fn is_active(&self) -> bool {
+        self.active.as_ref().is_none_or(|r| r.value)
+    }
+
+    fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.active, &other.active);
+        merge_opt_reg(&mut self.name, &other.name);
+        merge_opt_reg(&mut self.parent_id, &other.parent_id);
+        merge_opt_reg(&mut self.role, &other.role);
+        merge_opt_reg(&mut self.sort_order, &other.sort_order);
+        merge_opt_reg(&mut self.smart_query, &other.smart_query);
+        for (vref, reg) in &other.items {
+            match self.items.get_mut(vref) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.items.insert(vref.clone(), reg.clone());
+                }
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(sq) = &self.smart_query
+            && let Some(q) = &sq.value
+        {
+            q.validate()?;
+        }
+        for reg in self.items.values() {
+            if let Some(st) = &reg.value {
+                st.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, id: CollectionId) -> Option<Collection> {
+        if !self.is_active() {
+            return None;
+        }
+        let role = self
+            .role
+            .as_ref()
+            .map_or(CollectionRole::Album, |r| r.value);
+        let name = self
+            .name
+            .as_ref()
+            .map_or_else(|| id.to_string(), |r| r.value.clone());
+        let kind = if let Some(query) = self.smart_query.as_ref().and_then(|r| r.value.clone()) {
+            CollectionKind::Smart { query }
+        } else {
+            let mut active_items: Vec<(&VariantRef, f64)> = self
+                .items
+                .iter()
+                .filter_map(|(vref, reg)| reg.value.as_ref().map(|st| (vref, st.order_key)))
+                .collect();
+            active_items.sort_by(|(a_ref, a_ord), (b_ref, b_ord)| {
+                a_ord.total_cmp(b_ord).then_with(|| a_ref.cmp(b_ref))
+            });
+            let items: Vec<VariantRef> = active_items
+                .into_iter()
+                .map(|(vref, _)| vref.clone())
+                .collect();
+            if items.is_empty()
+                && matches!(
+                    role,
+                    CollectionRole::Set | CollectionRole::Project | CollectionRole::Group
+                )
+            {
+                CollectionKind::Container
+            } else {
+                CollectionKind::Static { items }
+            }
+        };
+        Some(Collection {
+            id,
+            name,
+            parent_id: self.parent_id.as_ref().and_then(|r| r.value.clone()),
+            role,
+            kind,
+            sort_order: self.sort_order.as_ref().map_or(0, |r| r.value),
+        })
+    }
+}
+
+/// Typed catalog mutation operation recorded in actor-sharded NDJSON event streams.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CatalogOp {
+    /// Registers or updates core immutable-identity attributes of an asset.
+    UpsertAsset {
+        /// Content-addressed asset ID.
+        asset_id: AssetId,
+        /// Optional byte size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_len: Option<u64>,
+        /// Optional normalized format/extension.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+        /// Optional RAW+JPEG/burst pair key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pair_key: Option<PairKey>,
+    },
+    /// Tombstones an asset record.
+    DeleteAsset {
+        /// Target asset ID.
+        asset_id: AssetId,
+    },
+    /// Sets star rating (`-1..=5`).
+    SetRating {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Rating value.
+        rating: Rating,
+    },
+    /// Sets pick/reject flag.
+    SetFlag {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Flag value.
+        flag: Flag,
+    },
+    /// Sets or clears color label.
+    SetColorLabel {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Color label (`None` clears).
+        label: Option<ColorLabel>,
+    },
+    /// Sets or clears `dc:title`.
+    SetTitle {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Title (`None` clears).
+        title: Option<String>,
+    },
+    /// Sets or clears `dc:description`.
+    SetDescription {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Caption (`None` clears).
+        description: Option<String>,
+    },
+    /// Replaces `dc:creator`.
+    SetCreator {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Creator list.
+        creator: Vec<String>,
+    },
+    /// Sets or clears `dc:rights`.
+    SetRights {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Rights notice (`None` clears).
+        rights: Option<String>,
+    },
+    /// Updates EXIF/camera capture metadata.
+    SetCaptureInfo {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Capture timestamp (`exif:DateTimeOriginal`).
+        capture_time: Option<String>,
+        /// Camera make.
+        camera_make: Option<String>,
+        /// Camera model.
+        camera_model: Option<String>,
+        /// Lens model.
+        lens: Option<String>,
+        /// EXIF orientation (`1..=8`).
+        orientation: Option<Orientation>,
+        /// GPS coordinates.
+        gps: Option<GpsCoords>,
+    },
+    /// Updates IPTC Core metadata fields.
+    SetIptc {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// IPTC Core block.
+        iptc: IptcCore,
+    },
+    /// Adds a hierarchical tag (`A|B|C`) to an asset.
+    AddTag {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Tag path.
+        tag: TagPath,
+    },
+    /// Removes (tombstones) a hierarchical tag from an asset.
+    RemoveTag {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Tag path.
+        tag: TagPath,
+    },
+    /// Binds or updates a physical replica location for an asset.
+    UpsertLocation {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Physical binding.
+        binding: LocationBinding,
+    },
+    /// Removes (tombstones) a physical replica location binding.
+    RemoveLocation {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Location key `(endpoint_uri, rel_path)`.
+        key: LocationKey,
+    },
+    /// Creates or updates a non-destructive edit variant on an asset.
+    UpsertVariant {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Variant payload.
+        variant: Variant,
+    },
+    /// Tombstones a virtual-copy variant.
+    RemoveVariant {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Variant ID.
+        variant_id: VariantId,
+    },
+    /// Sets or clears a foreign-namespace adjustment passthrough blob on a variant.
+    SetVariantForeignPassthrough {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Target variant ID.
+        variant_id: VariantId,
+        /// Namespace/tool key (e.g. `"crs"`, `"darktable"`, `"cos"`).
+        namespace: String,
+        /// Verbatim payload (`None` clears).
+        payload: Option<String>,
+    },
+    /// Creates or updates a hierarchical collection node.
+    UpsertCollection {
+        /// Collection ID.
+        id: CollectionId,
+        /// Display name.
+        name: String,
+        /// Optional parent collection/set ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<CollectionId>,
+        /// Semantic role.
+        role: CollectionRole,
+        /// Sort order among sibling collections.
+        #[serde(default)]
+        sort_order: i64,
+        /// Smart predicate when `role == SmartAlbum` (or smart collection).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        smart_query: Option<SmartPredicate>,
+    },
+    /// Tombstones a collection.
+    RemoveCollection {
+        /// Collection ID.
+        id: CollectionId,
+    },
+    /// Inserts or reorders a `(asset_id, variant_id)` item in a static collection.
+    AddCollectionItem {
+        /// Collection ID.
+        collection_id: CollectionId,
+        /// Item reference.
+        item: VariantRef,
+        /// Fractional sort position.
+        order_key: f64,
+    },
+    /// Removes (tombstones) an item from a static collection.
+    RemoveCollectionItem {
+        /// Collection ID.
+        collection_id: CollectionId,
+        /// Item reference.
+        item: VariantRef,
+    },
+}
+
+impl CatalogOp {
+    /// Validates operation invariants (finite floats, bounds, clean strings).
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::UpsertAsset {
+                pair_key: Some(pk), ..
+            } => pk.validate(),
+            Self::SetCaptureInfo { gps: Some(g), .. } => g.validate(),
+            Self::UpsertVariant { variant, .. } => variant.validate(),
+            Self::SetVariantForeignPassthrough { namespace, .. } => {
+                if namespace.is_empty() || namespace.chars().any(char::is_control) {
+                    return Err(CatalogError::invalid_field(
+                        "namespace",
+                        "must be non-empty without control characters",
+                    ));
+                }
+                Ok(())
+            }
+            Self::UpsertCollection {
+                name,
+                smart_query: Some(q),
+                ..
+            } => {
+                if name.trim().is_empty() {
+                    return Err(CatalogError::invalid_field(
+                        "collection.name",
+                        "must not be empty",
+                    ));
+                }
+                q.validate()
+            }
+            Self::UpsertCollection { name, .. } => {
+                if name.trim().is_empty() {
+                    return Err(CatalogError::invalid_field(
+                        "collection.name",
+                        "must not be empty",
+                    ));
+                }
+                Ok(())
+            }
+            Self::AddCollectionItem { order_key, .. } => {
+                if !order_key.is_finite() {
+                    return Err(CatalogError::invalid_field("order_key", "must be finite"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Timestamped CRDT catalog mutation event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogEvent {
+    /// HLC timestamp of the mutation.
+    pub ts: HlcTimestamp,
+    /// Mutation payload.
+    #[serde(flatten)]
+    pub op: CatalogOp,
+}
+
+impl CatalogEvent {
+    /// Constructs and validates a [`CatalogEvent`].
+    pub fn new(ts: HlcTimestamp, op: CatalogOp) -> Result<Self> {
+        op.validate()?;
+        Ok(Self { ts, op })
+    }
+
+    /// Validates event payload invariants.
+    pub fn validate(&self) -> Result<()> {
+        self.op.validate()
+    }
+}
+
+/// Replicated CRDT catalog state supporting deterministic associative/commutative/idempotent merge.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CatalogState {
+    /// Logical catalog identifier.
+    pub catalog_id: String,
+    /// Assets keyed by validated `blake3` [`AssetKey`].
+    #[serde(default)]
+    pub assets: BTreeMap<AssetKey, AssetCrdt>,
+    /// Hierarchical collections keyed by [`CollectionId`].
+    #[serde(default)]
+    pub collections: BTreeMap<CollectionId, CollectionCrdt>,
+    /// Highest observed [`HlcTimestamp`] per actor.
+    #[serde(default)]
+    pub actor_watermarks: BTreeMap<ActorId, HlcTimestamp>,
+}
+
+impl CatalogState {
+    /// Creates an empty [`CatalogState`] for `catalog_id`.
+    pub fn new(catalog_id: impl Into<String>) -> Result<Self> {
+        let catalog_id = catalog_id.into();
+        if catalog_id.trim().is_empty() || catalog_id.chars().any(char::is_control) {
+            return Err(CatalogError::invalid_field(
+                "catalog_id",
+                "must be non-empty without control characters",
+            ));
+        }
+        Ok(Self {
+            catalog_id,
+            assets: BTreeMap::new(),
+            collections: BTreeMap::new(),
+            actor_watermarks: BTreeMap::new(),
+        })
+    }
+
+    /// Validates all nested CRDT registers.
+    pub fn validate(&self) -> Result<()> {
+        if self.catalog_id.trim().is_empty() || self.catalog_id.chars().any(char::is_control) {
+            return Err(CatalogError::invalid_field(
+                "catalog_id",
+                "must be non-empty without control characters",
+            ));
+        }
+        for a in self.assets.values() {
+            a.validate()?;
+        }
+        for c in self.collections.values() {
+            c.validate()?;
+        }
+        Ok(())
+    }
+
+    fn record_watermark(&mut self, ts: &HlcTimestamp) {
+        match self.actor_watermarks.get_mut(&ts.actor_id) {
+            Some(cur) if ts > cur => *cur = ts.clone(),
+            Some(_) => {}
+            None => {
+                self.actor_watermarks
+                    .insert(ts.actor_id.clone(), ts.clone());
+            }
+        }
+    }
+
+    /// Applies a single validated [`CatalogEvent`] idempotently.
+    pub fn apply_event(&mut self, event: &CatalogEvent) -> Result<()> {
+        event.validate()?;
+        self.record_watermark(&event.ts);
+        let ts = event.ts.clone();
+        match &event.op {
+            CatalogOp::UpsertAsset {
+                asset_id,
+                byte_len,
+                format,
+                pair_key,
+            } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                if byte_len.is_some() {
+                    set_reg(&mut a.byte_len, *byte_len, ts.clone());
+                }
+                if format.is_some() {
+                    set_reg(&mut a.format, format.clone(), ts.clone());
+                }
+                if pair_key.is_some() {
+                    set_reg(&mut a.pair_key, pair_key.clone(), ts);
+                }
+            }
+            CatalogOp::DeleteAsset { asset_id } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, false, ts);
+            }
+            CatalogOp::SetRating { asset_id, rating } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.rating, *rating, ts);
+            }
+            CatalogOp::SetFlag { asset_id, flag } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.flag, *flag, ts);
+            }
+            CatalogOp::SetColorLabel { asset_id, label } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.color_label, label.clone(), ts);
+            }
+            CatalogOp::SetTitle { asset_id, title } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.title, title.clone(), ts);
+            }
+            CatalogOp::SetDescription {
+                asset_id,
+                description,
+            } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.description, description.clone(), ts);
+            }
+            CatalogOp::SetCreator { asset_id, creator } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.creator, creator.clone(), ts);
+            }
+            CatalogOp::SetRights { asset_id, rights } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.rights, rights.clone(), ts);
+            }
+            CatalogOp::SetCaptureInfo {
+                asset_id,
+                capture_time,
+                camera_make,
+                camera_model,
+                lens,
+                orientation,
+                gps,
+            } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_reg(&mut a.capture_time, capture_time.clone(), ts.clone());
+                set_reg(&mut a.camera_make, camera_make.clone(), ts.clone());
+                set_reg(&mut a.camera_model, camera_model.clone(), ts.clone());
+                set_reg(&mut a.lens, lens.clone(), ts.clone());
+                set_reg(&mut a.orientation, *orientation, ts.clone());
+                set_reg(&mut a.gps, *gps, ts);
+            }
+            CatalogOp::SetIptc { asset_id, iptc } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                a.iptc.apply(iptc, &ts);
+            }
+            CatalogOp::AddTag { asset_id, tag } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                let inc = LwwRegister::new(true, ts);
+                match a.tags.get_mut(tag) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        a.tags.insert(tag.clone(), inc);
+                    }
+                }
+            }
+            CatalogOp::RemoveTag { asset_id, tag } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let inc = LwwRegister::new(false, ts);
+                match a.tags.get_mut(tag) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        a.tags.insert(tag.clone(), inc);
+                    }
+                }
+            }
+            CatalogOp::UpsertLocation { asset_id, binding } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                let key = binding.key();
+                let inc = LwwRegister::new(Some(LocationState::from(binding)), ts);
+                match a.locations.get_mut(&key) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        a.locations.insert(key, inc);
+                    }
+                }
+            }
+            CatalogOp::RemoveLocation { asset_id, key } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let inc = LwwRegister::new(None, ts);
+                match a.locations.get_mut(key) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        a.locations.insert(key.clone(), inc);
+                    }
+                }
+            }
+            CatalogOp::UpsertVariant { asset_id, variant } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                let vc = a.variants.entry(variant.id.clone()).or_default();
+                set_reg(&mut vc.active, true, ts.clone());
+                set_reg(&mut vc.name, variant.name.clone(), ts.clone());
+                set_reg(&mut vc.is_master, variant.is_master, ts.clone());
+                set_reg(
+                    &mut vc.look_profile_id,
+                    variant.look_profile_id.clone(),
+                    ts.clone(),
+                );
+                set_reg(&mut vc.edit_delta, variant.edit_delta.clone(), ts.clone());
+                for (ns, payload) in &variant.foreign_passthrough {
+                    let inc = LwwRegister::new(Some(payload.clone()), ts.clone());
+                    match vc.foreign_passthrough.get_mut(ns) {
+                        Some(cur) => cur.merge(inc),
+                        None => {
+                            vc.foreign_passthrough.insert(ns.clone(), inc);
+                        }
+                    }
+                }
+            }
+            CatalogOp::RemoveVariant {
+                asset_id,
+                variant_id,
+            } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                let vc = a.variants.entry(variant_id.clone()).or_default();
+                set_reg(&mut vc.active, false, ts);
+            }
+            CatalogOp::SetVariantForeignPassthrough {
+                asset_id,
+                variant_id,
+                namespace,
+                payload,
+            } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                let vc = a.variants.entry(variant_id.clone()).or_default();
+                set_reg(&mut vc.active, true, ts.clone());
+                let inc = LwwRegister::new(payload.clone(), ts);
+                match vc.foreign_passthrough.get_mut(namespace) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        vc.foreign_passthrough.insert(namespace.clone(), inc);
+                    }
+                }
+            }
+            CatalogOp::UpsertCollection {
+                id,
+                name,
+                parent_id,
+                role,
+                sort_order,
+                smart_query,
+            } => {
+                let c = self.collections.entry(id.clone()).or_default();
+                set_reg(&mut c.active, true, ts.clone());
+                set_reg(&mut c.name, name.clone(), ts.clone());
+                set_reg(&mut c.parent_id, parent_id.clone(), ts.clone());
+                set_reg(&mut c.role, *role, ts.clone());
+                set_reg(&mut c.sort_order, *sort_order, ts.clone());
+                set_reg(&mut c.smart_query, smart_query.clone(), ts);
+            }
+            CatalogOp::RemoveCollection { id } => {
+                let c = self.collections.entry(id.clone()).or_default();
+                set_reg(&mut c.active, false, ts);
+            }
+            CatalogOp::AddCollectionItem {
+                collection_id,
+                item,
+                order_key,
+            } => {
+                let c = self.collections.entry(collection_id.clone()).or_default();
+                set_reg(&mut c.active, true, ts.clone());
+                let inc = LwwRegister::new(
+                    Some(CollectionItemState {
+                        order_key: *order_key,
+                    }),
+                    ts,
+                );
+                match c.items.get_mut(item) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        c.items.insert(item.clone(), inc);
+                    }
+                }
+            }
+            CatalogOp::RemoveCollectionItem {
+                collection_id,
+                item,
+            } => {
+                let c = self.collections.entry(collection_id.clone()).or_default();
+                let inc = LwwRegister::new(None, ts);
+                match c.items.get_mut(item) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        c.items.insert(item.clone(), inc);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a slice of events deterministically (order-independent, idempotent).
+    pub fn apply_events(&mut self, events: &[CatalogEvent]) -> Result<()> {
+        for ev in events {
+            self.apply_event(ev)?;
+        }
+        Ok(())
+    }
+
+    /// Merges `other` into `self` (associative, commutative, idempotent, tombstone-safe).
+    pub fn merge(&mut self, other: &Self) {
+        if self.catalog_id.is_empty() && !other.catalog_id.is_empty() {
+            self.catalog_id = other.catalog_id.clone();
+        } else if !other.catalog_id.is_empty() && other.catalog_id < self.catalog_id {
+            // Deterministic tie-breaker if two differently-named states are ever merged.
+            self.catalog_id = other.catalog_id.clone();
+        }
+
+        for (id, other_asset) in &other.assets {
+            match self.assets.get_mut(id) {
+                Some(cur) => cur.merge(other_asset),
+                None => {
+                    self.assets.insert(*id, other_asset.clone());
+                }
+            }
+        }
+        for (cid, other_col) in &other.collections {
+            match self.collections.get_mut(cid) {
+                Some(cur) => cur.merge(other_col),
+                None => {
+                    self.collections.insert(cid.clone(), other_col.clone());
+                }
+            }
+        }
+        for (actor, ts) in &other.actor_watermarks {
+            self.record_watermark(ts);
+            let _ = actor;
+        }
+    }
+
+    /// Pure functional merge returning a new combined [`CatalogState`].
+    pub fn merged(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        out.merge(other);
+        out
+    }
+
+    /// Resolves a single active [`Asset`] by [`AssetId`].
+    pub fn get_asset(&self, id: AssetId) -> Option<Asset> {
+        self.assets.get(&AssetKey(id))?.resolve(id)
+    }
+
+    /// Resolves all active (non-tombstoned) assets in deterministic `blake3` key order.
+    pub fn active_assets(&self) -> Vec<Asset> {
+        self.assets
+            .iter()
+            .filter_map(|(k, a)| a.resolve(k.as_asset_id()))
+            .collect()
+    }
+
+    /// Resolves a single active [`Collection`] by [`CollectionId`].
+    pub fn get_collection(&self, id: &CollectionId) -> Option<Collection> {
+        self.collections.get(id)?.resolve(id.clone())
+    }
+
+    /// Resolves all active (non-tombstoned) collections sorted by `(sort_order, id)`.
+    pub fn active_collections(&self) -> Vec<Collection> {
+        let mut cols: Vec<Collection> = self
+            .collections
+            .iter()
+            .filter_map(|(id, c)| c.resolve(id.clone()))
+            .collect();
+        cols.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        cols
+    }
+
+    /// Finds an active asset bound to `(endpoint_uri, rel_path)`.
+    pub fn find_by_location(
+        &self,
+        endpoint_uri: &EndpointUri,
+        rel_path: &RelPath,
+    ) -> Option<Asset> {
+        let key = LocationKey {
+            endpoint_uri: endpoint_uri.clone(),
+            rel_path: rel_path.clone(),
+        };
+        self.assets.iter().find_map(|(aid, ac)| {
+            if ac.locations.get(&key).is_some_and(|r| r.value.is_some()) {
+                ac.resolve(aid.as_asset_id())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Finds all active assets sharing `pair_key` (e.g., `RAW + JPEG` companions).
+    pub fn find_by_pair(&self, pair_key: &PairKey) -> Vec<Asset> {
+        self.active_assets()
+            .into_iter()
+            .filter(|a| a.pair_key.as_ref() == Some(pair_key))
+            .collect()
+    }
+
+    /// Evaluates a smart collection's predicate against all active assets.
+    pub fn evaluate_smart_collection(&self, id: &CollectionId) -> Result<Vec<Asset>> {
+        let col = self
+            .get_collection(id)
+            .ok_or_else(|| CatalogError::NotFound(format!("collection '{id}'")))?;
+        match col.kind {
+            CollectionKind::Smart { query } => Ok(self
+                .active_assets()
+                .into_iter()
+                .filter(|a| query.matches(a))
+                .collect()),
+            _ => Err(CatalogError::invalid_field(
+                "collection",
+                format!("'{id}' is not a smart collection"),
+            )),
+        }
+    }
+}
+
+/// Portable `.mudroom.cat.json` canonical interchange snapshot (`schema_version = 1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalCatalogSnapshot {
+    /// Interchange format version (must equal [`CANONICAL_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Optional RFC-3339 export timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_at: Option<String>,
+    /// Embedded CRDT catalog state.
+    pub state: CatalogState,
+}
+
+#[derive(Deserialize)]
+struct SchemaProbe {
+    schema_version: u32,
+}
+
+impl CanonicalCatalogSnapshot {
+    /// Wraps a validated [`CatalogState`] into a `schema_version = 1` interchange snapshot.
+    pub fn new(state: CatalogState, exported_at: Option<String>) -> Result<Self> {
+        state.validate()?;
+        Ok(Self {
+            schema_version: CANONICAL_SCHEMA_VERSION,
+            exported_at,
+            state,
+        })
+    }
+
+    /// Serializes to compact canonical JSON.
+    pub fn to_json(&self) -> Result<String> {
+        self.state.validate()?;
+        Ok(serde_json::to_string(self)?)
+    }
+
+    /// Serializes to human-readable pretty JSON.
+    pub fn to_json_pretty(&self) -> Result<String> {
+        self.state.validate()?;
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// Parses and validates a `.mudroom.cat.json` snapshot, rejecting unsupported schema versions.
+    pub fn from_json(json: &str) -> Result<Self> {
+        let probe: SchemaProbe = serde_json::from_str(json)?;
+        if probe.schema_version != CANONICAL_SCHEMA_VERSION {
+            return Err(CatalogError::UnsupportedSchemaVersion(probe.schema_version));
+        }
+        let snap: Self = serde_json::from_str(json)?;
+        snap.state.validate()?;
+        Ok(snap)
+    }
+
+    /// Writes the canonical interchange snapshot atomically to `path` via a sibling temp file.
+    pub fn write_to_file(&self, path: &Path) -> Result<()> {
+        let json = self.to_json_pretty()?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("catalog.mudroom.cat.json");
+        let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+        fs::write(&tmp, json.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Reads and validates a `.mudroom.cat.json` file from disk.
+    pub fn read_from_file(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)?;
+        Self::from_json(&content)
+    }
+}
+
+/// Encodes events as newline-delimited JSON (one event per line).
+pub fn encode_events_ndjson(events: &[CatalogEvent]) -> Result<String> {
+    let mut out = String::new();
+    for ev in events {
+        ev.validate()?;
+        out.push_str(&serde_json::to_string(ev)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Decodes and validates an actor-sharded NDJSON event stream.
+pub fn decode_events_ndjson(ndjson: &str) -> Result<Vec<CatalogEvent>> {
+    decode_events_ndjson_with_limit(ndjson, DEFAULT_MAX_NDJSON_BYTES)
+}
+
+/// Decodes NDJSON enforcing a custom byte limit `max_bytes`.
+pub fn decode_events_ndjson_with_limit(
+    ndjson: &str,
+    max_bytes: usize,
+) -> Result<Vec<CatalogEvent>> {
+    if ndjson.len() > max_bytes {
+        return Err(CatalogError::PayloadTooLarge {
+            kind: "NDJSON".to_owned(),
+            bytes: ndjson.len(),
+            max_bytes,
+        });
+    }
+    let mut out = Vec::new();
+    for (idx, line) in ndjson.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ev: CatalogEvent = serde_json::from_str(trimmed)
+            .map_err(|e| CatalogError::Json(format!("line {}: {e}", idx + 1)))?;
+        ev.validate()
+            .map_err(|e| CatalogError::Json(format!("line {}: {e}", idx + 1)))?;
+        out.push(ev);
+    }
+    Ok(out)
+}
+
+/// Appends a single validated event to `<events_dir>/<actor_id>.ndjson`.
+pub fn append_actor_event_ndjson(events_dir: &Path, event: &CatalogEvent) -> Result<PathBuf> {
+    event.validate()?;
+    fs::create_dir_all(events_dir)?;
+    let path = events_dir.join(format!("{}.ndjson", event.ts.actor_id));
+    let mut line = serde_json::to_string(event)?;
+    line.push('\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(line.as_bytes())?;
+    Ok(path)
+}
+
+/// Writes an actor's full NDJSON shard atomically (`<events_dir>/<actor_id>.ndjson`).
+pub fn write_actor_shard(
+    events_dir: &Path,
+    actor_id: &ActorId,
+    events: &[CatalogEvent],
+) -> Result<PathBuf> {
+    for ev in events {
+        if &ev.ts.actor_id != actor_id {
+            return Err(CatalogError::invalid_field(
+                "actor_id",
+                format!(
+                    "event actor '{}' does not match shard '{actor_id}'",
+                    ev.ts.actor_id
+                ),
+            ));
+        }
+    }
+    fs::create_dir_all(events_dir)?;
+    let payload = encode_events_ndjson(events)?;
+    let path = events_dir.join(format!("{actor_id}.ndjson"));
+    let tmp = events_dir.join(format!(".{actor_id}.ndjson.tmp.{}", std::process::id()));
+    fs::write(&tmp, payload.as_bytes())?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Reads and decodes all `*.ndjson` actor shards from `events_dir` in deterministic filename order.
+pub fn read_actor_shards(events_dir: &Path) -> Result<Vec<CatalogEvent>> {
+    if !events_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(events_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("ndjson") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut all = Vec::new();
+    for path in files {
+        let raw = fs::read_to_string(&path)?;
+        let mut events = decode_events_ndjson(&raw)?;
+        all.append(&mut events);
+    }
+    Ok(all)
+}

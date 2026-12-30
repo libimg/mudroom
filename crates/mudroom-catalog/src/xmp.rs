@@ -1,0 +1,1116 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+use mudroom_core::{AssetId, RelPath};
+use roxmltree::{Document, Node, NodeType, ParsingOptions};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::{CatalogError, Result},
+    model::{
+        Asset, AssetMetadata, ColorLabel, EditDelta, Flag, Orientation, Rating, TagPath, Variant,
+    },
+};
+
+/// Maximum XMP sidecar size accepted by [`XmpSidecar::parse`] (16 MiB).
+pub const DEFAULT_MAX_XMP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Adobe XMP meta wrapper namespace.
+pub const NS_X: &str = "adobe:ns:meta/";
+/// RDF syntax namespace.
+pub const NS_RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+/// Basic XMP namespace (`xmp:Rating`, `xmp:Label`).
+pub const NS_XMP: &str = "http://ns.adobe.com/xap/1.0/";
+/// Dublin Core namespace (`dc:title`, `dc:description`, `dc:creator`, `dc:rights`, `dc:subject`).
+pub const NS_DC: &str = "http://purl.org/dc/elements/1.1/";
+/// Adobe Lightroom namespace (`lr:hierarchicalSubject`).
+pub const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
+/// EXIF namespace (`exif:DateTimeOriginal`).
+pub const NS_EXIF: &str = "http://ns.adobe.com/exif/1.0/";
+/// TIFF namespace (`tiff:Orientation`).
+pub const NS_TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
+/// Mudroom canonical XMP extension namespace.
+pub const NS_MUDROOM: &str = "https://libimg.github.io/mudroom/ns/1.0/";
+/// Built-in XML namespace (`xml:lang`).
+pub const NS_XML: &str = "http://www.w3.org/XML/1998/namespace";
+
+const DEFAULT_XPACKET_BEGIN: &str = "begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"";
+const DEFAULT_XPACKET_END: &str = "end=\"w\"";
+
+/// Preserved unmapped XML attribute on `<rdf:Description>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignAttribute {
+    /// Original namespace prefix (e.g. `"crs"` or `"photomechanic"`).
+    pub prefix: Option<String>,
+    /// Resolved XML namespace URI.
+    pub namespace: Option<String>,
+    /// Local attribute name.
+    pub local_name: String,
+    /// Decoded attribute value.
+    pub value: String,
+}
+
+/// Strategy for naming `.xmp` sidecars relative to an image file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarNaming {
+    /// `<stem>.xmp` (Lightroom / Photo Mechanic default).
+    #[default]
+    Stem,
+    /// `<file>.<ext>.xmp` (darktable / digiKam / collision-safe RAW+JPEG).
+    FileWithExt,
+    /// Prefer `<stem>.xmp`, automatically switching to `<file>.<ext>.xmp` if the stem collides.
+    Auto,
+}
+
+/// Conflict detected when both `<stem>.xmp` and `<file>.<ext>.xmp` exist for the same asset and diverge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarConflict {
+    /// Path to `<stem>.xmp`.
+    pub stem_path: RelPath,
+    /// Path to `<file>.<ext>.xmp`.
+    pub full_path: RelPath,
+    /// Names of differing canonical fields.
+    pub differing_fields: Vec<String>,
+}
+
+/// Outcome of resolving candidate `.xmp` sidecars for a single image path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidecarResolution {
+    /// Recommended path for reading/writing this asset's sidecar.
+    pub target_path: RelPath,
+    /// Parsed sidecar from the active path if one existed for this asset.
+    pub sidecar: Option<XmpSidecar>,
+    /// Set if `<stem>.xmp` is owned by a different `blake3` asset (e.g. paired RAW vs JPEG).
+    pub stem_owned_by_other: Option<AssetId>,
+    /// Set if both `<stem>.xmp` and `<file>.<ext>.xmp` exist for this asset with differing fields.
+    pub conflict: Option<SidecarConflict>,
+}
+
+/// Computes the `.xmp` sidecar relative path for `asset_path` under `naming`.
+pub fn sidecar_rel_path(asset_path: &RelPath, naming: SidecarNaming) -> Result<RelPath> {
+    let parent = asset_path.parent_dir();
+    let sep = if parent.is_empty() { "" } else { "/" };
+    let candidate = match naming {
+        SidecarNaming::Stem | SidecarNaming::Auto => {
+            let (stem, _) = asset_path.stem_and_ext();
+            format!("{parent}{sep}{stem}.xmp")
+        }
+        SidecarNaming::FileWithExt => {
+            let file_name = asset_path.file_name();
+            format!("{parent}{sep}{file_name}.xmp")
+        }
+    };
+    RelPath::parse(&candidate).map_err(Into::into)
+}
+
+/// Resolves `<stem>.xmp` vs `<file>.<ext>.xmp` cleanly without colliding `RAW + JPEG` pairs.
+pub fn resolve_sidecars_for_asset(
+    asset_path: &RelPath,
+    asset_id: Option<AssetId>,
+    candidates: &[(RelPath, &str)],
+) -> Result<SidecarResolution> {
+    let stem_path = sidecar_rel_path(asset_path, SidecarNaming::Stem)?;
+    let full_path = sidecar_rel_path(asset_path, SidecarNaming::FileWithExt)?;
+
+    let find_raw = |target: &RelPath| -> Option<&str> {
+        candidates
+            .iter()
+            .find(|(p, _)| p == target)
+            .map(|(_, s)| *s)
+    };
+
+    let stem_parsed = find_raw(&stem_path).map(XmpSidecar::parse).transpose()?;
+    let full_parsed = if full_path != stem_path {
+        find_raw(&full_path).map(XmpSidecar::parse).transpose()?
+    } else {
+        None
+    };
+
+    let stem_other = stem_parsed
+        .as_ref()
+        .and_then(|s| match (s.asset_id, asset_id) {
+            (Some(found), Some(expected)) if found != expected => Some(found),
+            _ => None,
+        });
+
+    if stem_other.is_some() {
+        return Ok(SidecarResolution {
+            target_path: full_path,
+            sidecar: full_parsed,
+            stem_owned_by_other: stem_other,
+            conflict: None,
+        });
+    }
+
+    match (full_parsed, stem_parsed) {
+        (Some(full), Some(stem)) => {
+            let diffs = diff_canonical_fields(&full, &stem);
+            let conflict = (!diffs.is_empty()).then(|| SidecarConflict {
+                stem_path,
+                full_path: full_path.clone(),
+                differing_fields: diffs,
+            });
+            Ok(SidecarResolution {
+                target_path: full_path,
+                sidecar: Some(full),
+                stem_owned_by_other: None,
+                conflict,
+            })
+        }
+        (Some(full), None) => Ok(SidecarResolution {
+            target_path: full_path,
+            sidecar: Some(full),
+            stem_owned_by_other: None,
+            conflict: None,
+        }),
+        (None, Some(stem)) => Ok(SidecarResolution {
+            target_path: stem_path,
+            sidecar: Some(stem),
+            stem_owned_by_other: None,
+            conflict: None,
+        }),
+        (None, None) => Ok(SidecarResolution {
+            target_path: stem_path,
+            sidecar: None,
+            stem_owned_by_other: None,
+            conflict: None,
+        }),
+    }
+}
+
+fn diff_canonical_fields(a: &XmpSidecar, b: &XmpSidecar) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if a.metadata.rating != b.metadata.rating {
+        diffs.push("xmp:Rating".to_owned());
+    }
+    if a.metadata.flag != b.metadata.flag {
+        diffs.push("mudroom:Flag".to_owned());
+    }
+    if a.metadata.color_label != b.metadata.color_label {
+        diffs.push("xmp:Label".to_owned());
+    }
+    if a.metadata.title != b.metadata.title {
+        diffs.push("dc:title".to_owned());
+    }
+    if a.metadata.description != b.metadata.description {
+        diffs.push("dc:description".to_owned());
+    }
+    if a.metadata.creator != b.metadata.creator {
+        diffs.push("dc:creator".to_owned());
+    }
+    if a.metadata.rights != b.metadata.rights {
+        diffs.push("dc:rights".to_owned());
+    }
+    if a.metadata.tags != b.metadata.tags {
+        diffs.push("dc:subject/lr:hierarchicalSubject".to_owned());
+    }
+    if a.metadata.capture_time != b.metadata.capture_time {
+        diffs.push("exif:DateTimeOriginal".to_owned());
+    }
+    if a.metadata.orientation != b.metadata.orientation {
+        diffs.push("tiff:Orientation".to_owned());
+    }
+    if a.edit_delta != b.edit_delta {
+        diffs.push("mudroom:EditDelta".to_owned());
+    }
+    if a.variants != b.variants {
+        diffs.push("mudroom:Variant".to_owned());
+    }
+    diffs
+}
+
+/// Lossless `.xmp` sidecar representation preserving foreign namespaces, attributes, and subtrees.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XmpSidecar {
+    /// Content-addressed asset ID (`mudroom:Blake3`).
+    pub asset_id: Option<AssetId>,
+    /// Canonical MWG/IPTC/XMP metadata fields.
+    pub metadata: AssetMetadata,
+    /// Optional `mudroom:LookProfileId`.
+    pub look_profile_id: Option<String>,
+    /// Optional parametric recipe (`mudroom:EditDelta`).
+    pub edit_delta: Option<EditDelta>,
+    /// Optional virtual-copy variants (`mudroom:Variant`).
+    pub variants: Vec<Variant>,
+    /// Leading `<?xpacket ...?>` PI data.
+    pub xpacket_begin: Option<String>,
+    /// Trailing `<?xpacket ...?>` PI data.
+    pub xpacket_end: Option<String>,
+    /// Preserved `x:xmptk` attribute on `<x:xmpmeta>`.
+    pub xmptk: Option<String>,
+    /// Preserved `rdf:about` attribute on primary `<rdf:Description>`.
+    pub rdf_about: String,
+    /// Preserved `xmlns:<prefix>="<uri>"` declarations (`prefix -> uri`).
+    pub namespaces: BTreeMap<String, String>,
+    /// Preserved foreign attributes on primary `<rdf:Description>`.
+    pub foreign_attrs: Vec<ForeignAttribute>,
+    /// Preserved raw XML subtrees/comments inside primary `<rdf:Description>`.
+    pub foreign_children: Vec<String>,
+    /// Preserved raw XML `<rdf:Description>` blocks containing only foreign fields.
+    pub foreign_descriptions: Vec<String>,
+}
+
+impl Default for XmpSidecar {
+    fn default() -> Self {
+        Self {
+            asset_id: None,
+            metadata: AssetMetadata::default(),
+            look_profile_id: None,
+            edit_delta: None,
+            variants: Vec::new(),
+            xpacket_begin: Some(DEFAULT_XPACKET_BEGIN.to_owned()),
+            xpacket_end: Some(DEFAULT_XPACKET_END.to_owned()),
+            xmptk: Some("Mudroom XMP 1.0".to_owned()),
+            rdf_about: String::new(),
+            namespaces: default_namespaces(),
+            foreign_attrs: Vec::new(),
+            foreign_children: Vec::new(),
+            foreign_descriptions: Vec::new(),
+        }
+    }
+}
+
+fn default_namespaces() -> BTreeMap<String, String> {
+    let mut ns = BTreeMap::new();
+    ns.insert("x".to_owned(), NS_X.to_owned());
+    ns.insert("rdf".to_owned(), NS_RDF.to_owned());
+    ns.insert("xmp".to_owned(), NS_XMP.to_owned());
+    ns.insert("dc".to_owned(), NS_DC.to_owned());
+    ns.insert("lr".to_owned(), NS_LR.to_owned());
+    ns.insert("exif".to_owned(), NS_EXIF.to_owned());
+    ns.insert("tiff".to_owned(), NS_TIFF.to_owned());
+    ns.insert("mudroom".to_owned(), NS_MUDROOM.to_owned());
+    ns
+}
+
+impl XmpSidecar {
+    /// Builds an [`XmpSidecar`] from a canonical [`Asset`].
+    pub fn from_asset(asset: &Asset) -> Self {
+        let master = asset
+            .variants
+            .values()
+            .find(|v| v.is_master)
+            .or_else(|| asset.variants.values().next());
+        let look_profile_id = master.and_then(|v| v.look_profile_id.clone());
+        let edit_delta = master
+            .filter(|v| !v.edit_delta.is_empty())
+            .map(|v| v.edit_delta.clone());
+        let variants: Vec<Variant> = asset.variants.values().cloned().collect();
+        Self {
+            asset_id: Some(asset.id),
+            metadata: asset.metadata.clone(),
+            look_profile_id,
+            edit_delta,
+            variants,
+            ..Self::default()
+        }
+    }
+
+    /// Updates this sidecar's Mudroom-managed fields from `asset` while keeping all foreign XML intact.
+    pub fn update_from_asset(&mut self, asset: &Asset) {
+        self.asset_id = Some(asset.id);
+        self.metadata = asset.metadata.clone();
+        let master = asset
+            .variants
+            .values()
+            .find(|v| v.is_master)
+            .or_else(|| asset.variants.values().next());
+        self.look_profile_id = master.and_then(|v| v.look_profile_id.clone());
+        self.edit_delta = master
+            .filter(|v| !v.edit_delta.is_empty())
+            .map(|v| v.edit_delta.clone());
+        self.variants = asset.variants.values().cloned().collect();
+    }
+
+    /// Looks up a preserved foreign attribute value by `(namespace_uri, local_name)`.
+    pub fn foreign_attribute(&self, namespace_uri: &str, local_name: &str) -> Option<&str> {
+        self.foreign_attrs
+            .iter()
+            .find(|a| a.namespace.as_deref() == Some(namespace_uri) && a.local_name == local_name)
+            .map(|a| a.value.as_str())
+    }
+
+    /// Returns preserved raw XML child subtrees from the primary `<rdf:Description>`.
+    pub fn foreign_children_xml(&self) -> &[String] {
+        &self.foreign_children
+    }
+
+    /// Returns preserved raw foreign `<rdf:Description>` blocks.
+    pub fn foreign_descriptions_xml(&self) -> &[String] {
+        &self.foreign_descriptions
+    }
+
+    /// Parses an `.xmp` sidecar from UTF-8 XML using [`DEFAULT_MAX_XMP_BYTES`].
+    pub fn parse(xml: &str) -> Result<Self> {
+        Self::parse_with_max_bytes(xml, DEFAULT_MAX_XMP_BYTES)
+    }
+
+    /// Parses an `.xmp` sidecar enforcing a maximum byte limit `max_bytes`.
+    pub fn parse_with_max_bytes(xml: &str, max_bytes: usize) -> Result<Self> {
+        if xml.len() > max_bytes {
+            return Err(CatalogError::PayloadTooLarge {
+                kind: "XMP".to_owned(),
+                bytes: xml.len(),
+                max_bytes,
+            });
+        }
+        let doc = Document::parse_with_options(
+            xml,
+            ParsingOptions {
+                allow_dtd: false,
+                ..ParsingOptions::default()
+            },
+        )
+        .map_err(|e| CatalogError::InvalidXml(e.to_string()))?;
+
+        let mut xpacket_begin = None;
+        let mut xpacket_end = None;
+        for node in doc.root().children() {
+            if let Some(pi) = node.pi()
+                && pi.target == "xpacket"
+                && let Some(val) = pi.value
+            {
+                if val.contains("begin=") && xpacket_begin.is_none() {
+                    xpacket_begin = Some(val.to_owned());
+                } else if val.contains("end=") {
+                    xpacket_end = Some(val.to_owned());
+                }
+            }
+        }
+
+        let root_el = doc.root_element();
+        let (xmpmeta_el, rdf_el) =
+            if root_el.has_tag_name((NS_X, "xmpmeta")) || root_el.tag_name().name() == "xmpmeta" {
+                let rdf = root_el
+                    .children()
+                    .find(|n| n.is_element() && is_rdf_element(*n, "RDF"))
+                    .ok_or_else(|| {
+                        CatalogError::InvalidXmp("missing rdf:RDF element inside x:xmpmeta".into())
+                    })?;
+                (Some(root_el), rdf)
+            } else if is_rdf_element(root_el, "RDF") {
+                (None, root_el)
+            } else {
+                return Err(CatalogError::InvalidXmp(format!(
+                    "expected x:xmpmeta or rdf:RDF root element, found '{}'",
+                    root_el.tag_name().name()
+                )));
+            };
+
+        let mut namespaces = default_namespaces();
+        if let Some(meta) = xmpmeta_el {
+            collect_namespaces(meta, &mut namespaces);
+        }
+        collect_namespaces(rdf_el, &mut namespaces);
+
+        let xmptk = xmpmeta_el.and_then(|m| {
+            m.attribute((NS_X, "xmptk"))
+                .or_else(|| m.attribute("xmptk"))
+                .map(ToOwned::to_owned)
+        });
+
+        let descs: Vec<Node<'_, '_>> = rdf_el
+            .children()
+            .filter(|n| n.is_element() && is_rdf_element(*n, "Description"))
+            .collect();
+        if descs.is_empty() {
+            return Err(CatalogError::InvalidXmp(
+                "rdf:RDF contains no rdf:Description element".into(),
+            ));
+        }
+
+        let mut sidecar = Self {
+            xpacket_begin,
+            xpacket_end,
+            xmptk,
+            namespaces,
+            ..Self::default()
+        };
+
+        let mut raw_hierarchical_tags: Vec<String> = Vec::new();
+        let mut raw_flat_subjects: Vec<String> = Vec::new();
+        let mut primary_taken = false;
+
+        for desc in descs {
+            let has_managed = desc_has_managed_fields(desc);
+            if !primary_taken && has_managed {
+                primary_taken = true;
+                collect_namespaces(desc, &mut sidecar.namespaces);
+                sidecar.rdf_about = desc
+                    .attribute((NS_RDF, "about"))
+                    .or_else(|| desc.attribute("about"))
+                    .unwrap_or("")
+                    .to_owned();
+                parse_description(
+                    xml,
+                    desc,
+                    &mut sidecar,
+                    &mut raw_hierarchical_tags,
+                    &mut raw_flat_subjects,
+                )?;
+            } else if !has_managed && primary_taken {
+                sidecar
+                    .foreign_descriptions
+                    .push(xml[desc.range()].to_owned());
+            } else if !primary_taken {
+                // First description had no managed fields; inspect whether any later description has managed fields.
+                // Keep as primary if no managed fields exist anywhere, otherwise keep as foreign description.
+                let later_has_managed = desc
+                    .next_siblings()
+                    .filter(|n| n.is_element() && is_rdf_element(*n, "Description"))
+                    .any(desc_has_managed_fields);
+                if later_has_managed {
+                    sidecar
+                        .foreign_descriptions
+                        .push(xml[desc.range()].to_owned());
+                } else {
+                    primary_taken = true;
+                    collect_namespaces(desc, &mut sidecar.namespaces);
+                    sidecar.rdf_about = desc
+                        .attribute((NS_RDF, "about"))
+                        .or_else(|| desc.attribute("about"))
+                        .unwrap_or("")
+                        .to_owned();
+                    parse_description(
+                        xml,
+                        desc,
+                        &mut sidecar,
+                        &mut raw_hierarchical_tags,
+                        &mut raw_flat_subjects,
+                    )?;
+                }
+            } else {
+                // Secondary description also had managed fields: merge managed + foreign attrs/children cleanly.
+                collect_namespaces(desc, &mut sidecar.namespaces);
+                parse_description(
+                    xml,
+                    desc,
+                    &mut sidecar,
+                    &mut raw_hierarchical_tags,
+                    &mut raw_flat_subjects,
+                )?;
+            }
+        }
+
+        reconcile_tags(
+            &raw_hierarchical_tags,
+            &raw_flat_subjects,
+            &mut sidecar.metadata.tags,
+        )?;
+        sidecar.metadata.validate()?;
+        Ok(sidecar)
+    }
+
+    /// Serializes this sidecar into valid, entity-escaped UTF-8 XMP preserving all foreign namespaces/subtrees.
+    pub fn to_xml_string(&self) -> Result<String> {
+        self.metadata.validate()?;
+        if let Some(ed) = &self.edit_delta {
+            ed.validate()?;
+        }
+        for v in &self.variants {
+            v.validate()?;
+        }
+
+        let mut ns_map = self.namespaces.clone();
+        for (pfx, uri) in default_namespaces() {
+            let already_bound = ns_map.values().any(|v| v == &uri);
+            if !already_bound || !ns_map.contains_key(&pfx) {
+                // Ensure canonical prefixes exist so emitted managed elements are always bound.
+                ns_map.entry(pfx).or_insert(uri);
+            }
+        }
+        // Guarantee canonical prefixes for managed namespaces.
+        ns_map.insert("x".to_owned(), NS_X.to_owned());
+        ns_map.insert("rdf".to_owned(), NS_RDF.to_owned());
+        ns_map.insert("xmp".to_owned(), NS_XMP.to_owned());
+        ns_map.insert("dc".to_owned(), NS_DC.to_owned());
+        ns_map.insert("lr".to_owned(), NS_LR.to_owned());
+        ns_map.insert("exif".to_owned(), NS_EXIF.to_owned());
+        ns_map.insert("tiff".to_owned(), NS_TIFF.to_owned());
+        ns_map.insert("mudroom".to_owned(), NS_MUDROOM.to_owned());
+
+        let mut out = String::with_capacity(1024);
+        if let Some(begin) = &self.xpacket_begin {
+            out.push_str("<?xpacket ");
+            out.push_str(begin);
+            out.push_str("?>\n");
+        }
+
+        out.push_str("<x:xmpmeta xmlns:x=\"");
+        out.push_str(NS_X);
+        out.push('"');
+        if let Some(tk) = &self.xmptk {
+            out.push_str(" x:xmptk=\"");
+            out.push_str(&escape_xml_attr(tk));
+            out.push('"');
+        }
+        out.push_str(">\n");
+
+        // Declare all namespaces on rdf:RDF so both primary and foreign rdf:Description blocks inherit them.
+        out.push_str(" <rdf:RDF xmlns:rdf=\"");
+        out.push_str(NS_RDF);
+        out.push('"');
+        for (pfx, uri) in &ns_map {
+            if pfx == "x" || pfx == "rdf" {
+                continue;
+            }
+            out.push_str(" xmlns:");
+            out.push_str(pfx);
+            out.push_str("=\"");
+            out.push_str(&escape_xml_attr(uri));
+            out.push('"');
+        }
+        out.push_str(">\n");
+
+        out.push_str("  <rdf:Description rdf:about=\"");
+        out.push_str(&escape_xml_attr(&self.rdf_about));
+        out.push('"');
+
+        if self.metadata.rating != Rating::UNRATED {
+            out.push_str(&format!(" xmp:Rating=\"{}\"", self.metadata.rating.as_i8()));
+        }
+        if let Some(label) = &self.metadata.color_label {
+            out.push_str(" xmp:Label=\"");
+            out.push_str(&escape_xml_attr(label.as_str()));
+            out.push('"');
+        }
+        if let Some(ct) = &self.metadata.capture_time {
+            out.push_str(" exif:DateTimeOriginal=\"");
+            out.push_str(&escape_xml_attr(ct));
+            out.push('"');
+        }
+        if let Some(ori) = self.metadata.orientation {
+            out.push_str(&format!(" tiff:Orientation=\"{}\"", ori.as_u8()));
+        }
+        if let Some(id) = self.asset_id {
+            out.push_str(" mudroom:Blake3=\"");
+            out.push_str(&id.to_hex());
+            out.push('"');
+        }
+        if self.metadata.flag != Flag::None {
+            out.push_str(" mudroom:Flag=\"");
+            out.push_str(self.metadata.flag.as_str());
+            out.push('"');
+        }
+        if let Some(lp) = &self.look_profile_id {
+            out.push_str(" mudroom:LookProfileId=\"");
+            out.push_str(&escape_xml_attr(lp));
+            out.push('"');
+        }
+
+        for attr in &self.foreign_attrs {
+            let qname = format_attr_qname(attr, &ns_map);
+            out.push(' ');
+            out.push_str(&qname);
+            out.push_str("=\"");
+            out.push_str(&escape_xml_attr(&attr.value));
+            out.push('"');
+        }
+
+        let mut children_buf = String::new();
+        if let Some(title) = &self.metadata.title {
+            write_lang_alt(&mut children_buf, "dc:title", title);
+        }
+        if let Some(desc) = &self.metadata.description {
+            write_lang_alt(&mut children_buf, "dc:description", desc);
+        }
+        if let Some(rights) = &self.metadata.rights {
+            write_lang_alt(&mut children_buf, "dc:rights", rights);
+        }
+        if !self.metadata.creator.is_empty() {
+            write_rdf_list(
+                &mut children_buf,
+                "dc:creator",
+                "rdf:Seq",
+                &self.metadata.creator,
+            );
+        }
+        if !self.metadata.tags.is_empty() {
+            let leaves: BTreeSet<&str> = self.metadata.tags.iter().map(TagPath::leaf).collect();
+            let flat: Vec<String> = leaves.into_iter().map(ToOwned::to_owned).collect();
+            let hier: Vec<String> = self.metadata.tags.iter().map(ToString::to_string).collect();
+            write_rdf_list(&mut children_buf, "dc:subject", "rdf:Bag", &flat);
+            write_rdf_list(
+                &mut children_buf,
+                "lr:hierarchicalSubject",
+                "rdf:Bag",
+                &hier,
+            );
+        }
+        if let Some(ed) = &self.edit_delta
+            && !ed.is_empty()
+        {
+            let json = serde_json::to_string(ed)?;
+            children_buf.push_str("   <mudroom:EditDelta>");
+            children_buf.push_str(&escape_xml_text(&json));
+            children_buf.push_str("</mudroom:EditDelta>\n");
+        }
+        if !self.variants.is_empty() {
+            let json = serde_json::to_string(&self.variants)?;
+            children_buf.push_str("   <mudroom:Variant>");
+            children_buf.push_str(&escape_xml_text(&json));
+            children_buf.push_str("</mudroom:Variant>\n");
+        }
+        for child in &self.foreign_children {
+            children_buf.push_str("   ");
+            children_buf.push_str(child);
+            if !child.ends_with('\n') {
+                children_buf.push('\n');
+            }
+        }
+
+        if children_buf.is_empty() {
+            out.push_str("/>\n");
+        } else {
+            out.push_str(">\n");
+            out.push_str(&children_buf);
+            out.push_str("  </rdf:Description>\n");
+        }
+
+        for desc in &self.foreign_descriptions {
+            out.push_str("  ");
+            out.push_str(desc);
+            if !desc.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+
+        out.push_str(" </rdf:RDF>\n");
+        out.push_str("</x:xmpmeta>\n");
+        if let Some(end) = &self.xpacket_end {
+            out.push_str("<?xpacket ");
+            out.push_str(end);
+            out.push_str("?>\n");
+        }
+        Ok(out)
+    }
+
+    /// Reads and parses an `.xmp` sidecar file from `path`.
+    pub fn read_file(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)?;
+        if meta.len() as usize > DEFAULT_MAX_XMP_BYTES {
+            return Err(CatalogError::PayloadTooLarge {
+                kind: "XMP".to_owned(),
+                bytes: meta.len() as usize,
+                max_bytes: DEFAULT_MAX_XMP_BYTES,
+            });
+        }
+        let xml = fs::read_to_string(path)?;
+        Self::parse(&xml)
+    }
+
+    /// Atomically writes this `.xmp` sidecar to `path` via a sibling temp file.
+    pub fn write_file(&self, path: &Path) -> Result<()> {
+        let xml = self.to_xml_string()?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sidecar.xmp");
+        let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+        fs::write(&tmp, xml.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+fn is_rdf_element(node: Node<'_, '_>, local: &str) -> bool {
+    node.has_tag_name((NS_RDF, local))
+        || (node.tag_name().namespace().is_none() && node.tag_name().name() == local)
+}
+
+fn collect_namespaces(node: Node<'_, '_>, out: &mut BTreeMap<String, String>) {
+    for ns in node.namespaces() {
+        if let Some(pfx) = ns.name() {
+            if pfx == "xml" {
+                continue;
+            }
+            out.entry(pfx.to_owned())
+                .or_insert_with(|| ns.uri().to_owned());
+        }
+    }
+}
+
+fn is_managed_field(ns: Option<&str>, local: &str) -> bool {
+    matches!(
+        (ns, local),
+        (Some(NS_XMP), "Rating" | "Label")
+            | (
+                Some(NS_DC),
+                "title" | "description" | "creator" | "rights" | "subject"
+            )
+            | (Some(NS_LR), "hierarchicalSubject")
+            | (Some(NS_EXIF), "DateTimeOriginal")
+            | (Some(NS_TIFF), "Orientation")
+            | (
+                Some(NS_MUDROOM),
+                "Blake3" | "Flag" | "Variant" | "EditDelta" | "LookProfileId"
+            )
+    )
+}
+
+fn desc_has_managed_fields(desc: Node<'_, '_>) -> bool {
+    desc.attributes()
+        .any(|a| is_managed_field(a.namespace(), a.name()))
+        || desc
+            .children()
+            .filter(|n| n.is_element())
+            .any(|n| is_managed_field(n.tag_name().namespace(), n.tag_name().name()))
+}
+
+fn parse_description(
+    xml: &str,
+    desc: Node<'_, '_>,
+    sidecar: &mut XmpSidecar,
+    raw_hierarchical_tags: &mut Vec<String>,
+    raw_flat_subjects: &mut Vec<String>,
+) -> Result<()> {
+    for attr in desc.attributes() {
+        let ns = attr.namespace();
+        let local = attr.name();
+        if ns == Some(NS_RDF) && local == "about" {
+            continue;
+        }
+        if is_managed_field(ns, local) {
+            apply_managed_scalar(
+                ns,
+                local,
+                attr.value(),
+                sidecar,
+                raw_hierarchical_tags,
+                raw_flat_subjects,
+            )?;
+        } else {
+            let prefix = ns
+                .and_then(|u| desc.lookup_prefix(u))
+                .map(ToOwned::to_owned);
+            sidecar.foreign_attrs.push(ForeignAttribute {
+                prefix,
+                namespace: ns.map(ToOwned::to_owned),
+                local_name: local.to_owned(),
+                value: attr.value().to_owned(),
+            });
+        }
+    }
+
+    for child in desc.children() {
+        match child.node_type() {
+            NodeType::Element => {
+                let ns = child.tag_name().namespace();
+                let local = child.tag_name().name();
+                if is_managed_field(ns, local) {
+                    apply_managed_element(
+                        ns,
+                        local,
+                        child,
+                        sidecar,
+                        raw_hierarchical_tags,
+                        raw_flat_subjects,
+                    )?;
+                } else {
+                    sidecar.foreign_children.push(xml[child.range()].to_owned());
+                }
+            }
+            NodeType::Comment => {
+                sidecar.foreign_children.push(xml[child.range()].to_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_managed_scalar(
+    ns: Option<&str>,
+    local: &str,
+    val: &str,
+    sidecar: &mut XmpSidecar,
+    raw_hierarchical_tags: &mut Vec<String>,
+    raw_flat_subjects: &mut Vec<String>,
+) -> Result<()> {
+    match (ns, local) {
+        (Some(NS_XMP), "Rating") => {
+            let r: Rating = val.parse().map_err(|_| {
+                CatalogError::invalid_field("xmp:Rating", format!("must be in -1..=5, got '{val}'"))
+            })?;
+            sidecar.metadata.rating = r;
+        }
+        (Some(NS_XMP), "Label") => {
+            if !val.trim().is_empty() {
+                sidecar.metadata.color_label = Some(ColorLabel::parse(val)?);
+            }
+        }
+        (Some(NS_DC), "title") => {
+            sidecar.metadata.title = Some(val.to_owned());
+        }
+        (Some(NS_DC), "description") => {
+            sidecar.metadata.description = Some(val.to_owned());
+        }
+        (Some(NS_DC), "rights") => {
+            sidecar.metadata.rights = Some(val.to_owned());
+        }
+        (Some(NS_DC), "creator") => {
+            if !val.trim().is_empty() {
+                sidecar.metadata.creator = vec![val.to_owned()];
+            }
+        }
+        (Some(NS_DC), "subject") => {
+            if !val.trim().is_empty() {
+                raw_flat_subjects.push(val.to_owned());
+            }
+        }
+        (Some(NS_LR), "hierarchicalSubject") => {
+            if !val.trim().is_empty() {
+                raw_hierarchical_tags.push(val.to_owned());
+            }
+        }
+        (Some(NS_EXIF), "DateTimeOriginal") => {
+            if !val.trim().is_empty() {
+                sidecar.metadata.capture_time = Some(val.to_owned());
+            }
+        }
+        (Some(NS_TIFF), "Orientation") => {
+            let o: Orientation = val.parse().map_err(|_| {
+                CatalogError::invalid_field(
+                    "tiff:Orientation",
+                    format!("must be in 1..=8, got '{val}'"),
+                )
+            })?;
+            sidecar.metadata.orientation = Some(o);
+        }
+        (Some(NS_MUDROOM), "Blake3") => {
+            let id = AssetId::from_hex(val.trim()).map_err(|e| {
+                CatalogError::invalid_field("mudroom:Blake3", format!("invalid digest: {e}"))
+            })?;
+            sidecar.asset_id = Some(id);
+        }
+        (Some(NS_MUDROOM), "Flag") => {
+            let flag: Flag = val.parse().map_err(|_| {
+                CatalogError::invalid_field("mudroom:Flag", format!("invalid flag '{val}'"))
+            })?;
+            sidecar.metadata.flag = flag;
+        }
+        (Some(NS_MUDROOM), "LookProfileId") => {
+            if !val.trim().is_empty() {
+                sidecar.look_profile_id = Some(val.to_owned());
+            }
+        }
+        (Some(NS_MUDROOM), "EditDelta") => {
+            let ed: EditDelta = serde_json::from_str(val).map_err(|e| {
+                CatalogError::invalid_field("mudroom:EditDelta", format!("bad JSON: {e}"))
+            })?;
+            ed.validate()?;
+            sidecar.edit_delta = Some(ed);
+        }
+        (Some(NS_MUDROOM), "Variant") => {
+            let vars: Vec<Variant> = serde_json::from_str(val).map_err(|e| {
+                CatalogError::invalid_field("mudroom:Variant", format!("bad JSON: {e}"))
+            })?;
+            for v in &vars {
+                v.validate()?;
+            }
+            sidecar.variants = vars;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_managed_element(
+    ns: Option<&str>,
+    local: &str,
+    el: Node<'_, '_>,
+    sidecar: &mut XmpSidecar,
+    raw_hierarchical_tags: &mut Vec<String>,
+    raw_flat_subjects: &mut Vec<String>,
+) -> Result<()> {
+    match (ns, local) {
+        (Some(NS_DC), "title") => {
+            sidecar.metadata.title = extract_rdf_alt_or_text(el);
+        }
+        (Some(NS_DC), "description") => {
+            sidecar.metadata.description = extract_rdf_alt_or_text(el);
+        }
+        (Some(NS_DC), "rights") => {
+            sidecar.metadata.rights = extract_rdf_alt_or_text(el);
+        }
+        (Some(NS_DC), "creator") => {
+            let items = extract_rdf_list_or_text(el);
+            if !items.is_empty() {
+                sidecar.metadata.creator = items;
+            }
+        }
+        (Some(NS_DC), "subject") => {
+            raw_flat_subjects.extend(extract_rdf_list_or_text(el));
+        }
+        (Some(NS_LR), "hierarchicalSubject") => {
+            raw_hierarchical_tags.extend(extract_rdf_list_or_text(el));
+        }
+        _ => {
+            let text = collect_element_text(el);
+            apply_managed_scalar(
+                ns,
+                local,
+                &text,
+                sidecar,
+                raw_hierarchical_tags,
+                raw_flat_subjects,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_element_text(el: Node<'_, '_>) -> String {
+    el.children()
+        .filter(|c| c.is_text())
+        .filter_map(|c| c.text())
+        .collect::<String>()
+}
+
+fn extract_rdf_alt_or_text(el: Node<'_, '_>) -> Option<String> {
+    if let Some(container) = el.children().find(|n| {
+        n.is_element()
+            && (is_rdf_element(*n, "Alt") || is_rdf_element(*n, "Bag") || is_rdf_element(*n, "Seq"))
+    }) {
+        let mut lis = container
+            .children()
+            .filter(|n| n.is_element() && is_rdf_element(*n, "li"));
+        let mut first: Option<String> = None;
+        for li in &mut lis {
+            let text = collect_element_text(li);
+            let lang = li
+                .attribute((NS_XML, "lang"))
+                .or_else(|| li.attribute("lang"));
+            if lang == Some("x-default") {
+                return Some(text);
+            }
+            if first.is_none() {
+                first = Some(text);
+            }
+        }
+        first
+    } else {
+        let text = collect_element_text(el);
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+fn extract_rdf_list_or_text(el: Node<'_, '_>) -> Vec<String> {
+    if let Some(container) = el.children().find(|n| {
+        n.is_element()
+            && (is_rdf_element(*n, "Bag") || is_rdf_element(*n, "Seq") || is_rdf_element(*n, "Alt"))
+    }) {
+        container
+            .children()
+            .filter(|n| n.is_element() && is_rdf_element(*n, "li"))
+            .map(collect_element_text)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        let text = collect_element_text(el);
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![text]
+        }
+    }
+}
+
+fn reconcile_tags(
+    hierarchical: &[String],
+    flat: &[String],
+    out: &mut BTreeSet<TagPath>,
+) -> Result<()> {
+    for raw in hierarchical {
+        out.insert(TagPath::parse(raw)?);
+    }
+    let covered_leaves: BTreeSet<String> = out.iter().map(|t| t.leaf().to_owned()).collect();
+    for raw in flat {
+        let tag = TagPath::parse(raw)?;
+        if !out.contains(&tag) && !covered_leaves.contains(tag.as_str()) {
+            out.insert(tag);
+        }
+    }
+    Ok(())
+}
+
+fn format_attr_qname(attr: &ForeignAttribute, ns_map: &BTreeMap<String, String>) -> String {
+    if let Some(pfx) = &attr.prefix
+        && ns_map.get(pfx).map(String::as_str) == attr.namespace.as_deref()
+    {
+        return format!("{pfx}:{}", attr.local_name);
+    }
+    if let Some(uri) = &attr.namespace
+        && let Some((pfx, _)) = ns_map.iter().find(|(_, u)| *u == uri)
+    {
+        return format!("{pfx}:{}", attr.local_name);
+    }
+    match &attr.prefix {
+        Some(pfx) => format!("{pfx}:{}", attr.local_name),
+        None => attr.local_name.clone(),
+    }
+}
+
+fn write_lang_alt(buf: &mut String, tag: &str, value: &str) {
+    buf.push_str("   <");
+    buf.push_str(tag);
+    buf.push_str(">\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">");
+    buf.push_str(&escape_xml_text(value));
+    buf.push_str("</rdf:li>\n    </rdf:Alt>\n   </");
+    buf.push_str(tag);
+    buf.push_str(">\n");
+}
+
+fn write_rdf_list(buf: &mut String, tag: &str, container: &str, items: &[String]) {
+    buf.push_str("   <");
+    buf.push_str(tag);
+    buf.push_str(">\n    <");
+    buf.push_str(container);
+    buf.push_str(">\n");
+    for item in items {
+        buf.push_str("     <rdf:li>");
+        buf.push_str(&escape_xml_text(item));
+        buf.push_str("</rdf:li>\n");
+    }
+    buf.push_str("    </");
+    buf.push_str(container);
+    buf.push_str(">\n   </");
+    buf.push_str(tag);
+    buf.push_str(">\n");
+}
+
+/// Escapes special XML characters for element text content (`&`, `<`, `>`).
+pub fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes special XML characters for attribute values (`&`, `<`, `>`, `"`, `'`).
+pub fn escape_xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}

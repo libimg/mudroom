@@ -2051,6 +2051,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mudroom-catalog"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "mudroom-core",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "mudroom-cli"
 version = "0.1.0"
 dependencies = [
