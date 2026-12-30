@@ -602,6 +602,21 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
+id = "cli.library"
+title = "mud library zero-config SQLite onboarding, mirror, migrate, merge, and split lifecycle"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/library.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/library_cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/library_cli.rs"]
+
+[[feature]]
 id = "cli.catalog"
 title = "mud catalog inspect, init, convert, merge, verify, search, checkout, and sync"
 surface = "cli"
@@ -811,6 +826,21 @@ owner_ref = "crates/mudroom-catalog"
 l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
 l2_ui = "na"
 l3_e2e = "na"
+
+[[feature]]
+id = "catalog.library"
+title = "Unified local SQLite Library (I/O + Catalog + Edit), mirror/migrate/merge/split, and io <-> catalog ingest bridge"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/library.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/library_tests.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/library_cli.rs"]
 
 [[feature]]
 id = "catalog.crdt"

@@ -238,6 +238,66 @@ pub const POSTGRES_SCHEMA_STATEMENTS: &[&str] = &[
         PRIMARY KEY (catalog_id, suggestion_id)
     )",
     "CREATE INDEX IF NOT EXISTS idx_pg_link_suggestions_status ON link_suggestions (catalog_id, status)",
+    "CREATE TABLE IF NOT EXISTS library_meta (
+        catalog_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (catalog_id, key)
+    )",
+    "CREATE TABLE IF NOT EXISTS location_registry (
+        catalog_id TEXT NOT NULL,
+        location_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        redacted_uri TEXT NOT NULL,
+        volume_identity TEXT,
+        role TEXT NOT NULL,
+        auth_binding TEXT,
+        reachability JSONB NOT NULL,
+        last_online_ms BIGINT,
+        indexed_file_count BIGINT NOT NULL DEFAULT 0,
+        indexed_total_bytes BIGINT NOT NULL DEFAULT 0,
+        updated_at_ms BIGINT NOT NULL,
+        PRIMARY KEY (catalog_id, location_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS location_index (
+        catalog_id TEXT NOT NULL,
+        location_id TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        byte_len BIGINT,
+        mtime_ns BIGINT,
+        etag TEXT,
+        asset_id TEXT,
+        sidecar_path TEXT,
+        sidecar_blake3 TEXT,
+        presence TEXT NOT NULL,
+        last_seen_ms BIGINT NOT NULL,
+        PRIMARY KEY (catalog_id, location_id, rel_path)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_pg_location_index_asset ON location_index (catalog_id, asset_id)",
+    "CREATE TABLE IF NOT EXISTS watcher_specs (
+        catalog_id TEXT NOT NULL,
+        watcher_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        enabled BOOLEAN NOT NULL,
+        spec_json JSONB NOT NULL,
+        updated_at_ms BIGINT NOT NULL,
+        PRIMARY KEY (catalog_id, watcher_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS repo_remotes (
+        catalog_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        remote_catalog_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        redacted_uri TEXT NOT NULL,
+        auth_env TEXT,
+        role TEXT NOT NULL,
+        auto_sync BOOLEAN NOT NULL,
+        priority INTEGER NOT NULL,
+        remote_watermarks JSONB NOT NULL DEFAULT '{}'::jsonb,
+        last_synced_ms BIGINT,
+        PRIMARY KEY (catalog_id, name)
+    )",
 ];
 
 /// Combined PostgreSQL schema script joining [`POSTGRES_SCHEMA_STATEMENTS`] with semicolons.

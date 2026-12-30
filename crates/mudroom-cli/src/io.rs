@@ -3,6 +3,9 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use mudroom_catalog::{
+    LibraryIngestObserver, LibraryStore, ReconcileIngestOptions, resolve_library_path,
+};
 use mudroom_core::*;
 use mudroom_io::bench::{BenchConfig, run_bench};
 use mudroom_io::*;
@@ -109,6 +112,12 @@ pub(crate) struct Common {
     cfg: ConfigArgs,
     #[arg(long)]
     db: Option<PathBuf>,
+    /// Unified SQLite Library path for `io <-> catalog` ingest reconciliation.
+    #[arg(long, value_name = "PATH")]
+    library: Option<PathBuf>,
+    /// Disable automatic `io <-> catalog` Library reconciliation.
+    #[arg(long, conflicts_with = "library")]
+    no_library: bool,
     #[arg(long)]
     template: Option<String>,
     #[arg(long)]
@@ -222,11 +231,12 @@ struct Session {
     src_nas: NasConfig,
     dst_nas: NasConfig,
     store: Option<SeenStore>,
+    ingest_observer: Option<Arc<LibraryIngestObserver>>,
     eng: TransportEngine,
     tx: Arc<PathTransform>,
 }
 impl Session {
-    fn open(c: &Common, create_db: bool) -> Result<Self> {
+    fn open(c: &Common, create_db: bool, attach_library: bool) -> Result<Self> {
         let mut cfg = load_cfg(&c.cfg)?.config;
         if let Some(t) = &c.template {
             cfg.transform.template.clone_from(t);
@@ -248,11 +258,34 @@ impl Session {
         check_azure_accounts(&cfg.cloud.azure, &src, &dests)?;
         let (src_http, dst_http) = http_cfgs(c, &src, &dests)?;
         let (src_nas, dst_nas) = nas_cfgs(c, &cfg.nas, &src, &dests)?;
+
+        let library = if attach_library && !c.no_library {
+            let resolved = resolve_library_path(c.library.as_deref(), Some(&cfg));
+            let has_explicit_or_existing = c.library.is_some()
+                || std::env::var_os("MUDROOM_LIBRARY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("XDG_DATA_HOME").is_some_and(|v| !v.is_empty())
+                || cfg.library.library_path.is_some()
+                || resolved.is_file();
+            if has_explicit_or_existing {
+                Some(LibraryStore::open(&resolved)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let store = match &c.db {
             Some(p) if create_db || p.exists() => Some(SeenStore::open(p)?),
-            _ => None,
+            _ => library.as_ref().map(|lib| lib.seen_store().clone()),
         };
-        let eng = TransportEngine::new(cfg.transport.clone(), store.clone())?;
+
+        let mut eng = TransportEngine::new(cfg.transport.clone(), store.clone())?;
+        let ingest_observer = library.as_ref().map(|lib| {
+            let obs = lib.ingest_bridge_observer(ReconcileIngestOptions::default());
+            eng.set_commit_observer(Some(obs.clone()));
+            obs
+        });
         let tx = Arc::new(PathTransform::compile(cfg.transform.clone())?);
         Ok(Self {
             cfg,
@@ -263,6 +296,7 @@ impl Session {
             src_nas,
             dst_nas,
             store,
+            ingest_observer,
             eng,
             tx,
         })
@@ -376,7 +410,7 @@ fn mode_of(mv: bool) -> TransferMode {
 
 fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {
     let sp = Spinner::start_if(!j, "Planning transfer...");
-    let s = Session::open(&a.c, false)?;
+    let s = Session::open(&a.c, false, false)?;
     let src = s.open_src()?;
     let (m, res, ph) = (mode_of(a.r#move), !a.c.no_resume, a.probe_headers);
     let p = s.eng.plan(&*src, &s.dests, &s.tx, m, res, ph)?;
@@ -419,7 +453,7 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
         TransferMode::Move => "Moving media...",
     };
     let sp = Spinner::start_if(!j, label);
-    let s = Session::open(&c, true)?;
+    let s = Session::open(&c, true, true)?;
     let r = s.eng.transfer_batch(BatchTransferRequest {
         source: s.open_src()?,
         destinations: s.open_dests()?,
@@ -429,6 +463,12 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
         resume: !c.no_resume,
     })?;
     sp.finish_clear();
+    if let Some(ref obs) = s.ingest_observer {
+        let errs = obs.errors();
+        if !errs.is_empty() {
+            bail!("library ingest reconciliation error: {}", errs.join("; "));
+        }
+    }
     emit(j, &r, || {
         let t = Theme::stdout();
         let (ok, f) = (r.files_succeeded, r.files_failed);
@@ -454,7 +494,7 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
     Ok(())
 }
 fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
-    let s = Session::open(&a.c, true)?;
+    let s = Session::open(&a.c, true, true)?;
     let ds = s.open_dests()?;
     let ws = s.store.clone().map_or_else(SeenStore::open_in_memory, Ok)?;
     let q = a.quiescence_ms.unwrap_or(s.cfg.watch.quiescence_ms);
@@ -529,6 +569,12 @@ fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
         }
     }
     h.stop();
+    if let Some(ref obs) = s.ingest_observer {
+        let errs = obs.errors();
+        if !errs.is_empty() {
+            bail!("library ingest reconciliation error: {}", errs.join("; "));
+        }
+    }
     if failed {
         bail!("one or more watched transfers failed");
     }

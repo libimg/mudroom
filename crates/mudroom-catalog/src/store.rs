@@ -7,12 +7,12 @@ use std::{
 };
 
 use mudroom_core::{AssetId, parse_timestamp_utc_ms};
+pub use mudroom_core::{is_postgres_uri, redact_uri_credentials};
 use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior, functions::FunctionFlags, params,
     types::Value,
 };
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 pub use crate::model::tokenize_search_text;
 use crate::{
@@ -523,6 +523,10 @@ impl SqliteCatalogStore {
     pub fn explain_predicate_sql(&self, query: &CatalogPredicateQuery) -> Result<String> {
         let (sql, _) = build_sqlite_predicate_sql(query)?;
         Ok(sql)
+    }
+
+    pub(crate) fn shared_conn(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.conn)
     }
 }
 
@@ -1982,117 +1986,6 @@ pub fn search_catalog_state_with_predicate(
         .map(|m| build_state_hit(&m.asset, m.cols))
         .collect();
     Ok(hits)
-}
-
-/// Redacts embedded userinfo passwords and password query parameters from a Postgres or endpoint URI.
-pub fn redact_uri_credentials(raw: &str) -> String {
-    if !raw.chars().any(char::is_whitespace)
-        && let Ok(mut parsed) = Url::parse(raw)
-        && !parsed.cannot_be_a_base()
-    {
-        if parsed.password().is_some() {
-            let _ = parsed.set_password(Some("__MUDROOM_REDACTED__"));
-        }
-        let has_pw_query = parsed
-            .query_pairs()
-            .any(|(k, _)| k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("pass"));
-        if has_pw_query {
-            let pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .map(|(k, v)| {
-                    if k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("pass") {
-                        (k.into_owned(), "__MUDROOM_REDACTED__".to_owned())
-                    } else {
-                        (k.into_owned(), v.into_owned())
-                    }
-                })
-                .collect();
-            let mut qp = parsed.query_pairs_mut();
-            qp.clear();
-            for (k, v) in pairs {
-                qp.append_pair(&k, &v);
-            }
-        }
-        return parsed
-            .to_string()
-            .replace("__MUDROOM_REDACTED__", "[REDACTED]");
-    }
-    scrub_uri_fallback(raw)
-}
-
-fn scrub_uri_fallback(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(scheme_end) = rest.find("://") {
-        let auth_start = scheme_end + 3;
-        out.push_str(&rest[..auth_start]);
-        let after = &rest[auth_start..];
-        if after.starts_with('/') {
-            rest = after;
-            continue;
-        }
-        let span_end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '?' | '#' | ')' | ']'))
-            .unwrap_or(after.len());
-        let span = &after[..span_end];
-        if let Some((userinfo, host_and_path)) = span.rsplit_once('@') {
-            let looks_like_userinfo = userinfo.contains(':') || !userinfo.contains('/');
-            if looks_like_userinfo {
-                if let Some((user, _)) = userinfo.split_once(':') {
-                    out.push_str(user);
-                    out.push_str(":[REDACTED]@");
-                } else {
-                    out.push_str("[REDACTED]@");
-                }
-                out.push_str(host_and_path);
-            } else {
-                out.push_str(span);
-            }
-        } else {
-            out.push_str(span);
-        }
-        rest = &after[span_end..];
-    }
-    out.push_str(rest);
-    scrub_query_password_params(&out)
-}
-
-fn scrub_query_password_params(input: &str) -> String {
-    let mut out = input.to_owned();
-    for key in ["password=", "pass="] {
-        let mut next = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(idx) = find_ascii_ci_at_param(rest, key) {
-            let split = idx + key.len();
-            next.push_str(&rest[..split]);
-            let after = &rest[split..];
-            let end = after
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | '#' | ')' | ']')
-                })
-                .unwrap_or(after.len());
-            if end > 0 {
-                next.push_str("[REDACTED]");
-            }
-            rest = &after[end..];
-        }
-        next.push_str(rest);
-        out = next;
-    }
-    out
-}
-
-fn find_ascii_ci_at_param(haystack: &str, key: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = key.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return None;
-    }
-    h.windows(n.len()).enumerate().position(|(i, w)| {
-        w.eq_ignore_ascii_case(n)
-            && haystack.is_char_boundary(i)
-            && (i == 0 || matches!(h[i - 1], b'?' | b'&' | b';'))
-    })
 }
 
 /// Explicit online vs. offline field checkout mode.

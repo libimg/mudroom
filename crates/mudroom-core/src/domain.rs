@@ -1000,3 +1000,536 @@ impl TransferError {
         }
     }
 }
+
+/// Returns `true` if `uri` uses the `postgres://` or `postgresql://` scheme.
+pub fn is_postgres_uri(uri: &str) -> bool {
+    let low = uri.trim().to_ascii_lowercase();
+    low.starts_with("postgres://") || low.starts_with("postgresql://")
+}
+
+/// Redacts embedded userinfo passwords and password query parameters from a Postgres or endpoint URI.
+pub fn redact_uri_credentials(raw: &str) -> String {
+    if !raw.chars().any(char::is_whitespace)
+        && let Ok(mut parsed) = Url::parse(raw)
+        && !parsed.cannot_be_a_base()
+    {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("__MUDROOM_REDACTED__"));
+        }
+        let has_pw_query = parsed
+            .query_pairs()
+            .any(|(k, _)| k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("pass"));
+        if has_pw_query {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("pass") {
+                        (k.into_owned(), "__MUDROOM_REDACTED__".to_owned())
+                    } else {
+                        (k.into_owned(), v.into_owned())
+                    }
+                })
+                .collect();
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        return parsed
+            .to_string()
+            .replace("__MUDROOM_REDACTED__", "[REDACTED]");
+    }
+    scrub_uri_fallback(raw)
+}
+
+fn scrub_uri_fallback(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_end) = rest.find("://") {
+        let auth_start = scheme_end + 3;
+        out.push_str(&rest[..auth_start]);
+        let after = &rest[auth_start..];
+        if after.starts_with('/') {
+            rest = after;
+            continue;
+        }
+        let span_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '?' | '#' | ')' | ']'))
+            .unwrap_or(after.len());
+        let span = &after[..span_end];
+        if let Some((userinfo, host_and_path)) = span.rsplit_once('@') {
+            let looks_like_userinfo = userinfo.contains(':') || !userinfo.contains('/');
+            if looks_like_userinfo {
+                if let Some((user, _)) = userinfo.split_once(':') {
+                    out.push_str(user);
+                    out.push_str(":[REDACTED]@");
+                } else {
+                    out.push_str("[REDACTED]@");
+                }
+                out.push_str(host_and_path);
+            } else {
+                out.push_str(span);
+            }
+        } else {
+            out.push_str(span);
+        }
+        rest = &after[span_end..];
+    }
+    out.push_str(rest);
+    scrub_query_password_params(&out)
+}
+
+fn scrub_query_password_params(input: &str) -> String {
+    let mut out = input.to_owned();
+    for key in ["password=", "pass="] {
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(idx) = find_ascii_ci_at_param(rest, key) {
+            let split = idx + key.len();
+            next.push_str(&rest[..split]);
+            let after = &rest[split..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | '#' | ')' | ']')
+                })
+                .unwrap_or(after.len());
+            if end > 0 {
+                next.push_str("[REDACTED]");
+            }
+            rest = &after[end..];
+        }
+        next.push_str(rest);
+        out = next;
+    }
+    out
+}
+
+fn find_ascii_ci_at_param(haystack: &str, key: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = key.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).enumerate().position(|(i, w)| {
+        w.eq_ignore_ascii_case(n)
+            && haystack.is_char_boundary(i)
+            && (i == 0 || matches!(h[i - 1], b'?' | b'&' | b';'))
+    })
+}
+
+fn check_clean_id(label: &str, raw: &str, max_bytes: usize) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TransferError::InvalidConfig(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if trimmed.len() > max_bytes {
+        return Err(TransferError::InvalidConfig(format!(
+            "{label} exceeds {max_bytes} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(TransferError::InvalidConfig(format!(
+            "{label} contains control characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Stable identifier for a registered storage Location in `I/O` / `Library` state.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LocationId(String);
+
+impl LocationId {
+    pub fn parse(raw: &str) -> Result<Self> {
+        check_clean_id("location_id", raw, 128).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Derives a deterministic `LocationId` from a redacted URI string.
+    pub fn from_uri(uri: &EndpointUri) -> Self {
+        let hash = blake3::hash(redact_uri_credentials(uri.as_str()).as_bytes());
+        let hex = hash.to_hex();
+        Self(format!("loc-{}", &hex[..16]))
+    }
+}
+str_newtype!(LocationId, LocationId::parse, as_str);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationKind {
+    LocalDisk,
+    RemovableMedia,
+    Nas,
+    Cloud,
+    Http,
+}
+
+impl LocationKind {
+    pub const fn from_scheme(scheme: EndpointScheme) -> Self {
+        match scheme {
+            EndpointScheme::File => Self::LocalDisk,
+            EndpointScheme::Smb | EndpointScheme::Sftp => Self::Nas,
+            EndpointScheme::Http | EndpointScheme::Https => Self::Http,
+            EndpointScheme::S3
+            | EndpointScheme::Gs
+            | EndpointScheme::Az
+            | EndpointScheme::Gdrive
+            | EndpointScheme::Dropbox
+            | EndpointScheme::Box
+            | EndpointScheme::OneDrive => Self::Cloud,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalDisk => "local_disk",
+            Self::RemovableMedia => "removable_media",
+            Self::Nas => "nas",
+            Self::Cloud => "cloud",
+            Self::Http => "http",
+        }
+    }
+}
+serde_from_str!(LocationKind => "location_kind");
+
+/// Location-level CRUD role (distinct from per-asset [`crate::LocationRole`] artifact roles).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationUsageRole {
+    SourceOnly,
+    #[default]
+    WorkingStore,
+    Archive,
+    Mirror,
+}
+
+impl LocationUsageRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceOnly => "source_only",
+            Self::WorkingStore => "working_store",
+            Self::Archive => "archive",
+            Self::Mirror => "mirror",
+        }
+    }
+}
+serde_from_str!(LocationUsageRole => "location_usage_role");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReachabilityState {
+    Online {
+        latency_ms: Option<u32>,
+        free_bytes: Option<u64>,
+        checked_at_ms: i64,
+    },
+    Offline {
+        last_seen_ms: Option<i64>,
+        reason: String,
+    },
+    Degraded {
+        latency_ms: u32,
+        error: String,
+    },
+    AuthNeeded {
+        hint: String,
+    },
+}
+
+impl ReachabilityState {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Online { .. } => "online",
+            Self::Offline { .. } => "offline",
+            Self::Degraded { .. } => "degraded",
+            Self::AuthNeeded { .. } => "auth_needed",
+        }
+    }
+}
+
+/// Persistent named storage Location record stored inside `Library` (`location_registry`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationRecord {
+    pub id: LocationId,
+    pub name: String,
+    pub kind: LocationKind,
+    pub redacted_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_identity: Option<String>,
+    #[serde(default)]
+    pub role: LocationUsageRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_binding: Option<String>,
+    pub reachability: ReachabilityState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_online_ms: Option<i64>,
+    #[serde(default)]
+    pub indexed_file_count: u64,
+    #[serde(default)]
+    pub indexed_total_bytes: u64,
+}
+
+impl LocationRecord {
+    pub fn validate(&mut self) -> Result<()> {
+        self.name = check_clean_id("location.name", &self.name, 256)?;
+        self.redacted_uri = redact_uri_credentials(self.redacted_uri.trim());
+        if self.redacted_uri.is_empty() {
+            return Err(TransferError::InvalidConfig(
+                "location.redacted_uri must not be empty".into(),
+            ));
+        }
+        if let Some(ref auth) = self.auth_binding {
+            let trimmed = check_clean_id("location.auth_binding", auth, 128)?;
+            if trimmed.contains("://") || trimmed.contains('=') || trimmed.contains(' ') {
+                return Err(TransferError::InvalidConfig(
+                    "location.auth_binding must be an env var name or keychain alias, not a secret or URI".into(),
+                ));
+            }
+            self.auth_binding = Some(trimmed);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationPresence {
+    #[default]
+    PresentLastScan,
+    MissingOnLastScan,
+    Tombstoned,
+    PendingUpload,
+    Unverified,
+}
+
+impl LocationPresence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PresentLastScan => "present_last_scan",
+            Self::MissingOnLastScan => "missing_on_last_scan",
+            Self::Tombstoned => "tombstoned",
+            Self::PendingUpload => "pending_upload",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+serde_from_str!(LocationPresence => "location_presence");
+
+/// Offline-browsable file/path inventory entry persisted in `location_index`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedFileRecord {
+    pub location_id: LocationId,
+    pub rel_path: RelPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<AssetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<RelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_blake3: Option<AssetId>,
+    #[serde(default)]
+    pub presence: LocationPresence,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoBackendKind {
+    PostgresHub,
+    TransportBundle,
+    SqliteReplica,
+}
+
+impl RepoBackendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PostgresHub => "postgres_hub",
+            Self::TransportBundle => "transport_bundle",
+            Self::SqliteReplica => "sqlite_replica",
+        }
+    }
+}
+serde_from_str!(RepoBackendKind => "repo_backend_kind");
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoRole {
+    PrimaryHub,
+    #[default]
+    ReadWriteMirror,
+    ReadOnlyMirror,
+}
+
+impl RepoRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrimaryHub => "primary_hub",
+            Self::ReadWriteMirror => "read_write_mirror",
+            Self::ReadOnlyMirror => "read_only_mirror",
+        }
+    }
+}
+serde_from_str!(RepoRole => "repo_role");
+
+/// Named Git-model Library remote (`origin`, `nas-mirror`, etc.) persisted in `repo_remotes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoRemote {
+    pub name: String,
+    pub catalog_id: String,
+    pub kind: RepoBackendKind,
+    pub redacted_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_env: Option<String>,
+    #[serde(default)]
+    pub role: RepoRole,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default = "default_repo_priority")]
+    pub priority: u16,
+}
+
+const fn default_repo_priority() -> u16 {
+    100
+}
+
+impl RepoRemote {
+    pub fn validate(&mut self) -> Result<()> {
+        self.name = check_clean_id("repo_remote.name", &self.name, 128)?;
+        self.catalog_id = check_clean_id("repo_remote.catalog_id", &self.catalog_id, 128)?;
+        let raw = self.redacted_uri.trim();
+        if raw.is_empty() {
+            return Err(TransferError::InvalidConfig(
+                "repo_remote.redacted_uri must not be empty".into(),
+            ));
+        }
+        self.redacted_uri = redact_uri_credentials(raw);
+        if let Some(ref env_name) = self.auth_env {
+            let trimmed = env_name.trim();
+            crate::schema::validate_env_name(trimmed)?;
+            self.auth_env = Some(trimmed.to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Stable identifier for a persisted Watcher specification.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WatcherId(String);
+
+impl WatcherId {
+    pub fn parse(raw: &str) -> Result<Self> {
+        check_clean_id("watcher_id", raw, 128).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+str_newtype!(WatcherId, WatcherId::parse, as_str);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatcherTriggerMode {
+    OnMount,
+    #[default]
+    Continuous,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestFilterMode {
+    #[default]
+    QueueHumanFilter,
+    Immediate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherSource {
+    pub location_id: LocationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<RelPath>,
+}
+
+/// Persisted Watcher specification stored in `watcher_specs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherSpec {
+    pub id: WatcherId,
+    pub name: String,
+    pub enabled: bool,
+    pub sources: Vec<WatcherSource>,
+    #[serde(default)]
+    pub trigger_mode: WatcherTriggerMode,
+    #[serde(default)]
+    pub filter_mode: IngestFilterMode,
+    pub quiescence_ms: u64,
+    pub poll_interval_ms: u64,
+    pub emit_initial: bool,
+    #[serde(default)]
+    pub mode: TransferMode,
+    pub dest_location_ids: Vec<LocationId>,
+    #[serde(default)]
+    pub path_transform: crate::PathTransformConfig,
+    #[serde(default = "default_true")]
+    pub stamp_ingest_tags: bool,
+    #[serde(default)]
+    pub resource_preset: crate::ResourcePreset,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl WatcherSpec {
+    pub fn validate(&mut self) -> Result<()> {
+        self.name = check_clean_id("watcher.name", &self.name, 256)?;
+        if self.sources.is_empty() {
+            return Err(TransferError::InvalidConfig(
+                "watcher.sources must not be empty".into(),
+            ));
+        }
+        if self.dest_location_ids.is_empty() {
+            return Err(TransferError::InvalidConfig(
+                "watcher.dest_location_ids must not be empty".into(),
+            ));
+        }
+        crate::PathTransform::compile(self.path_transform.clone())?;
+        Ok(())
+    }
+}
+
+/// Committed destination record emitted by `mudroom-io` for `io <-> catalog` reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedTransferDest {
+    pub dest_uri: EndpointUri,
+    pub dest_key: RelPath,
+    pub bytes_written: u64,
+    pub status: TransferStatus,
+}
+
+/// Single-file commit payload emitted by `mudroom-io::TransportEngine` after `blake3` verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedTransfer {
+    pub source_uri: EndpointUri,
+    pub source_key: RelPath,
+    pub mode: TransferMode,
+    pub asset_id: AssetId,
+    pub byte_len: u64,
+    pub mtime_ns: Option<i64>,
+    pub source_removed: bool,
+    pub capture: Option<CaptureMeta>,
+    pub destinations: Vec<CommittedTransferDest>,
+    pub committed_at_ms: i64,
+}

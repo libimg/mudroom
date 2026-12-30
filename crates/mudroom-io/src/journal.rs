@@ -50,17 +50,16 @@ impl SeenStore {
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory().map_err(jerr)?, false)
     }
-    fn init(c: Connection, wal: bool) -> Result<Self> {
-        c.busy_timeout(Duration::from_secs(5)).map_err(jerr)?;
-        if wal {
-            let r = c.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0));
-            let mode: String = r.map_err(jerr)?;
-            if !mode.eq_ignore_ascii_case("wal") {
-                return Err(jerr(format!("expected WAL mode, got '{mode}'")));
-            }
+    /// Wraps a shared SQLite connection (e.g. unified `library.sqlite`) and ensures `SeenStore` tables exist.
+    pub fn from_shared_connection(conn: Arc<Mutex<Connection>>) -> Result<Self> {
+        {
+            let guard = lock(&conn);
+            Self::init_schema_on(&guard)?;
         }
-        let prag = "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;";
-        c.execute_batch(prag).map_err(jerr)?;
+        Ok(Self(conn))
+    }
+    /// Ensures the `SeenStore` tables (`meta`, `source_cursors`, `seen_entries`, `transfers`) exist on `c`.
+    pub fn init_schema_on(c: &Connection) -> Result<()> {
         c.execute_batch(SCHEMA).map_err(jerr)?;
         let q = "SELECT value FROM meta WHERE key = 'schema_version'";
         let cur: Option<String> = c.query_row(q, [], |r| r.get(0)).optional().map_err(jerr)?;
@@ -72,6 +71,20 @@ impl SeenStore {
             Some(JOURNAL_VERSION) => {}
             Some(v) => return Err(jerr(format!("schema_version {v} != {JOURNAL_VERSION}"))),
         }
+        Ok(())
+    }
+    fn init(c: Connection, wal: bool) -> Result<Self> {
+        c.busy_timeout(Duration::from_secs(5)).map_err(jerr)?;
+        if wal {
+            let r = c.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0));
+            let mode: String = r.map_err(jerr)?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(jerr(format!("expected WAL mode, got '{mode}'")));
+            }
+        }
+        let prag = "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;";
+        c.execute_batch(prag).map_err(jerr)?;
+        Self::init_schema_on(&c)?;
         Ok(Self(Arc::new(Mutex::new(c))))
     }
     fn get_one<T: DeserializeOwned>(&self, q: &str, p: &[&str]) -> Result<Option<T>> {

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -706,6 +706,103 @@ impl CloudConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LibraryConfig {
+    /// Optional explicit SQLite `library.sqlite` path (`[library].library_path`).
+    pub library_path: Option<PathBuf>,
+    /// Default device `ActorId` for CRDT events emitted on this machine.
+    pub actor_id: Option<String>,
+    /// Optional read-through media cache budget in bytes (`read_through_cache_max_bytes`).
+    #[serde(default, deserialize_with = "de_opt_bytes_u64")]
+    pub read_through_cache_max_bytes: Option<u64>,
+    /// Credential-free Git-model remotes (`auth_env` / OS Keychain bindings only).
+    pub repo_remotes: Vec<crate::RepoRemote>,
+}
+
+fn de_opt_bytes_u64<'de, D>(de: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Option<NumOrStr> = Option::deserialize(de)?;
+    opt_num(raw, parse_bytes).map_err(serde::de::Error::custom)
+}
+
+impl LibraryConfig {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(ref actor) = self.actor_id {
+            let trimmed = actor.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(bad_cfg(
+                    "library.actor_id must be non-empty without control chars",
+                ));
+            }
+        }
+        if self.read_through_cache_max_bytes == Some(0) {
+            return Err(bad_cfg("library.read_through_cache_max_bytes must be >= 1"));
+        }
+        for remote in &self.repo_remotes {
+            let mut copy = remote.clone();
+            copy.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Pure, zero-I/O library DB path precedence resolver (`specs/library-and-onboarding.md` §2.1):
+/// 1. explicit `--library <PATH>`
+/// 2. `MUDROOM_LIBRARY` env var
+/// 3. `<cwd>/.mudroom/library.sqlite` (when `workspace_has_dot_mudroom` is true)
+/// 4. `[library].library_path` from `.mudroom.toml`
+/// 5. `$XDG_DATA_HOME/mudroom/library.sqlite` -> `$HOME/.local/share/mudroom/library.sqlite`
+///    (or `%USERPROFILE%\.local\share\mudroom\library.sqlite` / `%LOCALAPPDATA%\mudroom\library.sqlite`).
+pub fn resolve_library_path_pure(
+    cli_override: Option<&Path>,
+    cwd: &Path,
+    workspace_has_dot_mudroom: bool,
+    config_library_path: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(p) = cli_override {
+        return p.to_path_buf();
+    }
+    if let Some(raw) = env("MUDROOM_LIBRARY").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(raw.trim());
+    }
+    if workspace_has_dot_mudroom {
+        return cwd.join(".mudroom").join("library.sqlite");
+    }
+    if let Some(p) = config_library_path {
+        return p.to_path_buf();
+    }
+    if let Some(xdg) = env("XDG_DATA_HOME").filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(xdg.trim());
+        if p.is_absolute() {
+            return p.join("mudroom").join("library.sqlite");
+        }
+    }
+    if let Some(home) = env("HOME").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(home.trim())
+            .join(".local")
+            .join("share")
+            .join("mudroom")
+            .join("library.sqlite");
+    }
+    if let Some(profile) = env("USERPROFILE").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(profile.trim())
+            .join(".local")
+            .join("share")
+            .join("mudroom")
+            .join("library.sqlite");
+    }
+    if let Some(local_app_data) = env("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(local_app_data.trim())
+            .join("mudroom")
+            .join("library.sqlite");
+    }
+    cwd.join(".mudroom").join("library.sqlite")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MudroomConfig {
@@ -716,6 +813,7 @@ pub struct MudroomConfig {
     pub transport: TransportConfig,
     pub nas: NasConfig,
     pub cloud: CloudConfig,
+    pub library: LibraryConfig,
 }
 impl Default for MudroomConfig {
     fn default() -> Self {
@@ -726,6 +824,7 @@ impl Default for MudroomConfig {
             transport: Default::default(),
             nas: Default::default(),
             cloud: Default::default(),
+            library: Default::default(),
         }
     }
 }
@@ -746,6 +845,7 @@ impl MudroomConfig {
         self.transport.validate()?;
         self.nas.validate()?;
         self.cloud.validate()?;
+        self.library.validate()?;
         PathTransform::compile(self.transform.clone()).map(|_| ())
     }
 }

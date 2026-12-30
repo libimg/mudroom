@@ -32,7 +32,10 @@ pub use cloud::{
     TokenProvider,
 };
 pub use endpoint::*;
-pub use engine::{BatchTransferRequest, RemotePreviewReport, TransferRequest, TransportEngine};
+pub use engine::{
+    BatchTransferRequest, RemotePreviewReport, TransferCommitObserver, TransferRequest,
+    TransportEngine,
+};
 pub use file::FileEndpoint;
 pub use http::{HttpConfig, HttpEndpoint, HttpUploadMode};
 pub use journal::SeenStore;

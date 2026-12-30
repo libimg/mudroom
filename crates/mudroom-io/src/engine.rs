@@ -61,6 +61,11 @@ enum OpenSrc {
     Stream(Box<dyn Read + Send>),
 }
 
+/// Observer notified synchronously after a file transfer commits and passes `blake3` verification.
+pub trait TransferCommitObserver: Send + Sync {
+    fn on_transfer_committed(&self, commit: &CommittedTransfer);
+}
+
 pub struct TransportEngine {
     cfg: TransportConfig,
     budget: ResourceBudget,
@@ -69,6 +74,7 @@ pub struct TransportEngine {
     limiter: RateLimiter,
     cancel: CancellationToken,
     store: Option<SeenStore>,
+    commit_observer: Option<Arc<dyn TransferCommitObserver>>,
     /// Per-endpoint 1-byte `SlabPool(limit + 1, 1)` reserving one foreground permit slot.
     gates: Mutex<HashMap<(bool, EndpointUri), SlabPool>>,
 }
@@ -115,8 +121,64 @@ impl TransportEngine {
             limiter,
             cancel: CancellationToken::new(),
             store,
+            commit_observer: None,
             gates: Mutex::new(HashMap::new()),
         })
+    }
+    pub fn with_commit_observer(mut self, observer: Arc<dyn TransferCommitObserver>) -> Self {
+        self.commit_observer = Some(observer);
+        self
+    }
+    pub fn set_commit_observer(&mut self, observer: Option<Arc<dyn TransferCommitObserver>>) {
+        self.commit_observer = observer;
+    }
+    fn notify_committed(
+        &self,
+        req: &TransferRequest,
+        src_uri: &EndpointUri,
+        src_key: &RelPath,
+        entry: &EntryMeta,
+        capture: Option<&CaptureMeta>,
+        report: &FileTransferReport,
+    ) {
+        let Some(ref obs) = self.commit_observer else {
+            return;
+        };
+        if !report.is_ok() {
+            return;
+        }
+        let Some(asset_id) = report.blake3 else {
+            return;
+        };
+        let destinations: Vec<CommittedTransferDest> = report
+            .destinations
+            .iter()
+            .filter(|d| d.status.is_done())
+            .filter_map(|d| {
+                d.dest_key.as_ref().map(|dk| CommittedTransferDest {
+                    dest_uri: d.dest_uri.clone(),
+                    dest_key: dk.clone(),
+                    bytes_written: d.bytes_written,
+                    status: d.status,
+                })
+            })
+            .collect();
+        if destinations.is_empty() {
+            return;
+        }
+        let byte_len = entry.size_bytes.unwrap_or(report.bytes_read);
+        obs.on_transfer_committed(&CommittedTransfer {
+            source_uri: src_uri.clone(),
+            source_key: src_key.clone(),
+            mode: req.mode,
+            asset_id,
+            byte_len,
+            mtime_ns: entry.mtime_ns,
+            source_removed: report.source_removed,
+            capture: capture.cloned(),
+            destinations,
+            committed_at_ms: now_unix_ns() / 1_000_000,
+        });
     }
     pub const fn threads(&self) -> usize {
         self.threads
@@ -456,13 +518,15 @@ impl TransportEngine {
         if active.is_empty() {
             let destinations: Vec<_> = outs.into_iter().flatten().collect();
             let source_removed = maybe_remove(&req, &src_uri, &src_key, &destinations)?;
-            return Ok(FileTransferReport {
-                source_key: req.entry.key,
+            let rep = FileTransferReport {
+                source_key: req.entry.key.clone(),
                 blake3: rhash,
                 source_removed,
                 destinations,
                 ..Default::default()
-            });
+            };
+            self.notify_committed(&req, &src_uri, &src_key, &req.entry, None, &rep);
+            return Ok(rep);
         }
         let always = self.cfg.fast_copy == FastCopyMode::Always;
         let throttled = self.limiter.is_rate_limited();
@@ -674,8 +738,8 @@ impl TransportEngine {
         self.save(recs, buf)?;
         let destinations: Vec<_> = outs.into_iter().flatten().collect();
         let source_removed = maybe_remove(&req, &src_uri, &src_key, &destinations)?;
-        Ok(FileTransferReport {
-            source_key: entry.key,
+        let rep = FileTransferReport {
+            source_key: entry.key.clone(),
             bytes_read: total,
             blake3: Some(digest),
             source_removed,
@@ -684,7 +748,9 @@ impl TransportEngine {
             method: Some(method),
             destinations,
             error: None,
-        })
+        };
+        self.notify_committed(&req, &src_uri, &src_key, &entry, cap.as_ref(), &rep);
+        Ok(rep)
     }
 }
 

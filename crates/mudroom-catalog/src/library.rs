@@ -1,0 +1,2795 @@
+//! Unified local-first `Library` state (`I/O` + `Catalog` + `Edit`), zero-config SQLite
+//! onboarding, Git-model `mirror`, `migrate`, `merge`, `split`, and the `io <-> catalog` bridge.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use mudroom_core::{
+    AssetId, CommittedTransfer, EndpointScheme, EndpointUri, IndexedFileRecord, LocationId,
+    LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
+    ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, TransferMode, WatcherId,
+    WatcherSpec, is_postgres_uri, parse_query, redact_uri_credentials, resolve_library_path_pure,
+};
+use mudroom_io::{HttpConfig, SeenStore, TransferCommitObserver};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    adapter::{CatalogFormat, ImportOptions, import_with_format},
+    common::{hash_file_blake3, make_event, now_unix_ms},
+    crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp, VariantCrdt},
+    error::{CatalogError, Result},
+    matching::{
+        IngestActionKind, MatchOptions, MatchOutcome, ProbedMediaFile,
+        match_fingerprint_against_state, probe_media_file,
+    },
+    model::{
+        ActorId, AssetKey, CollectionId, CollectionKind, CollectionRole, LocationBinding,
+        LocationKey, LocationRole, SmartPredicate, TagKey, TagProvenance, TagValue, Variant,
+        VariantId,
+    },
+    postgres_store::{
+        PostgresCatalogStore, PostgresHubConfig, TransportCatalogStore, sync_with_events,
+    },
+    store::{CatalogCheckout, CatalogStore, CheckoutInitOptions, CheckoutMode, SqliteCatalogStore},
+};
+
+const LIBRARY_SCHEMA_VERSION: &str = "1";
+
+const LIBRARY_SQLITE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS library_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS location_registry (
+    location_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    redacted_uri TEXT NOT NULL,
+    volume_identity TEXT,
+    role TEXT NOT NULL,
+    auth_binding TEXT,
+    reachability_json TEXT NOT NULL,
+    last_online_ms INTEGER,
+    indexed_file_count INTEGER NOT NULL DEFAULT 0,
+    indexed_total_bytes INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS location_index (
+    location_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    byte_len INTEGER,
+    mtime_ns INTEGER,
+    etag TEXT,
+    asset_id TEXT,
+    sidecar_path TEXT,
+    sidecar_blake3 TEXT,
+    presence TEXT NOT NULL,
+    last_seen_ms INTEGER NOT NULL,
+    PRIMARY KEY (location_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_location_index_asset_id ON location_index (asset_id);
+CREATE TABLE IF NOT EXISTS watcher_specs (
+    watcher_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    spec_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repo_remotes (
+    name TEXT PRIMARY KEY,
+    catalog_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    redacted_uri TEXT NOT NULL,
+    auth_env TEXT,
+    role TEXT NOT NULL,
+    auto_sync INTEGER NOT NULL,
+    priority INTEGER NOT NULL,
+    remote_watermarks_json TEXT NOT NULL DEFAULT '{}',
+    last_synced_ms INTEGER
+);";
+
+/// Resolves the default `library.sqlite` path (`--library` -> `MUDROOM_LIBRARY` ->
+/// `./.mudroom/library.sqlite` -> `[library].library_path` -> `$XDG_DATA_HOME/mudroom/library.sqlite` ->
+/// `$HOME/.local/share/mudroom/library.sqlite`).
+pub fn resolve_library_path(cli_override: Option<&Path>, cfg: Option<&MudroomConfig>) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let has_dot =
+        cwd.join(".mudroom").is_dir() || cwd.join(".mudroom").join("library.sqlite").is_file();
+    let cfg_path = cfg.and_then(|c| c.library.library_path.as_deref());
+    resolve_library_path_pure(cli_override, &cwd, has_dot, cfg_path, &|k| {
+        std::env::var(k).ok()
+    })
+}
+
+/// Resolves the default `library.sqlite` path with no CLI override or config file.
+pub fn resolve_default_library_path() -> PathBuf {
+    resolve_library_path(None, None)
+}
+
+fn default_actor_id() -> ActorId {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("HOST").ok())
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "local".to_owned());
+    let cleaned: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    let candidate = if trimmed.is_empty() {
+        "local".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    };
+    ActorId::parse(&candidate).unwrap_or_else(|_| ActorId::parse("local").expect("valid actor"))
+}
+
+fn generate_library_id(seed: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let h = blake3::hash(format!("{seed}:{nanos}").as_bytes());
+    format!("lib-{}", &h.to_hex()[..16])
+}
+
+/// Options for initializing a new local SQLite `Library`.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryInitOptions {
+    pub catalog_id: Option<String>,
+    pub library_id: Option<String>,
+    pub actor_id: Option<ActorId>,
+    pub force: bool,
+}
+
+/// Snapshot of unified `Library` state counts & metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryStatus {
+    pub path: Option<PathBuf>,
+    pub schema_version: String,
+    pub library_id: String,
+    pub catalog_id: String,
+    pub actor_id: ActorId,
+    pub split_parent_library_id: Option<String>,
+    pub journal_mode: String,
+    pub assets: usize,
+    pub collections: usize,
+    pub variants: usize,
+    pub tags: usize,
+    pub location_bindings: usize,
+    pub locations_registered: usize,
+    pub location_index_entries: usize,
+    pub watchers: usize,
+    pub repo_remotes: usize,
+    pub events: usize,
+    pub seen_entries: u64,
+    pub transfers_committed: u64,
+}
+
+/// Unified single-file SQLite `Library` holding `I/O` state, `Catalog` tags/collections, and `Edit` recipes.
+#[derive(Clone)]
+pub struct LibraryStore {
+    path: Option<PathBuf>,
+    catalog: SqliteCatalogStore,
+    seen: SeenStore,
+    conn: Arc<Mutex<Connection>>,
+    reconcile_lock: Arc<Mutex<()>>,
+}
+
+impl LibraryStore {
+    /// Initializes a new local SQLite `Library` at `path`.
+    pub fn init(path: impl AsRef<Path>, opts: LibraryInitOptions) -> Result<Self> {
+        let p = path.as_ref();
+        if p.exists() && !opts.force {
+            return Err(CatalogError::invalid_field(
+                "path",
+                format!(
+                    "library already exists at '{}' (pass --force or open directly)",
+                    p.display()
+                ),
+            ));
+        }
+        if opts.force && p.exists() {
+            fs::remove_file(p)?;
+            for suffix in ["-wal", "-shm"] {
+                let side = PathBuf::from(format!("{}{}", p.display(), suffix));
+                if side.exists() {
+                    let _ = fs::remove_file(&side);
+                }
+            }
+        }
+        let store =
+            Self::open_internal(Some(p.to_path_buf()), SqliteCatalogStore::open(p)?, &opts)?;
+        Ok(store)
+    }
+
+    /// Opens an existing local SQLite `Library`, or initializes a zero-config Day-1 SQLite
+    /// `Library` if `path` does not yet exist.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        Self::open_internal(
+            Some(p.to_path_buf()),
+            SqliteCatalogStore::open(p)?,
+            &LibraryInitOptions::default(),
+        )
+    }
+
+    /// Opens an existing local SQLite `Library` without creating a missing file.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if !p.is_file() {
+            return Err(CatalogError::NotFound(format!(
+                "library does not exist at '{}'",
+                p.display()
+            )));
+        }
+        Self::open(p)
+    }
+
+    /// Opens an ephemeral in-memory unified `Library` (useful for tests & dry-run plans).
+    pub fn open_in_memory() -> Result<Self> {
+        Self::open_internal(
+            None,
+            SqliteCatalogStore::open_in_memory()?,
+            &LibraryInitOptions::default(),
+        )
+    }
+
+    fn open_internal(
+        path: Option<PathBuf>,
+        catalog: SqliteCatalogStore,
+        opts: &LibraryInitOptions,
+    ) -> Result<Self> {
+        let conn = catalog.shared_conn();
+        let seen = SeenStore::from_shared_connection(Arc::clone(&conn))?;
+        {
+            let mut guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(LIBRARY_SQLITE_SCHEMA)?;
+
+            let cur_ver: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM library_meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match cur_ver.as_deref() {
+                None => {
+                    tx.execute(
+                        "INSERT INTO library_meta (key, value) VALUES ('schema_version', ?1)",
+                        [LIBRARY_SCHEMA_VERSION],
+                    )?;
+                }
+                Some(LIBRARY_SCHEMA_VERSION) => {}
+                Some(other) => {
+                    return Err(CatalogError::Storage(format!(
+                        "unsupported library schema_version '{other}' (expected {LIBRARY_SCHEMA_VERSION})"
+                    )));
+                }
+            }
+
+            let existing_lib_id: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM library_meta WHERE key = 'library_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_lib_id.is_none() || opts.library_id.is_some() {
+                let lib_id = opts.library_id.clone().unwrap_or_else(|| {
+                    generate_library_id(
+                        path.as_deref()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or("in-memory"),
+                    )
+                });
+                tx.execute(
+                    "INSERT OR REPLACE INTO library_meta (key, value) VALUES ('library_id', ?1)",
+                    [lib_id],
+                )?;
+            }
+
+            let existing_actor: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM library_meta WHERE key = 'actor_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_actor.is_none() || opts.actor_id.is_some() {
+                let actor = opts.actor_id.clone().unwrap_or_else(default_actor_id);
+                tx.execute(
+                    "INSERT OR REPLACE INTO library_meta (key, value) VALUES ('actor_id', ?1)",
+                    [actor.as_str()],
+                )?;
+            }
+
+            let existing_cat_id: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM catalog_meta WHERE key = 'catalog_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_cat_id.is_none() || opts.catalog_id.is_some() {
+                let cat_id = opts
+                    .catalog_id
+                    .clone()
+                    .unwrap_or_else(|| "mudroom".to_owned());
+                tx.execute(
+                    "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('catalog_id', ?1)",
+                    [cat_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+
+        Ok(Self {
+            path,
+            catalog,
+            seen,
+            conn,
+            reconcile_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn catalog_store(&self) -> &SqliteCatalogStore {
+        &self.catalog
+    }
+
+    pub fn seen_store(&self) -> &SeenStore {
+        &self.seen
+    }
+
+    pub fn catalog_id(&self) -> Result<String> {
+        self.catalog.catalog_id()
+    }
+
+    fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard
+            .query_row(
+                "SELECT value FROM library_meta WHERE key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute(
+            "INSERT OR REPLACE INTO library_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn library_id(&self) -> Result<String> {
+        Ok(self
+            .get_meta("library_id")?
+            .unwrap_or_else(|| "lib-default".to_owned()))
+    }
+
+    pub fn actor_id(&self) -> Result<ActorId> {
+        let raw = self
+            .get_meta("actor_id")?
+            .unwrap_or_else(|| default_actor_id().as_str().to_owned());
+        ActorId::parse(&raw)
+    }
+
+    pub fn set_actor_id(&self, actor_id: &ActorId) -> Result<()> {
+        self.set_meta("actor_id", actor_id.as_str())
+    }
+
+    pub fn split_parent_library_id(&self) -> Result<Option<String>> {
+        Ok(self
+            .get_meta("split_parent_library_id")?
+            .filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn load_state(&self) -> Result<CatalogState> {
+        use crate::store::CatalogStore;
+        self.catalog.load_state()
+    }
+
+    pub fn append_events(&self, events: &[CatalogEvent]) -> Result<usize> {
+        use crate::store::CatalogStore;
+        self.catalog.append_events(events)
+    }
+
+    pub fn pull_events_since(
+        &self,
+        since_by_actor: &BTreeMap<ActorId, HlcTimestamp>,
+    ) -> Result<Vec<CatalogEvent>> {
+        use crate::store::CatalogStore;
+        self.catalog.pull_events_since(since_by_actor)
+    }
+
+    pub fn next_clock(&self) -> Result<(HlcClock, i64)> {
+        let actor_id = self.actor_id()?;
+        let state = self.load_state()?;
+        Ok(next_clock_for_state(&state, &actor_id))
+    }
+
+    /// Returns a comprehensive status summary across `Library` metadata, `I/O` tables, `Catalog`, and `Edit` variants.
+    pub fn status(&self) -> Result<LibraryStatus> {
+        let state = self.load_state()?;
+        let active_assets = state.active_assets();
+        let active_cols = state.active_collections();
+        let variants: usize = active_assets.iter().map(|a| a.variants.len()).sum();
+        let tags: usize = active_assets.iter().map(|a| a.metadata.tags.len()).sum();
+        let location_bindings: usize = active_assets.iter().map(|a| a.locations.len()).sum();
+
+        let seen_sum = self.seen.summary()?;
+        let journal_mode = self.catalog.journal_mode()?;
+
+        let (locations_registered, location_index_entries, watchers, repo_remotes, events) = {
+            let guard = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cnt = |sql: &str| -> Result<usize> {
+                let n: i64 = guard.query_row(sql, [], |r| r.get(0))?;
+                Ok(usize::try_from(n).unwrap_or(0))
+            };
+            (
+                cnt("SELECT COUNT(*) FROM location_registry")?,
+                cnt("SELECT COUNT(*) FROM location_index")?,
+                cnt("SELECT COUNT(*) FROM watcher_specs")?,
+                cnt("SELECT COUNT(*) FROM repo_remotes")?,
+                cnt("SELECT COUNT(*) FROM catalog_events")?,
+            )
+        };
+
+        Ok(LibraryStatus {
+            path: self.path.clone(),
+            schema_version: self
+                .get_meta("schema_version")?
+                .unwrap_or_else(|| LIBRARY_SCHEMA_VERSION.to_owned()),
+            library_id: self.library_id()?,
+            catalog_id: self.catalog_id()?,
+            actor_id: self.actor_id()?,
+            split_parent_library_id: self.split_parent_library_id()?,
+            journal_mode,
+            assets: active_assets.len(),
+            collections: active_cols.len(),
+            variants,
+            tags,
+            location_bindings,
+            locations_registered,
+            location_index_entries,
+            watchers,
+            repo_remotes,
+            events,
+            seen_entries: seen_sum.seen_entries,
+            transfers_committed: seen_sum.committed,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // I/O State Tables CRUD (`location_registry`, `location_index`, `watcher_specs`, `repo_remotes`)
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_location(&self, record: &LocationRecord) -> Result<()> {
+        let mut clean = record.clone();
+        clean.validate()?;
+        let reach_json = serde_json::to_string(&clean.reachability)?;
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute(
+            "INSERT OR REPLACE INTO location_registry \
+             (location_id, name, kind, redacted_uri, volume_identity, role, auth_binding, \
+              reachability_json, last_online_ms, indexed_file_count, indexed_total_bytes, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                clean.id.as_str(),
+                clean.name,
+                clean.kind.as_str(),
+                clean.redacted_uri,
+                clean.volume_identity,
+                clean.role.as_str(),
+                clean.auth_binding,
+                reach_json,
+                clean.last_online_ms,
+                i64::try_from(clean.indexed_file_count).unwrap_or(i64::MAX),
+                i64::try_from(clean.indexed_total_bytes).unwrap_or(i64::MAX),
+                now_unix_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_location(&self, id: &LocationId) -> Result<Option<LocationRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = guard
+            .query_row(
+                "SELECT location_id, name, kind, redacted_uri, volume_identity, role, auth_binding, \
+                 reachability_json, last_online_ms, indexed_file_count, indexed_total_bytes \
+                 FROM location_registry WHERE location_id = ?1",
+                [id.as_str()],
+                decode_location_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    pub fn list_locations(&self) -> Result<Vec<LocationRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(
+            "SELECT location_id, name, kind, redacted_uri, volume_identity, role, auth_binding, \
+             reachability_json, last_online_ms, indexed_file_count, indexed_total_bytes \
+             FROM location_registry ORDER BY name, location_id",
+        )?;
+        let rows = stmt.query_map([], decode_location_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_location(&self, id: &LocationId) -> Result<bool> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM location_index WHERE location_id = ?1",
+            [id.as_str()],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM location_registry WHERE location_id = ?1",
+            [id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Finds an existing `LocationRecord` matching `uri` (redacted), or registers one cleanly.
+    pub fn ensure_location_for_uri(
+        &self,
+        uri: &EndpointUri,
+        role: LocationUsageRole,
+        seen_ms: i64,
+    ) -> Result<LocationRecord> {
+        let redacted = redact_uri_credentials(uri.as_str());
+        let existing = self
+            .list_locations()?
+            .into_iter()
+            .find(|l| l.redacted_uri == redacted);
+        if let Some(loc) = existing {
+            return Ok(loc);
+        }
+        let id = LocationId::from_uri(uri);
+        let name = infer_location_name(uri);
+        let rec = LocationRecord {
+            id,
+            name,
+            kind: LocationKind::from_scheme(uri.scheme()),
+            redacted_uri: redacted,
+            volume_identity: None,
+            role,
+            auth_binding: None,
+            reachability: ReachabilityState::Online {
+                latency_ms: None,
+                free_bytes: None,
+                checked_at_ms: seen_ms,
+            },
+            last_online_ms: Some(seen_ms),
+            indexed_file_count: 0,
+            indexed_total_bytes: 0,
+        };
+        self.upsert_location(&rec)?;
+        Ok(rec)
+    }
+
+    pub fn upsert_indexed_files(&self, entries: &[IndexedFileRecord]) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut touched_locs = BTreeSet::new();
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO location_index \
+                 (location_id, rel_path, byte_len, mtime_ns, etag, asset_id, sidecar_path, \
+                  sidecar_blake3, presence, last_seen_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for e in entries {
+                touched_locs.insert(e.location_id.as_str().to_owned());
+                stmt.execute(params![
+                    e.location_id.as_str(),
+                    e.rel_path.as_str(),
+                    e.byte_len.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+                    e.mtime_ns,
+                    e.etag.as_deref(),
+                    e.asset_id.map(|id| id.to_hex()),
+                    e.sidecar_path.as_ref().map(RelPath::as_str),
+                    e.sidecar_blake3.map(|id| id.to_hex()),
+                    e.presence.as_str(),
+                    e.last_seen_ms,
+                ])?;
+            }
+        }
+        for loc_id in touched_locs {
+            let (cnt, bytes): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(COALESCE(byte_len, 0)), 0) \
+                 FROM location_index WHERE location_id = ?1 AND presence != 'tombstoned'",
+                [&loc_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            tx.execute(
+                "UPDATE location_registry SET indexed_file_count = ?1, indexed_total_bytes = ?2 \
+                 WHERE location_id = ?3",
+                params![cnt, bytes, loc_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(entries.len())
+    }
+
+    pub fn list_indexed_files(&self, location_id: &LocationId) -> Result<Vec<IndexedFileRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(
+            "SELECT location_id, rel_path, byte_len, mtime_ns, etag, asset_id, sidecar_path, \
+             sidecar_blake3, presence, last_seen_ms \
+             FROM location_index WHERE location_id = ?1 ORDER BY rel_path",
+        )?;
+        let rows = stmt.query_map([location_id.as_str()], decode_indexed_file_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_indexed_files(&self) -> Result<Vec<IndexedFileRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(
+            "SELECT location_id, rel_path, byte_len, mtime_ns, etag, asset_id, sidecar_path, \
+             sidecar_blake3, presence, last_seen_ms \
+             FROM location_index ORDER BY location_id, rel_path",
+        )?;
+        let rows = stmt.query_map([], decode_indexed_file_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_watcher(&self, spec: &WatcherSpec) -> Result<()> {
+        let mut clean = spec.clone();
+        clean.validate()?;
+        let spec_json = serde_json::to_string(&clean)?;
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute(
+            "INSERT OR REPLACE INTO watcher_specs (watcher_id, name, enabled, spec_json, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                clean.id.as_str(),
+                clean.name,
+                i64::from(clean.enabled),
+                spec_json,
+                now_unix_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_watchers(&self) -> Result<Vec<WatcherSpec>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt =
+            guard.prepare("SELECT spec_json FROM watcher_specs ORDER BY name, watcher_id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row?;
+            let spec: WatcherSpec = serde_json::from_str(&json)?;
+            out.push(spec);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_watcher(&self, id: &WatcherId) -> Result<bool> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = guard.execute(
+            "DELETE FROM watcher_specs WHERE watcher_id = ?1",
+            [id.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn upsert_repo_remote(&self, remote: &RepoRemote) -> Result<()> {
+        let mut clean = remote.clone();
+        clean.validate()?;
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute(
+            "INSERT INTO repo_remotes \
+             (name, catalog_id, kind, redacted_uri, auth_env, role, auto_sync, priority, remote_watermarks_json, last_synced_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', NULL) \
+             ON CONFLICT(name) DO UPDATE SET \
+               catalog_id = excluded.catalog_id, \
+               kind = excluded.kind, \
+               redacted_uri = excluded.redacted_uri, \
+               auth_env = excluded.auth_env, \
+               role = excluded.role, \
+               auto_sync = excluded.auto_sync, \
+               priority = excluded.priority",
+            params![
+                clean.name,
+                clean.catalog_id,
+                clean.kind.as_str(),
+                clean.redacted_uri,
+                clean.auth_env,
+                clean.role.as_str(),
+                i64::from(clean.auto_sync),
+                i64::from(clean.priority),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_repo_remotes(&self) -> Result<Vec<RepoRemoteRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(
+            "SELECT name, catalog_id, kind, redacted_uri, auth_env, role, auto_sync, priority, \
+             remote_watermarks_json, last_synced_ms \
+             FROM repo_remotes ORDER BY priority ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], decode_repo_remote_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_repo_remote(&self, name: &str) -> Result<bool> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = guard.execute("DELETE FROM repo_remotes WHERE name = ?1", [name.trim()])?;
+        Ok(n > 0)
+    }
+
+    fn update_repo_remote_watermarks(
+        &self,
+        name: &str,
+        watermarks: &BTreeMap<ActorId, HlcTimestamp>,
+        synced_ms: i64,
+    ) -> Result<()> {
+        let json = serde_json::to_string(watermarks)?;
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute(
+            "UPDATE repo_remotes SET remote_watermarks_json = ?1, last_synced_ms = ?2 WHERE name = ?3",
+            params![json, synced_ms, name],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Git-Model `mirror` (`add`/`list`/`remove`/`sync`/`push`/`pull`)
+    // -------------------------------------------------------------------------
+
+    /// Synchronizes this `Library` with one named `RepoRemote` (or all configured remotes).
+    pub fn mirror(
+        &self,
+        remote_name: Option<&str>,
+        direction: MirrorDirection,
+        cfg: &MudroomConfig,
+    ) -> Result<Vec<MirrorSyncReport>> {
+        let remotes = self.list_repo_remotes()?;
+        let selected: Vec<RepoRemoteRecord> = match remote_name {
+            Some(name) => {
+                let want = name.trim();
+                let found = remotes.into_iter().find(|r| r.remote.name == want);
+                match found {
+                    Some(r) => vec![r],
+                    None => {
+                        return Err(CatalogError::NotFound(format!("library remote '{want}'")));
+                    }
+                }
+            }
+            None => {
+                if remotes.is_empty() {
+                    return Err(CatalogError::NotFound(
+                        "no remotes configured in library (use `mud library mirror add`)"
+                            .to_owned(),
+                    ));
+                }
+                remotes
+            }
+        };
+
+        let is_slice = self.split_parent_library_id()?.is_some();
+        let local_actor = self.actor_id()?;
+        let mut reports = Vec::with_capacity(selected.len());
+
+        for rec in selected {
+            let remote_cfg = &rec.remote;
+            if direction == MirrorDirection::Push && remote_cfg.role == RepoRole::ReadOnlyMirror {
+                return Err(CatalogError::invalid_field(
+                    "remote.role",
+                    format!("refusing to push to read-only mirror '{}'", remote_cfg.name),
+                ));
+            }
+            let effective_dir = if remote_cfg.role == RepoRole::ReadOnlyMirror
+                && direction == MirrorDirection::Sync
+            {
+                MirrorDirection::Pull
+            } else {
+                direction
+            };
+
+            let (remote_store, redacted_uri) = open_remote_hub(
+                &remote_cfg.redacted_uri,
+                &remote_cfg.catalog_id,
+                remote_cfg.auth_env.as_deref(),
+                cfg,
+                effective_dir == MirrorDirection::Pull,
+            )?;
+
+            let rep = match effective_dir {
+                MirrorDirection::Sync if !is_slice => {
+                    let detail = sync_with_events(self.catalog_store(), remote_store.as_ref())?;
+                    let mut merged_wm = detail.remote_watermarks.clone();
+                    for ev in &detail.pushed_events {
+                        bump_watermark(&mut merged_wm, &ev.ts);
+                    }
+                    for ev in &detail.pulled_events {
+                        bump_watermark(&mut merged_wm, &ev.ts);
+                    }
+                    self.update_repo_remote_watermarks(
+                        &remote_cfg.name,
+                        &merged_wm,
+                        now_unix_ms(),
+                    )?;
+                    MirrorSyncReport {
+                        remote_name: remote_cfg.name.clone(),
+                        redacted_uri,
+                        direction: effective_dir,
+                        catalog_id: detail.report.catalog_id,
+                        pushed_events: detail.report.pushed_events,
+                        pulled_events: detail.report.pulled_events,
+                        local_assets: detail.report.local_assets,
+                        remote_assets: detail.report.remote_assets,
+                        converged: detail.report.converged,
+                    }
+                }
+                MirrorDirection::Sync => {
+                    // CheckoutSlice sync: only push events emitted by `local_actor`, never omitted parent history.
+                    let local_before = self.load_state()?;
+                    let remote_before = remote_store.load_state()?;
+                    let to_push: Vec<CatalogEvent> = self
+                        .pull_events_since(&remote_before.actor_watermarks)?
+                        .into_iter()
+                        .filter(|ev| ev.ts.actor_id == local_actor)
+                        .collect();
+                    let to_pull = remote_store.pull_events_since(&local_before.actor_watermarks)?;
+                    let pushed = if to_push.is_empty() {
+                        0
+                    } else {
+                        remote_store.append_events(&to_push)?
+                    };
+                    let pulled = if to_pull.is_empty() {
+                        0
+                    } else {
+                        self.append_events(&to_pull)?
+                    };
+                    let local_after = self.load_state()?;
+                    let remote_after = remote_store.load_state()?;
+                    let mut wm = remote_before.actor_watermarks.clone();
+                    for ev in &to_push {
+                        bump_watermark(&mut wm, &ev.ts);
+                    }
+                    self.update_repo_remote_watermarks(&remote_cfg.name, &wm, now_unix_ms())?;
+                    MirrorSyncReport {
+                        remote_name: remote_cfg.name.clone(),
+                        redacted_uri,
+                        direction: effective_dir,
+                        catalog_id: remote_after.catalog_id.clone(),
+                        pushed_events: pushed,
+                        pulled_events: pulled,
+                        local_assets: local_after.active_assets().len(),
+                        remote_assets: remote_after.active_assets().len(),
+                        converged: local_after.active_assets() == remote_after.active_assets()
+                            && local_after.active_collections()
+                                == remote_after.active_collections(),
+                    }
+                }
+                MirrorDirection::Pull => {
+                    let local_before = self.load_state()?;
+                    let remote_before = remote_store.load_state()?;
+                    let to_pull = remote_store.pull_events_since(&local_before.actor_watermarks)?;
+                    let pulled = if to_pull.is_empty() {
+                        0
+                    } else {
+                        self.append_events(&to_pull)?
+                    };
+                    let local_after = self.load_state()?;
+                    self.update_repo_remote_watermarks(
+                        &remote_cfg.name,
+                        &remote_before.actor_watermarks,
+                        now_unix_ms(),
+                    )?;
+                    MirrorSyncReport {
+                        remote_name: remote_cfg.name.clone(),
+                        redacted_uri,
+                        direction: effective_dir,
+                        catalog_id: remote_before.catalog_id.clone(),
+                        pushed_events: 0,
+                        pulled_events: pulled,
+                        local_assets: local_after.active_assets().len(),
+                        remote_assets: remote_before.active_assets().len(),
+                        converged: local_after.active_assets() == remote_before.active_assets()
+                            && local_after.active_collections()
+                                == remote_before.active_collections(),
+                    }
+                }
+                MirrorDirection::Push => {
+                    let remote_before = remote_store.load_state()?;
+                    let mut to_push = self.pull_events_since(&remote_before.actor_watermarks)?;
+                    if is_slice {
+                        to_push.retain(|ev| ev.ts.actor_id == local_actor);
+                    }
+                    let pushed = if to_push.is_empty() {
+                        0
+                    } else {
+                        remote_store.append_events(&to_push)?
+                    };
+                    let local_after = self.load_state()?;
+                    let remote_after = remote_store.load_state()?;
+                    let mut wm = remote_before.actor_watermarks.clone();
+                    for ev in &to_push {
+                        bump_watermark(&mut wm, &ev.ts);
+                    }
+                    self.update_repo_remote_watermarks(&remote_cfg.name, &wm, now_unix_ms())?;
+                    MirrorSyncReport {
+                        remote_name: remote_cfg.name.clone(),
+                        redacted_uri,
+                        direction: effective_dir,
+                        catalog_id: remote_after.catalog_id.clone(),
+                        pushed_events: pushed,
+                        pulled_events: 0,
+                        local_assets: local_after.active_assets().len(),
+                        remote_assets: remote_after.active_assets().len(),
+                        converged: local_after.active_assets() == remote_after.active_assets()
+                            && local_after.active_collections()
+                                == remote_after.active_collections(),
+                    }
+                }
+            };
+            reports.push(rep);
+        }
+        Ok(reports)
+    }
+
+    // -------------------------------------------------------------------------
+    // `migrate` (`SQLite <-> Postgres`, `SQLite <-> Checkout`, `--rebind-prefix`)
+    // -------------------------------------------------------------------------
+
+    /// Migrates this `Library` across backends and/or rebinds storage URI prefixes.
+    pub fn migrate(&self, opts: &LibraryMigrateOptions) -> Result<LibraryMigrateReport> {
+        let mut working_state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = next_clock_for_state(&working_state, &actor_id);
+
+        let mut rebind_events = Vec::new();
+        let mut assets_rebound_set = BTreeSet::new();
+        let mut locations_rebound = 0usize;
+
+        if !opts.rebind_prefixes.is_empty() {
+            for asset in working_state.active_assets() {
+                for binding in &asset.locations {
+                    let mut cur_ep = binding.endpoint_uri.clone();
+                    let mut cur_rel = binding.rel_path.clone();
+                    let mut changed = false;
+                    for (from, to) in &opts.rebind_prefixes {
+                        if let Some((new_ep, new_rel)) =
+                            rebind_endpoint_and_rel(&cur_ep, &cur_rel, from, to)?
+                        {
+                            cur_ep = new_ep;
+                            cur_rel = new_rel;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        continue;
+                    }
+                    if opts.verify && cur_ep.scheme() == EndpointScheme::File {
+                        let base = PathBuf::from(cur_ep.file_path_str()?);
+                        let target_file = join_rel_path(&base, &cur_rel);
+                        if !target_file.is_file() {
+                            return Err(CatalogError::NotFound(format!(
+                                "verify failed: rebound target '{}' does not exist",
+                                target_file.display()
+                            )));
+                        }
+                        let (got_id, got_len) = hash_file_blake3(&target_file)?;
+                        if got_id != asset.id {
+                            return Err(CatalogError::invalid_field(
+                                "verify",
+                                format!(
+                                    "blake3 mismatch at '{}' (expected {}, got {})",
+                                    target_file.display(),
+                                    asset.id.short_hex_8(),
+                                    got_id.short_hex_8()
+                                ),
+                            ));
+                        }
+                        if let Some(exp_len) = asset.byte_len
+                            && got_len != exp_len
+                        {
+                            return Err(CatalogError::invalid_field(
+                                "verify",
+                                format!(
+                                    "byte_len mismatch at '{}' (expected {exp_len}, got {got_len})",
+                                    target_file.display()
+                                ),
+                            ));
+                        }
+                    }
+                    let mut new_binding = binding.clone();
+                    new_binding.endpoint_uri = cur_ep;
+                    new_binding.rel_path = cur_rel;
+                    new_binding.present = true;
+
+                    let rem_ev = make_event(
+                        &mut clock,
+                        now_ms,
+                        CatalogOp::RemoveLocation {
+                            asset_id: asset.id,
+                            key: binding.key(),
+                        },
+                    )?;
+                    let up_ev = make_event(
+                        &mut clock,
+                        now_ms,
+                        CatalogOp::UpsertLocation {
+                            asset_id: asset.id,
+                            binding: new_binding,
+                        },
+                    )?;
+                    rebind_events.push(rem_ev);
+                    rebind_events.push(up_ev);
+                    assets_rebound_set.insert(AssetKey(asset.id));
+                    locations_rebound += 1;
+                }
+            }
+            for ev in &rebind_events {
+                working_state.apply_event(ev)?;
+            }
+        }
+
+        let mut updated_locations = Vec::new();
+        let mut registry_rebound = 0usize;
+        for mut loc in self.list_locations()? {
+            let mut changed = false;
+            for (from, to) in &opts.rebind_prefixes {
+                if let Some(new_uri) = rebind_uri_prefix(&loc.redacted_uri, from, to) {
+                    loc.redacted_uri = redact_uri_credentials(&new_uri);
+                    changed = true;
+                }
+            }
+            if changed {
+                registry_rebound += 1;
+                if let Ok(ep) = EndpointUri::parse(&loc.redacted_uri) {
+                    loc.kind = LocationKind::from_scheme(ep.scheme());
+                }
+            }
+            updated_locations.push(loc);
+        }
+
+        let mut all_events = self.pull_events_since(&BTreeMap::new())?;
+        all_events.extend(rebind_events.clone());
+
+        let assets_migrated = working_state.active_assets().len();
+        let collections_migrated = working_state.active_collections().len();
+        let variants_migrated: usize = working_state
+            .active_assets()
+            .iter()
+            .map(|a| a.variants.len())
+            .sum();
+
+        let target_label = match &opts.target {
+            MigrateTarget::InPlace => "in_place".to_owned(),
+            MigrateTarget::Sqlite(p) => format!("sqlite:{}", p.display()),
+            MigrateTarget::Postgres { uri, .. } => {
+                format!("postgres:{}", redact_uri_credentials(uri))
+            }
+            MigrateTarget::Checkout(p) => format!("checkout:{}", p.display()),
+        };
+
+        if opts.dry_run {
+            return Ok(LibraryMigrateReport {
+                target: target_label,
+                dry_run: true,
+                assets_migrated,
+                collections_migrated,
+                variants_migrated,
+                assets_rebound: assets_rebound_set.len(),
+                locations_rebound,
+                registry_rebound,
+                events_emitted: rebind_events.len(),
+                origin_bound: false,
+            });
+        }
+
+        let mut origin_bound = false;
+        match &opts.target {
+            MigrateTarget::InPlace => {
+                if !rebind_events.is_empty() {
+                    self.append_events(&rebind_events)?;
+                }
+                if registry_rebound > 0 {
+                    for loc in &updated_locations {
+                        self.upsert_location(loc)?;
+                    }
+                }
+            }
+            MigrateTarget::Sqlite(dst_path) => {
+                let target_lib = Self::init(
+                    dst_path,
+                    LibraryInitOptions {
+                        catalog_id: Some(working_state.catalog_id.clone()),
+                        library_id: None,
+                        actor_id: Some(actor_id),
+                        force: opts.force,
+                    },
+                )?;
+                let events_to_replay = if all_events.is_empty() && assets_migrated > 0 {
+                    working_state.to_seed_events_now(&self.actor_id()?)?
+                } else {
+                    all_events
+                };
+                target_lib
+                    .catalog_store()
+                    .rebuild_from_state_and_events(&working_state, &events_to_replay)?;
+                for loc in &updated_locations {
+                    target_lib.upsert_location(loc)?;
+                }
+                let indexed = self.list_all_indexed_files()?;
+                target_lib.upsert_indexed_files(&indexed)?;
+                for w in self.list_watchers()? {
+                    target_lib.upsert_watcher(&w)?;
+                }
+                for rem in self.list_repo_remotes()? {
+                    target_lib.upsert_repo_remote(&rem.remote)?;
+                }
+            }
+            MigrateTarget::Postgres {
+                uri,
+                pg_password_env,
+                bind_origin,
+            } => {
+                use crate::store::CatalogStore;
+                let cfg = PostgresHubConfig::parse(
+                    uri,
+                    working_state.catalog_id.clone(),
+                    pg_password_env.as_deref(),
+                )?;
+                let pg = PostgresCatalogStore::connect(cfg)?;
+                let events_to_replay = if all_events.is_empty() && assets_migrated > 0 {
+                    working_state.to_seed_events_now(&actor_id)?
+                } else {
+                    all_events
+                };
+                pg.append_events(&events_to_replay)?;
+                let pg_state = pg.load_state()?;
+                if pg_state.active_assets().len() < assets_migrated {
+                    return Err(CatalogError::Storage(format!(
+                        "Postgres migration parity check failed: expected >= {assets_migrated} assets, got {}",
+                        pg_state.active_assets().len()
+                    )));
+                }
+                if !rebind_events.is_empty() {
+                    self.append_events(&rebind_events)?;
+                }
+                if registry_rebound > 0 {
+                    for loc in &updated_locations {
+                        self.upsert_location(loc)?;
+                    }
+                }
+                if *bind_origin {
+                    self.upsert_repo_remote(&RepoRemote {
+                        name: "origin".to_owned(),
+                        catalog_id: working_state.catalog_id.clone(),
+                        kind: RepoBackendKind::PostgresHub,
+                        redacted_uri: redact_uri_credentials(uri),
+                        auth_env: pg_password_env.clone(),
+                        role: RepoRole::PrimaryHub,
+                        auto_sync: true,
+                        priority: 10,
+                    })?;
+                    origin_bound = true;
+                }
+            }
+            MigrateTarget::Checkout(dst_dir) => {
+                let events_to_replay = if all_events.is_empty() && assets_migrated > 0 {
+                    working_state.to_seed_events_now(&actor_id)?
+                } else {
+                    all_events
+                };
+                let _checkout = CatalogCheckout::init(
+                    dst_dir,
+                    CheckoutInitOptions {
+                        catalog_id: working_state.catalog_id.clone(),
+                        actor_id,
+                        mode: CheckoutMode::Offline,
+                        hub_uri: None,
+                        pg_password_env: None,
+                        cache_db_path: None,
+                        seeded_from_hub: false,
+                        force: opts.force,
+                    },
+                    &working_state,
+                    &events_to_replay,
+                )?;
+            }
+        }
+
+        Ok(LibraryMigrateReport {
+            target: target_label,
+            dry_run: false,
+            assets_migrated,
+            collections_migrated,
+            variants_migrated,
+            assets_rebound: assets_rebound_set.len(),
+            locations_rebound,
+            registry_rebound,
+            events_emitted: rebind_events.len(),
+            origin_bound,
+        })
+    }
+
+    /// Offboards / pulls a Postgres hub into a new standalone SQLite `Library` (`Postgres -> SQLite`).
+    pub fn import_from_postgres(opts: &PostgresImportOptions<'_>) -> Result<LibraryMigrateReport> {
+        use crate::store::CatalogStore;
+        let cfg = PostgresHubConfig::parse(opts.pg_uri, opts.catalog_id, opts.pg_password_env)?;
+        let pg = PostgresCatalogStore::connect_readonly(cfg)?;
+        let state = pg.load_state()?;
+        let events = pg.pull_events_since(&BTreeMap::new())?;
+        let assets_migrated = state.active_assets().len();
+        let collections_migrated = state.active_collections().len();
+        let variants_migrated: usize = state.active_assets().iter().map(|a| a.variants.len()).sum();
+
+        if opts.dry_run {
+            return Ok(LibraryMigrateReport {
+                target: format!("sqlite:{}", opts.target_sqlite.display()),
+                dry_run: true,
+                assets_migrated,
+                collections_migrated,
+                variants_migrated,
+                assets_rebound: 0,
+                locations_rebound: 0,
+                registry_rebound: 0,
+                events_emitted: 0,
+                origin_bound: opts.bind_origin,
+            });
+        }
+
+        let target_lib = Self::init(
+            opts.target_sqlite,
+            LibraryInitOptions {
+                catalog_id: Some(state.catalog_id.clone()),
+                library_id: None,
+                actor_id: opts.actor_id.clone(),
+                force: opts.force,
+            },
+        )?;
+        let replay = if events.is_empty() && assets_migrated > 0 {
+            state.to_seed_events_now(&target_lib.actor_id()?)?
+        } else {
+            events
+        };
+        target_lib
+            .catalog_store()
+            .rebuild_from_state_and_events(&state, &replay)?;
+        let mut origin_bound = false;
+        if opts.bind_origin {
+            target_lib.upsert_repo_remote(&RepoRemote {
+                name: "origin".to_owned(),
+                catalog_id: state.catalog_id,
+                kind: RepoBackendKind::PostgresHub,
+                redacted_uri: redact_uri_credentials(opts.pg_uri),
+                auth_env: opts.pg_password_env.map(str::to_owned),
+                role: RepoRole::PrimaryHub,
+                auto_sync: true,
+                priority: 10,
+            })?;
+            origin_bound = true;
+        }
+        Ok(LibraryMigrateReport {
+            target: format!("sqlite:{}", opts.target_sqlite.display()),
+            dry_run: false,
+            assets_migrated,
+            collections_migrated,
+            variants_migrated,
+            assets_rebound: 0,
+            locations_rebound: 0,
+            registry_rebound: 0,
+            events_emitted: replay.len(),
+            origin_bound,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // `merge` (Conflict-Free Combination with `PreserveAsVirtualCopy`)
+    // -------------------------------------------------------------------------
+
+    /// Merges one or more source `LibraryStore`s into `self`, preserving concurrent
+    /// variant edit conflicts as deterministic idempotent virtual copies by default.
+    pub fn merge_from(
+        &self,
+        others: &[&LibraryStore],
+        opts: &LibraryMergeOptions,
+    ) -> Result<LibraryMergeReport> {
+        let _lock = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut working = self.load_state()?;
+        let assets_before = working.active_assets().len();
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = next_clock_for_state(&working, &actor_id);
+
+        let mut virtual_copies_preserved = 0usize;
+        let mut locations_merged = 0usize;
+        let mut collected_events: Vec<CatalogEvent> = self.pull_events_since(&BTreeMap::new())?;
+        let mut seen_event_ts: BTreeSet<HlcTimestamp> =
+            collected_events.iter().map(|e| e.ts.clone()).collect();
+
+        let mut merged_registry = self.list_locations()?;
+        let mut merged_watchers = self.list_watchers()?;
+
+        for other in others {
+            let other_state = other.load_state()?;
+            let other_is_slice = other.split_parent_library_id()?.is_some();
+            let other_actor = other.actor_id()?;
+
+            let (conflict_evs, preserved_count) = collect_virtual_copy_conflict_events(
+                &working,
+                &other_state,
+                opts.policy,
+                &mut clock,
+                now_ms,
+            )?;
+            virtual_copies_preserved += preserved_count;
+
+            if opts.merge_collections_by_name {
+                merge_collections_by_name_into(&mut working, &other_state, &mut clock, now_ms)?;
+            }
+
+            // Merge states via CRDT registers without clobbering un-touched parent items.
+            working.merge(&other_state);
+            for ev in &conflict_evs {
+                working.apply_event(ev)?;
+            }
+
+            let other_events = other.pull_events_since(&BTreeMap::new())?;
+            for ev in other_events {
+                if other_is_slice && ev.ts.actor_id != other_actor {
+                    continue;
+                }
+                if seen_event_ts.insert(ev.ts.clone()) {
+                    collected_events.push(ev);
+                }
+            }
+            for ev in conflict_evs {
+                if seen_event_ts.insert(ev.ts.clone()) {
+                    collected_events.push(ev);
+                }
+            }
+
+            // Merge I/O locations with display-name disambiguation ("Name (2)").
+            for mut loc in other.list_locations()? {
+                if let Some(existing) = merged_registry
+                    .iter()
+                    .find(|l| l.redacted_uri == loc.redacted_uri)
+                {
+                    let _ = existing;
+                    continue;
+                }
+                let mut candidate_name = loc.name.clone();
+                let mut suffix = 2u32;
+                while merged_registry.iter().any(|l| l.name == candidate_name) {
+                    candidate_name = format!("{} ({suffix})", loc.name);
+                    suffix += 1;
+                }
+                loc.name = candidate_name;
+                merged_registry.push(loc);
+                locations_merged += 1;
+            }
+            for w in other.list_watchers()? {
+                if !merged_watchers.iter().any(|cur| cur.id == w.id) {
+                    merged_watchers.push(w);
+                }
+            }
+        }
+
+        collected_events.sort_by(|a, b| a.ts.cmp(&b.ts));
+        let assets_after = working.active_assets().len();
+        let collections_after = working.active_collections().len();
+        let variants_after: usize = working
+            .active_assets()
+            .iter()
+            .map(|a| a.variants.len())
+            .sum();
+
+        if !opts.dry_run {
+            self.catalog_store()
+                .rebuild_from_state_and_events(&working, &collected_events)?;
+            for loc in &merged_registry {
+                self.upsert_location(loc)?;
+            }
+            for w in &merged_watchers {
+                self.upsert_watcher(w)?;
+            }
+            for other in others {
+                let idx = other.list_all_indexed_files()?;
+                self.upsert_indexed_files(&idx)?;
+            }
+        }
+
+        Ok(LibraryMergeReport {
+            assets_before,
+            assets_after,
+            collections_after,
+            variants_after,
+            virtual_copies_preserved,
+            locations_merged,
+            events_total: collected_events.len(),
+            dry_run: opts.dry_run,
+        })
+    }
+
+    /// Merges another `library.sqlite` or external catalog file (`.lrcat`, `.mudroom.cat.json`, etc.) into `self`.
+    pub fn merge_from_path(
+        &self,
+        other_path: impl AsRef<Path>,
+        opts: &LibraryMergeOptions,
+    ) -> Result<LibraryMergeReport> {
+        let p = other_path.as_ref();
+        if is_sqlite_library_file(p)? {
+            let other_lib = Self::open_existing(p)?;
+            return self.merge_from(&[&other_lib], opts);
+        }
+
+        let fmt = CatalogFormat::infer_from_path(p)?;
+        let actor = self.actor_id()?;
+        let cat_id = self.catalog_id()?;
+        let import_opts = ImportOptions::new(actor, cat_id);
+        let imported = import_with_format(fmt, p, &import_opts)?;
+
+        let tmp_mem = Self::open_in_memory()?;
+        let seed_events = imported.state.to_seed_events_now(&self.actor_id()?)?;
+        tmp_mem
+            .catalog_store()
+            .rebuild_from_state_and_events(&imported.state, &seed_events)?;
+        self.merge_from(&[&tmp_mem], opts)
+    }
+
+    // -------------------------------------------------------------------------
+    // `split` (`CheckoutSlice` zero-clobber roundtrip & `ArchiveExtract`)
+    // -------------------------------------------------------------------------
+
+    /// Extracts a scoped sub-`Library` matching `opts.query` to `target_path`.
+    pub fn split_to(
+        &self,
+        target_path: impl AsRef<Path>,
+        opts: &LibrarySplitOptions,
+    ) -> Result<LibrarySplitReport> {
+        if opts.prune_source && opts.mode != SplitMode::ArchiveExtract {
+            return Err(CatalogError::invalid_field(
+                "prune_source",
+                "--prune-source is only supported with --mode archive-extract",
+            ));
+        }
+        let parent_state = self.load_state()?;
+        let parent_lib_id = self.library_id()?;
+        let parent_actor = self.actor_id()?;
+
+        let predicate = if let Some(ref q) = opts.query
+            && !q.trim().is_empty()
+        {
+            let parsed = parse_query(q)
+                .map_err(|e| CatalogError::invalid_field("query", e.format_with_input(q)))?;
+            SmartPredicate::from_parsed_query(&parsed)?
+        } else {
+            None
+        };
+
+        let mut asset_col_names: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+        let mut asset_col_ids: BTreeMap<AssetKey, Vec<CollectionId>> = BTreeMap::new();
+        for col in parent_state.active_collections() {
+            if let CollectionKind::Static { items } = col.kind {
+                for it in items {
+                    let k = AssetKey(it.asset_id);
+                    asset_col_names.entry(k).or_default().push(col.name.clone());
+                    asset_col_ids.entry(k).or_default().push(col.id.clone());
+                }
+            }
+        }
+
+        let mut matched_keys = BTreeSet::new();
+        for asset in parent_state.active_assets() {
+            let ok = match predicate {
+                Some(ref pred) => {
+                    let rows = crate::model::project_asset_typed_tags(&asset);
+                    let k = AssetKey(asset.id);
+                    let cols = asset_col_names.get(&k).cloned().unwrap_or_default();
+                    let col_ids = asset_col_ids.get(&k).cloned().unwrap_or_default();
+                    pred.matches_with_ctx(&asset, &rows, &cols, &col_ids)
+                }
+                None => true,
+            };
+            if ok {
+                matched_keys.insert(AssetKey(asset.id));
+            }
+        }
+
+        let target_actor = match &opts.new_actor_id {
+            Some(a) => {
+                if opts.mode == SplitMode::CheckoutSlice && a == &parent_actor {
+                    return Err(CatalogError::invalid_field(
+                        "new_actor_id",
+                        "CheckoutSlice must assign a fresh ActorId distinct from parent",
+                    ));
+                }
+                a.clone()
+            }
+            None => generate_fresh_slice_actor(&parent_actor),
+        };
+
+        let target_cat_id = match opts.mode {
+            SplitMode::CheckoutSlice => parent_state.catalog_id.clone(),
+            SplitMode::ArchiveExtract => format!("{}-extract", parent_state.catalog_id),
+        };
+        let mut slice_state = CatalogState::new(target_cat_id)?;
+
+        let mut referenced_uris = BTreeSet::new();
+        let mut variants_included = 0usize;
+        for key in &matched_keys {
+            if let Some(ac) = parent_state.assets.get(key) {
+                let cloned_ac = ac.clone();
+                if let Some(resolved) = cloned_ac.resolve(key.as_asset_id()) {
+                    variants_included += resolved.variants.len();
+                    for loc in &resolved.locations {
+                        referenced_uris.insert(redact_uri_credentials(loc.endpoint_uri.as_str()));
+                    }
+                }
+                slice_state.assets.insert(*key, cloned_ac);
+            }
+        }
+        for (from_key, alias_reg) in &parent_state.aliases {
+            if matched_keys.contains(&AssetKey(alias_reg.value.to_id)) {
+                slice_state.aliases.insert(*from_key, alias_reg.clone());
+            }
+        }
+        for (sid, ls_crdt) in &parent_state.link_suggestions {
+            if let Some(resolved) = ls_crdt.resolve()
+                && (matched_keys.contains(&AssetKey(resolved.target_asset_id))
+                    || matched_keys.contains(&AssetKey(resolved.incoming_asset_id)))
+            {
+                slice_state
+                    .link_suggestions
+                    .insert(sid.clone(), ls_crdt.clone());
+            }
+        }
+
+        // Prune collections to matched items WITHOUT emitting RemoveCollectionItem tombstones.
+        let mut needed_cols = BTreeSet::new();
+        for (cid, col_crdt) in &parent_state.collections {
+            let Some(resolved) = col_crdt.resolve(cid.clone()) else {
+                continue;
+            };
+            let include = match resolved.kind {
+                CollectionKind::Static { items } => items
+                    .iter()
+                    .any(|it| matched_keys.contains(&AssetKey(it.asset_id))),
+                CollectionKind::Smart { .. } => true,
+                CollectionKind::Container => false,
+            };
+            if include {
+                needed_cols.insert(cid.clone());
+                let mut cur_parent = resolved.parent_id;
+                while let Some(pid) = cur_parent {
+                    if !needed_cols.insert(pid.clone()) {
+                        break;
+                    }
+                    cur_parent = parent_state.get_collection(&pid).and_then(|p| p.parent_id);
+                }
+            }
+        }
+
+        for cid in needed_cols {
+            if let Some(col_crdt) = parent_state.collections.get(&cid) {
+                let mut scoped_col = col_crdt.clone();
+                if matches!(
+                    scoped_col.role.as_ref().map(|r| r.value),
+                    Some(CollectionRole::Album) | None
+                ) {
+                    scoped_col
+                        .items
+                        .retain(|vref, _| matched_keys.contains(&AssetKey(vref.asset_id)));
+                }
+                slice_state.collections.insert(cid, scoped_col);
+            }
+        }
+
+        // CRITICAL: Never advance slice actor_watermarks past omitted parent events.
+        slice_state.actor_watermarks.clear();
+
+        let scoped_locations: Vec<LocationRecord> = self
+            .list_locations()?
+            .into_iter()
+            .filter(|l| referenced_uris.contains(&l.redacted_uri))
+            .collect();
+        let scoped_indexed: Vec<IndexedFileRecord> = self
+            .list_all_indexed_files()?
+            .into_iter()
+            .filter(|idx| {
+                idx.asset_id
+                    .is_some_and(|aid| matched_keys.contains(&AssetKey(aid)))
+            })
+            .collect();
+
+        let target_lib_id = generate_library_id(&target_path.as_ref().display().to_string());
+        let collections_included = slice_state.active_collections().len();
+
+        if opts.dry_run {
+            return Ok(LibrarySplitReport {
+                mode: opts.mode,
+                target_path: target_path.as_ref().to_path_buf(),
+                source_library_id: parent_lib_id,
+                target_library_id: target_lib_id,
+                target_actor_id: target_actor,
+                matched_assets: matched_keys.len(),
+                collections_included,
+                variants_included,
+                locations_included: scoped_locations.len(),
+                pruned_from_source: 0,
+                dry_run: true,
+            });
+        }
+
+        let target_lib = Self::init(
+            target_path.as_ref(),
+            LibraryInitOptions {
+                catalog_id: Some(slice_state.catalog_id.clone()),
+                library_id: Some(target_lib_id.clone()),
+                actor_id: Some(target_actor.clone()),
+                force: opts.force,
+            },
+        )?;
+
+        match opts.mode {
+            SplitMode::CheckoutSlice => {
+                target_lib.set_meta("split_parent_library_id", &parent_lib_id)?;
+                if let Some(ref q) = opts.query {
+                    target_lib.set_meta("split_scope_query", q)?;
+                }
+                // Scoped materialized state carries original HLCs; catalog_events starts clean for fresh-ActorId field ops.
+                target_lib
+                    .catalog_store()
+                    .rebuild_from_state_and_events(&slice_state, &[])?;
+            }
+            SplitMode::ArchiveExtract => {
+                let seed_events = slice_state.to_seed_events_now(&target_actor)?;
+                target_lib
+                    .catalog_store()
+                    .rebuild_from_state_and_events(&slice_state, &seed_events)?;
+            }
+        }
+
+        for loc in &scoped_locations {
+            target_lib.upsert_location(loc)?;
+        }
+        target_lib.upsert_indexed_files(&scoped_indexed)?;
+
+        let mut pruned_from_source = 0usize;
+        if opts.mode == SplitMode::ArchiveExtract && opts.prune_source {
+            // Verify target parity before pruning source assets.
+            let verified = target_lib.load_state()?;
+            if verified.active_assets().len() != matched_keys.len() {
+                return Err(CatalogError::Storage(
+                    "archive-extract target parity verification failed; aborting --prune-source"
+                        .to_owned(),
+                ));
+            }
+            let (mut clock, now_ms) = self.next_clock()?;
+            let mut del_events = Vec::with_capacity(matched_keys.len());
+            for k in &matched_keys {
+                del_events.push(make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::DeleteAsset {
+                        asset_id: k.as_asset_id(),
+                    },
+                )?);
+            }
+            self.append_events(&del_events)?;
+            pruned_from_source = matched_keys.len();
+        }
+
+        Ok(LibrarySplitReport {
+            mode: opts.mode,
+            target_path: target_path.as_ref().to_path_buf(),
+            source_library_id: parent_lib_id,
+            target_library_id: target_lib_id,
+            target_actor_id: target_actor,
+            matched_assets: matched_keys.len(),
+            collections_included,
+            variants_included,
+            locations_included: scoped_locations.len(),
+            pruned_from_source,
+            dry_run: false,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // `io <-> catalog` Ingest Bridge (`reconcile_ingest`)
+    // -------------------------------------------------------------------------
+
+    /// Reconciles a committed `mudroom-io` transfer into this `Library` (`CatalogState` CRDT +
+    /// `location_registry` + `location_index` + raw `ingest|*` KV provenance tags).
+    pub fn reconcile_ingest(
+        &self,
+        commit: &CommittedTransfer,
+        opts: &ReconcileIngestOptions,
+    ) -> Result<ReconcileIngestReport> {
+        let _lock = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+
+        // Best-effort local probe of first committed file:// destination for EXIF / pHash / sidecar metadata.
+        let probed = commit.destinations.iter().find_map(|d| {
+            if d.status.is_done() && d.dest_uri.scheme() == EndpointScheme::File {
+                let root = PathBuf::from(d.dest_uri.file_path_str().ok()?);
+                let full = join_rel_path(&root, &d.dest_key);
+                probe_media_file(&full, Some(&root)).ok()
+            } else {
+                None
+            }
+        });
+
+        let mut working = state;
+        let (events, rep) =
+            reconcile_ingest_into_state(&mut working, &actor_id, commit, probed.as_ref(), opts)?;
+        if !events.is_empty() {
+            self.append_events(&events)?;
+        }
+
+        let src_loc = self.ensure_location_for_uri(
+            &commit.source_uri,
+            LocationUsageRole::SourceOnly,
+            commit.committed_at_ms,
+        )?;
+        let mut idx_updates = Vec::new();
+        for d in &commit.destinations {
+            if !d.status.is_done() {
+                continue;
+            }
+            let dest_loc = self.ensure_location_for_uri(
+                &d.dest_uri,
+                LocationUsageRole::WorkingStore,
+                commit.committed_at_ms,
+            )?;
+            idx_updates.push(IndexedFileRecord {
+                location_id: dest_loc.id,
+                rel_path: d.dest_key.clone(),
+                byte_len: Some(commit.byte_len),
+                mtime_ns: commit.mtime_ns,
+                etag: None,
+                asset_id: Some(rep.target_asset_id),
+                sidecar_path: probed.as_ref().and_then(|p| p.sidecar_rel_path.clone()),
+                sidecar_blake3: probed.as_ref().and_then(|p| p.sidecar_blake3),
+                presence: LocationPresence::PresentLastScan,
+                last_seen_ms: commit.committed_at_ms,
+            });
+        }
+        if commit.mode == TransferMode::Move && commit.source_removed {
+            idx_updates.push(IndexedFileRecord {
+                location_id: src_loc.id,
+                rel_path: commit.source_key.clone(),
+                byte_len: Some(commit.byte_len),
+                mtime_ns: commit.mtime_ns,
+                etag: None,
+                asset_id: Some(rep.target_asset_id),
+                sidecar_path: None,
+                sidecar_blake3: None,
+                presence: LocationPresence::Tombstoned,
+                last_seen_ms: commit.committed_at_ms,
+            });
+        } else if opts.bind_source {
+            idx_updates.push(IndexedFileRecord {
+                location_id: src_loc.id,
+                rel_path: commit.source_key.clone(),
+                byte_len: Some(commit.byte_len),
+                mtime_ns: commit.mtime_ns,
+                etag: None,
+                asset_id: Some(rep.target_asset_id),
+                sidecar_path: None,
+                sidecar_blake3: None,
+                presence: LocationPresence::PresentLastScan,
+                last_seen_ms: commit.committed_at_ms,
+            });
+        }
+        self.upsert_indexed_files(&idx_updates)?;
+        Ok(rep)
+    }
+
+    /// Creates a [`LibraryIngestObserver`] implementing [`TransferCommitObserver`] for `mudroom-io`.
+    pub fn ingest_bridge_observer(
+        &self,
+        opts: ReconcileIngestOptions,
+    ) -> Arc<LibraryIngestObserver> {
+        Arc::new(LibraryIngestObserver {
+            library: self.clone(),
+            opts,
+            reports: Mutex::new(Vec::new()),
+            errors: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+/// Persisted `RepoRemote` paired with its last-known sync watermarks and timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoRemoteRecord {
+    pub remote: RepoRemote,
+    pub remote_watermarks: BTreeMap<ActorId, HlcTimestamp>,
+    pub last_synced_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorDirection {
+    Sync,
+    Pull,
+    Push,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorSyncReport {
+    pub remote_name: String,
+    pub redacted_uri: String,
+    pub direction: MirrorDirection,
+    pub catalog_id: String,
+    pub pushed_events: usize,
+    pub pulled_events: usize,
+    pub local_assets: usize,
+    pub remote_assets: usize,
+    pub converged: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PostgresImportOptions<'a> {
+    pub target_sqlite: &'a Path,
+    pub pg_uri: &'a str,
+    pub catalog_id: &'a str,
+    pub pg_password_env: Option<&'a str>,
+    pub actor_id: Option<ActorId>,
+    pub bind_origin: bool,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrateTarget {
+    InPlace,
+    Sqlite(PathBuf),
+    Postgres {
+        uri: String,
+        pg_password_env: Option<String>,
+        bind_origin: bool,
+    },
+    Checkout(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryMigrateOptions {
+    pub target: MigrateTarget,
+    pub rebind_prefixes: Vec<(String, String)>,
+    pub verify: bool,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryMigrateReport {
+    pub target: String,
+    pub dry_run: bool,
+    pub assets_migrated: usize,
+    pub collections_migrated: usize,
+    pub variants_migrated: usize,
+    pub assets_rebound: usize,
+    pub locations_rebound: usize,
+    pub registry_rebound: usize,
+    pub events_emitted: usize,
+    pub origin_bound: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditConflictPolicy {
+    #[default]
+    PreserveAsVirtualCopy,
+    HlcLww,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibraryMergeOptions {
+    pub policy: EditConflictPolicy,
+    pub merge_collections_by_name: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryMergeReport {
+    pub assets_before: usize,
+    pub assets_after: usize,
+    pub collections_after: usize,
+    pub variants_after: usize,
+    pub virtual_copies_preserved: usize,
+    pub locations_merged: usize,
+    pub events_total: usize,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitMode {
+    #[default]
+    CheckoutSlice,
+    ArchiveExtract,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibrarySplitOptions {
+    pub query: Option<String>,
+    pub mode: SplitMode,
+    pub new_actor_id: Option<ActorId>,
+    pub prune_source: bool,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySplitReport {
+    pub mode: SplitMode,
+    pub target_path: PathBuf,
+    pub source_library_id: String,
+    pub target_library_id: String,
+    pub target_actor_id: ActorId,
+    pub matched_assets: usize,
+    pub collections_included: usize,
+    pub variants_included: usize,
+    pub locations_included: usize,
+    pub pruned_from_source: usize,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconcileIngestOptions {
+    pub batch_id: String,
+    pub primary_role: LocationRole,
+    pub backup_role: LocationRole,
+    pub bind_source: bool,
+    pub stamp_ingest_tags: bool,
+    pub watcher_id: Option<String>,
+    pub match_opts: MatchOptions,
+}
+
+impl Default for ReconcileIngestOptions {
+    fn default() -> Self {
+        Self {
+            batch_id: format!("batch-{}", now_unix_ms()),
+            primary_role: LocationRole::Original,
+            backup_role: LocationRole::BackupCopy,
+            bind_source: false,
+            stamp_ingest_tags: true,
+            watcher_id: None,
+            match_opts: MatchOptions::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileIngestReport {
+    pub target_asset_id: AssetId,
+    pub action: IngestActionKind,
+    pub locations_attached: usize,
+    pub source_retired: bool,
+    pub tags_stamped: usize,
+}
+
+/// Thread-safe `mudroom-io::TransferCommitObserver` bridging transfers directly into `LibraryStore`.
+pub struct LibraryIngestObserver {
+    library: LibraryStore,
+    opts: ReconcileIngestOptions,
+    reports: Mutex<Vec<ReconcileIngestReport>>,
+    errors: Mutex<Vec<String>>,
+}
+
+impl LibraryIngestObserver {
+    pub fn reports(&self) -> Vec<ReconcileIngestReport> {
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn errors(&self) -> Vec<String> {
+        self.errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl TransferCommitObserver for LibraryIngestObserver {
+    fn on_transfer_committed(&self, commit: &CommittedTransfer) {
+        match self.library.reconcile_ingest(commit, &self.opts) {
+            Ok(rep) => {
+                self.reports
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(rep);
+            }
+            Err(err) => {
+                self.errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(redact_uri_credentials(&err.to_string()));
+            }
+        }
+    }
+}
+
+/// Opens a remote catalog hub (`postgres://`, `file://...sqlite`, or `mudroom-io` endpoint).
+pub fn open_remote_hub(
+    uri: &str,
+    catalog_id: &str,
+    pg_password_env: Option<&str>,
+    cfg: &MudroomConfig,
+    readonly: bool,
+) -> Result<(Box<dyn crate::store::CatalogStore>, String)> {
+    let redacted = redact_uri_credentials(uri);
+    if is_postgres_uri(uri) {
+        let pg_cfg = PostgresHubConfig::parse(uri, catalog_id, pg_password_env)?;
+        let store = if readonly {
+            PostgresCatalogStore::connect_readonly(pg_cfg)?
+        } else {
+            PostgresCatalogStore::connect(pg_cfg)?
+        };
+        return Ok((Box::new(store), redacted));
+    }
+
+    let trimmed = uri.trim();
+    if !trimmed.contains("://") {
+        let p = Path::new(trimmed);
+        if is_sqlite_library_file(p)? || p.extension().is_some_and(|e| e == "sqlite" || e == "db") {
+            let store = if readonly {
+                SqliteCatalogStore::open(p)?
+            } else {
+                LibraryStore::open(p)?.catalog
+            };
+            return Ok((
+                Box::new(store),
+                redact_uri_credentials(&format!("file://{}", p.display())),
+            ));
+        }
+    }
+
+    let ep = EndpointUri::parse(trimmed)?;
+    if ep.scheme() == EndpointScheme::File {
+        let p = PathBuf::from(ep.file_path_str()?);
+        if is_sqlite_library_file(&p)? || p.extension().is_some_and(|e| e == "sqlite" || e == "db")
+        {
+            let store = LibraryStore::open(&p)?.catalog;
+            return Ok((Box::new(store), redacted));
+        }
+    }
+
+    let store = TransportCatalogStore::open_with(
+        &ep,
+        catalog_id,
+        &HttpConfig::default(),
+        &cfg.cloud,
+        &cfg.nas,
+    )?;
+    Ok((Box::new(store), redacted))
+}
+
+/// Pure CRDT + `io <-> catalog` reconciliation over an in-memory [`CatalogState`].
+pub fn reconcile_ingest_into_state(
+    state: &mut CatalogState,
+    actor_id: &ActorId,
+    commit: &CommittedTransfer,
+    probed: Option<&ProbedMediaFile>,
+    opts: &ReconcileIngestOptions,
+) -> Result<(Vec<CatalogEvent>, ReconcileIngestReport)> {
+    let mut working = state.clone();
+    let (mut clock, now_ms) = next_clock_for_state(&working, actor_id);
+    let mut events = Vec::new();
+    let mut emit_op = |st: &mut CatalogState, op: CatalogOp| -> Result<()> {
+        let ev = make_event(&mut clock, now_ms, op)?;
+        st.apply_event(&ev)?;
+        events.push(ev);
+        Ok(())
+    };
+
+    let resolved_exact = working.resolve_alias_id(commit.asset_id);
+    let mut target_asset_id = resolved_exact;
+    let action = if working.get_asset(resolved_exact).is_some() {
+        IngestActionKind::AttachedExact
+    } else if let Some(p) = probed {
+        match match_fingerprint_against_state(
+            &working,
+            commit.asset_id,
+            &p.fingerprint,
+            opts.match_opts,
+        ) {
+            MatchOutcome::AutoMatch { candidate } if candidate.is_surrogate => {
+                let target_id = working.resolve_alias_id(candidate.asset_id);
+                emit_op(
+                    &mut working,
+                    CatalogOp::PromoteAsset {
+                        from_id: target_id,
+                        to_id: commit.asset_id,
+                        reason: Some("io_ingest_surrogate_promotion".to_owned()),
+                    },
+                )?;
+                emit_op(
+                    &mut working,
+                    CatalogOp::SetAssetSurrogate {
+                        asset_id: commit.asset_id,
+                        is_surrogate: false,
+                    },
+                )?;
+                target_asset_id = commit.asset_id;
+                IngestActionKind::PromotedSurrogate
+            }
+            _ => {
+                emit_op(
+                    &mut working,
+                    CatalogOp::UpsertAsset {
+                        asset_id: commit.asset_id,
+                        byte_len: Some(commit.byte_len),
+                        format: p.format.clone(),
+                        pair_key: None,
+                    },
+                )?;
+                if !p.fingerprint.is_empty() {
+                    emit_op(
+                        &mut working,
+                        CatalogOp::SetCaptureFingerprint {
+                            asset_id: commit.asset_id,
+                            fingerprint: p.fingerprint.clone(),
+                        },
+                    )?;
+                }
+                IngestActionKind::CreatedAsset
+            }
+        }
+    } else {
+        let ext = commit.source_key.stem_and_ext().1;
+        let format = (!ext.is_empty()).then(|| ext.to_ascii_uppercase());
+        emit_op(
+            &mut working,
+            CatalogOp::UpsertAsset {
+                asset_id: commit.asset_id,
+                byte_len: Some(commit.byte_len),
+                format,
+                pair_key: None,
+            },
+        )?;
+        IngestActionKind::CreatedAsset
+    };
+
+    if let Some(ref cap) = commit.capture
+        && (cap.capture_time.is_some() || cap.camera_make.is_some() || cap.camera_model.is_some())
+        && working
+            .get_asset(target_asset_id)
+            .is_some_and(|a| a.metadata.capture_time.is_none() && a.metadata.camera_model.is_none())
+    {
+        emit_op(
+            &mut working,
+            CatalogOp::SetCaptureInfo {
+                asset_id: target_asset_id,
+                capture_time: cap.capture_time.clone(),
+                camera_make: cap.camera_make.clone(),
+                camera_model: cap.camera_model.clone(),
+                lens: None,
+                orientation: None,
+                gps: None,
+            },
+        )?;
+    }
+
+    let mut locations_attached = 0usize;
+    for (idx, dest) in commit
+        .destinations
+        .iter()
+        .filter(|d| d.status.is_done())
+        .enumerate()
+    {
+        let role = if idx == 0 {
+            opts.primary_role
+        } else {
+            opts.backup_role
+        };
+        let binding = LocationBinding {
+            endpoint_uri: dest.dest_uri.clone(),
+            rel_path: dest.dest_key.clone(),
+            role,
+            present: true,
+            byte_len: Some(commit.byte_len),
+            mtime_ns: commit.mtime_ns,
+            sidecar_path: probed.and_then(|p| p.sidecar_rel_path.clone()),
+            sidecar_blake3: probed.and_then(|p| p.sidecar_blake3),
+        };
+        emit_op(
+            &mut working,
+            CatalogOp::UpsertLocation {
+                asset_id: target_asset_id,
+                binding,
+            },
+        )?;
+        locations_attached += 1;
+    }
+
+    let mut source_retired = false;
+    let src_key = LocationKey {
+        endpoint_uri: commit.source_uri.clone(),
+        rel_path: commit.source_key.clone(),
+    };
+    if commit.mode == TransferMode::Move {
+        // Safety invariant: ONLY retire source LocationBinding after all destinations commit.
+        if commit.source_removed {
+            let had_binding = working
+                .get_asset(target_asset_id)
+                .is_some_and(|a| a.locations.iter().any(|l| l.key() == src_key));
+            if had_binding {
+                emit_op(
+                    &mut working,
+                    CatalogOp::RemoveLocation {
+                        asset_id: target_asset_id,
+                        key: src_key,
+                    },
+                )?;
+            }
+            source_retired = true;
+        }
+    } else if opts.bind_source {
+        let binding = LocationBinding {
+            endpoint_uri: commit.source_uri.clone(),
+            rel_path: commit.source_key.clone(),
+            role: LocationRole::Original,
+            present: true,
+            byte_len: Some(commit.byte_len),
+            mtime_ns: commit.mtime_ns,
+            sidecar_path: None,
+            sidecar_blake3: None,
+        };
+        emit_op(
+            &mut working,
+            CatalogOp::UpsertLocation {
+                asset_id: target_asset_id,
+                binding,
+            },
+        )?;
+        locations_attached += 1;
+    }
+
+    let mut tags_stamped = 0usize;
+    if opts.stamp_ingest_tags {
+        let prov = TagProvenance::Human {
+            actor_id: actor_id.clone(),
+        };
+        emit_op(
+            &mut working,
+            CatalogOp::SetTypedTag {
+                asset_id: target_asset_id,
+                key: TagKey::new("ingest", "batch")?,
+                value: Some(TagValue::Keyword {
+                    value: opts.batch_id.clone(),
+                }),
+                provenance: prov.clone(),
+            },
+        )?;
+        emit_op(
+            &mut working,
+            CatalogOp::SetTypedTag {
+                asset_id: target_asset_id,
+                key: TagKey::new("ingest", "source")?,
+                value: Some(TagValue::Keyword {
+                    value: redact_uri_credentials(commit.source_uri.as_str()),
+                }),
+                provenance: prov.clone(),
+            },
+        )?;
+        emit_op(
+            &mut working,
+            CatalogOp::SetTypedTag {
+                asset_id: target_asset_id,
+                key: TagKey::new("ingest", "at")?,
+                value: Some(TagValue::Timestamp {
+                    utc_ms: commit.committed_at_ms,
+                    offset_minutes: Some(0),
+                }),
+                provenance: prov.clone(),
+            },
+        )?;
+        tags_stamped += 3;
+        if let Some(ref wid) = opts.watcher_id
+            && !wid.trim().is_empty()
+        {
+            emit_op(
+                &mut working,
+                CatalogOp::SetTypedTag {
+                    asset_id: target_asset_id,
+                    key: TagKey::new("ingest", "watcher_id")?,
+                    value: Some(TagValue::Keyword {
+                        value: wid.trim().to_owned(),
+                    }),
+                    provenance: prov,
+                },
+            )?;
+            tags_stamped += 1;
+        }
+    }
+
+    *state = working;
+    Ok((
+        events,
+        ReconcileIngestReport {
+            target_asset_id,
+            action,
+            locations_attached,
+            source_retired,
+            tags_stamped,
+        },
+    ))
+}
+
+/// Computes an idempotent deterministic [`VariantId`] for a displaced concurrent edit conflict.
+pub fn deterministic_conflict_variant_id(
+    original_vid: &VariantId,
+    displaced_ts: &HlcTimestamp,
+) -> VariantId {
+    let input = format!(
+        "{}:{}:{}:{}",
+        original_vid.as_str(),
+        displaced_ts.wall_ms,
+        displaced_ts.logical,
+        displaced_ts.actor_id.as_str()
+    );
+    let hex = blake3::hash(input.as_bytes()).to_hex();
+    VariantId::parse(&format!("vc-{}", &hex[..16])).expect("valid deterministic variant id")
+}
+
+fn variant_effective_hlc(vc: &VariantCrdt) -> Option<HlcTimestamp> {
+    let mut best: Option<HlcTimestamp> = None;
+    let mut consider = |ts: Option<&HlcTimestamp>| {
+        if let Some(t) = ts
+            && best.as_ref().is_none_or(|b| t > b)
+        {
+            best = Some(t.clone());
+        }
+    };
+    consider(vc.edit_delta.as_ref().map(|r| &r.ts));
+    consider(vc.look_profile_id.as_ref().map(|r| &r.ts));
+    consider(vc.active.as_ref().map(|r| &r.ts));
+    consider(vc.name.as_ref().map(|r| &r.ts));
+    for reg in vc.foreign_passthrough.values() {
+        consider(Some(&reg.ts));
+    }
+    best
+}
+
+fn variant_edits_differ(a: &Variant, b: &Variant) -> bool {
+    a.edit_delta != b.edit_delta
+        || a.look_profile_id != b.look_profile_id
+        || a.foreign_passthrough != b.foreign_passthrough
+}
+
+fn collect_virtual_copy_conflict_events(
+    base: &CatalogState,
+    other: &CatalogState,
+    policy: EditConflictPolicy,
+    clock: &mut HlcClock,
+    now_ms: i64,
+) -> Result<(Vec<CatalogEvent>, usize)> {
+    if policy != EditConflictPolicy::PreserveAsVirtualCopy {
+        return Ok((Vec::new(), 0));
+    }
+    let mut events = Vec::new();
+    let mut preserved = 0usize;
+
+    for (raw_other_key, other_ac) in &other.assets {
+        let aid = base.resolve_alias_id(other.resolve_alias_id(raw_other_key.as_asset_id()));
+        let Some(base_ac) = base.assets.get(&AssetKey(aid)) else {
+            continue;
+        };
+        for (vid, other_vc) in &other_ac.variants {
+            let Some(base_vc) = base_ac.variants.get(vid) else {
+                continue;
+            };
+            let Some(base_v) = base_vc.resolve(vid.clone()) else {
+                continue;
+            };
+            let Some(other_v) = other_vc.resolve(vid.clone()) else {
+                continue;
+            };
+            if !variant_edits_differ(&base_v, &other_v) {
+                continue;
+            }
+            let Some(base_ts) = variant_effective_hlc(base_vc) else {
+                continue;
+            };
+            let Some(other_ts) = variant_effective_hlc(other_vc) else {
+                continue;
+            };
+
+            let (displaced_v, displaced_ts) = match other_ts.cmp(&base_ts) {
+                std::cmp::Ordering::Greater => (base_v, base_ts),
+                std::cmp::Ordering::Less => (other_v, other_ts),
+                std::cmp::Ordering::Equal => {
+                    let a = serde_json::to_string(&base_v.edit_delta).unwrap_or_default();
+                    let b = serde_json::to_string(&other_v.edit_delta).unwrap_or_default();
+                    if b > a {
+                        (base_v, base_ts)
+                    } else {
+                        (other_v, other_ts)
+                    }
+                }
+            };
+
+            let conflict_vid = deterministic_conflict_variant_id(vid, &displaced_ts);
+            let already_preserved = base_ac
+                .variants
+                .get(&conflict_vid)
+                .and_then(|vc| vc.resolve(conflict_vid.clone()))
+                .is_some_and(|existing| !variant_edits_differ(&existing, &displaced_v));
+            if already_preserved {
+                continue;
+            }
+
+            let vc_variant = Variant {
+                id: conflict_vid,
+                name: Some(format!("Merged ({})", displaced_ts.actor_id)),
+                is_master: false,
+                look_profile_id: displaced_v.look_profile_id,
+                edit_delta: displaced_v.edit_delta,
+                foreign_passthrough: displaced_v.foreign_passthrough,
+            };
+            events.push(make_event(
+                clock,
+                now_ms,
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: vc_variant,
+                },
+            )?);
+            preserved += 1;
+        }
+    }
+
+    Ok((events, preserved))
+}
+
+fn merge_collections_by_name_into(
+    base: &mut CatalogState,
+    other: &CatalogState,
+    clock: &mut HlcClock,
+    now_ms: i64,
+) -> Result<()> {
+    let base_cols = base.active_collections();
+    for other_col in other.active_collections() {
+        let Some(matching_base) = base_cols.iter().find(|bc| {
+            bc.id != other_col.id
+                && bc.parent_id == other_col.parent_id
+                && bc.name.eq_ignore_ascii_case(&other_col.name)
+                && bc.role == other_col.role
+        }) else {
+            continue;
+        };
+        if let CollectionKind::Static { items } = other_col.kind {
+            for (idx, item) in items.into_iter().enumerate() {
+                let ev = make_event(
+                    clock,
+                    now_ms,
+                    CatalogOp::AddCollectionItem {
+                        collection_id: matching_base.id.clone(),
+                        item,
+                        order_key: (idx + 1) as f64,
+                    },
+                )?;
+                base.apply_event(&ev)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn next_clock_for_state(state: &CatalogState, actor_id: &ActorId) -> (HlcClock, i64) {
+    let now_ms = now_unix_ms();
+    let max_wall = state
+        .actor_watermarks
+        .values()
+        .map(|w| w.wall_ms)
+        .max()
+        .unwrap_or(now_ms)
+        .max(now_ms);
+    let mut clock = HlcClock::new(actor_id.clone(), max_wall);
+    if let Some(wm) = state.actor_watermarks.get(actor_id) {
+        clock.receive(max_wall, wm);
+    }
+    (clock, max_wall)
+}
+
+fn bump_watermark(map: &mut BTreeMap<ActorId, HlcTimestamp>, ts: &HlcTimestamp) {
+    match map.get_mut(&ts.actor_id) {
+        Some(cur) if ts > cur => *cur = ts.clone(),
+        Some(_) => {}
+        None => {
+            map.insert(ts.actor_id.clone(), ts.clone());
+        }
+    }
+}
+
+fn generate_fresh_slice_actor(parent_actor: &ActorId) -> ActorId {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let h = blake3::hash(format!("{}:{nanos}", parent_actor.as_str()).as_bytes());
+    let candidate = format!("field-{}", &h.to_hex()[..10]);
+    ActorId::parse(&candidate).expect("valid slice actor id")
+}
+
+fn join_rel_path(base: &Path, rel: &RelPath) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.components() {
+        out.push(seg);
+    }
+    out
+}
+
+fn rebind_uri_prefix(raw: &str, from: &str, to: &str) -> Option<String> {
+    let from_norm = from.trim().trim_end_matches('/');
+    let to_norm = to.trim().trim_end_matches('/');
+    if from_norm.is_empty() {
+        return None;
+    }
+    let raw_norm = raw.trim_end_matches('/');
+    if raw_norm == from_norm {
+        return Some(to_norm.to_owned());
+    }
+    let prefix_slash = format!("{from_norm}/");
+    raw_norm
+        .strip_prefix(&prefix_slash)
+        .map(|tail| format!("{to_norm}/{tail}"))
+}
+
+fn rebind_endpoint_and_rel(
+    ep: &EndpointUri,
+    rel: &RelPath,
+    from: &str,
+    to: &str,
+) -> Result<Option<(EndpointUri, RelPath)>> {
+    if let Some(new_ep_str) = rebind_uri_prefix(ep.as_str(), from, to) {
+        let new_ep = EndpointUri::parse(&new_ep_str)?;
+        return Ok(Some((new_ep, rel.clone())));
+    }
+    let full = format!("{}/{}", ep.as_str().trim_end_matches('/'), rel.as_str());
+    let from_norm = from.trim().trim_end_matches('/');
+    let to_norm = to.trim().trim_end_matches('/');
+    if full == from_norm || full.starts_with(&format!("{from_norm}/")) {
+        let rest = full
+            .strip_prefix(from_norm)
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let new_ep = EndpointUri::parse(to_norm)?;
+        let new_rel = if rest.is_empty() {
+            rel.clone()
+        } else {
+            RelPath::parse(rest)?
+        };
+        return Ok(Some((new_ep, new_rel)));
+    }
+    Ok(None)
+}
+
+fn infer_location_name(uri: &EndpointUri) -> String {
+    match uri.scheme() {
+        EndpointScheme::File => uri
+            .file_path_str()
+            .ok()
+            .and_then(|p| {
+                Path::new(&p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Local Disk".to_owned()),
+        _ => redact_uri_credentials(uri.as_str()),
+    }
+}
+
+fn is_sqlite_library_file(path: &Path) -> Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    use std::io::Read as _;
+    let mut f = fs::File::open(path)?;
+    let mut hdr = [0u8; 16];
+    let n = f.read(&mut hdr)?;
+    Ok(n >= 16 && &hdr == b"SQLite format 3\0")
+}
+
+fn decode_location_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<LocationRecord>> {
+    let id_str: String = r.get(0)?;
+    let name: String = r.get(1)?;
+    let kind_str: String = r.get(2)?;
+    let redacted_uri: String = r.get(3)?;
+    let volume_identity: Option<String> = r.get(4)?;
+    let role_str: String = r.get(5)?;
+    let auth_binding: Option<String> = r.get(6)?;
+    let reach_json: String = r.get(7)?;
+    let last_online_ms: Option<i64> = r.get(8)?;
+    let indexed_file_count: i64 = r.get(9)?;
+    let indexed_total_bytes: i64 = r.get(10)?;
+
+    Ok((|| {
+        Ok(LocationRecord {
+            id: LocationId::parse(&id_str)?,
+            name,
+            kind: kind_str.parse()?,
+            redacted_uri,
+            volume_identity,
+            role: role_str.parse()?,
+            auth_binding,
+            reachability: serde_json::from_str(&reach_json)?,
+            last_online_ms,
+            indexed_file_count: u64::try_from(indexed_file_count).unwrap_or(0),
+            indexed_total_bytes: u64::try_from(indexed_total_bytes).unwrap_or(0),
+        })
+    })())
+}
+
+fn decode_indexed_file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<IndexedFileRecord>> {
+    let loc_id_str: String = r.get(0)?;
+    let rel_str: String = r.get(1)?;
+    let byte_len: Option<i64> = r.get(2)?;
+    let mtime_ns: Option<i64> = r.get(3)?;
+    let etag: Option<String> = r.get(4)?;
+    let asset_id_str: Option<String> = r.get(5)?;
+    let sidecar_str: Option<String> = r.get(6)?;
+    let sidecar_b3_str: Option<String> = r.get(7)?;
+    let presence_str: String = r.get(8)?;
+    let last_seen_ms: i64 = r.get(9)?;
+
+    Ok((|| {
+        Ok(IndexedFileRecord {
+            location_id: LocationId::parse(&loc_id_str)?,
+            rel_path: RelPath::parse(&rel_str)?,
+            byte_len: byte_len.and_then(|v| u64::try_from(v).ok()),
+            mtime_ns,
+            etag,
+            asset_id: asset_id_str.as_deref().map(AssetId::from_hex).transpose()?,
+            sidecar_path: sidecar_str.as_deref().map(RelPath::parse).transpose()?,
+            sidecar_blake3: sidecar_b3_str
+                .as_deref()
+                .map(AssetId::from_hex)
+                .transpose()?,
+            presence: presence_str.parse()?,
+            last_seen_ms,
+        })
+    })())
+}
+
+fn decode_repo_remote_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<RepoRemoteRecord>> {
+    let name: String = r.get(0)?;
+    let catalog_id: String = r.get(1)?;
+    let kind_str: String = r.get(2)?;
+    let redacted_uri: String = r.get(3)?;
+    let auth_env: Option<String> = r.get(4)?;
+    let role_str: String = r.get(5)?;
+    let auto_sync: i64 = r.get(6)?;
+    let priority: i64 = r.get(7)?;
+    let wm_json: String = r.get(8)?;
+    let last_synced_ms: Option<i64> = r.get(9)?;
+
+    Ok((|| {
+        let mut remote = RepoRemote {
+            name,
+            catalog_id,
+            kind: kind_str.parse()?,
+            redacted_uri,
+            auth_env,
+            role: role_str.parse()?,
+            auto_sync: auto_sync != 0,
+            priority: u16::try_from(priority).unwrap_or(100),
+        };
+        remote.validate()?;
+        let remote_watermarks: BTreeMap<ActorId, HlcTimestamp> = serde_json::from_str(&wm_json)?;
+        Ok(RepoRemoteRecord {
+            remote,
+            remote_watermarks,
+            last_synced_ms,
+        })
+    })())
+}

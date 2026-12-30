@@ -11,19 +11,18 @@ use mudroom_catalog::{
     CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, ColorLabelPolicy,
     ConversionPolicy, ConversionReport, ExportOptions, FidelityTier, Flag, FolderCollectionPolicy,
     HlcClock, ImportOptions, IngestOptions, LinkSuggestionStatus, LocationRole, MatchOptions,
-    ParametricEditPolicy, PgParam, PickRejectPolicy, PostgresCatalogStore, PostgresHubConfig,
-    ProjectedTagSource, Rating, RejectReason, RelinkOptions, SearchSort, SidecarConflictPolicy,
-    SidecarNaming, SmartPredicate, SqliteCatalogStore, TagKey, TagKind, TagPath, TagProvenance,
-    TagValue, TransportCatalogStore, TypedTagProvenanceAction, VirtualCopyPolicy,
-    build_postgres_predicate_sql, convert_catalog, explain_sqlite_predicate_sql,
-    import_with_format, ingest_paths_into_state, project_asset_typed_tags, promote_asset_in_state,
-    redact_uri_credentials, relink_catalog_paths, resolve_link_suggestion, sync_with_events,
+    ParametricEditPolicy, PgParam, PickRejectPolicy, ProjectedTagSource, Rating, RejectReason,
+    RelinkOptions, SearchSort, SidecarConflictPolicy, SidecarNaming, SmartPredicate,
+    SqliteCatalogStore, TagKey, TagKind, TagPath, TagProvenance, TagValue,
+    TypedTagProvenanceAction, VirtualCopyPolicy, build_postgres_predicate_sql, convert_catalog,
+    explain_sqlite_predicate_sql, import_with_format, ingest_paths_into_state, open_remote_hub,
+    project_asset_typed_tags, promote_asset_in_state, relink_catalog_paths,
+    resolve_link_suggestion, sync_with_events,
 };
 use mudroom_core::{
-    AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, parse_query,
-    parse_timestamp_utc_ms,
+    AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, is_postgres_uri, parse_query,
+    parse_timestamp_utc_ms, redact_uri_credentials,
 };
-use mudroom_io::HttpConfig;
 use serde::Serialize;
 
 use crate::style::{Spinner, Theme};
@@ -891,45 +890,56 @@ struct SyncCliReport {
 }
 
 pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
-    match args.cmd {
+    let (loaded_cfg, pg_env, manifest_env) = match &args.cmd {
+        CatalogCmd::Search(a) => (
+            load_cfg(&a.cfg).ok().map(|l| l.config),
+            a.pg_password_env.clone(),
+            None,
+        ),
+        CatalogCmd::Checkout(a) => (
+            load_cfg(&a.cfg).ok().map(|l| l.config),
+            a.pg_password_env.clone(),
+            None,
+        ),
+        CatalogCmd::Sync(a) => (
+            load_cfg(&a.cfg).ok().map(|l| l.config),
+            a.pg_password_env.clone(),
+            CatalogCheckout::open(&a.path, a.cache_db.clone())
+                .ok()
+                .and_then(|c| c.manifest().pg_password_env.clone()),
+        ),
+        _ => (None, None, None),
+    };
+    let redactor = build_catalog_redactor(
+        loaded_cfg.as_ref(),
+        pg_env.as_deref(),
+        manifest_env.as_deref(),
+    );
+
+    let res = match args.cmd {
         CatalogCmd::Inspect(a) => cmd_inspect(a, json),
         CatalogCmd::Init(a) => cmd_init(a, json),
         CatalogCmd::Convert(a) => cmd_convert(a, json),
         CatalogCmd::Merge(a) => cmd_merge(a, json),
         CatalogCmd::Verify(a) => cmd_verify(a, json),
-        CatalogCmd::Search(a) => {
-            let loaded = load_cfg(&a.cfg).ok().map(|l| l.config);
-            let redactor =
-                build_catalog_redactor(loaded.as_ref(), a.pg_password_env.as_deref(), None);
-            cmd_search(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
-        }
+        CatalogCmd::Search(a) => cmd_search(a, json),
         CatalogCmd::Tag(a) => cmd_tag(a, json),
-        CatalogCmd::Checkout(a) => {
-            let loaded = load_cfg(&a.cfg).ok().map(|l| l.config);
-            let redactor =
-                build_catalog_redactor(loaded.as_ref(), a.pg_password_env.as_deref(), None);
-            cmd_checkout(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
-        }
-        CatalogCmd::Sync(a) => {
-            let loaded = load_cfg(&a.cfg).ok().map(|l| l.config);
-            let manifest_env = CatalogCheckout::open(&a.path, a.cache_db.clone())
-                .ok()
-                .and_then(|c| c.manifest().pg_password_env.clone());
-            let redactor = build_catalog_redactor(
-                loaded.as_ref(),
-                a.pg_password_env.as_deref(),
-                manifest_env.as_deref(),
-            );
-            cmd_sync(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
-        }
+        CatalogCmd::Checkout(a) => cmd_checkout(a, json),
+        CatalogCmd::Sync(a) => cmd_sync(a, json),
         CatalogCmd::Ingest(a) => cmd_ingest(a, json),
         CatalogCmd::Relink(a) => cmd_relink(a, json),
         CatalogCmd::Link(a) => cmd_link(a, json),
         CatalogCmd::Promote(a) => cmd_promote(a, json),
-    }
+    };
+    res.map_err(|e| {
+        anyhow!(
+            "{}",
+            redact_uri_credentials(&redactor.scrub(&format!("{e:#}")))
+        )
+    })
 }
 
-fn build_catalog_redactor(
+pub(crate) fn build_catalog_redactor(
     cfg: Option<&MudroomConfig>,
     pg_password_env: Option<&str>,
     manifest_pg_env: Option<&str>,
@@ -946,40 +956,6 @@ fn build_catalog_redactor(
     let cloud = cfg.map_or(&default_cloud, |c| &c.cloud);
     let nas = cfg.map_or(&default_nas, |c| &c.nas);
     Redactor::from_parts(cloud, nas, None, &extra, &|k| std::env::var(k).ok())
-}
-
-fn is_postgres_uri(uri: &str) -> bool {
-    let low = uri.trim().to_ascii_lowercase();
-    low.starts_with("postgres://") || low.starts_with("postgresql://")
-}
-
-fn open_remote_hub(
-    uri: &str,
-    catalog_id: &str,
-    pg_password_env: Option<&str>,
-    cfg: &MudroomConfig,
-    readonly: bool,
-) -> Result<(Box<dyn CatalogStore>, String)> {
-    let redacted = redact_uri_credentials(uri);
-    if is_postgres_uri(uri) {
-        let pg_cfg = PostgresHubConfig::parse(uri, catalog_id, pg_password_env)?;
-        let store = if readonly {
-            PostgresCatalogStore::connect_readonly(pg_cfg)?
-        } else {
-            PostgresCatalogStore::connect(pg_cfg)?
-        };
-        Ok((Box::new(store), redacted))
-    } else {
-        let ep = EndpointUri::parse(uri)?;
-        let store = TransportCatalogStore::open_with(
-            &ep,
-            catalog_id,
-            &HttpConfig::default(),
-            &cfg.cloud,
-            &cfg.nas,
-        )?;
-        Ok((Box::new(store), redacted))
-    }
 }
 
 fn default_catalog_id(path: &Path) -> String {

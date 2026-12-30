@@ -10,6 +10,7 @@ pub mod crdt;
 pub mod darktable;
 pub mod digikam;
 pub mod error;
+pub mod library;
 pub mod lightroom;
 pub mod matching;
 pub mod model;
@@ -47,6 +48,14 @@ pub use digikam::{
     digikam_color_from_code, digikam_pick_from_code,
 };
 pub use error::{CatalogError, Result};
+pub use library::{
+    EditConflictPolicy, LibraryIngestObserver, LibraryInitOptions, LibraryMergeOptions,
+    LibraryMergeReport, LibraryMigrateOptions, LibraryMigrateReport, LibrarySplitOptions,
+    LibrarySplitReport, LibraryStatus, LibraryStore, MigrateTarget, MirrorDirection,
+    MirrorSyncReport, PostgresImportOptions, ReconcileIngestOptions, ReconcileIngestReport,
+    RepoRemoteRecord, SplitMode, deterministic_conflict_variant_id, open_remote_hub,
+    reconcile_ingest_into_state, resolve_default_library_path, resolve_library_path,
+};
 pub use lightroom::{LightroomAdapter, NS_CRS};
 pub use matching::{
     IngestActionKind, IngestItemReport, IngestOptions, IngestReport, MatchCandidate, MatchOptions,

@@ -574,7 +574,7 @@ impl VariantCrdt {
         Ok(())
     }
 
-    fn resolve(&self, id: VariantId) -> Option<Variant> {
+    pub(crate) fn resolve(&self, id: VariantId) -> Option<Variant> {
         if !self.is_active() {
             return None;
         }
