@@ -24,7 +24,7 @@ def run_doctor(target_root: pathlib.Path, *extra_args: str) -> subprocess.Comple
 
 def copy_repo_subset(dst: pathlib.Path) -> None:
     """Copies tracked workspace layout (without .git/target) into a temp directory."""
-    for rel in ("Cargo.toml", "LICENSE", "README.md"):
+    for rel in ("Cargo.toml", "LICENSE", "README.md", "install.sh"):
         shutil.copy2(ROOT / rel, dst / rel)
     for folder in ("crates", "docs", "specs", "verifiers", ".github"):
         shutil.copytree(
@@ -305,6 +305,15 @@ class VerifierDoctorTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("oss-leak-guard", res.stderr)
             self.assertIn("specs/people-search.md", res.stderr)
+
+    def test_install_sh_hermetic(self) -> None:
+        res = subprocess.run(
+            ["bash", str(ROOT / "verifiers" / "test_install.sh")],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
 
 
 if __name__ == "__main__":

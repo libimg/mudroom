@@ -142,7 +142,7 @@ for rel in files:
         has_rust = True
         root_manifest = True
         continue
-    if rel.startswith(("verifiers/", "specs/", ".github/")):
+    if rel == "install.sh" or rel.startswith(("verifiers/", "specs/", ".github/")):
         has_verifiers = True
     if rel.endswith((".rs", ".toml", ".lock")) and rel.startswith("crates/"):
         has_rust = True
@@ -223,6 +223,11 @@ if [[ "${#POSITIONAL[@]}" -gt 0 ]]; then
   if [[ "${TARGET}" == "verifiers" || "${TARGET}" == "verifiers/" || "${TARGET}" == "verifiers/test_verifiers.py" ]]; then
     run_verifier_self_tests
     echo "  ✓ Stage 2 targeted verifier tests passed"
+    exit 0
+  fi
+  if [[ "${TARGET}" == "verifiers/test_install.sh" || "${TARGET}" == "test_install.sh" ]]; then
+    bash "${SCRIPT_DIR}/test_install.sh"
+    echo "  ✓ Stage 2 targeted installer tests passed"
     exit 0
   fi
   RESOLVED="$(resolve_target "${TARGET}")"

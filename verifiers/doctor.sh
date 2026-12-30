@@ -940,7 +940,7 @@ if verifiers_dir.is_dir():
 
 # OSS leak guard across docs, specs, verifiers, workflows, and crates
 leak_scan_files: list[pathlib.Path] = []
-for fixed_rel in ("README.md", "Cargo.toml"):
+for fixed_rel in ("README.md", "Cargo.toml", "install.sh"):
     p = root / fixed_rel
     if p.is_file():
         leak_scan_files.append(p)

@@ -20,7 +20,8 @@ the single machine-readable inventory of every Mudroom capability across:
 - `crates/mudroom-catalog`: distributed CRDT catalog model, HLC/NDJSON event log,
   lossless `.xmp` sidecar codec, and adapter/fidelity contract.
 - Active/planned waves (`mudroom-ui`) and GitHub Actions
-  workflows (`.github/workflows/ci.yml`, `.github/workflows/bench.yml`).
+  workflows (`.github/workflows/ci.yml`, `.github/workflows/bench.yml`,
+  `.github/workflows/release.yml`), plus `install.sh` (`verifiers/test_install.sh`).
 
 Every feature records `id`, `title`, `surface`, `category`, `tier`, `status`,
 `priority`, `paths`, `owner_ref`, and 3-layer test coverage (`l1_unit`, `l2_ui`,

@@ -29,10 +29,15 @@ Examples:
 Install / update:
   curl -fsSL https://suo.is/mud | sh";
 
+pub(crate) const CLI_VERSION: &str = match option_env!("MUDROOM_RELEASE_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
 #[command(
     name = "mud",
-    version,
+    version = CLI_VERSION,
     about = "Fast, local-first photo ingest, catalog sync, and GPU UI over libimg",
     help_template = "{name} {version} - {about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}",
     after_help = ROOT_EXAMPLES

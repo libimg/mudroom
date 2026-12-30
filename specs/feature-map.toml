@@ -651,6 +651,7 @@ paths = [
   "verifiers/doctor.sh",
   "verifiers/compile.sh",
   "verifiers/test.sh",
+  "verifiers/test_install.sh",
   "verifiers/test_verifiers.py",
   "docs/SPEC.md",
   "docs/ADAPTERS.md",
@@ -658,9 +659,24 @@ paths = [
 ]
 owner_ref = "verifiers"
 [feature.test_layers]
-l1_unit = ["verifiers/test_verifiers.py"]
+l1_unit = ["verifiers/test_verifiers.py", "verifiers/test_install.sh"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/ci.yml"]
+
+[[feature]]
+id = "tool.installer"
+title = "POSIX one-line installer (suo.is/mud, install.sh) for --release and --head with SHA-256, tar safety, and install.json receipt"
+surface = "cli"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["install.sh"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["verifiers/test_install.sh"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/ci.yml", ".github/workflows/release.yml"]
 
 [[feature]]
 id = "workflow.ci"
@@ -691,6 +707,21 @@ owner_ref = "crates/mudroom-transport"
 l1_unit = ["crates/mudroom-transport/tests/throughput_correctness.rs"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/bench.yml"]
+
+[[feature]]
+id = "workflow.release"
+title = "GitHub Actions Release (4-target mud tarballs, .sha256, consolidated SHA256SUMS, install.sh)"
+surface = "sdk"
+category = "workflow"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/release.yml", "install.sh"]
+owner_ref = "verifiers"
+[feature.test_layers]
+l1_unit = ["verifiers/test_install.sh"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/release.yml"]
 
 # --- Catalog crate (mudroom-catalog) ---
 

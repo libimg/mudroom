@@ -273,7 +273,7 @@ fn resolve_channel(args: &UpgradeArgs, receipt: Option<&InstallReceipt>) -> Inst
 }
 
 fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    crate::CLI_VERSION
 }
 
 fn current_target_triple() -> Result<&'static str> {
