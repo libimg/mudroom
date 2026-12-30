@@ -12,7 +12,7 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 | :--- | :--- |
 | `crates/mudroom-core` | Strictly zero-I/O transport, watcher, and transform domain types (native + `wasm32-unknown-unknown`), `.mudroom.toml` rule configuration with `ResourcePreset` (`quiet`/`balanced`/`ludicrous`), `FastCopyMode` (`auto`/`always`/`never`), strict human byte/rate parsers, and deterministic `PathTransform` with fail-closed traversal jail. |
 | `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://`, pooled `http(s)://`, vendor-SDK-free cloud adapters (`s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`) over a shared origin-pinned `ureq` REST/auth layer, and pure-Rust `sftp://` / `smb://` adapters, scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + remote `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
-| `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, `bench`, `doctor`, `catalog`, and `ui` (`--web` for the installable `wasm32` PWA + HTTP/SSE server; `--json` across automation subcommands plus `--config` / `--no-config` auto-discovery and `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `copy`/`move`/`watch`/`bench`). |
+| `crates/mudroom-cli` | Thin `mudroom` binary exposing `io` (`plan`, `copy` / `cp`, `move` / `mv`, `watch`, `preview-remote`, `status`, `bench`), `catalog`, `doctor`, and `ui` (`--web` for the installable `wasm32` PWA + HTTP/SSE server; `--json` across automation subcommands plus `--config` / `--no-config` auto-discovery and `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `io copy`/`io move`/`io watch`/`io bench`). |
 
 ## Architecture Highlights
 
@@ -25,37 +25,37 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 
 ```bash
 # Preview destination paths without copying bytes
-cargo run -p mudroom-cli -- plan file:///path/to/card file:///path/to/archive \
+cargo run -p mudroom-cli -- io plan file:///path/to/card file:///path/to/archive \
   --template "{yyyy}/{mm}/{dd}/{camera}/{stem}.{ext_lower}" --json
 
-# Copy 1-to-N with durable checkpoint/resume journal
-cargo run -p mudroom-cli -- copy file:///path/to/card \
+# Copy 1-to-N with durable checkpoint/resume journal (alias: `io cp`)
+cargo run -p mudroom-cli -- io copy file:///path/to/card \
   file:///path/to/nvme file:///path/to/backup \
   --db ./mudroom.db --template "{yyyy}/{mm}/{dd}/{stem}.{ext_lower}"
 
 # Watch a local directory or HTTP index and ingest once files stabilize
-cargo run -p mudroom-cli -- watch file:///path/to/drop file:///path/to/archive \
+cargo run -p mudroom-cli -- io watch file:///path/to/drop file:///path/to/archive \
   --db ./mudroom.db --quiescence-ms 500
 
 # Probe a remote object over HTTP Range without downloading the full file
-cargo run -p mudroom-cli -- preview-remote https://example.com/photos/frame.jpg --json
+cargo run -p mudroom-cli -- io preview-remote https://example.com/photos/frame.jpg --json
 
 # Inspect transport journal status
-cargo run -p mudroom-cli -- status --db ./mudroom.db --json
+cargo run -p mudroom-cli -- io status --db ./mudroom.db --json
 
 # Run deterministic baseline transport benchmarks
-cargo run --release -p mudroom-cli -- bench --iterations 3
+cargo run --release -p mudroom-cli -- io bench --iterations 3
 
 # Validate active config, audit env-var bindings (secrets never printed), and probe endpoints read-only
 cargo run -p mudroom-cli -- doctor --json
 cargo run -p mudroom-cli -- doctor file:///path/to/card s3://my-bucket --s3-region us-west-2
 
 # Copy from SFTP (fail-closed known_hosts; key, SSH_AUTH_SOCK, or password env var)
-SFTP_PW=... cargo run -p mudroom-cli -- copy sftp://alice@nas.local/photos \
+SFTP_PW=... cargo run -p mudroom-cli -- io copy sftp://alice@nas.local/photos \
   file:///path/to/archive --sftp-password-env SFTP_PW
 
 # Copy to SMB2/3 (embedded URI passwords are rejected; credentials come from env var)
-SMB_PW=... cargo run -p mudroom-cli -- copy file:///path/to/card \
+SMB_PW=... cargo run -p mudroom-cli -- io copy file:///path/to/card \
   "smb://WORKGROUP;alice@nas.local/photos/2026" --smb-password-env SMB_PW
 
 # Launch the native wgpu GPU UI (pre-populated from discovered .mudroom.toml; optional --catalog)
@@ -68,7 +68,7 @@ cargo run -p mudroom-cli -- ui --web --catalog /path/to/catalog --open
 
 ## Configuration & Preflight (`doctor`)
 
-When `--config` is omitted (for `plan`, `copy`, `move`, `watch`, `preview-remote`, `bench`, and `doctor`), `mudroom` resolves configuration in strict precedence order:
+When `--config` is omitted (for `io plan`, `io copy`, `io move`, `io watch`, `io preview-remote`, `io bench`, and `doctor`), `mudroom` resolves configuration in strict precedence order:
 
 1. `--config <path>` — explicit CLI flag (fails closed if missing, unreadable, or invalid).
 2. `$MUDROOM_CONFIG` — if set and non-empty (fails closed if missing, unreadable, or invalid).

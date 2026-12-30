@@ -35,7 +35,7 @@ pub(crate) struct DoctorArgs {
     #[command(flatten)]
     nas: NasArgs,
     #[command(flatten)]
-    cloud: CloudArgs,
+    cloud: Box<CloudArgs>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

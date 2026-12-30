@@ -14,8 +14,9 @@ the single machine-readable inventory of every Mudroom capability across:
   `bench`, and all 11 transport backends (`file://`, `http(s)://`, `s3://`,
   `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`,
   `sftp://`, `smb://`).
-- `crates/mudroom-cli`: config discovery and all `Cmd` subcommands (`plan`,
-  `copy`, `move`, `watch`, `preview-remote`, `status`, `bench`, `doctor`).
+- `crates/mudroom-cli`: config discovery and all `Cmd` subcommands (`io`
+  [`plan`, `copy`/`cp`, `move`/`mv`, `watch`, `preview-remote`, `status`,
+  `bench`], `catalog`, `doctor`, `ui`).
 - `crates/mudroom-catalog`: distributed CRDT catalog model, HLC/NDJSON event log,
   lossless `.xmp` sidecar codec, and adapter/fidelity contract.
 - Active/planned waves (`mudroom-ui`) and GitHub Actions

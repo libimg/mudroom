@@ -137,6 +137,7 @@ fn cli_box_to_onedrive_copy_preview_and_credential_isolation() {
 
     let out = mudroom_bin()
         .args([
+            "io",
             "copy",
             "--json",
             "box://0",
@@ -168,6 +169,7 @@ fn cli_box_to_onedrive_copy_preview_and_credential_isolation() {
 
     let prev = mudroom_bin()
         .args([
+            "io",
             "preview-remote",
             "--json",
             "box://0/a.bin",
@@ -189,6 +191,7 @@ fn cli_box_to_onedrive_copy_preview_and_credential_isolation() {
 
     let bad = mudroom_bin()
         .args([
+            "io",
             "copy",
             "box://0",
             "onedrive://me/Out",

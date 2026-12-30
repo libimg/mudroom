@@ -405,14 +405,29 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "cli.plan"
-title = "mudroom plan dry-run transfer command"
+id = "cli.io"
+title = "mudroom io grouped transfer and transport I/O subcommands (plan, copy/cp, move/mv, watch, preview-remote, status, bench)"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/io.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/io.rs", "crates/mudroom-cli/tests/cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "cli.io.plan"
+title = "mudroom io plan dry-run transfer command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/io.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
@@ -420,14 +435,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "cli.copy"
-title = "mudroom copy 1->N verified transfer command"
+id = "cli.io.copy"
+title = "mudroom io copy (cp) 1->N verified transfer command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/io.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
@@ -435,14 +450,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
 
 [[feature]]
-id = "cli.move"
-title = "mudroom move copy-then-remove transfer command"
+id = "cli.io.move"
+title = "mudroom io move (mv) copy-then-remove transfer command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/io.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
@@ -450,14 +465,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "cli.watch"
-title = "mudroom watch quiescence-gated ingest daemon command"
+id = "cli.io.watch"
+title = "mudroom io watch quiescence-gated ingest daemon command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/io.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
@@ -465,14 +480,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "cli.preview-remote"
-title = "mudroom preview-remote bounded HTTP Range header probe command"
+id = "cli.io.preview-remote"
+title = "mudroom io preview-remote bounded HTTP Range header probe command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/io.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
@@ -480,14 +495,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
 
 [[feature]]
-id = "cli.status"
-title = "mudroom status read-only SQLite WAL journal inspection command"
+id = "cli.io.status"
+title = "mudroom io status read-only SQLite WAL journal inspection command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/io.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
@@ -495,14 +510,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "cli.bench"
-title = "mudroom bench deterministic transport benchmark command"
+id = "cli.io.bench"
+title = "mudroom io bench deterministic transport benchmark command"
 surface = "cli"
 category = "cli"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/io.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]

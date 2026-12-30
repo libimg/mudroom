@@ -26,9 +26,10 @@ fn cli_plan_copy_status_move_and_watch_json() {
     fs::write(src.join("SHOT_01.DNG"), data).unwrap();
     fs::write(src.join("skip.tmp"), b"ignore me").unwrap();
 
-    // 1. plan --json
+    // 1. io plan --json
     let out = mudroom_bin()
         .args([
+            "io",
             "plan",
             src.to_str().unwrap(),
             dst1.to_str().unwrap(),
@@ -51,9 +52,10 @@ fn cli_plan_copy_status_move_and_watch_json() {
     assert_eq!(plan["skipped"].as_array().unwrap().len(), 1);
     assert!(!dst1.exists(), "plan must not create destinations");
 
-    // 2. copy --json (1 -> 2)
+    // 2. io copy --json (1 -> 2)
     let out = mudroom_bin()
         .args([
+            "io",
             "copy",
             src.to_str().unwrap(),
             dst1.to_str().unwrap(),
@@ -79,9 +81,10 @@ fn cli_plan_copy_status_move_and_watch_json() {
     assert_eq!(fs::read(dst1.join("ingest/SHOT_01.dng")).unwrap(), data);
     assert_eq!(fs::read(dst2.join("ingest/SHOT_01.dng")).unwrap(), data);
 
-    // 3. status --json with status filter
+    // 3. io status --json with status filter
     let out = mudroom_bin()
         .args([
+            "io",
             "status",
             "--db",
             db.to_str().unwrap(),
@@ -101,10 +104,11 @@ fn cli_plan_copy_status_move_and_watch_json() {
     assert_eq!(status["summary"]["committed"], 2);
     assert_eq!(status["transfers"].as_array().unwrap().len(), 2);
 
-    // 4. move --json (copies to dst3 and removes source)
+    // 4. io move --json (copies to dst3 and removes source)
     let dst3 = dir.path().join("dst3");
     let out = mudroom_bin()
         .args([
+            "io",
             "move",
             src.to_str().unwrap(),
             dst3.to_str().unwrap(),
@@ -124,13 +128,14 @@ fn cli_plan_copy_status_move_and_watch_json() {
     assert!(!src.join("SHOT_01.DNG").exists());
     assert_eq!(fs::read(dst3.join("SHOT_01.DNG")).unwrap(), data);
 
-    // 5. watch --max-events 1 --json
+    // 5. io watch --max-events 1 --json
     let drop_dir = dir.path().join("drop");
     let watch_dst = dir.path().join("watch_dst");
     fs::create_dir_all(&drop_dir).unwrap();
     fs::write(drop_dir.join("new.jpg"), b"fresh-frame").unwrap();
     let out = mudroom_bin()
         .args([
+            "io",
             "watch",
             drop_dir.to_str().unwrap(),
             watch_dst.to_str().unwrap(),
@@ -208,7 +213,14 @@ fn cli_preview_remote_reads_only_probe_range() {
 
     let url = format!("http://{addr}/photos/frame.bin");
     let out = mudroom_bin()
-        .args(["preview-remote", &url, "--probe-bytes", "4096", "--json"])
+        .args([
+            "io",
+            "preview-remote",
+            &url,
+            "--probe-bytes",
+            "4096",
+            "--json",
+        ])
         .output()
         .unwrap();
 
@@ -239,9 +251,9 @@ fn cli_bearer_token_origin_isolation_sequential_and_readonly_db() {
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("a.bin"), b"abc").unwrap();
 
-    // 1. status --db and plan --db must not create a missing SQLite file.
+    // 1. io status --db and io plan --db must not create a missing SQLite file.
     let st = mudroom_bin()
-        .args(["status", "--db"])
+        .args(["io", "status", "--db"])
         .arg(&missing_db)
         .output()
         .unwrap();
@@ -249,7 +261,7 @@ fn cli_bearer_token_origin_isolation_sequential_and_readonly_db() {
     assert!(!missing_db.exists());
 
     let pl = mudroom_bin()
-        .args(["plan", "--json"])
+        .args(["io", "plan", "--json"])
         .arg(&src)
         .arg(&dst)
         .arg("--db")
@@ -265,7 +277,7 @@ fn cli_bearer_token_origin_isolation_sequential_and_readonly_db() {
 
     // 2. `--sequential` before positional args must not swallow `<src>`.
     let cp = mudroom_bin()
-        .args(["copy", "--sequential"])
+        .args(["io", "copy", "--sequential"])
         .arg(&src)
         .arg(&dst)
         .output()
@@ -281,6 +293,7 @@ fn cli_bearer_token_origin_isolation_sequential_and_readonly_db() {
     let cross = mudroom_bin()
         .env("MUDROOM_TEST_TOK", "secret-token")
         .args([
+            "io",
             "copy",
             "http://example.invalid/a",
             "https://example.invalid/b",
@@ -300,6 +313,7 @@ fn cli_bearer_token_origin_isolation_sequential_and_readonly_db() {
     let multi_dest = mudroom_bin()
         .env("MUDROOM_TEST_TOK", "secret-token")
         .args([
+            "io",
             "copy",
             src.to_str().unwrap(),
             "https://a.invalid/",
@@ -380,6 +394,7 @@ fn cli_bearer_token_origin_isolation_sequential_and_readonly_db() {
     let out = mudroom_bin()
         .env("MUDROOM_TEST_TOK", "secret-token")
         .args([
+            "io",
             "copy",
             &src_url,
             &dst_url,
@@ -415,6 +430,7 @@ fn cli_bench_quick_json_smoke() {
     let dir = TempDir::new().unwrap();
     let out = mudroom_bin()
         .args([
+            "io",
             "bench",
             "--quick",
             "--iterations",
@@ -477,7 +493,7 @@ fn cli_bench_quick_json_smoke() {
     );
 
     let zero = mudroom_bin()
-        .args(["bench", "--quick", "--iterations", "0"])
+        .args(["io", "bench", "--quick", "--iterations", "0"])
         .output()
         .unwrap();
     assert!(!zero.status.success());
@@ -495,7 +511,7 @@ fn cli_wave3_tuning_flags_across_subcommands() {
     fs::write(src.join("a.bin"), vec![0x5au8; 8192]).unwrap();
 
     let cp = mudroom_bin()
-        .args(["copy", "--json"])
+        .args(["io", "copy", "--json"])
         .args([&src, &dst1])
         .args([
             "--preset",
@@ -527,7 +543,7 @@ fn cli_wave3_tuning_flags_across_subcommands() {
 
     // --fast-copy always fails explicitly on 1->2 fanout.
     let bad_fc = mudroom_bin()
-        .args(["copy", "--fast-copy", "always"])
+        .args(["io", "copy", "--fast-copy", "always"])
         .args([&src, &dst2, &dst3])
         .output()
         .unwrap();
@@ -535,7 +551,7 @@ fn cli_wave3_tuning_flags_across_subcommands() {
 
     // watch accepts all tuning flags.
     let wt = mudroom_bin()
-        .args(["watch", "--json"])
+        .args(["io", "watch", "--json"])
         .args([&src, &dst4])
         .args([
             "--preset",
@@ -568,7 +584,7 @@ fn cli_wave3_tuning_flags_across_subcommands() {
 
     // move with --fast-copy always on 1->1 same-FS uses kernel copy.
     let mv = mudroom_bin()
-        .args(["move", "--json"])
+        .args(["io", "move", "--json"])
         .args([&src, &dst2])
         .args([
             "--preset",
@@ -594,12 +610,12 @@ fn cli_wave3_tuning_flags_across_subcommands() {
 
     // bench accepts tuning flags & rejects malformed human values.
     for args in [
-        vec!["bench", "--max-ram", "bogus"],
-        vec!["bench", "--max-mbps", "500KB/s"],
-        vec!["bench", "--fast-copy", "maybe"],
-        vec!["bench", "--preset", "warp"],
-        vec!["bench", "--stripe-threshold", "0"],
-        vec!["bench", "--max-iops", "0"],
+        vec!["io", "bench", "--max-ram", "bogus"],
+        vec!["io", "bench", "--max-mbps", "500KB/s"],
+        vec!["io", "bench", "--fast-copy", "maybe"],
+        vec!["io", "bench", "--preset", "warp"],
+        vec!["io", "bench", "--stripe-threshold", "0"],
+        vec!["io", "bench", "--max-iops", "0"],
     ] {
         let out = mudroom_bin().args(&args).output().unwrap();
         assert!(!out.status.success(), "should fail: {args:?}");
@@ -612,9 +628,9 @@ fn cli_nas_flags_and_credential_guards() {
     let dst = dir.path().join("dst");
     let dst_s = dst.to_str().unwrap();
 
-    // Help exposes SFTP/SMB flags on copy and preview-remote.
+    // Help exposes SFTP/SMB flags on io copy and io preview-remote.
     for sub in ["copy", "preview-remote"] {
-        let out = mudroom_bin().args([sub, "--help"]).output().unwrap();
+        let out = mudroom_bin().args(["io", sub, "--help"]).output().unwrap();
         assert!(out.status.success());
         let text = String::from_utf8_lossy(&out.stdout);
         for flag in [
@@ -625,7 +641,7 @@ fn cli_nas_flags_and_credential_guards() {
             "--smb-password-env",
             "--smb-domain",
         ] {
-            assert!(text.contains(flag), "{sub} --help missing {flag}");
+            assert!(text.contains(flag), "io {sub} --help missing {flag}");
         }
     }
 
@@ -634,7 +650,10 @@ fn cli_nas_flags_and_credential_guards() {
         "sftp://alice:topsecret@nas.invalid/photos",
         "smb://DOM;alice:topsecret@nas.invalid/share/photos",
     ] {
-        let out = mudroom_bin().args(["plan", uri, dst_s]).output().unwrap();
+        let out = mudroom_bin()
+            .args(["io", "plan", uri, dst_s])
+            .output()
+            .unwrap();
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -649,7 +668,7 @@ fn cli_nas_flags_and_credential_guards() {
         ("--smb-password-env", "smb://alice@nas.invalid/share"),
     ] {
         let out = mudroom_bin()
-            .args(["plan", uri, dst_s, flag, "p@ss!word"])
+            .args(["io", "plan", uri, dst_s, flag, "p@ss!word"])
             .output()
             .unwrap();
         assert!(!out.status.success());
@@ -660,6 +679,7 @@ fn cli_nas_flags_and_credential_guards() {
     // Cross-origin shared and dest password-env guards.
     for args in [
         vec![
+            "io",
             "copy",
             "sftp://a.invalid/x",
             "sftp://b.invalid/y",
@@ -667,6 +687,7 @@ fn cli_nas_flags_and_credential_guards() {
             "MUDROOM_TEST_PW",
         ],
         vec![
+            "io",
             "copy",
             dst_s,
             "sftp://a.invalid/x",
@@ -675,6 +696,7 @@ fn cli_nas_flags_and_credential_guards() {
             "MUDROOM_TEST_PW",
         ],
         vec![
+            "io",
             "copy",
             "smb://a.invalid/s1",
             "smb://b.invalid/s2",
@@ -682,6 +704,7 @@ fn cli_nas_flags_and_credential_guards() {
             "MUDROOM_TEST_PW",
         ],
         vec![
+            "io",
             "copy",
             dst_s,
             "smb://a.invalid/s1",
@@ -705,7 +728,7 @@ fn cli_nas_flags_and_credential_guards() {
 
     // Missing/unset password env fails closed before connecting.
     let out = mudroom_bin()
-        .args(["plan", "smb://alice@nas.invalid/share", dst_s])
+        .args(["io", "plan", "smb://alice@nas.invalid/share", dst_s])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -714,6 +737,7 @@ fn cli_nas_flags_and_credential_guards() {
     let out = mudroom_bin()
         .env_remove("MUDROOM_UNSET_NAS_PW")
         .args([
+            "io",
             "plan",
             "sftp://alice@nas.invalid/photos",
             dst_s,
@@ -745,7 +769,7 @@ fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
     )
     .unwrap();
     let cp = mudroom_bin()
-        .args(["copy", "--json", "--config"])
+        .args(["io", "copy", "--json", "--config"])
         .arg(&cfg)
         .args(["--preset", "quiet"])
         .args([&src, &dst1])
@@ -764,7 +788,7 @@ fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
     assert_eq!(v["stats"]["kernel_copies"], 0);
 
     let bad_fc = mudroom_bin()
-        .args(["copy", "--config"])
+        .args(["io", "copy", "--config"])
         .arg(&cfg)
         .args(["--preset", "quiet", "--fast-copy", "always"])
         .args([&src, &dst2])
@@ -867,6 +891,7 @@ fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
 
     let out = mudroom_bin()
         .args([
+            "io",
             "copy",
             "--json",
             "s3://src",
@@ -897,6 +922,7 @@ fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
 
     let prev = mudroom_bin()
         .args([
+            "io",
             "preview-remote",
             "--json",
             "s3://src/a.bin",
@@ -920,6 +946,7 @@ fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
     // Refuse sharing Azure SAS across distinct Azure accounts.
     let cross = mudroom_bin()
         .args([
+            "io",
             "copy",
             "az://acct1/src",
             "az://acct2/dst",
@@ -940,7 +967,7 @@ fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
 
     // Reject secret query strings in cloud URIs.
     let bad_uri = mudroom_bin()
-        .args(["copy", "s3://src?sig=secret", "file:///tmp/nope"])
+        .args(["io", "copy", "s3://src?sig=secret", "file:///tmp/nope"])
         .output()
         .unwrap();
     assert!(!bad_uri.status.success());
@@ -1052,6 +1079,7 @@ fn cli_copy_gdrive_to_dropbox_isolates_credentials() {
     // (MUDROOM_DROPBOX_ENDPOINT, MUDROOM_DROPBOX_TOKEN), plus ignores --bearer-token-env.
     let out = mudroom_bin()
         .args([
+            "io",
             "copy",
             "gdrive://my-drive/in",
             "dropbox:///out",
@@ -1095,4 +1123,200 @@ fn cli_copy_gdrive_to_dropbox_isolates_credentials() {
         !da.is_empty() && da.iter().all(|a| a == "Bearer db-secret-222"),
         "{da:?}"
     );
+}
+
+#[test]
+fn cli_io_grammar_aliases_global_json_and_flat_removal() {
+    // 1. Top-level `--help` lists only `io`, `catalog`, `doctor`, `ui` (no flat transfer verbs).
+    let top_help = mudroom_bin().arg("--help").output().unwrap();
+    assert!(top_help.status.success());
+    let top_text = String::from_utf8_lossy(&top_help.stdout);
+    let commands_section = top_text
+        .split("Commands:")
+        .nth(1)
+        .expect("Commands section in --help");
+    let first_tokens: Vec<&str> = commands_section
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    for cmd in ["io", "catalog", "doctor", "ui"] {
+        assert!(
+            first_tokens.contains(&cmd),
+            "top-level --help missing `{cmd}` in:\n{commands_section}"
+        );
+    }
+    for removed in [
+        "plan",
+        "copy",
+        "move",
+        "watch",
+        "preview-remote",
+        "status",
+        "bench",
+    ] {
+        assert!(
+            !first_tokens.contains(&removed),
+            "removed flat command `{removed}` still in top-level --help:\n{commands_section}"
+        );
+    }
+
+    // 2. `mudroom io --help` exposes all 7 transfer/IO subcommands plus `cp` and `mv` aliases.
+    let io_help = mudroom_bin().args(["io", "--help"]).output().unwrap();
+    assert!(io_help.status.success());
+    let io_text = String::from_utf8_lossy(&io_help.stdout);
+    let io_commands = io_text
+        .split("Commands:")
+        .nth(1)
+        .expect("Commands section in io --help");
+    let io_tokens: Vec<&str> = io_commands
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    for sub in [
+        "plan",
+        "copy",
+        "move",
+        "watch",
+        "preview-remote",
+        "status",
+        "bench",
+    ] {
+        assert!(
+            io_tokens.contains(&sub),
+            "mudroom io --help missing `{sub}` in:\n{io_commands}"
+        );
+    }
+    assert!(io_text.contains("[alias: cp]"), "{io_text}");
+    assert!(io_text.contains("[alias: mv]"), "{io_text}");
+
+    // 3. Flat top-level transfer invocations fail cleanly with clap exit code 2.
+    for flat in [
+        "plan",
+        "copy",
+        "cp",
+        "move",
+        "mv",
+        "watch",
+        "preview-remote",
+        "status",
+        "bench",
+    ] {
+        let out = mudroom_bin().args([flat, "--help"]).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "flat command `mudroom {flat}` should be rejected with exit code 2"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("unrecognized subcommand"), "{err}");
+    }
+
+    // 4. Global `--json` works before `io` as well as after subcommands, and `cp`/`mv` aliases work.
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let dst_cp = dir.path().join("dst_cp");
+    let dst_mv = dir.path().join("dst_mv");
+    let bench_dir = dir.path().join("bench");
+    let db = dir.path().join("io.db");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&bench_dir).unwrap();
+    fs::write(src.join("frame.dng"), b"alias-raw").unwrap();
+
+    let plan = mudroom_bin()
+        .args([
+            "--json",
+            "io",
+            "plan",
+            "--no-config",
+            src.to_str().unwrap(),
+            dst_cp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan_v: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan_v["items"].as_array().unwrap().len(), 1);
+
+    let cp = mudroom_bin()
+        .args([
+            "--json",
+            "io",
+            "cp",
+            "--no-config",
+            src.to_str().unwrap(),
+            dst_cp.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cp.stderr)
+    );
+    let cp_v: Value = serde_json::from_slice(&cp.stdout).unwrap();
+    assert_eq!(cp_v["files_succeeded"], 1);
+    assert_eq!(fs::read(dst_cp.join("frame.dng")).unwrap(), b"alias-raw");
+
+    let status = mudroom_bin()
+        .args(["--json", "io", "status", "--db", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let st_v: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(st_v["summary"]["committed"], 1);
+
+    let mv = mudroom_bin()
+        .args([
+            "--json",
+            "io",
+            "mv",
+            "--no-config",
+            src.to_str().unwrap(),
+            dst_mv.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mv.stderr)
+    );
+    let mv_v: Value = serde_json::from_slice(&mv.stdout).unwrap();
+    assert_eq!(mv_v["files_succeeded"], 1);
+    assert!(!src.join("frame.dng").exists());
+    assert_eq!(fs::read(dst_mv.join("frame.dng")).unwrap(), b"alias-raw");
+
+    let bench = mudroom_bin()
+        .args([
+            "--json",
+            "io",
+            "bench",
+            "--no-config",
+            "--quick",
+            "--iterations",
+            "1",
+            "--work-dir",
+        ])
+        .arg(&bench_dir)
+        .output()
+        .unwrap();
+    assert!(
+        bench.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bench.stderr)
+    );
+    let bench_v: Value = serde_json::from_slice(&bench.stdout).unwrap();
+    assert_eq!(bench_v["quick"], true);
 }

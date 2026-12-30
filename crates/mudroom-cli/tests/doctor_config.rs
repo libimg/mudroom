@@ -118,6 +118,7 @@ fn cli_config_autodiscovery_precedence_no_config_bench_and_fail_closed() {
 
     let plan_out = mudroom_clean(&cwd, &home, &xdg)
         .args([
+            "io",
             "plan",
             src.to_str().unwrap(),
             dst.to_str().unwrap(),
@@ -145,9 +146,9 @@ fn cli_config_autodiscovery_precedence_no_config_bench_and_fail_closed() {
         "expected ambiguity warning when both .mudroom.toml and mudroom.toml exist"
     );
 
-    // bench respects .mudroom.toml [transport] preset = "quiet" and --no-config skips it.
+    // io bench respects .mudroom.toml [transport] preset = "quiet" and --no-config skips it.
     let bench_quiet = mudroom_clean(&cwd, &home, &xdg)
-        .args(["bench", "--quick", "--iterations", "1", "--json"])
+        .args(["io", "bench", "--quick", "--iterations", "1", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -160,6 +161,7 @@ fn cli_config_autodiscovery_precedence_no_config_bench_and_fail_closed() {
 
     let bench_nocfg = mudroom_clean(&cwd, &home, &xdg)
         .args([
+            "io",
             "bench",
             "--no-config",
             "--quick",
