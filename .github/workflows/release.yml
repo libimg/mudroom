@@ -145,9 +145,71 @@ jobs:
           sh -n install.sh
           python3 verifiers/test_verifiers.py
 
+  pwa-dist:
+    name: Build PWA Bundle (wasm32)
+    needs: [prepare]
+    if: needs.prepare.outputs.skip_release != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-pwa-dist
+
+      - name: Install wasm-bindgen-cli matching Cargo.lock
+        run: |
+          set -euo pipefail
+          wb_ver="$(python3 -c 'import pathlib, tomllib; data = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8")); print(next(p["version"] for p in data["package"] if p["name"] == "wasm-bindgen"))')"
+          echo "Using wasm-bindgen-cli v${wb_ver}"
+          wb_url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${wb_ver}/wasm-bindgen-${wb_ver}-x86_64-unknown-linux-musl.tar.gz"
+          wb_sha_url="${wb_url}.sha256sum"
+          tmp_wb="${RUNNER_TEMP}/wasm-bindgen"
+          rm -rf "${tmp_wb}"
+          mkdir -p "${tmp_wb}" "${HOME}/.local/bin"
+          if curl -fsSL "${wb_url}" -o "${tmp_wb}/wb.tar.gz" && curl -fsSL "${wb_sha_url}" -o "${tmp_wb}/wb.tar.gz.sha256sum"; then
+            (cd "${tmp_wb}" && sed -i "s|wasm-bindgen-${wb_ver}-x86_64-unknown-linux-musl.tar.gz|wb.tar.gz|" wb.tar.gz.sha256sum && sha256sum -c wb.tar.gz.sha256sum)
+            tar -xzf "${tmp_wb}/wb.tar.gz" -C "${tmp_wb}"
+            install -m 0755 "${tmp_wb}/wasm-bindgen-${wb_ver}-x86_64-unknown-linux-musl/wasm-bindgen" "${HOME}/.local/bin/wasm-bindgen"
+            echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          else
+            cargo install --locked wasm-bindgen-cli --version "${wb_ver}"
+          fi
+          "${HOME}/.local/bin/wasm-bindgen" --version || wasm-bindgen --version
+
+      - name: Build mudroom-ui PWA bundle
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.local/bin:${PATH}"
+          rm -rf "${RUNNER_TEMP}/pwa-dist"
+          bash crates/mudroom-ui/pwa/build-wasm.sh "${RUNNER_TEMP}/pwa-dist"
+          test -f "${RUNNER_TEMP}/pwa-dist/index.html"
+          test -f "${RUNNER_TEMP}/pwa-dist/mudroom_ui.js"
+          test -f "${RUNNER_TEMP}/pwa-dist/mudroom_ui_bg.wasm"
+          test -f "${RUNNER_TEMP}/pwa-dist/sw.js"
+          ! grep -q '__CACHE_HASH__' "${RUNNER_TEMP}/pwa-dist/sw.js"
+
+      - name: Upload PWA bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pwa-dist
+          path: ${{ runner.temp }}/pwa-dist
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     name: Build (${{ matrix.target }})
-    needs: [prepare]
+    needs: [prepare, pwa-dist]
     if: needs.prepare.outputs.skip_release != 'true'
     strategy:
       fail-fast: true
@@ -179,6 +241,12 @@ jobs:
         with:
           shared-key: release-${{ matrix.os }}-${{ matrix.target }}
 
+      - name: Download PWA bundle artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: pwa-dist
+          path: ${{ runner.temp }}/pwa-dist
+
       - name: Build mud binary
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
@@ -195,7 +263,7 @@ jobs:
           dist="${RUNNER_TEMP}/dist"
           src_bin="target/${TARGET}/release/mud"
           rm -rf "${stage}" "${dist}"
-          mkdir -p "${stage}/bin" "${dist}"
+          mkdir -p "${stage}/bin" "${stage}/share/mudroom/pwa" "${dist}"
           install -m 0755 "${src_bin}" "${stage}/bin/mud"
           if [[ "${TARGET}" == *-apple-darwin ]]; then
             strip -x "${stage}/bin/mud"
@@ -203,6 +271,9 @@ jobs:
           else
             strip --strip-all "${stage}/bin/mud"
           fi
+          cp -R "${RUNNER_TEMP}/pwa-dist/." "${stage}/share/mudroom/pwa/"
+          find "${stage}/share/mudroom/pwa" -type d -exec chmod 0755 {} +
+          find "${stage}/share/mudroom/pwa" -type f -exec chmod 0644 {} +
           cp README.md LICENSE "${stage}/"
           (
             cd "${RUNNER_TEMP}/stage"
@@ -239,6 +310,9 @@ jobs:
           cp "${dist}/${pkg}.tar.gz.sha256" "${mock}/latest/download/SHA256SUMS"
           HOME="${smoke}/home" XDG_DATA_HOME="${smoke}/xdg" \
             sh ./install.sh --release-base-url "file://${mock}" --dir "${smoke}/bin" --no-modify-path --yes
+          test -f "${smoke}/share/mudroom/pwa/index.html"
+          test -f "${smoke}/share/mudroom/pwa/mudroom_ui_bg.wasm"
+          test -f "${smoke}/share/mudroom/pwa/sw.js"
           ver_out="$("${smoke}/bin/mud" --version)"
           printf '%s\n' "${ver_out}"
           if [[ "${ver_out}" != "mud ${RELEASE_TAG#v}" ]]; then

@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Mudroom Transport</title>
+  <title>Mudroom</title>
   <meta id="theme-color-meta" name="theme-color" content="#0d1117">
-  <meta name="application-name" content="Mudroom Transport">
+  <meta name="application-name" content="Mudroom">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Mudroom">
@@ -20,11 +20,14 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #0d1117;
       color: #e6edf3;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
+    html {
+      background: #0d1117;
+    }
     body {
+      background: inherit;
       position: relative;
       display: flex;
       flex-direction: column;
@@ -147,8 +150,10 @@
       cursor: pointer;
       border-radius: 999px;
     }
-    #install-dismiss:hover {
-      color: #e6edf3;
+    @media (hover: hover) and (pointer: fine) {
+      #install-dismiss:hover {
+        color: #e6edf3;
+      }
     }
   </style>
 </head>
@@ -156,7 +161,7 @@
   <canvas id="mudroom-canvas"></canvas>
   <div id="loading">
     <img src="./icon.svg" width="64" height="64" alt="Mudroom">
-    <div style="font-size:16px;font-weight:700;">Mudroom Transport</div>
+    <div style="font-size:16px;font-weight:700;">Mudroom</div>
     <div id="loading-status">Loading WebGPU/WASM runtime...</div>
   </div>
   <form id="auth-overlay">
@@ -169,7 +174,7 @@
     </div>
   </form>
   <div id="install-bar">
-    <span>Install Mudroom Transport as a standalone app</span>
+    <span>Install Mudroom as a standalone app</span>
     <div id="install-bar-actions">
       <button id="install-btn" type="button">Install App</button>
       <button id="install-dismiss" type="button" aria-label="Dismiss install prompt" title="Dismiss">&times;</button>

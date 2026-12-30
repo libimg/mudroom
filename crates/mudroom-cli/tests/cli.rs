@@ -1329,3 +1329,132 @@ fn cli_io_grammar_aliases_global_json_and_flat_removal() {
     let bench_v: Value = serde_json::from_slice(&bench.stdout).unwrap();
     assert_eq!(bench_v["quick"], true);
 }
+
+#[test]
+fn cli_io_status_text_prints_filtered_and_limited_rows() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    let db = tmp.path().join("status.db");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let src_uri =
+        mudroom_core::EndpointUri::parse(&format!("file://{}", src_dir.display())).unwrap();
+    let dst_uri =
+        mudroom_core::EndpointUri::parse(&format!("file://{}", dst_dir.display())).unwrap();
+    let store = mudroom_io::SeenStore::open(&db).unwrap();
+    let recs = vec![
+        mudroom_core::TransferRecord {
+            source_uri: src_uri.clone(),
+            source: mudroom_core::EntryMeta::new("ok.dng"),
+            outcome: mudroom_core::DestTransferOutcome {
+                dest_uri: dst_uri.clone(),
+                dest_key: Some(mudroom_core::RelPath::parse("ok.dng").unwrap()),
+                status: mudroom_core::TransferStatus::Committed,
+                bytes_written: 4,
+                retryable: false,
+                error: None,
+            },
+            blake3: None,
+            attempts: 1,
+            updated_at_ns: 100,
+        },
+        mudroom_core::TransferRecord {
+            source_uri: src_uri.clone(),
+            source: mudroom_core::EntryMeta::new("retry.dng"),
+            outcome: mudroom_core::DestTransferOutcome {
+                dest_uri: dst_uri.clone(),
+                dest_key: Some(mudroom_core::RelPath::parse("retry.dng").unwrap()),
+                status: mudroom_core::TransferStatus::Failed,
+                bytes_written: 0,
+                retryable: true,
+                error: Some("503 temporary".into()),
+            },
+            blake3: None,
+            attempts: 2,
+            updated_at_ns: 200,
+        },
+        mudroom_core::TransferRecord {
+            source_uri: src_uri,
+            source: mudroom_core::EntryMeta::new("perm.dng"),
+            outcome: mudroom_core::DestTransferOutcome {
+                dest_uri: dst_uri,
+                dest_key: Some(mudroom_core::RelPath::parse("perm.dng").unwrap()),
+                status: mudroom_core::TransferStatus::Failed,
+                bytes_written: 0,
+                retryable: false,
+                error: Some("404 missing".into()),
+            },
+            blake3: None,
+            attempts: 1,
+            updated_at_ns: 300,
+        },
+    ];
+    store.upsert_transfers(&recs).unwrap();
+    drop(store);
+
+    // 1. Plain `mud io status` prints summary + all 3 transfer rows.
+    let all_out = mudroom_bin()
+        .args(["io", "status", "--db", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(all_out.status.success());
+    let all_txt = String::from_utf8_lossy(&all_out.stdout);
+    assert!(all_txt.contains("committed=1"), "{all_txt}");
+    assert!(all_txt.contains("failed=2 (retry=1)"), "{all_txt}");
+    assert!(all_txt.contains("ok.dng"), "{all_txt}");
+    assert!(all_txt.contains("retry.dng"), "{all_txt}");
+    assert!(all_txt.contains("perm.dng"), "{all_txt}");
+
+    // 2. `--status failed` prints only the 2 failed rows in text mode.
+    let failed_out = mudroom_bin()
+        .args([
+            "io",
+            "status",
+            "--db",
+            db.to_str().unwrap(),
+            "--status",
+            "failed",
+        ])
+        .output()
+        .unwrap();
+    assert!(failed_out.status.success());
+    let failed_txt = String::from_utf8_lossy(&failed_out.stdout);
+    assert!(failed_txt.contains("retry.dng"), "{failed_txt}");
+    assert!(failed_txt.contains("perm.dng"), "{failed_txt}");
+    assert!(!failed_txt.contains("ok.dng"), "{failed_txt}");
+
+    // 3. `--status failed --retryable-only` prints only retry.dng.
+    let retry_out = mudroom_bin()
+        .args([
+            "io",
+            "status",
+            "--db",
+            db.to_str().unwrap(),
+            "--status",
+            "failed",
+            "--retryable-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(retry_out.status.success());
+    let retry_txt = String::from_utf8_lossy(&retry_out.stdout);
+    assert!(retry_txt.contains("retry.dng"), "{retry_txt}");
+    assert!(retry_txt.contains("retryable"), "{retry_txt}");
+    assert!(!retry_txt.contains("perm.dng"), "{retry_txt}");
+    assert!(!retry_txt.contains("ok.dng"), "{retry_txt}");
+
+    // 4. `--limit 1` prints only 1 transfer row line in text output.
+    let lim_out = mudroom_bin()
+        .args(["io", "status", "--db", db.to_str().unwrap(), "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(lim_out.status.success());
+    let lim_txt = String::from_utf8_lossy(&lim_out.stdout);
+    let row_lines: Vec<&str> = lim_txt
+        .lines()
+        .filter(|l| l.trim_start().starts_with('['))
+        .collect();
+    assert_eq!(row_lines.len(), 1, "expected 1 row line in:\n{lim_txt}");
+}

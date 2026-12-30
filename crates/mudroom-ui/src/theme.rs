@@ -11,6 +11,8 @@ pub struct MudroomPalette {
     pub surface: Color32,
     pub soft: Color32,
     pub border: Color32,
+    /// High-contrast border (>= 3.0:1 WCAG 1.4.11) for interactive controls.
+    pub border_strong: Color32,
     pub fg: Color32,
     pub muted: Color32,
     pub accent: Color32,
@@ -26,6 +28,7 @@ impl MudroomPalette {
             surface: Color32::from_rgb(22, 27, 34),
             soft: Color32::from_rgb(28, 33, 41),
             border: Color32::from_rgb(48, 54, 61),
+            border_strong: Color32::from_rgb(120, 128, 138),
             fg: Color32::from_rgb(230, 237, 243),
             muted: Color32::from_rgb(139, 148, 158),
             accent: Color32::from_rgb(88, 166, 255),
@@ -41,6 +44,7 @@ impl MudroomPalette {
             surface: Color32::from_rgb(255, 255, 255),
             soft: Color32::from_rgb(240, 243, 246),
             border: Color32::from_rgb(208, 215, 222),
+            border_strong: Color32::from_rgb(110, 119, 129),
             fg: Color32::from_rgb(31, 35, 40),
             muted: Color32::from_rgb(99, 108, 118),
             accent: Color32::from_rgb(9, 105, 218),
@@ -124,7 +128,31 @@ impl MudroomPalette {
     }
 }
 
+/// Returns the PWA `<meta id="theme-color-meta">` hex background matching `MudroomPalette`.
+pub const fn theme_color_hex(dark_mode: bool) -> &'static str {
+    if dark_mode { "#0d1117" } else { "#f6f8fa" }
+}
+
+/// Synchronizes `<meta id="theme-color-meta">` and root background on wasm32 PWA builds.
+pub fn sync_pwa_theme_color(dark_mode: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let hex = theme_color_hex(dark_mode);
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(meta) = doc.get_element_by_id("theme-color-meta") {
+                let _ = meta.set_attribute("content", hex);
+            }
+            if let Some(root) = doc.document_element() {
+                let _ = root.set_attribute("style", &format!("background: {hex};"));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = dark_mode;
+}
+
 pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+    sync_pwa_theme_color(dark_mode);
     let pal = MudroomPalette::for_mode(dark_mode);
     let mut visuals = if dark_mode {
         Visuals::dark()
@@ -139,7 +167,7 @@ pub fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.fg);
     visuals.widgets.inactive.bg_fill = pal.soft;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border_strong);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
     visuals.widgets.active.bg_stroke = Stroke::new(1.5, pal.accent);
     visuals.selection.bg_fill = pal.accent.linear_multiply(0.25);
@@ -166,4 +194,43 @@ pub fn card_frame(pal: MudroomPalette) -> egui::Frame {
         .stroke(Stroke::new(1.0, pal.border))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(12))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel_luminance(c: Color32) -> f64 {
+        fn channel(v: u8) -> f64 {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn border_strong_meets_wcag_1_4_11_non_text_contrast() {
+        for pal in [MudroomPalette::dark(), MudroomPalette::light()] {
+            for bg in [pal.bg, pal.surface, pal.soft] {
+                let ratio = contrast_ratio(pal.border_strong, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "border_strong contrast {ratio:.2} < 3.0 against {bg:?}"
+                );
+            }
+        }
+        assert_eq!(theme_color_hex(true), "#0d1117");
+        assert_eq!(theme_color_hex(false), "#f6f8fa");
+    }
 }

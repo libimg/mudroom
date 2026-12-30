@@ -1075,3 +1075,170 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
     assert!(sync.converged);
     assert_eq!(sync.pending_local_events, 0);
 }
+
+#[test]
+fn cli_ui_web_reverse_proxy_host_origin_and_secure_cookie() {
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+    let agent = http_agent();
+
+    // 1. With --allow-remote on 127.0.0.1, HTTPS reverse-proxy Host/Origin headers succeed
+    //    and Set-Cookie includes `; Secure` when X-Forwarded-Proto: https is set.
+    let (_guard, base_url) = spawn_web_ui(
+        tmp.path(),
+        &pwa_dir,
+        &[
+            "--allow-remote",
+            "--auth-token-env",
+            "MUDROOM_PROXY_TEST_TOKEN",
+        ],
+        &[("MUDROOM_PROXY_TEST_TOKEN", "proxy-secret-token")],
+    );
+
+    let status_ok = agent
+        .get(&format!("{base_url}/api/auth/status"))
+        .header("Host", "mud.example.com")
+        .header("X-Forwarded-Proto", "https")
+        .call()
+        .unwrap();
+    assert_eq!(status_ok.status().as_u16(), 200);
+
+    let auth_https = agent
+        .post(&format!("{base_url}/api/auth"))
+        .header("Host", "mud.example.com")
+        .header("X-Forwarded-Proto", "https")
+        .header("Origin", "https://mud.example.com")
+        .header("Content-Type", "application/json")
+        .send(r#"{"token":"proxy-secret-token"}"#)
+        .unwrap();
+    assert_eq!(auth_https.status().as_u16(), 200);
+    let set_cookie_https = auth_https
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(set_cookie_https.contains("mudroom_auth="));
+    assert!(set_cookie_https.contains("HttpOnly"));
+    assert!(set_cookie_https.contains("SameSite=Strict"));
+    assert!(
+        set_cookie_https.contains("; Secure"),
+        "expected ; Secure on HTTPS proxied cookie, got: {set_cookie_https}"
+    );
+
+    // Plain HTTP request does not append ; Secure.
+    let auth_http = agent
+        .post(&format!("{base_url}/api/auth"))
+        .header("Host", "mud.example.com")
+        .header("Origin", "http://mud.example.com")
+        .header("Content-Type", "application/json")
+        .send(r#"{"token":"proxy-secret-token"}"#)
+        .unwrap();
+    assert_eq!(auth_http.status().as_u16(), 200);
+    let set_cookie_http = auth_http
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(!set_cookie_http.contains("; Secure"));
+
+    // Cross-origin and scheme-downgrade Origin headers remain blocked with 403.
+    let cross_origin = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Authorization", "Bearer proxy-secret-token")
+        .header("Host", "mud.example.com")
+        .header("X-Forwarded-Proto", "https")
+        .header("Origin", "https://evil.attacker")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(cross_origin.status().as_u16(), 403);
+
+    let scheme_mismatch = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Authorization", "Bearer proxy-secret-token")
+        .header("Host", "mud.example.com")
+        .header("X-Forwarded-Proto", "https")
+        .header("Origin", "http://mud.example.com")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(scheme_mismatch.status().as_u16(), 403);
+
+    let explicit_port_scheme_mismatch = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Authorization", "Bearer proxy-secret-token")
+        .header("Host", "mud.example.com:8443")
+        .header("X-Forwarded-Proto", "https")
+        .header("Origin", "http://mud.example.com:8443")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(explicit_port_scheme_mismatch.status().as_u16(), 403);
+
+    // 2. Without --allow-remote, loopback server STILL rejects proxy Host headers (DNS rebinding guard).
+    let (_guard_local, local_url) = spawn_web_ui(
+        tmp.path(),
+        &pwa_dir,
+        &["--auth-token-env", "MUDROOM_LOCAL_TEST_TOKEN"],
+        &[("MUDROOM_LOCAL_TEST_TOKEN", "local-secret-token")],
+    );
+    let rejected = agent
+        .get(&format!("{local_url}/api/config"))
+        .header("Authorization", "Bearer local-secret-token")
+        .header("Host", "mud.example.com")
+        .header("X-Forwarded-Proto", "https")
+        .call()
+        .unwrap();
+    assert_eq!(rejected.status().as_u16(), 403);
+}
+
+#[test]
+fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
+    let tmp = TempDir::new().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let bin_dir = prefix.join("bin");
+    let share_pwa = prefix.join("share/mudroom/pwa");
+    let empty_cwd = tmp.path().join("empty-cwd");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&empty_cwd).unwrap();
+
+    let fixture_pwa = create_fixture_pwa_dir(tmp.path());
+    fs::create_dir_all(&share_pwa).unwrap();
+    for entry in fs::read_dir(&fixture_pwa).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), share_pwa.join(entry.file_name())).unwrap();
+    }
+
+    let installed_bin = bin_dir.join(if cfg!(windows) { "mud.exe" } else { "mud" });
+    fs::copy(env!("CARGO_BIN_EXE_mud"), &installed_bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&installed_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&installed_bin, perms).unwrap();
+    }
+
+    let mut child = Command::new(&installed_bin)
+        .current_dir(&empty_cwd)
+        .env_remove("MUDROOM_PWA_DIR")
+        .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0);
+    let boot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let _guard = ChildGuard(child);
+    assert_eq!(
+        fs::canonicalize(boot["pwa_dir"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&share_pwa).unwrap()
+    );
+    let url = boot["url"].as_str().unwrap().trim_end_matches('/');
+    let resp = http_agent().get(&format!("{url}/")).call().unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+}

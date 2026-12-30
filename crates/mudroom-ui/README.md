@@ -1,12 +1,12 @@
 # `mudroom-ui` & `mudroom-ui-core`
 
-100% pure-Rust GPU-rendered UI (`eframe` + `egui` + `egui-wgpu` pinned to `wgpu 30`, matching `libimg`) for Mudroom Transport & Catalog across **Desktop Native**, **Mobile (`< 720 px` `CompactMobile`)**, and **Installable Browser PWA (`wasm32-unknown-unknown`)**.
+100% pure-Rust GPU-rendered UI (`eframe` + `egui` + `egui-wgpu` pinned to `wgpu 30`, matching `libimg`) for Mudroom I/O & Catalog across **Desktop Native**, **Mobile (`< 720 px` `CompactMobile`)**, and **Installable Browser PWA (`wasm32-unknown-unknown`)**.
 
 ## Architecture
 
 - **`crates/mudroom-ui-core`**: Strictly `wasm32-unknown-unknown`-clean pure-Rust view-model (`CatalogUiState`, 0 ms `PathTransform` live plan preview (`PlanRow`s), `LayoutMode` responsive breakpoint (`< 720 px`), zero-secret Doctor summary) plus non-blocking `TransportUiBackend` trait (`LocalBackend` on native worker threads, and `RemoteHttpBackend` over HTTP + SSE for the browser PWA or remote native clients).
-- **`crates/mudroom-ui`**: `#![forbid(unsafe_code)]` GPU UI with a top-level **`Transport | Catalog`** mode toggle:
-  - **Transport**: 1->N Route Builder, Copy/Move mode bar, live `PathTransform` Plan Preview, 4-Pool Telemetry (`SlabPool`, `copy_file_fast`, `StripedReader`, `RateLimiter`), and Doctor strip.
+- **`crates/mudroom-ui`**: `#![forbid(unsafe_code)]` GPU UI with a top-level **`I/O | Catalog`** mode toggle:
+  - **I/O**: 1->N Route Builder, Copy/Move mode bar, live `PathTransform` Plan Preview, 4-Pool Telemetry (`SlabPool`, `copy_file_fast`, `StripedReader`, `RateLimiter`), and Doctor strip.
   - **Catalog**: Checkout & Sync bar (`Online` / `Offline · N pending`, Hub URI + optional `--pg-password-env`), Search & 3-Way Facets (`Locations`, hierarchical `Tags`, `Collections`, rating `-1..=5`, pick/reject flags), virtualized Asset Grid + Asset Inspector, and Star-Topology 8-Format Converter drawer (`Lossless`/`Approximate`/`Passthrough` + judgment-call diagnostics).
 
 ## 1. Run Native Desktop (`wgpu`: Vulkan / Metal / DX12)

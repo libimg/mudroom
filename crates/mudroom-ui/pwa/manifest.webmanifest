@@ -1,7 +1,7 @@
 {
-  "name": "Mudroom Transport",
+  "name": "Mudroom",
   "short_name": "Mudroom",
-  "description": "1-to-N high-throughput media transport UI powered by Rust + WebGPU/wgpu",
+  "description": "1-to-N high-throughput media I/O and catalog UI powered by Rust + WebGPU/wgpu",
   "id": "./",
   "start_url": "./",
   "scope": "./",

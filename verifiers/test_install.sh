@@ -179,12 +179,26 @@ def build_tar(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> bytes:
             tf.addfile(info, io.BytesIO(payload) if payload is not None else None)
     return buf.getvalue()
 
-# Good archive
+# Good archive (bin/mud + share/mudroom/pwa bundle)
 good_bin = b'#!/bin/sh\nprintf "mud 0.1.0\\n"\n'
 ti = tarfile.TarInfo(f"{pkg}/bin/mud")
 ti.mode = 0o755
 ti.size = len(good_bin)
-good_tar = build_tar([(ti, good_bin)])
+
+pwa_files = {
+    f"{pkg}/share/mudroom/pwa/index.html": b"<!doctype html><html><body>Mudroom</body></html>\n",
+    f"{pkg}/share/mudroom/pwa/mudroom_ui.js": b"export default async function() {}\n",
+    f"{pkg}/share/mudroom/pwa/mudroom_ui_bg.wasm": b"\x00asm\x01\x00\x00\x00",
+    f"{pkg}/share/mudroom/pwa/manifest.webmanifest": b'{"name":"Mudroom","short_name":"Mudroom"}\n',
+    f"{pkg}/share/mudroom/pwa/sw.js": b"const CACHE_NAME = 'mudroom-ui-shell-0123456789abcdef';\n",
+}
+members = [(ti, good_bin)]
+for rel, payload in pwa_files.items():
+    p_info = tarfile.TarInfo(rel)
+    p_info.mode = 0o644
+    p_info.size = len(payload)
+    members.append((p_info, payload))
+good_tar = build_tar(members)
 good_dir = srv_root / "good" / "download" / tag
 (good_dir / asset).write_bytes(good_tar)
 write_sha(good_dir, good_tar)
@@ -272,6 +286,10 @@ cat "${INSTALL_SH}" | env -u MUDROOM_CHANNEL -u MUDROOM_VERSION -u MUDROOM_INSTA
 
 [[ -x "${REL_BIN}/mud" && ! -L "${REL_BIN}/mud" ]] || fail "installed mud binary missing or symlink"
 [[ "$("${REL_BIN}/mud" --version)" == "mud 0.1.0" ]] || fail "unexpected installed mud --version"
+REL_PWA="${REL_HOME}/.local/share/mudroom/pwa"
+[[ -f "${REL_PWA}/index.html" && ! -L "${REL_PWA}/index.html" ]] || fail "installed PWA index.html missing or symlink"
+[[ -f "${REL_PWA}/mudroom_ui_bg.wasm" && ! -L "${REL_PWA}/mudroom_ui_bg.wasm" ]] || fail "installed PWA mudroom_ui_bg.wasm missing or symlink"
+[[ -f "${REL_PWA}/sw.js" && ! -L "${REL_PWA}/sw.js" ]] || fail "installed PWA sw.js missing or symlink"
 [[ ! -s "${AUTH_LOG}" ]] || fail "GITHUB_TOKEN leaked to non-GitHub --release-base-url: $(cat "${AUTH_LOG}")"
 
 # Re-run to verify PATH block idempotence
@@ -392,7 +410,25 @@ TRAV_RC=$?
 set -e
 [[ "${TRAV_RC}" -ne 0 ]] || fail "path traversal tar must fail"
 assert_contains "traversal tar rejection" "path-traversal" "${TRAV_OUT}"
-pass "fail-closed rejection of .sha256 mismatch, symlink tar, and path-traversal tar"
+
+# Symlinked destination share/mudroom/pwa must fail closed and roll back bin/mud (P1.2).
+SYM_PWA_HOME="${TMP_ROOT}/sym_pwa_home"
+SYM_PWA_XDG="${TMP_ROOT}/sym_pwa_xdg"
+SYM_PWA_BIN="${SYM_PWA_HOME}/.local/bin"
+SYM_PWA_SHARE="${SYM_PWA_HOME}/.local/share/mudroom"
+mkdir -p "${SYM_PWA_BIN}" "${SYM_PWA_XDG}" "${SYM_PWA_SHARE}"
+printf '#!/bin/sh\nprintf "mud 0.0.9-prev\\n"\n' > "${SYM_PWA_BIN}/mud"
+chmod 0755 "${SYM_PWA_BIN}/mud"
+ln -s /tmp "${SYM_PWA_SHARE}/pwa"
+set +e
+SYM_PWA_OUT="$(HOME="${SYM_PWA_HOME}" XDG_DATA_HOME="${SYM_PWA_XDG}" \
+  sh "${INSTALL_SH}" --release-base-url "http://127.0.0.1:${HTTP_PORT}/good" --dir "${SYM_PWA_BIN}" --no-modify-path --yes 2>&1)"
+SYM_PWA_RC=$?
+set -e
+[[ "${SYM_PWA_RC}" -ne 0 ]] || fail "symlinked share/mudroom/pwa must fail"
+assert_contains "symlinked pwa rollback" "rolled back mud binary" "${SYM_PWA_OUT}"
+[[ "$("${SYM_PWA_BIN}/mud" --version)" == "mud 0.0.9-prev" ]] || fail "previous mud binary not rolled back after PWA failure"
+pass "fail-closed rejection of .sha256 mismatch, symlink tar, path-traversal tar, and PWA failure rollback"
 
 # 6. Local file:// git --head --dry-run, clone/checkout, fast-forward update, and mud upgrade --status --json
 REMOTE_GIT="${TMP_ROOT}/remote_repo"

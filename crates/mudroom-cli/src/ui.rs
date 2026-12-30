@@ -58,7 +58,7 @@ pub(crate) struct UiArgs {
     /// Open the `--web` URL in the default browser once bound.
     #[arg(long)]
     pub open: bool,
-    /// Allow binding `--web` to non-loopback addresses (e.g. LAN or Tailscale).
+    /// Allow binding `--web` to non-loopback addresses or accepting remote/reverse-proxy `Host` headers.
     #[arg(long)]
     pub allow_remote: bool,
     /// Optional env var holding a bearer token required on `/api/*` requests.
@@ -95,6 +95,7 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
     let server = WebUiServer::start(WebServerConfig {
         bind: args.bind,
         port: args.port,
+        allow_remote: args.allow_remote,
         pwa_dir: pwa_dir.clone(),
         mudroom_config: loaded.config,
         default_route,
@@ -148,13 +149,13 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
             );
         }
     }
-    if !args.bind.is_loopback() && args.auth_token_env.is_none() {
+    if (!args.bind.is_loopback() || args.allow_remote) && args.auth_token_env.is_none() {
         let t = Theme::stderr();
         let _ = writeln!(
             std::io::stderr(),
             "{}",
             t.warn_line(&format!(
-                "serving remotely without --auth-token-env; anyone reachable on {} can trigger transfers",
+                "serving with remote/proxy Host access ({}) without --auth-token-env; pass --auth-token-env to protect `/api/*`",
                 args.bind
             ))
         );
@@ -263,6 +264,7 @@ fn validate_pwa_dir(dir: &Path, source_label: &str) -> Result<PathBuf> {
 pub(crate) struct WebServerConfig {
     pub bind: IpAddr,
     pub port: u16,
+    pub allow_remote: bool,
     pub pwa_dir: PathBuf,
     pub mudroom_config: MudroomConfig,
     pub default_route: RouteBuilderState,
@@ -346,6 +348,7 @@ impl SseHub {
 
 struct ServerState {
     bound_addr: SocketAddr,
+    allow_remote: bool,
     pwa_root: PathBuf,
     backend: Mutex<LocalBackend>,
     mudroom_config: MudroomConfig,
@@ -377,6 +380,7 @@ impl WebUiServer {
 
         let state = Arc::new(ServerState {
             bound_addr: addr,
+            allow_remote: cfg.allow_remote || !addr.ip().is_loopback(),
             pwa_root,
             backend: Mutex::new(backend),
             mudroom_config: cfg.mudroom_config,
@@ -629,7 +633,9 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
     let method = req.method().clone();
 
     if path.starts_with("/api/") {
-        if let Err((status, msg)) = check_api_security(&req, &method, state.bound_addr) {
+        if let Err((status, msg)) =
+            check_api_security(&req, &method, state.bound_addr, state.allow_remote)
+        {
             let _ = req.respond(error_json(status, msg));
             return;
         }
@@ -646,35 +652,39 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                 return;
             }
             (Method::Post, "/api/auth") => {
-                let resp =
-                    match read_json_body::<AuthExchangeRequest>(&mut req, MAX_AUTH_BODY_BYTES) {
-                        Ok(body) => match state.auth_token.as_deref() {
-                            None => json_response(200, &serde_json::json!({ "ok": true })),
-                            Some(expected)
-                                if constant_time_eq(
-                                    body.token.trim().as_bytes(),
-                                    expected.as_bytes(),
-                                ) =>
-                            {
-                                let encoded = utf8_percent_encode(expected, NON_ALPHANUMERIC);
-                                let cookie = format!(
-                                    "mudroom_auth={encoded}; HttpOnly; SameSite=Strict; Path=/api"
-                                );
-                                match Header::from_bytes("Set-Cookie", cookie) {
-                                    Ok(h) => {
-                                        let mut r =
-                                            json_response(200, &serde_json::json!({ "ok": true }));
-                                        r.add_header(h);
-                                        r
-                                    }
-                                    Err(_) => error_json(500, "failed to encode auth cookie"),
+                let is_secure = request_is_https(&req);
+                let resp = match read_json_body::<AuthExchangeRequest>(
+                    &mut req,
+                    MAX_AUTH_BODY_BYTES,
+                ) {
+                    Ok(body) => match state.auth_token.as_deref() {
+                        None => json_response(200, &serde_json::json!({ "ok": true })),
+                        Some(expected)
+                            if constant_time_eq(
+                                body.token.trim().as_bytes(),
+                                expected.as_bytes(),
+                            ) =>
+                        {
+                            let encoded = utf8_percent_encode(expected, NON_ALPHANUMERIC);
+                            let secure_attr = if is_secure { "; Secure" } else { "" };
+                            let cookie = format!(
+                                "mudroom_auth={encoded}; HttpOnly; SameSite=Strict; Path=/api{secure_attr}"
+                            );
+                            match Header::from_bytes("Set-Cookie", cookie) {
+                                Ok(h) => {
+                                    let mut r =
+                                        json_response(200, &serde_json::json!({ "ok": true }));
+                                    r.add_header(h);
+                                    r
                                 }
+                                Err(_) => error_json(500, "failed to encode auth cookie"),
                             }
-                            Some(_) => error_json(401, "unauthorized"),
-                        },
-                        Err((400, _)) => error_json(400, "invalid JSON"),
-                        Err((code, msg)) => error_json(code, msg),
-                    };
+                        }
+                        Some(_) => error_json(401, "unauthorized"),
+                    },
+                    Err((400, _)) => error_json(400, "invalid JSON"),
+                    Err((code, msg)) => error_json(code, msg),
+                };
                 let _ = req.respond(resp);
                 return;
             }
@@ -1036,6 +1046,19 @@ fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
         .map(|h| h.value.as_str().trim())
 }
 
+fn request_is_https(req: &Request) -> bool {
+    if let Some(proto) = header_value(req, "X-Forwarded-Proto") {
+        let first = proto.split(',').next().map(str::trim).unwrap_or("");
+        return first.eq_ignore_ascii_case("https");
+    }
+    if let Some(origin) = header_value(req, "Origin")
+        && let Some((scheme, _)) = origin.split_once("://")
+    {
+        return scheme.eq_ignore_ascii_case("https");
+    }
+    false
+}
+
 fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(&str, u16)> {
     let trimmed = authority.trim();
     if trimmed.is_empty()
@@ -1068,19 +1091,28 @@ fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(&str
     }
 }
 
-fn is_valid_host_for_bind(host_hdr: &str, bound_addr: SocketAddr) -> bool {
-    let Some((host, port)) = parse_authority_host_port(host_hdr, 80) else {
+fn is_valid_host_for_bind(
+    host_hdr: &str,
+    bound_addr: SocketAddr,
+    allow_remote: bool,
+    is_https: bool,
+) -> bool {
+    let default_port = if is_https { 443 } else { 80 };
+    let Some((host, port)) = parse_authority_host_port(host_hdr, default_port) else {
         return false;
     };
-    if port != bound_addr.port() {
+    if port == 0 {
+        return false;
+    }
+    if !allow_remote && port != bound_addr.port() {
         return false;
     }
     let ip = bound_addr.ip();
-    if ip.is_loopback() {
+    if ip.is_loopback() && !allow_remote {
         host.eq_ignore_ascii_case("127.0.0.1")
             || host.eq_ignore_ascii_case("localhost")
             || host.eq_ignore_ascii_case("[::1]")
-    } else if ip.is_unspecified() {
+    } else if allow_remote || ip.is_unspecified() {
         true
     } else {
         let bound_host = match ip {
@@ -1094,14 +1126,35 @@ fn is_valid_host_for_bind(host_hdr: &str, bound_addr: SocketAddr) -> bool {
     }
 }
 
+fn authorities_match(
+    origin_authority: &str,
+    origin_https: bool,
+    host_hdr: &str,
+    request_https: bool,
+) -> bool {
+    if origin_https != request_https {
+        return false;
+    }
+    let default_port = if request_https { 443 } else { 80 };
+    let Some((oh, op)) = parse_authority_host_port(origin_authority, default_port) else {
+        return false;
+    };
+    let Some((hh, hp)) = parse_authority_host_port(host_hdr, default_port) else {
+        return false;
+    };
+    oh.eq_ignore_ascii_case(hh) && op == hp
+}
+
 fn check_api_security(
     req: &Request,
     method: &Method,
     bound_addr: SocketAddr,
+    allow_remote: bool,
 ) -> std::result::Result<(), (u16, String)> {
+    let is_https = request_is_https(req);
     let host_hdr =
         header_value(req, "Host").ok_or_else(|| (403, "missing Host header".to_owned()))?;
-    if !is_valid_host_for_bind(host_hdr, bound_addr) {
+    if !is_valid_host_for_bind(host_hdr, bound_addr, allow_remote, is_https) {
         return Err((403, "rejected Host header".to_owned()));
     }
 
@@ -1116,15 +1169,18 @@ fn check_api_security(
     }
 
     if let Some(origin) = header_value(req, "Origin") {
-        let rest = match origin.split_once("://") {
+        let (scheme, rest) = match origin.split_once("://") {
             Some((scheme, host))
                 if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
             {
-                host
+                (scheme, host)
             }
             _ => return Err((403, "rejected Origin header".to_owned())),
         };
-        if !rest.eq_ignore_ascii_case(host_hdr) || !is_valid_host_for_bind(rest, bound_addr) {
+        let origin_https = scheme.eq_ignore_ascii_case("https");
+        if !authorities_match(rest, origin_https, host_hdr, is_https)
+            || !is_valid_host_for_bind(rest, bound_addr, allow_remote, origin_https)
+        {
             return Err((403, "cross-origin request blocked by Origin".to_owned()));
         }
     }
@@ -1559,5 +1615,152 @@ mod tests {
             serve_static_asset(&pwa_canon, "/leak.txt").status_code(),
             StatusCode(403)
         );
+    }
+
+    #[test]
+    fn is_valid_host_for_bind_enforces_loopback_and_allows_remote_reverse_proxy() {
+        let loopback: SocketAddr = "127.0.0.1:7878".parse().unwrap();
+
+        // Loopback without --allow-remote must reject external hosts and mismatched ports.
+        assert!(is_valid_host_for_bind(
+            "127.0.0.1:7878",
+            loopback,
+            false,
+            false
+        ));
+        assert!(is_valid_host_for_bind(
+            "localhost:7878",
+            loopback,
+            false,
+            false
+        ));
+        assert!(is_valid_host_for_bind("[::1]:7878", loopback, false, false));
+        assert!(!is_valid_host_for_bind(
+            "mud.example.com",
+            loopback,
+            false,
+            true
+        ));
+        assert!(!is_valid_host_for_bind(
+            "mud.example.com:443",
+            loopback,
+            false,
+            true
+        ));
+        assert!(!is_valid_host_for_bind(
+            "mud.example.com:7878",
+            loopback,
+            false,
+            false
+        ));
+        assert!(!is_valid_host_for_bind(
+            "evil.attacker:7878",
+            loopback,
+            false,
+            false
+        ));
+        assert!(!is_valid_host_for_bind(
+            "localhost:80",
+            loopback,
+            false,
+            false
+        ));
+
+        // Loopback with --allow-remote accepts reverse-proxy Host headers on 443/80/custom ports.
+        assert!(is_valid_host_for_bind(
+            "mud.example.com",
+            loopback,
+            true,
+            true
+        ));
+        assert!(is_valid_host_for_bind(
+            "mud.example.com:443",
+            loopback,
+            true,
+            true
+        ));
+        assert!(is_valid_host_for_bind(
+            "mud.example.com:8443",
+            loopback,
+            true,
+            true
+        ));
+        assert!(is_valid_host_for_bind(
+            "mud.example.com",
+            loopback,
+            true,
+            false
+        ));
+        assert!(is_valid_host_for_bind(
+            "127.0.0.1:7878",
+            loopback,
+            true,
+            false
+        ));
+
+        // Malformed authorities and port 0 remain rejected even with --allow-remote.
+        assert!(!is_valid_host_for_bind("", loopback, true, true));
+        assert!(!is_valid_host_for_bind(
+            "mud.example.com:0",
+            loopback,
+            true,
+            true
+        ));
+        assert!(!is_valid_host_for_bind(
+            "user@mud.example.com",
+            loopback,
+            true,
+            true
+        ));
+        assert!(!is_valid_host_for_bind(
+            "mud.example.com/path",
+            loopback,
+            true,
+            true
+        ));
+
+        // Origin vs Host authority matching handles implicit default ports.
+        assert!(authorities_match(
+            "mud.example.com",
+            true,
+            "mud.example.com:443",
+            true
+        ));
+        assert!(authorities_match(
+            "mud.example.com:443",
+            true,
+            "mud.example.com",
+            true
+        ));
+        assert!(!authorities_match(
+            "evil.attacker",
+            true,
+            "mud.example.com",
+            true
+        ));
+        assert!(!authorities_match(
+            "mud.example.com",
+            true,
+            "mud.example.com:80",
+            true
+        ));
+        assert!(!authorities_match(
+            "mud.example.com",
+            false,
+            "mud.example.com",
+            true
+        ));
+        assert!(!authorities_match(
+            "mud.example.com:8443",
+            false,
+            "mud.example.com:8443",
+            true
+        ));
+        assert!(!authorities_match(
+            "mud.example.com:443",
+            false,
+            "mud.example.com",
+            true
+        ));
     }
 }

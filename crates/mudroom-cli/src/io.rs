@@ -45,7 +45,7 @@ pub(crate) enum IoCmd {
     PreviewRemote(PreviewArgs),
     /// Inspect an existing SQLite WAL journal (never creates a missing file).
     Status(StatusArgs),
-    /// Run deterministic baseline transport benchmarks.
+    /// Run deterministic baseline I/O benchmarks.
     Bench(BenchArgs),
 }
 
@@ -579,6 +579,7 @@ fn cmd_status(a: StatusArgs, j: bool) -> Result<()> {
     let out = json!({ "db": a.db, "journal_mode": mode, "summary": s, "transfers": rows });
     emit(j, &out, || {
         let t = Theme::stdout();
+        let g = t.glyphs();
         let (db, sn, c) = (a.db.display(), s.seen_entries, s.committed);
         let (sk, f, rf) = (s.skipped, s.failed, s.retryable_failed);
         if t.is_human() {
@@ -599,10 +600,54 @@ fn cmd_status(a: StatusArgs, j: bool) -> Result<()> {
                 "db={db} mode={mode} seen={sn} committed={c} skipped={sk} failed={f} (retry={rf})"
             );
         }
+        for row in &rows {
+            let status_str = row.outcome.status.as_str();
+            let dest = match &row.outcome.dest_key {
+                Some(k) => format!(
+                    "{}/{}",
+                    row.outcome.dest_uri.as_str().trim_end_matches('/'),
+                    k
+                ),
+                None => row.outcome.dest_uri.to_string(),
+            };
+            let retry_tag = if row.outcome.status == TransferStatus::Failed && row.outcome.retryable
+            {
+                " retryable"
+            } else {
+                ""
+            };
+            let err_suffix = row
+                .outcome
+                .error
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(" err={e}"))
+                .unwrap_or_default();
+            if t.is_human() {
+                let st_fmt = match row.outcome.status {
+                    TransferStatus::Committed => t.ok(status_str),
+                    TransferStatus::Skipped => t.dim(status_str),
+                    TransferStatus::Failed => t.err(status_str),
+                };
+                println!(
+                    "  [{st_fmt}{retry_tag}] {} {} {} ({}B, attempts={}){err_suffix}",
+                    row.source.key,
+                    t.dim(g.arrow),
+                    t.accent(&dest),
+                    row.outcome.bytes_written,
+                    row.attempts,
+                );
+            } else {
+                println!(
+                    "  [{status_str}{retry_tag}] {} -> {dest} ({}B, attempts={}){err_suffix}",
+                    row.source.key, row.outcome.bytes_written, row.attempts,
+                );
+            }
+        }
     })
 }
 fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
-    let sp = Spinner::start_if(!j, "Running transport benchmarks...");
+    let sp = Spinner::start_if(!j, "Running I/O benchmarks...");
     let mut transport = load_cfg(&a.cfg)?.config.transport;
     a.tune.apply(&mut transport)?;
     transport.validate()?;

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mudroom-ui-shell-v2';
+const CACHE_NAME = 'mudroom-ui-shell-__CACHE_HASH__';
 const SHELL_ASSETS = [
   './',
   './index.html',

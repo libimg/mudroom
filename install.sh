@@ -38,6 +38,7 @@ MUD_MIN_RUST_MINOR=95
 
 MUD_TMP_DIR=""
 MUD_STAGED_BIN=""
+MUD_STAGED_PWA=""
 MUD_STAGED_META=""
 MUD_STAGED_PROFILE=""
 MUD_ASSUME_YES=0
@@ -67,6 +68,9 @@ die() {
 cleanup() {
   if [ -n "${MUD_STAGED_BIN}" ] && [ -e "${MUD_STAGED_BIN}" ]; then
     rm -f "${MUD_STAGED_BIN}" 2>/dev/null || true
+  fi
+  if [ -n "${MUD_STAGED_PWA}" ] && [ -e "${MUD_STAGED_PWA}" ]; then
+    rm -rf "${MUD_STAGED_PWA}" 2>/dev/null || true
   fi
   if [ -n "${MUD_STAGED_META}" ] && [ -e "${MUD_STAGED_META}" ]; then
     rm -f "${MUD_STAGED_META}" 2>/dev/null || true
@@ -756,6 +760,7 @@ extract_and_install_release() {
 
   eair_pkg="mud-${eair_tag}-${eair_target}"
   eair_cand=""
+  eair_root=""
   for eair_rel in \
     "mud" \
     "bin/mud" \
@@ -765,6 +770,10 @@ extract_and_install_release() {
     if [ -e "${eair_extract}/${eair_rel}" ] && [ ! -L "${eair_extract}/${eair_rel}" ] \
       && [ -f "${eair_extract}/${eair_rel}" ] && [ -s "${eair_extract}/${eair_rel}" ]; then
       eair_cand="${eair_extract}/${eair_rel}"
+      case "${eair_rel}" in
+        "${eair_pkg}/"*) eair_root="${eair_extract}/${eair_pkg}" ;;
+        *) eair_root="${eair_extract}" ;;
+      esac
       break
     fi
   done
@@ -776,6 +785,7 @@ extract_and_install_release() {
         if [ -e "${eair_sub}/${eair_rel}" ] && [ ! -L "${eair_sub}/${eair_rel}" ] \
           && [ -f "${eair_sub}/${eair_rel}" ] && [ -s "${eair_sub}/${eair_rel}" ]; then
           eair_cand="${eair_sub}/${eair_rel}"
+          eair_root="${eair_sub}"
           break 2
         fi
       done
@@ -783,7 +793,126 @@ extract_and_install_release() {
   fi
 
   [ -n "${eair_cand}" ] || die "release archive did not contain a valid 'mud' binary"
+
+  eair_pwa_src=""
+  for eair_pwa_rel in \
+    "${eair_root}/share/mudroom/pwa" \
+    "${eair_extract}/share/mudroom/pwa" \
+    "${eair_root}/pwa/dist" \
+    "${eair_extract}/pwa/dist"
+  do
+    if [ -L "${eair_pwa_rel}" ]; then
+      die "refusing symlinked PWA bundle directory in release archive: ${eair_pwa_rel}"
+    fi
+    if [ -d "${eair_pwa_rel}" ]; then
+      validate_pwa_source_dir "${eair_pwa_rel}"
+      eair_pwa_src="${eair_pwa_rel}"
+      break
+    fi
+    if [ -e "${eair_pwa_rel}" ]; then
+      die "PWA bundle path in release archive is not a directory: ${eair_pwa_rel}"
+    fi
+  done
+
+  eair_prev_bin=""
+  eair_had_bin=0
+  if [ -e "${eair_install_dir}/mud" ] && [ ! -L "${eair_install_dir}/mud" ] && [ -f "${eair_install_dir}/mud" ]; then
+    eair_had_bin=1
+    eair_prev_bin="${MUD_TMP_DIR}/mud.prev"
+    cp -p "${eair_install_dir}/mud" "${eair_prev_bin}" || die "failed backing up previous mud binary"
+  fi
+
   stage_and_install_bin "${eair_cand}" "${eair_install_dir}" "downloaded"
+
+  if [ -n "${eair_pwa_src}" ]; then
+    if ! stage_and_install_pwa "${eair_pwa_src}" "${eair_install_dir}"; then
+      if [ "${eair_had_bin}" = "1" ] && [ -f "${eair_prev_bin}" ]; then
+        if eair_rb_tmp="$(mktemp "${eair_install_dir}/.mud.rb.XXXXXX" 2>/dev/null)"; then
+          cp -p "${eair_prev_bin}" "${eair_rb_tmp}" 2>/dev/null || true
+          chmod 0755 "${eair_rb_tmp}" 2>/dev/null || true
+          mv -f "${eair_rb_tmp}" "${eair_install_dir}/mud" 2>/dev/null || rm -f "${eair_rb_tmp}" 2>/dev/null || true
+        fi
+      else
+        rm -f "${eair_install_dir}/mud" 2>/dev/null || true
+      fi
+      die "failed installing PWA bundle; rolled back mud binary"
+    fi
+  fi
+}
+
+validate_pwa_source_dir() {
+  vps_src="$1"
+  if [ -L "${vps_src}" ] || [ ! -d "${vps_src}" ] \
+    || [ -L "${vps_src}/index.html" ] || [ ! -f "${vps_src}/index.html" ] \
+    || [ -L "${vps_src}/mudroom_ui_bg.wasm" ] || [ ! -f "${vps_src}/mudroom_ui_bg.wasm" ]; then
+    die "PWA bundle directory is invalid or incomplete: ${vps_src}"
+  fi
+  vps_bad="$(find "${vps_src}" \( -type l -o \( ! -type f ! -type d \) \) 2>/dev/null | head -n 1 || true)"
+  if [ -n "${vps_bad}" ]; then
+    die "refusing symlink or special file inside PWA bundle: ${vps_bad}"
+  fi
+}
+
+stage_and_install_pwa() {
+  sip_src="$1"
+  sip_install_dir="$2"
+
+  if [ -L "${sip_src}" ] || [ ! -d "${sip_src}" ] \
+    || [ -L "${sip_src}/index.html" ] || [ ! -f "${sip_src}/index.html" ] \
+    || [ -L "${sip_src}/mudroom_ui_bg.wasm" ] || [ ! -f "${sip_src}/mudroom_ui_bg.wasm" ]; then
+    warn "PWA bundle directory is invalid or incomplete: ${sip_src}"
+    return 1
+  fi
+  sip_bad="$(find "${sip_src}" \( -type l -o \( ! -type f ! -type d \) \) 2>/dev/null | head -n 1 || true)"
+  if [ -n "${sip_bad}" ]; then
+    warn "refusing symlink or special file inside PWA bundle: ${sip_bad}"
+    return 1
+  fi
+
+  sip_install_canon="$(canonical_dir "${sip_install_dir}")"
+  sip_prefix="$(dirname "${sip_install_canon}")"
+  sip_share_dir="${sip_prefix}/share/mudroom"
+  if ! mkdir -p "${sip_share_dir}"; then
+    warn "could not create PWA share directory ${sip_share_dir}"
+    return 1
+  fi
+  sip_share_canon="$(cd "${sip_share_dir}" && pwd -P)"
+  sip_dest="${sip_share_canon}/pwa"
+  sip_backup="${sip_share_canon}/.pwa.old.$$"
+
+  MUD_STAGED_PWA="$(mktemp -d "${sip_share_canon}/.pwa.tmp.XXXXXX" 2>/dev/null || true)"
+  if [ -z "${MUD_STAGED_PWA}" ]; then
+    warn "could not create temporary PWA staging directory in ${sip_share_canon}"
+    return 1
+  fi
+  if ! cp -R "${sip_src}/." "${MUD_STAGED_PWA}/"; then
+    warn "failed copying PWA assets into staging"
+    return 1
+  fi
+  chmod 0755 "${MUD_STAGED_PWA}"
+
+  if [ -L "${sip_dest}" ]; then
+    warn "refusing to overwrite symlinked PWA directory at ${sip_dest}"
+    return 1
+  fi
+
+  rm -rf "${sip_backup}"
+  if [ -e "${sip_dest}" ]; then
+    if ! mv "${sip_dest}" "${sip_backup}"; then
+      warn "failed backing up existing PWA directory ${sip_dest}"
+      return 1
+    fi
+  fi
+  if ! mv "${MUD_STAGED_PWA}" "${sip_dest}"; then
+    if [ -e "${sip_backup}" ] && [ ! -e "${sip_dest}" ]; then
+      mv "${sip_backup}" "${sip_dest}" 2>/dev/null || true
+    fi
+    warn "failed installing PWA directory to ${sip_dest}"
+    return 1
+  fi
+  MUD_STAGED_PWA=""
+  rm -rf "${sip_backup}"
+  log "Installed PWA bundle to ${sip_dest}."
 }
 
 stage_and_install_bin() {
@@ -1082,6 +1211,23 @@ install_from_head() {
   [ -f "${ifh_built}" ] || die "cargo build succeeded but binary was not found at ${ifh_built}"
 
   stage_and_install_bin "${ifh_built}" "${ifh_install_dir}" "built"
+  if has_cmd wasm-bindgen && has_cmd rustup && rustup target list --installed 2>/dev/null | grep -qx "wasm32-unknown-unknown"; then
+    if [ -f "${ifh_src_dir}/crates/mudroom-ui/pwa/build-wasm.sh" ]; then
+      ifh_pwa_stage="${MUD_TMP_DIR}/pwa-dist"
+      if (
+        cd "${ifh_src_dir}"
+        bash crates/mudroom-ui/pwa/build-wasm.sh "${ifh_pwa_stage}"
+      ); then
+        stage_and_install_pwa "${ifh_pwa_stage}" "${ifh_install_dir}" || warn "PWA bundle install failed"
+      else
+        warn "PWA wasm32 bundle build failed; skipping share/mudroom/pwa install"
+      fi
+    fi
+  elif [ -d "${ifh_src_dir}/crates/mudroom-ui/pwa/dist" ] \
+    && [ -f "${ifh_src_dir}/crates/mudroom-ui/pwa/dist/index.html" ] \
+    && [ -f "${ifh_src_dir}/crates/mudroom-ui/pwa/dist/mudroom_ui_bg.wasm" ]; then
+    stage_and_install_pwa "${ifh_src_dir}/crates/mudroom-ui/pwa/dist" "${ifh_install_dir}" || warn "PWA bundle install failed"
+  fi
   MUD_RESOLVED_VERSION="${MUD_INSTALLED_VERSION}"
 }
 
