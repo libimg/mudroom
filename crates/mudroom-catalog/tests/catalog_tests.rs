@@ -338,7 +338,7 @@ fn crdt_merge_satisfies_commutativity_associativity_idempotency_and_tombstones()
 
     let laptop = actor("laptop-mac");
     let nas = actor("nas-synology");
-    let cloud = actor("cloudtop-agent");
+    let cloud = actor("workstation-agent");
 
     let mut c_laptop = HlcClock::new(laptop, 5_000);
     let mut c_nas = HlcClock::new(nas, 5_000);
@@ -1074,4 +1074,597 @@ fn hlc_clock_and_smart_predicates_handle_skew_and_boolean_ops() {
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, p1);
+}
+
+#[test]
+fn canonical_snapshot_full_roundtrip_with_locations_items_variants_and_tombstones() {
+    let dir = TempDir::new().unwrap();
+    let snap_path = dir.path().join("full.mudroom.cat.json");
+
+    let a1 = aid("full-1");
+    let a2 = aid("full-2");
+    let a_del = aid("full-deleted");
+    let col_static = CollectionId::parse("album-main").unwrap();
+    let col_smart = CollectionId::parse("smart-picks").unwrap();
+
+    let mut state = CatalogState::new("studio-full").unwrap();
+    let mut clk = HlcClock::new(actor("mac-studio"), 20_000);
+    let pair = PairKey {
+        kind: PairKind::RawJpeg,
+        stem: "DSC00042".to_owned(),
+        capture_time: Some("2026-12-29T18:00:00Z".to_owned()),
+        camera_serial: Some("SONY-99".to_owned()),
+        group_id: Some("burst-7".to_owned()),
+    };
+
+    let events = vec![
+        ev(
+            clk.tick(20_001),
+            CatalogOp::UpsertAsset {
+                asset_id: a1,
+                byte_len: Some(60_000_000),
+                format: Some("ARW".to_owned()),
+                pair_key: Some(pair),
+            },
+        ),
+        ev(
+            clk.tick(20_002),
+            CatalogOp::SetCaptureInfo {
+                asset_id: a1,
+                capture_time: Some("2026-12-29T18:00:00Z".to_owned()),
+                camera_make: Some("SONY".to_owned()),
+                camera_model: Some("A7RV".to_owned()),
+                lens: Some("FE 35mm F1.4 GM".to_owned()),
+                orientation: Some(Orientation::NORMAL),
+                gps: Some(GpsCoords {
+                    latitude: 35.0116,
+                    longitude: 135.7681,
+                    altitude_m: Some(50.5),
+                }),
+            },
+        ),
+        ev(
+            clk.tick(20_003),
+            CatalogOp::SetIptc {
+                asset_id: a1,
+                iptc: IptcCore {
+                    city: Some("Kyoto".to_owned()),
+                    country: Some("Japan".to_owned()),
+                    credit: Some("Studio".to_owned()),
+                    rights_marked: Some(true),
+                    ..Default::default()
+                },
+            },
+        ),
+        ev(
+            clk.tick(20_004),
+            CatalogOp::UpsertLocation {
+                asset_id: a1,
+                binding: LocationBinding {
+                    endpoint_uri: uri("file:///nvme/shoots"),
+                    rel_path: rel("2026/DSC00042.ARW"),
+                    present: true,
+                    byte_len: Some(60_000_000),
+                    mtime_ns: Some(1_700_000_123),
+                    sidecar_path: Some(rel("2026/DSC00042.xmp")),
+                    sidecar_blake3: Some(aid("sidecar-1")),
+                },
+            },
+        ),
+        ev(
+            clk.tick(20_005),
+            CatalogOp::UpsertLocation {
+                asset_id: a1,
+                binding: LocationBinding {
+                    endpoint_uri: uri("s3://backup-bucket/raw"),
+                    rel_path: rel("2026/DSC00042.ARW"),
+                    present: false,
+                    byte_len: None,
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        ),
+        ev(
+            clk.tick(20_006),
+            CatalogOp::RemoveLocation {
+                asset_id: a1,
+                key: LocationKey {
+                    endpoint_uri: uri("s3://backup-bucket/raw"),
+                    rel_path: rel("2026/DSC00042.ARW"),
+                },
+            },
+        ),
+        ev(
+            clk.tick(20_007),
+            CatalogOp::UpsertVariant {
+                asset_id: a1,
+                variant: Variant {
+                    id: VariantId::master(),
+                    name: Some("Master".to_owned()),
+                    is_master: true,
+                    look_profile_id: Some("film-warm".to_owned()),
+                    edit_delta: EditDelta {
+                        ev_delta: Some(0.25),
+                        wb_temp_k: Some(5600.0),
+                        ..Default::default()
+                    },
+                    foreign_passthrough: BTreeMap::from([("crs".to_owned(), "raw".to_owned())]),
+                },
+            },
+        ),
+        ev(
+            clk.tick(20_008),
+            CatalogOp::UpsertAsset {
+                asset_id: a2,
+                byte_len: Some(123),
+                format: Some("JPG".to_owned()),
+                pair_key: None,
+            },
+        ),
+        ev(
+            clk.tick(20_009),
+            CatalogOp::UpsertAsset {
+                asset_id: a_del,
+                byte_len: Some(456),
+                format: Some("CR3".to_owned()),
+                pair_key: None,
+            },
+        ),
+        ev(clk.tick(20_010), CatalogOp::DeleteAsset { asset_id: a_del }),
+        ev(
+            clk.tick(20_011),
+            CatalogOp::UpsertCollection {
+                id: col_static.clone(),
+                name: "Main Album".to_owned(),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: 1,
+                smart_query: None,
+            },
+        ),
+        ev(
+            clk.tick(20_012),
+            CatalogOp::AddCollectionItem {
+                collection_id: col_static.clone(),
+                item: VariantRef::master(a1),
+                order_key: -0.0,
+            },
+        ),
+        ev(
+            clk.tick(20_013),
+            CatalogOp::AddCollectionItem {
+                collection_id: col_static.clone(),
+                item: VariantRef::master(a2),
+                order_key: 2.0,
+            },
+        ),
+        ev(
+            clk.tick(20_014),
+            CatalogOp::RemoveCollectionItem {
+                collection_id: col_static.clone(),
+                item: VariantRef::master(a2),
+            },
+        ),
+        ev(
+            clk.tick(20_015),
+            CatalogOp::UpsertCollection {
+                id: col_smart,
+                name: "All Present".to_owned(),
+                parent_id: None,
+                role: CollectionRole::SmartAlbum,
+                sort_order: 2,
+                smart_query: Some(SmartPredicate::HasPresentLocation(true)),
+            },
+        ),
+    ];
+
+    state.apply_events(&events).unwrap();
+
+    let adapter = CanonicalJsonAdapter;
+    let dry_report = adapter
+        .export(&state, &ExportTarget::DryRun, &ExportOptions::default())
+        .unwrap();
+    assert!(dry_report.dry_run);
+
+    adapter
+        .export(
+            &state,
+            &ExportTarget::Path(snap_path.clone()),
+            &ExportOptions::default(),
+        )
+        .unwrap();
+    let imported = adapter
+        .import(
+            &ImportSource::Path(snap_path),
+            &ImportOptions::new(actor("cli"), "studio-full"),
+        )
+        .unwrap();
+    assert_eq!(imported.state, state);
+    assert_eq!(imported.state.active_assets().len(), 2);
+    assert!(imported.state.get_asset(a_del).is_none());
+    assert_eq!(imported.state.get_asset(a1).unwrap().locations.len(), 1);
+    assert_eq!(
+        imported.state.get_collection(&col_static).unwrap().kind,
+        CollectionKind::Static {
+            items: vec![VariantRef::master(a1)]
+        }
+    );
+
+    // Duplicate entry keys in serialized map array must be rejected.
+    let raw_json = CanonicalCatalogSnapshot::new(state, None)
+        .unwrap()
+        .to_json()
+        .unwrap();
+    let mut val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    let locs = val["state"]["assets"][&a1.to_hex()]["locations"]
+        .as_array_mut()
+        .unwrap();
+    let dup = locs[0].clone();
+    locs.push(dup);
+    let dup_json = serde_json::to_string(&val).unwrap();
+    assert!(CanonicalCatalogSnapshot::from_json(&dup_json).is_err());
+}
+
+#[test]
+fn tombstone_only_events_do_not_materialize_phantoms_and_clear_does_not_resurrect() {
+    let mut state = CatalogState::new("tombstone-test").unwrap();
+    let mut clk = HlcClock::new(actor("mac"), 100);
+    let id = aid("phantom-check");
+    let col = CollectionId::parse("phantom-col").unwrap();
+    let vid = VariantId::parse("vc-1").unwrap();
+
+    // Tombstone-only ops on an empty state must never create active entities.
+    state
+        .apply_events(&[
+            ev(
+                clk.tick(101),
+                CatalogOp::RemoveTag {
+                    asset_id: id,
+                    tag: tag("Place|Kyoto"),
+                },
+            ),
+            ev(
+                clk.tick(102),
+                CatalogOp::RemoveLocation {
+                    asset_id: id,
+                    key: LocationKey {
+                        endpoint_uri: uri("file:///a"),
+                        rel_path: rel("x.cr3"),
+                    },
+                },
+            ),
+            ev(
+                clk.tick(103),
+                CatalogOp::RemoveCollectionItem {
+                    collection_id: col.clone(),
+                    item: VariantRef::master(id),
+                },
+            ),
+            ev(
+                clk.tick(104),
+                CatalogOp::RemoveVariant {
+                    asset_id: id,
+                    variant_id: vid.clone(),
+                },
+            ),
+        ])
+        .unwrap();
+    assert!(state.active_assets().is_empty());
+    assert!(state.active_collections().is_empty());
+
+    // Create + delete variant, then clear foreign passthrough -> must NOT resurrect variant.
+    state
+        .apply_events(&[
+            ev(
+                clk.tick(200),
+                CatalogOp::UpsertVariant {
+                    asset_id: id,
+                    variant: Variant {
+                        id: vid.clone(),
+                        name: Some("V1".to_owned()),
+                        is_master: false,
+                        look_profile_id: None,
+                        edit_delta: EditDelta::default(),
+                        foreign_passthrough: BTreeMap::from([(
+                            "crs".to_owned(),
+                            "payload".to_owned(),
+                        )]),
+                    },
+                },
+            ),
+            ev(
+                clk.tick(201),
+                CatalogOp::RemoveVariant {
+                    asset_id: id,
+                    variant_id: vid.clone(),
+                },
+            ),
+            ev(
+                clk.tick(202),
+                CatalogOp::SetVariantForeignPassthrough {
+                    asset_id: id,
+                    variant_id: vid.clone(),
+                    namespace: "crs".to_owned(),
+                    payload: None,
+                },
+            ),
+        ])
+        .unwrap();
+    assert!(!state.get_asset(id).unwrap().variants.contains_key(&vid));
+}
+
+#[test]
+fn crdt_seeded_multi_actor_property_and_ndjson_traversal_rejection() {
+    let actors = [actor("alpha"), actor("beta"), actor("gamma")];
+    let assets = [aid("p0"), aid("p1"), aid("p2")];
+    let cols = [
+        CollectionId::parse("col-a").unwrap(),
+        CollectionId::parse("col-b").unwrap(),
+    ];
+
+    // Simple deterministic LCG for repeatable property testing.
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    let mut clocks = [
+        HlcClock::new(actors[0].clone(), 1_000),
+        HlcClock::new(actors[1].clone(), 1_000),
+        HlcClock::new(actors[2].clone(), 1_000),
+    ];
+    let mut shards: [Vec<CatalogEvent>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+    for step in 0..90u64 {
+        let ai = (next_u64() as usize) % 3;
+        let wall = 1_000 + ((step / 3) as i64) * 5;
+        let ts = clocks[ai].tick(wall);
+        let asset_id = assets[(next_u64() as usize) % assets.len()];
+        let col_id = cols[(next_u64() as usize) % cols.len()].clone();
+        let vid = VariantId::parse("vc").unwrap();
+        let op = match next_u64() % 8 {
+            0 => CatalogOp::UpsertAsset {
+                asset_id,
+                byte_len: Some(1024 + step),
+                format: Some("CR3".to_owned()),
+                pair_key: None,
+            },
+            1 => CatalogOp::DeleteAsset { asset_id },
+            2 => CatalogOp::SetRating {
+                asset_id,
+                rating: Rating::new(((next_u64() % 7) as i8) - 1).unwrap(),
+            },
+            3 => CatalogOp::UpsertVariant {
+                asset_id,
+                variant: Variant {
+                    id: vid,
+                    name: Some("VC".to_owned()),
+                    is_master: false,
+                    look_profile_id: None,
+                    edit_delta: EditDelta::default(),
+                    foreign_passthrough: BTreeMap::from([("crs".into(), format!("v{step}"))]),
+                },
+            },
+            4 => CatalogOp::RemoveVariant {
+                asset_id,
+                variant_id: vid,
+            },
+            5 => CatalogOp::SetVariantForeignPassthrough {
+                asset_id,
+                variant_id: vid,
+                namespace: "crs".to_owned(),
+                payload: if next_u64() % 2 == 0 {
+                    Some(format!("p{step}"))
+                } else {
+                    None
+                },
+            },
+            6 => CatalogOp::UpsertCollection {
+                id: col_id,
+                name: format!("Col {step}"),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: step as i64,
+                smart_query: None,
+            },
+            _ => CatalogOp::RemoveCollection { id: col_id },
+        };
+        shards[ai].push(ev(ts, op));
+    }
+
+    let mut states = [
+        CatalogState::new("prop").unwrap(),
+        CatalogState::new("prop").unwrap(),
+        CatalogState::new("prop").unwrap(),
+    ];
+    for i in 0..3 {
+        states[i].apply_events(&shards[i]).unwrap();
+    }
+
+    let expected = states[0].merged(&states[1]).merged(&states[2]);
+    assert_eq!(states[1].merged(&states[2]).merged(&states[0]), expected);
+    assert_eq!(states[2].merged(&states[0]).merged(&states[1]), expected);
+
+    let mut interleaved = Vec::new();
+    interleaved.extend(shards[2].iter().cloned());
+    interleaved.extend(shards[0].iter().cloned().rev());
+    interleaved.extend(shards[1].iter().cloned());
+    interleaved.extend(shards[0].iter().cloned()); // duplicates
+    let mut replay = CatalogState::new("prop").unwrap();
+    replay.apply_events(&interleaved).unwrap();
+    assert_eq!(replay, expected);
+
+    // HLC u32::MAX logical carry + apply_events atomicity on validation error.
+    let mut carry_clk = HlcClock::new(actor("carry"), 500);
+    let max_remote = HlcTimestamp::new(500, u32::MAX, actor("remote"));
+    let carried = carry_clk.receive(500, &max_remote);
+    assert!(carried > max_remote);
+    assert_eq!(carried.wall_ms, 501);
+    assert_eq!(carried.logical, 0);
+
+    let before = expected.clone();
+    let bad_ev = CatalogEvent {
+        ts: HlcTimestamp::new(9_999, 0, actor("bad")),
+        op: CatalogOp::AddCollectionItem {
+            collection_id: cols[0].clone(),
+            item: VariantRef::master(assets[0]),
+            order_key: f64::NAN,
+        },
+    };
+    let good_ev = ev(
+        HlcTimestamp::new(9_998, 0, actor("good")),
+        CatalogOp::SetRating {
+            asset_id: assets[0],
+            rating: Rating::new(1).unwrap(),
+        },
+    );
+    let mut atomic_test = before.clone();
+    assert!(atomic_test.apply_events(&[good_ev, bad_ev]).is_err());
+    assert_eq!(atomic_test, before);
+
+    // NDJSON deserialization rejects traversal rel_path, absolute rel_path, and corrupt asset_id hex.
+    let bad_traversal = format!(
+        r#"{{"ts":{{"wall_ms":1,"logical":0,"actor_id":"a"}},"op":"upsert_location","asset_id":"{}","binding":{{"endpoint_uri":"file:///photos","rel_path":"../etc/passwd","present":true}}}}"#,
+        assets[0].to_hex()
+    );
+    assert!(decode_events_ndjson(&bad_traversal).is_err());
+
+    let bad_abs = format!(
+        r#"{{"ts":{{"wall_ms":1,"logical":0,"actor_id":"a"}},"op":"upsert_location","asset_id":"{}","binding":{{"endpoint_uri":"file:///photos","rel_path":"/etc/passwd","present":true}}}}"#,
+        assets[0].to_hex()
+    );
+    assert!(decode_events_ndjson(&bad_abs).is_err());
+
+    let bad_hex = r#"{"ts":{"wall_ms":1,"logical":0,"actor_id":"a"},"op":"set_rating","asset_id":"not-hex","rating":3}"#;
+    assert!(decode_events_ndjson(bad_hex).is_err());
+}
+
+#[test]
+fn xmp_handles_multi_description_prefix_collisions_whitespace_escapes_and_edge_conflicts() {
+    // 1. Multi-description with managed fields + identical foreign attrs + colliding `lr` prefix + unprefixed `about`.
+    let multi_desc = r##"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+          xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+          xmlns:dc="http://purl.org/dc/elements/1.1/"
+          xmlns:lr="http://example.com/custom-lr/"
+          xmlns:photomechanic="http://ns.camerabits.com/photomechanic/1.0/">
+  <rdf:Description about="" xmp:Rating="3" xml:lang="en" lr:Custom="keep"
+    photomechanic:CustomNote="line1&#10;line2&#9;tab&#13;cr"/>
+  <rdf:Description rdf:about="#sub" dc:title="Multi Desc" xml:lang="en"
+    xmlns:custom="http://example.com/secondary/" custom:Keep="yes"/>
+ </rdf:RDF>
+</x:xmpmeta>"##;
+
+    let mut parsed = XmpSidecar::parse(multi_desc).unwrap();
+    assert_eq!(parsed.metadata.rating.as_i8(), 3);
+    assert_eq!(parsed.metadata.title.as_deref(), Some("Multi Desc"));
+    assert_eq!(
+        parsed.foreign_attribute("http://ns.camerabits.com/photomechanic/1.0/", "CustomNote"),
+        Some("line1\nline2\ttab\rcr")
+    );
+    parsed.metadata.tags.insert(tag("Place|Kyoto"));
+
+    let rewritten = parsed.to_xml_string().unwrap();
+    let reparsed = XmpSidecar::parse(&rewritten).unwrap();
+    assert_eq!(reparsed.metadata.title.as_deref(), Some("Multi Desc"));
+    assert_eq!(reparsed.metadata.tags, BTreeSet::from([tag("Place|Kyoto")]));
+    assert_eq!(
+        reparsed.foreign_attribute("http://ns.camerabits.com/photomechanic/1.0/", "CustomNote"),
+        Some("line1\nline2\ttab\rcr")
+    );
+    assert_eq!(
+        reparsed.foreign_attribute("http://example.com/custom-lr/", "Custom"),
+        Some("keep")
+    );
+    assert_eq!(reparsed.foreign_descriptions_xml().len(), 1);
+    assert!(reparsed.foreign_descriptions_xml()[0].contains("custom:Keep=\"yes\""));
+
+    // 2. Reject illegal XML 1.0 chars & `?>` in xpacket.
+    let mut bad_xml = XmpSidecar::default();
+    bad_xml.metadata.title = Some("bad\x01char".to_owned());
+    assert!(bad_xml.to_xml_string().is_err());
+
+    let bad_pi = XmpSidecar {
+        xpacket_begin: Some("begin=\"\"?><injected/".to_owned()),
+        ..Default::default()
+    };
+    assert!(bad_pi.to_xml_string().is_err());
+
+    // 3. Reject `|` in TagPath::from_slash_hierarchy.
+    assert!(TagPath::from_slash_hierarchy("A/foo|bar").is_err());
+    assert!(TagPath::from_slash_hierarchy("A/|/B").is_err());
+
+    // 4. Watermark actor mismatch rejected in CatalogState::validate.
+    let mut bad_state = CatalogState::new("x").unwrap();
+    bad_state
+        .actor_watermarks
+        .insert(actor("a"), HlcTimestamp::new(1, 0, actor("b")));
+    assert!(bad_state.validate().is_err());
+
+    // 5. Bare relative path write_file works atomically.
+    let tmp_dir = TempDir::new().unwrap();
+    let bare_target = tmp_dir.path().join("bare.xmp");
+    reparsed.write_file(&bare_target).unwrap();
+    let reloaded = XmpSidecar::read_file(&bare_target).unwrap();
+    assert_eq!(reloaded.metadata.title, reparsed.metadata.title);
+
+    // 6. Sidecar conflict includes mudroom:LookProfileId, full_parsed mismatch, and extensionless stem collision.
+    let id_a = aid("asset-a");
+    let id_b = aid("asset-b");
+    let xmp_a = XmpSidecar {
+        asset_id: Some(id_a),
+        look_profile_id: Some("look-1".to_owned()),
+        ..Default::default()
+    }
+    .to_xml_string()
+    .unwrap();
+    let xmp_a2 = XmpSidecar {
+        asset_id: Some(id_a),
+        look_profile_id: Some("look-2".to_owned()),
+        ..Default::default()
+    }
+    .to_xml_string()
+    .unwrap();
+    let xmp_b = XmpSidecar {
+        asset_id: Some(id_b),
+        ..Default::default()
+    }
+    .to_xml_string()
+    .unwrap();
+
+    let diff_res = resolve_sidecars_for_asset(
+        &rel("IMG_0001.CR3"),
+        Some(id_a),
+        &[
+            (rel("IMG_0001.xmp"), xmp_a.as_str()),
+            (rel("IMG_0001.CR3.xmp"), xmp_a2.as_str()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        diff_res.conflict.unwrap().differing_fields,
+        vec!["mudroom:LookProfileId"]
+    );
+
+    assert!(matches!(
+        resolve_sidecars_for_asset(
+            &rel("IMG_0001.CR3"),
+            Some(id_a),
+            &[(rel("IMG_0001.CR3.xmp"), xmp_b.as_str())],
+        ),
+        Err(CatalogError::Conflict(_))
+    ));
+    assert!(matches!(
+        resolve_sidecars_for_asset(
+            &rel("extensionless"),
+            Some(id_a),
+            &[(rel("extensionless.xmp"), xmp_b.as_str())],
+        ),
+        Err(CatalogError::Conflict(_))
+    ));
 }

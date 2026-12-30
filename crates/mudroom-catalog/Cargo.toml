@@ -8,16 +8,15 @@ rust-version = "1.93"
 description = "Distributed canonical catalog model, HLC/CRDT merge engine, lossless XMP sidecar codec, and adapter contract for Mudroom"
 
 [dependencies]
-blake3.workspace = true
-chrono.workspace = true
 mudroom-core.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+blake3.workspace = true
 
 [lints]
 workspace = true

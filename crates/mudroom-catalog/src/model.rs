@@ -450,6 +450,12 @@ impl TagPath {
     /// Converts a slash-delimited hierarchy (e.g., `digiKam:TagsList` `"Place/Japan/Kyoto"`) to `A|B|C`.
     pub fn from_slash_hierarchy(input: &str) -> Result<Self> {
         check_clean_text("tag", input, 512)?;
+        if input.contains('|') {
+            return Err(CatalogError::invalid_field(
+                "tag",
+                format!("literal '|' is forbidden in slash hierarchy '{input}'"),
+            ));
+        }
         let trimmed = input.trim().trim_matches('/');
         if trimmed.is_empty() {
             return Err(CatalogError::invalid_field("tag", "empty slash hierarchy"));
@@ -848,13 +854,16 @@ impl Variant {
         }
     }
 
-    /// Validates variant fields and nested `EditDelta`.
+    /// Validates variant fields, passthrough namespace keys, and nested `EditDelta`.
     pub fn validate(&self) -> Result<()> {
         if let Some(name) = &self.name {
             check_clean_text("variant.name", name, 256)?;
         }
         if let Some(lp) = &self.look_profile_id {
             check_clean_text("variant.look_profile_id", lp, 256)?;
+        }
+        for ns in self.foreign_passthrough.keys() {
+            check_clean_text("variant.foreign_passthrough.namespace", ns, 128)?;
         }
         self.edit_delta.validate()
     }

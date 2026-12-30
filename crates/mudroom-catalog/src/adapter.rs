@@ -334,16 +334,17 @@ impl CatalogExporter for CanonicalJsonAdapter {
         opts: &ExportOptions,
     ) -> Result<ConversionReport> {
         let snap = CanonicalCatalogSnapshot::new(catalog.clone(), None)?;
+        let dry_run = opts.dry_run || matches!(target, ExportTarget::DryRun);
         let mut report = ConversionReport::new(
             CatalogExporter::format_id(self),
             ConversionDirection::Export,
-            opts.dry_run,
+            dry_run,
         );
         report.assets_processed = catalog.active_assets().len();
         report.collections_processed = catalog.active_collections().len();
 
         match target {
-            ExportTarget::Path(path) if !opts.dry_run => {
+            ExportTarget::Path(path) if !dry_run => {
                 snap.write_to_file(path)?;
             }
             ExportTarget::Path(_) | ExportTarget::DryRun => {

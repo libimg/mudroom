@@ -1,4 +1,11 @@
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+};
+
 use mudroom_core::TransferError;
+use tempfile::NamedTempFile;
 use thiserror::Error;
 
 /// Result alias for `mudroom-catalog` operations.
@@ -85,4 +92,40 @@ impl From<std::io::Error> for CatalogError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
     }
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| CatalogError::Io(e.error.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn read_limited_string(path: &Path, kind: &str, max_bytes: usize) -> Result<String> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes as u64 {
+        return Err(CatalogError::PayloadTooLarge {
+            kind: kind.to_owned(),
+            bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            max_bytes,
+        });
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(CatalogError::PayloadTooLarge {
+            kind: kind.to_owned(),
+            bytes: buf.len(),
+            max_bytes,
+        });
+    }
+    String::from_utf8(buf).map_err(|e| CatalogError::Io(format!("invalid UTF-8 in {kind}: {e}")))
 }

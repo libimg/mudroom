@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -9,7 +8,7 @@ use roxmltree::{Document, Node, NodeType, ParsingOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::{CatalogError, Result},
+    error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
         Asset, AssetMetadata, ColorLabel, EditDelta, Flag, Orientation, Rating, TagPath, Variant,
     },
@@ -137,13 +136,35 @@ pub fn resolve_sidecars_for_asset(
             _ => None,
         });
 
-    if stem_other.is_some() {
+    if let Some(other_id) = stem_other {
+        if full_path == stem_path {
+            return Err(CatalogError::Conflict(format!(
+                "sidecar '{stem_path}' is bound to different asset {other_id} and extensionless path has no disambiguating <file>.<ext>.xmp"
+            )));
+        }
+        if let Some(ref full) = full_parsed
+            && let (Some(found), Some(expected)) = (full.asset_id, asset_id)
+            && found != expected
+        {
+            return Err(CatalogError::Conflict(format!(
+                "sidecar '{full_path}' is bound to different asset {found} (expected {expected})"
+            )));
+        }
         return Ok(SidecarResolution {
             target_path: full_path,
             sidecar: full_parsed,
-            stem_owned_by_other: stem_other,
+            stem_owned_by_other: Some(other_id),
             conflict: None,
         });
+    }
+
+    if let Some(ref full) = full_parsed
+        && let (Some(found), Some(expected)) = (full.asset_id, asset_id)
+        && found != expected
+    {
+        return Err(CatalogError::Conflict(format!(
+            "sidecar '{full_path}' is bound to different asset {found} (expected {expected})"
+        )));
     }
 
     match (full_parsed, stem_parsed) {
@@ -184,6 +205,9 @@ pub fn resolve_sidecars_for_asset(
 
 fn diff_canonical_fields(a: &XmpSidecar, b: &XmpSidecar) -> Vec<String> {
     let mut diffs = Vec::new();
+    if a.asset_id != b.asset_id {
+        diffs.push("mudroom:Blake3".to_owned());
+    }
     if a.metadata.rating != b.metadata.rating {
         diffs.push("xmp:Rating".to_owned());
     }
@@ -214,6 +238,9 @@ fn diff_canonical_fields(a: &XmpSidecar, b: &XmpSidecar) -> Vec<String> {
     if a.metadata.orientation != b.metadata.orientation {
         diffs.push("tiff:Orientation".to_owned());
     }
+    if a.look_profile_id != b.look_profile_id {
+        diffs.push("mudroom:LookProfileId".to_owned());
+    }
     if a.edit_delta != b.edit_delta {
         diffs.push("mudroom:EditDelta".to_owned());
     }
@@ -224,6 +251,9 @@ fn diff_canonical_fields(a: &XmpSidecar, b: &XmpSidecar) -> Vec<String> {
 }
 
 /// Lossless `.xmp` sidecar representation preserving foreign namespaces, attributes, and subtrees.
+///
+/// Note: For multi-lingual `rdf:Alt` text fields (`dc:title`, `dc:description`, `dc:rights`),
+/// Mudroom currently extracts and rewrites the `x-default` (or first) `xml:lang` entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct XmpSidecar {
     /// Content-addressed asset ID (`mudroom:Blake3`).
@@ -362,7 +392,7 @@ impl XmpSidecar {
             xml,
             ParsingOptions {
                 allow_dtd: false,
-                ..ParsingOptions::default()
+                nodes_limit: 500_000,
             },
         )
         .map_err(|e| CatalogError::InvalidXml(e.to_string()))?;
@@ -401,7 +431,7 @@ impl XmpSidecar {
                 )));
             };
 
-        let mut namespaces = default_namespaces();
+        let mut namespaces = BTreeMap::new();
         if let Some(meta) = xmpmeta_el {
             collect_namespaces(meta, &mut namespaces);
         }
@@ -433,11 +463,12 @@ impl XmpSidecar {
 
         let mut raw_hierarchical_tags: Vec<String> = Vec::new();
         let mut raw_flat_subjects: Vec<String> = Vec::new();
+        let any_managed = descs.iter().copied().any(desc_has_managed_fields);
         let mut primary_taken = false;
 
         for desc in descs {
             let has_managed = desc_has_managed_fields(desc);
-            if !primary_taken && has_managed {
+            if !primary_taken && (has_managed || !any_managed) {
                 primary_taken = true;
                 collect_namespaces(desc, &mut sidecar.namespaces);
                 sidecar.rdf_about = desc
@@ -445,54 +476,46 @@ impl XmpSidecar {
                     .or_else(|| desc.attribute("about"))
                     .unwrap_or("")
                     .to_owned();
+                let mut f_attrs = Vec::new();
+                let mut f_children = Vec::new();
                 parse_description(
                     xml,
                     desc,
                     &mut sidecar,
+                    &mut f_attrs,
+                    &mut f_children,
                     &mut raw_hierarchical_tags,
                     &mut raw_flat_subjects,
                 )?;
-            } else if !has_managed && primary_taken {
+                sidecar.foreign_attrs = f_attrs;
+                sidecar.foreign_children = f_children;
+            } else if !has_managed {
                 sidecar
                     .foreign_descriptions
                     .push(xml[desc.range()].to_owned());
-            } else if !primary_taken {
-                // First description had no managed fields; inspect whether any later description has managed fields.
-                // Keep as primary if no managed fields exist anywhere, otherwise keep as foreign description.
-                let later_has_managed = desc
-                    .next_siblings()
-                    .filter(|n| n.is_element() && is_rdf_element(*n, "Description"))
-                    .any(desc_has_managed_fields);
-                if later_has_managed {
-                    sidecar
-                        .foreign_descriptions
-                        .push(xml[desc.range()].to_owned());
-                } else {
-                    primary_taken = true;
-                    collect_namespaces(desc, &mut sidecar.namespaces);
-                    sidecar.rdf_about = desc
-                        .attribute((NS_RDF, "about"))
-                        .or_else(|| desc.attribute("about"))
-                        .unwrap_or("")
-                        .to_owned();
-                    parse_description(
-                        xml,
-                        desc,
-                        &mut sidecar,
-                        &mut raw_hierarchical_tags,
-                        &mut raw_flat_subjects,
-                    )?;
-                }
             } else {
-                // Secondary description also had managed fields: merge managed + foreign attrs/children cleanly.
-                collect_namespaces(desc, &mut sidecar.namespaces);
+                // Secondary description also has managed fields: apply managed fields to sidecar,
+                // and preserve any remaining foreign attrs/children in an isolated <rdf:Description>.
+                let mut f_attrs = Vec::new();
+                let mut f_children = Vec::new();
                 parse_description(
                     xml,
                     desc,
                     &mut sidecar,
+                    &mut f_attrs,
+                    &mut f_children,
                     &mut raw_hierarchical_tags,
                     &mut raw_flat_subjects,
                 )?;
+                if !f_attrs.is_empty() || !f_children.is_empty() {
+                    let rendered = render_secondary_foreign_description(
+                        desc,
+                        &sidecar.namespaces,
+                        &f_attrs,
+                        &f_children,
+                    );
+                    sidecar.foreign_descriptions.push(rendered);
+                }
             }
         }
 
@@ -515,23 +538,51 @@ impl XmpSidecar {
             v.validate()?;
         }
 
-        let mut ns_map = self.namespaces.clone();
-        for (pfx, uri) in default_namespaces() {
-            let already_bound = ns_map.values().any(|v| v == &uri);
-            if !already_bound || !ns_map.contains_key(&pfx) {
-                // Ensure canonical prefixes exist so emitted managed elements are always bound.
-                ns_map.entry(pfx).or_insert(uri);
-            }
+        // Validate XML 1.0 character constraints & xpacket safety before emitting.
+        if let Some(begin) = &self.xpacket_begin {
+            validate_xpacket("xpacket_begin", begin)?;
         }
-        // Guarantee canonical prefixes for managed namespaces.
-        ns_map.insert("x".to_owned(), NS_X.to_owned());
-        ns_map.insert("rdf".to_owned(), NS_RDF.to_owned());
-        ns_map.insert("xmp".to_owned(), NS_XMP.to_owned());
-        ns_map.insert("dc".to_owned(), NS_DC.to_owned());
-        ns_map.insert("lr".to_owned(), NS_LR.to_owned());
-        ns_map.insert("exif".to_owned(), NS_EXIF.to_owned());
-        ns_map.insert("tiff".to_owned(), NS_TIFF.to_owned());
-        ns_map.insert("mudroom".to_owned(), NS_MUDROOM.to_owned());
+        if let Some(end) = &self.xpacket_end {
+            validate_xpacket("xpacket_end", end)?;
+        }
+        validate_xml_chars("rdf_about", &self.rdf_about)?;
+        if let Some(tk) = &self.xmptk {
+            validate_xml_chars("xmptk", tk)?;
+        }
+        if let Some(label) = &self.metadata.color_label {
+            validate_xml_chars("xmp:Label", label.as_str())?;
+        }
+        if let Some(title) = &self.metadata.title {
+            validate_xml_chars("dc:title", title)?;
+        }
+        if let Some(desc) = &self.metadata.description {
+            validate_xml_chars("dc:description", desc)?;
+        }
+        if let Some(rights) = &self.metadata.rights {
+            validate_xml_chars("dc:rights", rights)?;
+        }
+        for c in &self.metadata.creator {
+            validate_xml_chars("dc:creator", c)?;
+        }
+        if let Some(ct) = &self.metadata.capture_time {
+            validate_xml_chars("exif:DateTimeOriginal", ct)?;
+        }
+        if let Some(lp) = &self.look_profile_id {
+            validate_xml_chars("mudroom:LookProfileId", lp)?;
+        }
+        for attr in &self.foreign_attrs {
+            validate_xml_chars("foreign_attr", &attr.value)?;
+        }
+
+        let mut ns_map = self.namespaces.clone();
+        let p_x = allocate_managed_prefix("x", NS_X, &mut ns_map);
+        let p_rdf = allocate_managed_prefix("rdf", NS_RDF, &mut ns_map);
+        let p_xmp = allocate_managed_prefix("xmp", NS_XMP, &mut ns_map);
+        let p_dc = allocate_managed_prefix("dc", NS_DC, &mut ns_map);
+        let p_lr = allocate_managed_prefix("lr", NS_LR, &mut ns_map);
+        let p_exif = allocate_managed_prefix("exif", NS_EXIF, &mut ns_map);
+        let p_tiff = allocate_managed_prefix("tiff", NS_TIFF, &mut ns_map);
+        let p_mr = allocate_managed_prefix("mudroom", NS_MUDROOM, &mut ns_map);
 
         let mut out = String::with_capacity(1024);
         if let Some(begin) = &self.xpacket_begin {
@@ -540,22 +591,32 @@ impl XmpSidecar {
             out.push_str("?>\n");
         }
 
-        out.push_str("<x:xmpmeta xmlns:x=\"");
+        out.push('<');
+        out.push_str(&p_x);
+        out.push_str(":xmpmeta xmlns:");
+        out.push_str(&p_x);
+        out.push_str("=\"");
         out.push_str(NS_X);
         out.push('"');
         if let Some(tk) = &self.xmptk {
-            out.push_str(" x:xmptk=\"");
+            out.push(' ');
+            out.push_str(&p_x);
+            out.push_str(":xmptk=\"");
             out.push_str(&escape_xml_attr(tk));
             out.push('"');
         }
         out.push_str(">\n");
 
         // Declare all namespaces on rdf:RDF so both primary and foreign rdf:Description blocks inherit them.
-        out.push_str(" <rdf:RDF xmlns:rdf=\"");
+        out.push_str(" <");
+        out.push_str(&p_rdf);
+        out.push_str(":RDF xmlns:");
+        out.push_str(&p_rdf);
+        out.push_str("=\"");
         out.push_str(NS_RDF);
         out.push('"');
         for (pfx, uri) in &ns_map {
-            if pfx == "x" || pfx == "rdf" {
+            if pfx == &p_x || pfx == &p_rdf {
                 continue;
             }
             out.push_str(" xmlns:");
@@ -566,38 +627,55 @@ impl XmpSidecar {
         }
         out.push_str(">\n");
 
-        out.push_str("  <rdf:Description rdf:about=\"");
+        out.push_str("  <");
+        out.push_str(&p_rdf);
+        out.push_str(":Description ");
+        out.push_str(&p_rdf);
+        out.push_str(":about=\"");
         out.push_str(&escape_xml_attr(&self.rdf_about));
         out.push('"');
 
         if self.metadata.rating != Rating::UNRATED {
-            out.push_str(&format!(" xmp:Rating=\"{}\"", self.metadata.rating.as_i8()));
+            out.push_str(&format!(
+                " {p_xmp}:Rating=\"{}\"",
+                self.metadata.rating.as_i8()
+            ));
         }
         if let Some(label) = &self.metadata.color_label {
-            out.push_str(" xmp:Label=\"");
+            out.push(' ');
+            out.push_str(&p_xmp);
+            out.push_str(":Label=\"");
             out.push_str(&escape_xml_attr(label.as_str()));
             out.push('"');
         }
         if let Some(ct) = &self.metadata.capture_time {
-            out.push_str(" exif:DateTimeOriginal=\"");
+            out.push(' ');
+            out.push_str(&p_exif);
+            out.push_str(":DateTimeOriginal=\"");
             out.push_str(&escape_xml_attr(ct));
             out.push('"');
         }
         if let Some(ori) = self.metadata.orientation {
-            out.push_str(&format!(" tiff:Orientation=\"{}\"", ori.as_u8()));
+            out.push_str(&format!(" {p_tiff}:Orientation=\"{}\"", ori.as_u8()));
         }
         if let Some(id) = self.asset_id {
-            out.push_str(" mudroom:Blake3=\"");
+            out.push(' ');
+            out.push_str(&p_mr);
+            out.push_str(":Blake3=\"");
             out.push_str(&id.to_hex());
             out.push('"');
         }
         if self.metadata.flag != Flag::None {
-            out.push_str(" mudroom:Flag=\"");
+            out.push(' ');
+            out.push_str(&p_mr);
+            out.push_str(":Flag=\"");
             out.push_str(self.metadata.flag.as_str());
             out.push('"');
         }
         if let Some(lp) = &self.look_profile_id {
-            out.push_str(" mudroom:LookProfileId=\"");
+            out.push(' ');
+            out.push_str(&p_mr);
+            out.push_str(":LookProfileId=\"");
             out.push_str(&escape_xml_attr(lp));
             out.push('"');
         }
@@ -613,19 +691,25 @@ impl XmpSidecar {
 
         let mut children_buf = String::new();
         if let Some(title) = &self.metadata.title {
-            write_lang_alt(&mut children_buf, "dc:title", title);
+            write_lang_alt(&mut children_buf, &p_rdf, &format!("{p_dc}:title"), title);
         }
         if let Some(desc) = &self.metadata.description {
-            write_lang_alt(&mut children_buf, "dc:description", desc);
+            write_lang_alt(
+                &mut children_buf,
+                &p_rdf,
+                &format!("{p_dc}:description"),
+                desc,
+            );
         }
         if let Some(rights) = &self.metadata.rights {
-            write_lang_alt(&mut children_buf, "dc:rights", rights);
+            write_lang_alt(&mut children_buf, &p_rdf, &format!("{p_dc}:rights"), rights);
         }
         if !self.metadata.creator.is_empty() {
             write_rdf_list(
                 &mut children_buf,
-                "dc:creator",
-                "rdf:Seq",
+                &p_rdf,
+                &format!("{p_dc}:creator"),
+                &format!("{p_rdf}:Seq"),
                 &self.metadata.creator,
             );
         }
@@ -633,11 +717,18 @@ impl XmpSidecar {
             let leaves: BTreeSet<&str> = self.metadata.tags.iter().map(TagPath::leaf).collect();
             let flat: Vec<String> = leaves.into_iter().map(ToOwned::to_owned).collect();
             let hier: Vec<String> = self.metadata.tags.iter().map(ToString::to_string).collect();
-            write_rdf_list(&mut children_buf, "dc:subject", "rdf:Bag", &flat);
             write_rdf_list(
                 &mut children_buf,
-                "lr:hierarchicalSubject",
-                "rdf:Bag",
+                &p_rdf,
+                &format!("{p_dc}:subject"),
+                &format!("{p_rdf}:Bag"),
+                &flat,
+            );
+            write_rdf_list(
+                &mut children_buf,
+                &p_rdf,
+                &format!("{p_lr}:hierarchicalSubject"),
+                &format!("{p_rdf}:Bag"),
                 &hier,
             );
         }
@@ -645,15 +736,25 @@ impl XmpSidecar {
             && !ed.is_empty()
         {
             let json = serde_json::to_string(ed)?;
-            children_buf.push_str("   <mudroom:EditDelta>");
+            validate_xml_chars("mudroom:EditDelta", &json)?;
+            children_buf.push_str("   <");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":EditDelta>");
             children_buf.push_str(&escape_xml_text(&json));
-            children_buf.push_str("</mudroom:EditDelta>\n");
+            children_buf.push_str("</");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":EditDelta>\n");
         }
         if !self.variants.is_empty() {
             let json = serde_json::to_string(&self.variants)?;
-            children_buf.push_str("   <mudroom:Variant>");
+            validate_xml_chars("mudroom:Variant", &json)?;
+            children_buf.push_str("   <");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":Variant>");
             children_buf.push_str(&escape_xml_text(&json));
-            children_buf.push_str("</mudroom:Variant>\n");
+            children_buf.push_str("</");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":Variant>\n");
         }
         for child in &self.foreign_children {
             children_buf.push_str("   ");
@@ -668,7 +769,9 @@ impl XmpSidecar {
         } else {
             out.push_str(">\n");
             out.push_str(&children_buf);
-            out.push_str("  </rdf:Description>\n");
+            out.push_str("  </");
+            out.push_str(&p_rdf);
+            out.push_str(":Description>\n");
         }
 
         for desc in &self.foreign_descriptions {
@@ -679,8 +782,11 @@ impl XmpSidecar {
             }
         }
 
-        out.push_str(" </rdf:RDF>\n");
-        out.push_str("</x:xmpmeta>\n");
+        out.push_str(" </");
+        out.push_str(&p_rdf);
+        out.push_str(":RDF>\n</");
+        out.push_str(&p_x);
+        out.push_str(":xmpmeta>\n");
         if let Some(end) = &self.xpacket_end {
             out.push_str("<?xpacket ");
             out.push_str(end);
@@ -689,33 +795,16 @@ impl XmpSidecar {
         Ok(out)
     }
 
-    /// Reads and parses an `.xmp` sidecar file from `path`.
+    /// Reads and parses an `.xmp` sidecar file from `path`, enforcing [`DEFAULT_MAX_XMP_BYTES`].
     pub fn read_file(path: &Path) -> Result<Self> {
-        let meta = fs::metadata(path)?;
-        if meta.len() as usize > DEFAULT_MAX_XMP_BYTES {
-            return Err(CatalogError::PayloadTooLarge {
-                kind: "XMP".to_owned(),
-                bytes: meta.len() as usize,
-                max_bytes: DEFAULT_MAX_XMP_BYTES,
-            });
-        }
-        let xml = fs::read_to_string(path)?;
+        let xml = read_limited_string(path, "XMP", DEFAULT_MAX_XMP_BYTES)?;
         Self::parse(&xml)
     }
 
-    /// Atomically writes this `.xmp` sidecar to `path` via a sibling temp file.
+    /// Atomically writes this `.xmp` sidecar (`temp + fsync + rename`) to `path`.
     pub fn write_file(&self, path: &Path) -> Result<()> {
         let xml = self.to_xml_string()?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sidecar.xmp");
-        let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        fs::write(&tmp, xml.as_bytes())?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        write_atomic(path, xml.as_bytes())
     }
 }
 
@@ -767,13 +856,15 @@ fn parse_description(
     xml: &str,
     desc: Node<'_, '_>,
     sidecar: &mut XmpSidecar,
+    foreign_attrs: &mut Vec<ForeignAttribute>,
+    foreign_children: &mut Vec<String>,
     raw_hierarchical_tags: &mut Vec<String>,
     raw_flat_subjects: &mut Vec<String>,
 ) -> Result<()> {
     for attr in desc.attributes() {
         let ns = attr.namespace();
         let local = attr.name();
-        if ns == Some(NS_RDF) && local == "about" {
+        if (ns == Some(NS_RDF) || ns.is_none()) && local == "about" {
             continue;
         }
         if is_managed_field(ns, local) {
@@ -789,7 +880,7 @@ fn parse_description(
             let prefix = ns
                 .and_then(|u| desc.lookup_prefix(u))
                 .map(ToOwned::to_owned);
-            sidecar.foreign_attrs.push(ForeignAttribute {
+            foreign_attrs.push(ForeignAttribute {
                 prefix,
                 namespace: ns.map(ToOwned::to_owned),
                 local_name: local.to_owned(),
@@ -813,14 +904,140 @@ fn parse_description(
                         raw_flat_subjects,
                     )?;
                 } else {
-                    sidecar.foreign_children.push(xml[child.range()].to_owned());
+                    foreign_children.push(xml[child.range()].to_owned());
                 }
             }
             NodeType::Comment => {
-                sidecar.foreign_children.push(xml[child.range()].to_owned());
+                foreign_children.push(xml[child.range()].to_owned());
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn render_secondary_foreign_description(
+    desc: Node<'_, '_>,
+    inherited_ns: &BTreeMap<String, String>,
+    foreign_attrs: &[ForeignAttribute],
+    foreign_children: &[String],
+) -> String {
+    let mut local_ns = BTreeMap::new();
+    collect_namespaces(desc, &mut local_ns);
+    let mut combined_ns = inherited_ns.clone();
+    for (k, v) in &local_ns {
+        combined_ns.insert(k.clone(), v.clone());
+    }
+
+    let rdf_pfx = desc
+        .lookup_prefix(NS_RDF)
+        .filter(|p| combined_ns.get(*p).map(String::as_str) == Some(NS_RDF))
+        .unwrap_or("rdf")
+        .to_owned();
+
+    let mut out = String::new();
+    out.push('<');
+    out.push_str(&rdf_pfx);
+    out.push_str(":Description");
+
+    if let Some(about) = desc
+        .attribute((NS_RDF, "about"))
+        .or_else(|| desc.attribute("about"))
+    {
+        out.push(' ');
+        out.push_str(&rdf_pfx);
+        out.push_str(":about=\"");
+        out.push_str(&escape_xml_attr(about));
+        out.push('"');
+    }
+
+    for (pfx, uri) in &local_ns {
+        if inherited_ns.get(pfx).map(String::as_str) != Some(uri.as_str()) {
+            out.push_str(" xmlns:");
+            out.push_str(pfx);
+            out.push_str("=\"");
+            out.push_str(&escape_xml_attr(uri));
+            out.push('"');
+        }
+    }
+
+    for attr in foreign_attrs {
+        let qname = format_attr_qname(attr, &combined_ns);
+        out.push(' ');
+        out.push_str(&qname);
+        out.push_str("=\"");
+        out.push_str(&escape_xml_attr(&attr.value));
+        out.push('"');
+    }
+
+    if foreign_children.is_empty() {
+        out.push_str("/>");
+    } else {
+        out.push_str(">\n");
+        for child in foreign_children {
+            out.push_str("   ");
+            out.push_str(child);
+            if !child.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push_str("  </");
+        out.push_str(&rdf_pfx);
+        out.push_str(":Description>");
+    }
+    out
+}
+
+fn allocate_managed_prefix(
+    canonical: &str,
+    canonical_uri: &str,
+    ns_map: &mut BTreeMap<String, String>,
+) -> String {
+    match ns_map.get(canonical) {
+        None => {
+            ns_map.insert(canonical.to_owned(), canonical_uri.to_owned());
+            canonical.to_owned()
+        }
+        Some(existing) if existing == canonical_uri => canonical.to_owned(),
+        Some(_) => {
+            if let Some((existing_pfx, _)) =
+                ns_map.iter().find(|(_, u)| u.as_str() == canonical_uri)
+            {
+                return existing_pfx.clone();
+            }
+            for i in 1.. {
+                let candidate = format!("{canonical}{i}");
+                if !ns_map.contains_key(&candidate) {
+                    ns_map.insert(candidate.clone(), canonical_uri.to_owned());
+                    return candidate;
+                }
+            }
+            unreachable!("unbounded integer prefix search")
+        }
+    }
+}
+
+fn validate_xml_chars(field: &str, s: &str) -> Result<()> {
+    for ch in s.chars() {
+        let illegal = (ch < ' ' && !matches!(ch, '\t' | '\n' | '\r'))
+            || matches!(ch, '\u{FFFE}' | '\u{FFFF}');
+        if illegal {
+            return Err(CatalogError::invalid_field(
+                field,
+                format!("contains illegal XML 1.0 character U+{:04X}", ch as u32),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_xpacket(field: &str, s: &str) -> Result<()> {
+    validate_xml_chars(field, s)?;
+    if s.contains("?>") {
+        return Err(CatalogError::invalid_field(
+            field,
+            "processing instruction must not contain '?>'",
+        ));
     }
     Ok(())
 }
@@ -1010,11 +1227,11 @@ fn extract_rdf_list_or_text(el: Node<'_, '_>) -> Vec<String> {
             .children()
             .filter(|n| n.is_element() && is_rdf_element(*n, "li"))
             .map(collect_element_text)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .collect()
     } else {
         let text = collect_element_text(el);
-        if text.is_empty() {
+        if text.trim().is_empty() {
             Vec::new()
         } else {
             vec![text]
@@ -1041,6 +1258,9 @@ fn reconcile_tags(
 }
 
 fn format_attr_qname(attr: &ForeignAttribute, ns_map: &BTreeMap<String, String>) -> String {
+    if attr.namespace.as_deref() == Some(NS_XML) {
+        return format!("xml:{}", attr.local_name);
+    }
     if let Some(pfx) = &attr.prefix
         && ns_map.get(pfx).map(String::as_str) == attr.namespace.as_deref()
     {
@@ -1057,26 +1277,38 @@ fn format_attr_qname(attr: &ForeignAttribute, ns_map: &BTreeMap<String, String>)
     }
 }
 
-fn write_lang_alt(buf: &mut String, tag: &str, value: &str) {
+fn write_lang_alt(buf: &mut String, p_rdf: &str, tag: &str, value: &str) {
     buf.push_str("   <");
     buf.push_str(tag);
-    buf.push_str(">\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">");
+    buf.push_str(">\n    <");
+    buf.push_str(p_rdf);
+    buf.push_str(":Alt>\n     <");
+    buf.push_str(p_rdf);
+    buf.push_str(":li xml:lang=\"x-default\">");
     buf.push_str(&escape_xml_text(value));
-    buf.push_str("</rdf:li>\n    </rdf:Alt>\n   </");
+    buf.push_str("</");
+    buf.push_str(p_rdf);
+    buf.push_str(":li>\n    </");
+    buf.push_str(p_rdf);
+    buf.push_str(":Alt>\n   </");
     buf.push_str(tag);
     buf.push_str(">\n");
 }
 
-fn write_rdf_list(buf: &mut String, tag: &str, container: &str, items: &[String]) {
+fn write_rdf_list(buf: &mut String, p_rdf: &str, tag: &str, container: &str, items: &[String]) {
     buf.push_str("   <");
     buf.push_str(tag);
     buf.push_str(">\n    <");
     buf.push_str(container);
     buf.push_str(">\n");
     for item in items {
-        buf.push_str("     <rdf:li>");
+        buf.push_str("     <");
+        buf.push_str(p_rdf);
+        buf.push_str(":li>");
         buf.push_str(&escape_xml_text(item));
-        buf.push_str("</rdf:li>\n");
+        buf.push_str("</");
+        buf.push_str(p_rdf);
+        buf.push_str(":li>\n");
     }
     buf.push_str("    </");
     buf.push_str(container);
@@ -1085,7 +1317,7 @@ fn write_rdf_list(buf: &mut String, tag: &str, container: &str, items: &[String]
     buf.push_str(">\n");
 }
 
-/// Escapes special XML characters for element text content (`&`, `<`, `>`).
+/// Escapes special XML characters for element text content (`&`, `<`, `>`, `\r`).
 pub fn escape_xml_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1093,13 +1325,14 @@ pub fn escape_xml_text(s: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#13;"),
             c => out.push(c),
         }
     }
     out
 }
 
-/// Escapes special XML characters for attribute values (`&`, `<`, `>`, `"`, `'`).
+/// Escapes special XML characters for attribute values (`&`, `<`, `>`, `"`, `'`, `\t`, `\n`, `\r`).
 pub fn escape_xml_attr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1109,6 +1342,9 @@ pub fn escape_xml_attr(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             c => out.push(c),
         }
     }

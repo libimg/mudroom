@@ -9,7 +9,7 @@ use mudroom_core::{AssetId, EndpointUri, RelPath};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::{CatalogError, Result},
+    error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
         ActorId, Asset, AssetKey, AssetMetadata, Collection, CollectionId, CollectionKind,
         CollectionRole, ColorLabel, EditDelta, Flag, GpsCoords, IptcCore, LocationBinding,
@@ -23,6 +23,55 @@ pub const CANONICAL_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum NDJSON event log payload accepted by [`decode_events_ndjson`] (64 MiB).
 pub const DEFAULT_MAX_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum `.mudroom.cat.json` snapshot file size accepted by [`CanonicalCatalogSnapshot::read_from_file`] (128 MiB).
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+
+mod serde_map_entries {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+    #[derive(Serialize, Deserialize)]
+    struct MapEntry<K, V> {
+        key: K,
+        value: V,
+    }
+
+    pub fn serialize<K, V, S>(
+        map: &BTreeMap<K, V>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        K: Serialize,
+        V: Serialize,
+        S: Serializer,
+    {
+        let entries: Vec<MapEntry<&K, &V>> = map
+            .iter()
+            .map(|(key, value)| MapEntry { key, value })
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, K, V, D>(
+        deserializer: D,
+    ) -> std::result::Result<BTreeMap<K, V>, D::Error>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<MapEntry<K, V>>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            if map.insert(entry.key, entry.value).is_some() {
+                return Err(D::Error::custom("duplicate key in catalog map entries"));
+            }
+        }
+        Ok(map)
+    }
+}
 
 /// Hybrid Logical Clock timestamp `(wall_ms, logical, actor_id)` with a strict total order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -65,13 +114,22 @@ impl HlcClock {
         &self.last
     }
 
+    fn advance_logical(&mut self) {
+        if let Some(next) = self.last.logical.checked_add(1) {
+            self.last.logical = next;
+        } else {
+            self.last.wall_ms = self.last.wall_ms.saturating_add(1);
+            self.last.logical = 0;
+        }
+    }
+
     /// Advances the clock for a local event at `now_ms`.
     pub fn tick(&mut self, now_ms: i64) -> HlcTimestamp {
         if now_ms > self.last.wall_ms {
             self.last.wall_ms = now_ms;
             self.last.logical = 0;
         } else {
-            self.last.logical = self.last.logical.saturating_add(1);
+            self.advance_logical();
         }
         self.last.clone()
     }
@@ -80,12 +138,15 @@ impl HlcClock {
     pub fn receive(&mut self, now_ms: i64, remote: &HlcTimestamp) -> HlcTimestamp {
         let max_wall = now_ms.max(self.last.wall_ms).max(remote.wall_ms);
         if max_wall == self.last.wall_ms && max_wall == remote.wall_ms {
-            self.last.logical = self.last.logical.max(remote.logical).saturating_add(1);
+            let max_log = self.last.logical.max(remote.logical);
+            self.last.logical = max_log;
+            self.advance_logical();
         } else if max_wall == self.last.wall_ms {
-            self.last.logical = self.last.logical.saturating_add(1);
+            self.advance_logical();
         } else if max_wall == remote.wall_ms {
             self.last.wall_ms = max_wall;
-            self.last.logical = remote.logical.saturating_add(1);
+            self.last.logical = remote.logical;
+            self.advance_logical();
         } else {
             self.last.wall_ms = max_wall;
             self.last.logical = 0;
@@ -290,10 +351,36 @@ impl VariantCrdt {
     }
 
     fn is_active(&self) -> bool {
-        self.active.as_ref().is_none_or(|r| r.value)
+        self.active.as_ref().is_some_and(|r| r.value)
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.name
+            && let Some(n) = &name.value
+            && (n.is_empty() || n.len() > 256 || n.chars().any(char::is_control))
+        {
+            return Err(CatalogError::invalid_field(
+                "variant.name",
+                "must be 1..=256 bytes without control characters",
+            ));
+        }
+        if let Some(lp) = &self.look_profile_id
+            && let Some(id) = &lp.value
+            && (id.is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+        {
+            return Err(CatalogError::invalid_field(
+                "variant.look_profile_id",
+                "must be 1..=256 bytes without control characters",
+            ));
+        }
+        for ns in self.foreign_passthrough.keys() {
+            if ns.is_empty() || ns.len() > 128 || ns.chars().any(char::is_control) {
+                return Err(CatalogError::invalid_field(
+                    "variant.foreign_passthrough.namespace",
+                    "must be 1..=128 bytes without control characters",
+                ));
+            }
+        }
         if let Some(ed) = &self.edit_delta {
             ed.value.validate()?;
         }
@@ -368,7 +455,11 @@ pub struct AssetCrdt {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<TagPath, LwwRegister<bool>>,
     /// Decoupled physical location bindings with per-binding tombstone (`None` = removed).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
     pub locations: BTreeMap<LocationKey, LwwRegister<Option<LocationState>>>,
     /// Non-destructive edit variants keyed by [`VariantId`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -391,7 +482,7 @@ impl IptcCoreCrdt {
 
 impl AssetCrdt {
     fn is_active(&self) -> bool {
-        self.active.as_ref().is_none_or(|r| r.value)
+        self.active.as_ref().is_some_and(|r| r.value)
     }
 
     fn merge(&mut self, other: &Self) {
@@ -554,13 +645,17 @@ pub struct CollectionCrdt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smart_query: Option<LwwRegister<Option<SmartPredicate>>>,
     /// Ordered static album items with per-item tombstones (`None` = removed).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
     pub items: BTreeMap<VariantRef, LwwRegister<Option<CollectionItemState>>>,
 }
 
 impl CollectionCrdt {
     fn is_active(&self) -> bool {
-        self.active.as_ref().is_none_or(|r| r.value)
+        self.active.as_ref().is_some_and(|r| r.value)
     }
 
     fn merge(&mut self, other: &Self) {
@@ -581,6 +676,14 @@ impl CollectionCrdt {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.name
+            && (name.value.trim().is_empty() || name.value.chars().any(char::is_control))
+        {
+            return Err(CatalogError::invalid_field(
+                "collection.name",
+                "must be non-empty without control characters",
+            ));
+        }
         if let Some(sq) = &self.smart_query
             && let Some(q) = &sq.value
         {
@@ -715,7 +818,7 @@ pub enum CatalogOp {
         /// Rights notice (`None` clears).
         rights: Option<String>,
     },
-    /// Updates EXIF/camera capture metadata.
+    /// Overwrites all EXIF/camera capture metadata fields (including clearing omitted `None` fields, unlike `UpsertAsset`).
     SetCaptureInfo {
         /// Target asset ID.
         asset_id: AssetId,
@@ -732,7 +835,7 @@ pub enum CatalogOp {
         /// GPS coordinates.
         gps: Option<GpsCoords>,
     },
-    /// Updates IPTC Core metadata fields.
+    /// Overwrites all IPTC Core metadata fields (including clearing omitted `None` fields).
     SetIptc {
         /// Target asset ID.
         asset_id: AssetId,
@@ -955,6 +1058,17 @@ impl CatalogState {
         for c in self.collections.values() {
             c.validate()?;
         }
+        for (actor, ts) in &self.actor_watermarks {
+            if actor != &ts.actor_id {
+                return Err(CatalogError::invalid_field(
+                    "actor_watermarks",
+                    format!(
+                        "watermark key '{actor}' does not match timestamp actor '{}'",
+                        ts.actor_id
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -970,6 +1084,10 @@ impl CatalogState {
     }
 
     /// Applies a single validated [`CatalogEvent`] idempotently.
+    ///
+    /// Positive asset/variant/collection ops use update-wins LWW against `DeleteAsset` /
+    /// `RemoveVariant` / `RemoveCollection`: any positive edit with a strictly newer HLC
+    /// resurrects the entity, while older edits remain superseded by the tombstone.
     pub fn apply_event(&mut self, event: &CatalogEvent) -> Result<()> {
         event.validate()?;
         self.record_watermark(&event.ts);
@@ -1139,9 +1257,11 @@ impl CatalogState {
                 payload,
             } => {
                 let a = self.assets.entry(AssetKey(*asset_id)).or_default();
-                set_reg(&mut a.active, true, ts.clone());
                 let vc = a.variants.entry(variant_id.clone()).or_default();
-                set_reg(&mut vc.active, true, ts.clone());
+                if payload.is_some() {
+                    set_reg(&mut a.active, true, ts.clone());
+                    set_reg(&mut vc.active, true, ts.clone());
+                }
                 let inc = LwwRegister::new(payload.clone(), ts);
                 match vc.foreign_passthrough.get_mut(namespace) {
                     Some(cur) => cur.merge(inc),
@@ -1177,9 +1297,10 @@ impl CatalogState {
             } => {
                 let c = self.collections.entry(collection_id.clone()).or_default();
                 set_reg(&mut c.active, true, ts.clone());
+                let norm_order = if *order_key == 0.0 { 0.0 } else { *order_key };
                 let inc = LwwRegister::new(
                     Some(CollectionItemState {
-                        order_key: *order_key,
+                        order_key: norm_order,
                     }),
                     ts,
                 );
@@ -1207,8 +1328,13 @@ impl CatalogState {
         Ok(())
     }
 
-    /// Applies a slice of events deterministically (order-independent, idempotent).
+    /// Applies a slice of events atomically and deterministically (order-independent, idempotent).
+    ///
+    /// Pre-validates every event before mutating `self`, leaving state unchanged if any event fails.
     pub fn apply_events(&mut self, events: &[CatalogEvent]) -> Result<()> {
+        for ev in events {
+            ev.validate()?;
+        }
         for ev in events {
             self.apply_event(ev)?;
         }
@@ -1216,6 +1342,9 @@ impl CatalogState {
     }
 
     /// Merges `other` into `self` (associative, commutative, idempotent, tombstone-safe).
+    ///
+    /// If two states have distinct non-empty `catalog_id`s, the lexicographically smaller ID
+    /// wins deterministically to preserve commutativity and associativity.
     pub fn merge(&mut self, other: &Self) {
         if self.catalog_id.is_empty() && !other.catalog_id.is_empty() {
             self.catalog_id = other.catalog_id.clone();
@@ -1383,24 +1512,15 @@ impl CanonicalCatalogSnapshot {
         Ok(snap)
     }
 
-    /// Writes the canonical interchange snapshot atomically to `path` via a sibling temp file.
+    /// Writes the canonical interchange snapshot atomically (`temp + fsync + rename`) to `path`.
     pub fn write_to_file(&self, path: &Path) -> Result<()> {
         let json = self.to_json_pretty()?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("catalog.mudroom.cat.json");
-        let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        fs::write(&tmp, json.as_bytes())?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        write_atomic(path, json.as_bytes())
     }
 
-    /// Reads and validates a `.mudroom.cat.json` file from disk.
+    /// Reads and validates a `.mudroom.cat.json` file from disk, enforcing [`DEFAULT_MAX_SNAPSHOT_BYTES`].
     pub fn read_from_file(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)?;
+        let content = read_limited_string(path, "canonical catalog", DEFAULT_MAX_SNAPSHOT_BYTES)?;
         Self::from_json(&content)
     }
 }
@@ -1477,12 +1597,9 @@ pub fn write_actor_shard(
             ));
         }
     }
-    fs::create_dir_all(events_dir)?;
     let payload = encode_events_ndjson(events)?;
     let path = events_dir.join(format!("{actor_id}.ndjson"));
-    let tmp = events_dir.join(format!(".{actor_id}.ndjson.tmp.{}", std::process::id()));
-    fs::write(&tmp, payload.as_bytes())?;
-    fs::rename(&tmp, &path)?;
+    write_atomic(&path, payload.as_bytes())?;
     Ok(path)
 }
 
@@ -1494,6 +1611,9 @@ pub fn read_actor_shards(events_dir: &Path) -> Result<Vec<CatalogEvent>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(events_dir)? {
         let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("ndjson") {
             files.push(path);
@@ -1502,7 +1622,7 @@ pub fn read_actor_shards(events_dir: &Path) -> Result<Vec<CatalogEvent>> {
     files.sort();
     let mut all = Vec::new();
     for path in files {
-        let raw = fs::read_to_string(&path)?;
+        let raw = read_limited_string(&path, "NDJSON", DEFAULT_MAX_NDJSON_BYTES)?;
         let mut events = decode_events_ndjson(&raw)?;
         all.append(&mut events);
     }
