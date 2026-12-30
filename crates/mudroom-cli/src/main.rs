@@ -118,6 +118,23 @@ struct CloudArgs {
     az_oauth_token_url: Option<String>,
     #[arg(long)]
     az_anonymous: bool,
+    /// Custom Google Drive API v3 base URL (or MUDROOM_GDRIVE_ENDPOINT).
+    #[arg(long)]
+    gdrive_endpoint: Option<String>,
+    #[arg(long)]
+    gdrive_token_env: Option<String>,
+    #[arg(long)]
+    gdrive_oauth_token_url: Option<String>,
+    /// Custom Dropbox API v2 base URL (or MUDROOM_DROPBOX_ENDPOINT).
+    #[arg(long)]
+    dropbox_endpoint: Option<String>,
+    /// Custom Dropbox content base URL (or MUDROOM_DROPBOX_CONTENT_ENDPOINT).
+    #[arg(long)]
+    dropbox_content_endpoint: Option<String>,
+    #[arg(long)]
+    dropbox_token_env: Option<String>,
+    #[arg(long)]
+    dropbox_oauth_token_url: Option<String>,
     /// Multipart/resumable/block upload part size (default 8MiB).
     #[arg(long, value_parser = parse_bytes)]
     cloud_part_size: Option<u64>,
@@ -152,6 +169,19 @@ impl CloudArgs {
         set(&mut c.azure.account_key_env, &self.az_key_env);
         set_opt(&mut c.azure.oauth.token_url, &self.az_oauth_token_url);
         c.azure.anonymous |= self.az_anonymous;
+        set_opt(&mut c.gdrive.endpoint, &self.gdrive_endpoint);
+        set(&mut c.gdrive.token_env, &self.gdrive_token_env);
+        set_opt(&mut c.gdrive.oauth.token_url, &self.gdrive_oauth_token_url);
+        set_opt(&mut c.dropbox.endpoint, &self.dropbox_endpoint);
+        set_opt(
+            &mut c.dropbox.content_endpoint,
+            &self.dropbox_content_endpoint,
+        );
+        set(&mut c.dropbox.token_env, &self.dropbox_token_env);
+        set_opt(
+            &mut c.dropbox.oauth.token_url,
+            &self.dropbox_oauth_token_url,
+        );
         if let Some(ps) = self.cloud_part_size {
             c.part_size = usize::try_from(ps).context("cloud_part_size overflow")?;
         }

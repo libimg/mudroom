@@ -591,11 +591,11 @@ pub(crate) fn ureq_err(m: &str, url: &str, e: ureq::Error) -> TransferError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentRange {
+pub(crate) enum ContentRange {
     Bytes(u64, u64, Option<u64>),
     Unsatisfied(u64),
 }
-fn parse_content_range(s: &str) -> Option<ContentRange> {
+pub(crate) fn parse_content_range(s: &str) -> Option<ContentRange> {
     let (span, tot) = s.trim().strip_prefix("bytes ")?.split_once('/')?;
     if span == "*" {
         return Some(ContentRange::Unsatisfied(tot.parse().ok()?));

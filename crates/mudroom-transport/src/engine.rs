@@ -880,12 +880,11 @@ fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOu
     };
     let cloud_of = |u: &EndpointUri, k: &RelPath| {
         let l = u.cloud_location().ok()?;
-        Some((
-            l.scheme,
-            l.account.clone(),
-            l.bucket.clone(),
-            l.object_key(k),
-        ))
+        let mut key = l.object_key(k);
+        if l.scheme == EndpointScheme::Dropbox {
+            key = key.to_lowercase();
+        }
+        Some((l.scheme, l.account, l.bucket, key))
     };
     let src_p = file_of(src_uri, src_key);
     let src_c = src_p.as_ref().and_then(|p| fs::canonicalize(p).ok());

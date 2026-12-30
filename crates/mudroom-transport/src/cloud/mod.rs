@@ -1,8 +1,10 @@
-//! Shared cloud REST/auth layer and `s3://`, `gs://`, and `az://` object-storage adapters.
+//! Shared cloud REST/auth layer and `s3://`, `gs://`, `az://`, `gdrive://`, and `dropbox://` adapters.
 
 pub mod auth;
 pub mod azure;
+pub mod dropbox;
 pub mod gcs;
+pub mod gdrive;
 pub mod s3;
 
 use std::collections::HashSet;
@@ -34,9 +36,12 @@ pub use auth::{
     AZURE_API_VERSION, AzureAuth, OAuth2Cache, OAuth2Credentials, OAuth2Defaults, SigV4Signer,
     SignInput as SigV4Input, TokenProvider, UNSIGNED_PAYLOAD,
 };
-pub use {azure::AzureEndpoint, gcs::GcsEndpoint, s3::S3Endpoint};
+pub use {
+    azure::AzureEndpoint, dropbox::DropboxEndpoint, gcs::GcsEndpoint, gdrive::GDriveEndpoint,
+    s3::S3Endpoint,
+};
 
-const MAX_LIST_PAGES: usize = 10_000;
+pub(crate) const MAX_LIST_PAGES: usize = 10_000;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 type Origin = (EndpointScheme, String, u16);
 pub(crate) type Cancel<'a> = Option<&'a CancellationToken>;
@@ -786,4 +791,200 @@ pub(crate) fn xml_esc(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
+    http: &CloudHttp,
+    r: &mut Response<Body>,
+    ctx: &str,
+) -> Result<T> {
+    let text = http.read_text(r, ctx)?;
+    serde_json::from_str(&text).map_err(|e| bad_io(format!("{ctx} JSON: {e}"), false))
+}
+
+pub(crate) fn check_range_total(h: &HeaderMap, exp_len: Option<u64>, label: &str) -> Result<()> {
+    use crate::http::{ContentRange, parse_content_range};
+    let Some(exp) = exp_len else { return Ok(()) };
+    let tot = match hdr(h, "content-range").and_then(parse_content_range) {
+        Some(ContentRange::Bytes(_, _, Some(t)) | ContentRange::Unsatisfied(t)) => t,
+        _ => return Ok(()),
+    };
+    if tot != exp {
+        return Err(TransferError::EtagChanged(format!(
+            "size {exp} -> {tot} for {label}"
+        )));
+    }
+    Ok(())
+}
+
+/// Per-key in-flight commit reservation so concurrent `AutoSuffix`/`Fail`/`SkipIfSameHash`
+/// stay deterministic on cloud drives without serializing distinct destination keys.
+#[derive(Clone, Default)]
+pub(crate) struct TargetLocks(Arc<(std::sync::Mutex<HashSet<String>>, std::sync::Condvar)>);
+
+pub(crate) struct TargetGuard {
+    locks: TargetLocks,
+    key: String,
+}
+impl Drop for TargetGuard {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.locks.0;
+        crate::lock(m).remove(&self.key);
+        cv.notify_all();
+    }
+}
+impl TargetLocks {
+    fn try_acquire(&self, key: String) -> Option<TargetGuard> {
+        crate::lock(&self.0.0)
+            .insert(key.clone())
+            .then(|| TargetGuard {
+                locks: self.clone(),
+                key,
+            })
+    }
+    fn acquire(&self, key: String, cancel: Cancel<'_>) -> Result<TargetGuard> {
+        let (m, cv) = &*self.0;
+        let mut set = crate::lock(m);
+        while !set.insert(key.clone()) {
+            check_cancel(cancel, "cloud target lock")?;
+            set = if cancel.is_some() {
+                cv.wait_timeout(set, std::time::Duration::from_millis(50))
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0
+            } else {
+                cv.wait(set).unwrap_or_else(|p| p.into_inner())
+            };
+        }
+        Ok(TargetGuard {
+            locks: self.clone(),
+            key,
+        })
+    }
+    pub fn resolve(
+        &self,
+        ep: &dyn SourceEndpoint,
+        key: &RelPath,
+        (exp, hash, col): (u64, AssetId, CollisionPolicy),
+        (case_fold, start_suffix): (bool, u32),
+        cancel: Cancel<'_>,
+    ) -> Result<Option<(RelPath, TargetGuard, u32)>> {
+        let norm = |k: &RelPath| {
+            if case_fold {
+                k.as_str().to_lowercase()
+            } else {
+                k.to_string()
+            }
+        };
+        if col == CollisionPolicy::AutoSuffix {
+            let mut n = start_suffix;
+            loop {
+                check_cancel(cancel, "cloud resolve target")?;
+                if n > MAX_COLLISION_SUFFIX {
+                    return Err(TransferError::Collision(key.to_string()));
+                }
+                let cand = if n == 0 {
+                    key.clone()
+                } else {
+                    key.with_numeric_suffix(n)?
+                };
+                if let Some(g) = self.try_acquire(norm(&cand))
+                    && ep.stat(&cand)?.is_none()
+                {
+                    return Ok(Some((cand, g, n)));
+                }
+                n += 1;
+            }
+        }
+        let g = self.acquire(norm(key), cancel)?;
+        Ok(resolve_target(ep, key, exp, hash, col)?.map(|t| (t, g, 0)))
+    }
+}
+
+/// Verified, cancellation-aware [`TempStage`] sink shared by cloud-drive adapters.
+pub(crate) trait SpoolUploader: SourceEndpoint + 'static {
+    fn target_locks(&self) -> (&TargetLocks, bool);
+    fn upload_spooled(
+        &self,
+        target: &RelPath,
+        overwrite: bool,
+        meta: (u64, AssetId),
+        file: &mut std::fs::File,
+        cancel: Cancel<'_>,
+    ) -> Result<()>;
+}
+
+pub(crate) struct SpoolSink<U> {
+    ep: U,
+    stage: TempStage,
+    hasher: blake3::Hasher,
+    cancel: Option<CancellationToken>,
+}
+impl<U: SpoolUploader> SpoolSink<U> {
+    pub fn open(ep: U, ctx: &str, cancel: Cancel<'_>) -> Result<Box<dyn StagedSink>> {
+        let tmp = tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempfile()
+            .map_err(|e| io_err(ctx, e))?;
+        Ok(Box::new(Self {
+            ep,
+            stage: TempStage { tmp, written: 0 },
+            hasher: blake3::Hasher::new(),
+            cancel: cancel.cloned(),
+        }))
+    }
+}
+impl<U: SpoolUploader> ByteSink for SpoolSink<U> {
+    fn write_chunk(&mut self, chunk: &[u8]) -> ImgResult<()> {
+        if let Some(c) = &self.cancel {
+            c.check("cloud stage")?;
+        }
+        self.stage.write(chunk)?;
+        self.hasher.update(chunk);
+        Ok(())
+    }
+    fn finish(&mut self) -> ImgResult<()> {
+        self.stage.flush(false)
+    }
+}
+impl<U: SpoolUploader> StagedSink for SpoolSink<U> {
+    fn bytes_written(&self) -> u64 {
+        self.stage.written
+    }
+    fn commit(
+        mut self: Box<Self>,
+        key: &RelPath,
+        exp: u64,
+        hash: AssetId,
+        col: CollisionPolicy,
+    ) -> Result<CommitOutcome> {
+        let c = self.cancel.as_ref();
+        check_cancel(c, "cloud commit")?;
+        self.stage.check_len(key, exp)?;
+        let got = AssetId(self.hasher.finalize());
+        if got != hash {
+            return Err(TransferError::DigestMismatch(format!(
+                "{key}: {hash} != {got}"
+            )));
+        }
+        let (locks, fold) = self.ep.target_locks();
+        let ow = col == CollisionPolicy::Overwrite;
+        let mut start = 0u32;
+        loop {
+            let Some((target, _guard, n)) =
+                locks.resolve(&self.ep, key, (exp, hash, col), (fold, start), c)?
+            else {
+                return Ok(CommitOutcome::SkippedSameHash(key.clone()));
+            };
+            match self
+                .ep
+                .upload_spooled(&target, ow, (exp, hash), self.stage.tmp.as_file_mut(), c)
+            {
+                Ok(()) => return Ok(CommitOutcome::Committed(target, exp)),
+                Err(TransferError::Collision(_)) if col == CollisionPolicy::AutoSuffix => {
+                    start = n.saturating_add(1);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }

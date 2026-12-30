@@ -27,8 +27,8 @@ use mudroom_core::{
 use tempfile::NamedTempFile;
 
 pub use cloud::{
-    AzureAuth, AzureEndpoint, CloudOptions, GcsEndpoint, OAuth2Cache, OAuth2Credentials,
-    S3Endpoint, SigV4Signer, TokenProvider,
+    AzureAuth, AzureEndpoint, CloudOptions, DropboxEndpoint, GDriveEndpoint, GcsEndpoint,
+    OAuth2Cache, OAuth2Credentials, S3Endpoint, SigV4Signer, TokenProvider,
 };
 pub use endpoint::*;
 pub use engine::{BatchTransferRequest, RemotePreviewReport, TransferRequest, TransportEngine};
@@ -81,6 +81,16 @@ pub fn open_source_with(
             &cloud.azure,
             opts(),
         )?)),
+        EndpointScheme::Gdrive => Ok(Arc::new(GDriveEndpoint::new(
+            uri.clone(),
+            &cloud.gdrive,
+            opts(),
+        )?)),
+        EndpointScheme::Dropbox => Ok(Arc::new(DropboxEndpoint::new(
+            uri.clone(),
+            &cloud.dropbox,
+            opts(),
+        )?)),
         EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
         EndpointScheme::Smb => Ok(Arc::new(SmbEndpoint::new(uri.clone(), nas.smb.clone())?)),
         _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
@@ -101,6 +111,16 @@ pub fn open_dest_with(
         EndpointScheme::Az => Ok(Arc::new(AzureEndpoint::new(
             uri.clone(),
             &cloud.azure,
+            opts(),
+        )?)),
+        EndpointScheme::Gdrive => Ok(Arc::new(GDriveEndpoint::new(
+            uri.clone(),
+            &cloud.gdrive,
+            opts(),
+        )?)),
+        EndpointScheme::Dropbox => Ok(Arc::new(DropboxEndpoint::new(
+            uri.clone(),
+            &cloud.dropbox,
             opts(),
         )?)),
         EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),

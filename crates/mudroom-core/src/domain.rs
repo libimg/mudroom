@@ -83,6 +83,8 @@ pub enum EndpointScheme {
     S3,
     Gs,
     Az,
+    Gdrive,
+    Dropbox,
     Sftp,
 }
 impl EndpointScheme {
@@ -93,7 +95,10 @@ impl EndpointScheme {
         matches!(self, Self::Sftp | Self::Smb)
     }
     pub const fn is_cloud(self) -> bool {
-        matches!(self, Self::S3 | Self::Gs | Self::Az)
+        matches!(
+            self,
+            Self::S3 | Self::Gs | Self::Az | Self::Gdrive | Self::Dropbox
+        )
     }
     pub const fn is_remote(self) -> bool {
         !matches!(self, Self::File)
@@ -122,13 +127,13 @@ pub struct SmbLocation {
     pub path: String,
 }
 
-/// Parsed object-storage coordinates from `s3://`, `gs://`, or `az://`.
+/// Parsed cloud coordinates from `s3://`, `gs://`, `az://`, `gdrive://`, or `dropbox://`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CloudLocation {
     pub scheme: EndpointScheme,
     /// Storage account name (`Some` for `az://<account>/<container>[/<prefix>]`).
     pub account: Option<String>,
-    /// Bucket (`s3://`, `gs://`) or container (`az://`) name.
+    /// Bucket (`s3://`, `gs://`), container (`az://`), drive (`gdrive://`), or `"root"` (`dropbox://`).
     pub bucket: String,
     /// Decoded key prefix without leading or trailing slashes (`""` at root).
     pub prefix: String,
@@ -169,8 +174,22 @@ fn valid_cloud_name(s: &str, max: usize, extra: &[u8], forbid: Option<&str>) -> 
 
 fn parse_cloud_location(sc: EndpointScheme, url: &Url) -> Result<CloudLocation> {
     let bad = |m: String| TransferError::InvalidUri(m);
-    let host = url.host_str().filter(|h| !h.is_empty());
-    let host = host.ok_or_else(|| bad(format!("{}:// requires a bucket/account", url.scheme())))?;
+    let host = if sc == EndpointScheme::Dropbox {
+        match url.host_str() {
+            None => "root",
+            Some(h) if h.is_empty() || h.eq_ignore_ascii_case("root") => "root",
+            _ => {
+                return Err(bad(
+                    "dropbox:// host must be empty (dropbox:///path) or 'root' (dropbox://root/path)"
+                        .into(),
+                ));
+            }
+        }
+    } else {
+        url.host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| bad(format!("{}:// requires a bucket/account", url.scheme())))?
+    };
     let mut segs = Vec::new();
     let raw = url.path().trim_matches('/');
     if !raw.is_empty() {
@@ -207,6 +226,14 @@ fn parse_cloud_location(sc: EndpointScheme, url: &Url) -> Result<CloudLocation> 
             }
             (Some(host.to_owned()), c.clone(), rest)
         }
+        EndpointScheme::Gdrive => {
+            let drive = percent_decode_utf8(host).map_err(bad)?;
+            if drive.is_empty() || drive.contains('/') || drive.chars().any(char::is_control) {
+                return Err(bad("invalid gdrive:// drive identifier".into()));
+            }
+            (None, drive, &segs[..])
+        }
+        EndpointScheme::Dropbox => (None, host.to_owned(), &segs[..]),
         _ => return Err(bad(format!("not a cloud URI: {url}"))),
     };
     Ok(CloudLocation {
@@ -255,22 +282,53 @@ impl EndpointUri {
             if !dec.starts_with('/') || dec.contains('\0') {
                 return Err(bad("file:// path must be absolute without NUL"));
             }
-        } else if url.host_str().is_none_or(str::is_empty) {
-            return Err(bad(&format!("{}:// requires a host", url.scheme())));
         } else if sc.is_cloud() {
+            let body = input.trim().split(['?', '#']).next().unwrap_or("");
+            let Some(after) = body.split_once(':').and_then(|(_, r)| r.strip_prefix("//")) else {
+                return Err(bad(&format!(
+                    "{}:// requires '://' authority syntax",
+                    url.scheme()
+                )));
+            };
+            if url.cannot_be_a_base() {
+                return Err(bad(&format!(
+                    "{}:// requires '://' authority syntax",
+                    url.scheme()
+                )));
+            }
+            if sc != EndpointScheme::Dropbox && url.host_str().is_none_or(str::is_empty) {
+                return Err(bad(&format!("{}:// requires a host", url.scheme())));
+            }
             if !url.username().is_empty() || url.port().is_some() || url.query().is_some() {
                 return Err(bad("cloud URI must not include userinfo, port, or query"));
             }
-            let body = input.trim().split(['?', '#']).next().unwrap_or("");
-            if let Some((_, after)) = body.split_once("://")
-                && let Some((_, rp)) = after.split_once('/')
-            {
+            if let Some((_, rp)) = after.split_once('/') {
                 let rp = rp.trim_end_matches('/');
                 for seg in rp.split('/').filter(|_| !rp.is_empty()) {
                     validate_single_segment(&percent_decode_utf8(seg).map_err(|e| bad(&e))?)?;
                 }
             }
+            if sc == EndpointScheme::Dropbox {
+                if url
+                    .host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("root"))
+                {
+                    url.set_host(Some("")).map_err(|e| bad(&e.to_string()))?;
+                }
+                if url.path().is_empty() {
+                    url.set_path("/");
+                }
+            } else if sc == EndpointScheme::Gdrive
+                && let Some(h) = url.host_str()
+                && percent_decode_utf8(h).is_ok_and(|d| d.eq_ignore_ascii_case("my-drive"))
+                && h != "my-drive"
+            {
+                url.set_host(Some("my-drive"))
+                    .map_err(|e| bad(&e.to_string()))?;
+            }
             parse_cloud_location(sc, &url)?;
+        } else if url.host_str().is_none_or(str::is_empty) {
+            return Err(bad(&format!("{}:// requires a host", url.scheme())));
         }
         if sc.is_nas() {
             let (auth, raw_path) =
@@ -282,7 +340,11 @@ impl EndpointUri {
         }
         let trimmed = url.path().trim_end_matches('/').to_owned();
         if trimmed.len() != url.path().len() {
-            let root = if sc.is_cloud() { "" } else { "/" };
+            let root = if sc.is_cloud() && sc != EndpointScheme::Dropbox {
+                ""
+            } else {
+                "/"
+            };
             url.set_path(if trimmed.is_empty() { root } else { &trimmed });
         }
         Ok(Self(url))

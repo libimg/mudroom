@@ -952,3 +952,147 @@ fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
     s3_t.join().unwrap();
     az_t.join().unwrap();
 }
+
+#[test]
+fn cli_copy_gdrive_to_dropbox_isolates_credentials() {
+    use std::sync::Mutex;
+
+    let gd_srv = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let db_srv = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let gd_url = format!("http://{}", gd_srv.server_addr());
+    let db_url = format!("http://{}", db_srv.server_addr());
+    let stop = Arc::new(AtomicBool::new(false));
+    let gd_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let db_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let uploaded = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let data = b"cli-gdrive-to-dropbox-bytes";
+
+    let auth_of = |req: &tiny_http::Request| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+            .map(|h| h.value.as_str().to_owned())
+            .unwrap_or_default()
+    };
+    let json_hdr = || Header::from_bytes("Content-Type", "application/json").unwrap();
+
+    let (gs, gst, ga) = (
+        Arc::clone(&gd_srv),
+        Arc::clone(&stop),
+        Arc::clone(&gd_auths),
+    );
+    let gt = thread::spawn(move || {
+        while !gst.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = gs.recv_timeout(Duration::from_millis(20)) else {
+                continue;
+            };
+            ga.lock().unwrap().push(auth_of(&req));
+            let u = req.url().to_owned();
+            if u.starts_with("/drive/v3/changes/startPageToken") {
+                let _ = req.respond(
+                    Response::from_string(r#"{"startPageToken":"1"}"#).with_header(json_hdr()),
+                );
+            } else if u.starts_with("/drive/v3/files/f1") {
+                let _ = req.respond(Response::from_data(data.to_vec()));
+            } else if u.starts_with("/drive/v3/files") && u.contains("root") {
+                let _ = req.respond(
+                    Response::from_string(
+                        r#"{"files":[{"id":"dir1","name":"in","mimeType":"application/vnd.google-apps.folder"}]}"#,
+                    )
+                    .with_header(json_hdr()),
+                );
+            } else if u.starts_with("/drive/v3/files") {
+                let body = format!(
+                    r#"{{"files":[{{"id":"f1","name":"frame.dng","mimeType":"application/octet-stream","size":"{}","md5Checksum":"abc","version":"1","parents":["dir1"]}}]}}"#,
+                    data.len()
+                );
+                let _ = req.respond(Response::from_string(body).with_header(json_hdr()));
+            } else {
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+        }
+    });
+
+    let (ds, dst, da, up) = (
+        Arc::clone(&db_srv),
+        Arc::clone(&stop),
+        Arc::clone(&db_auths),
+        Arc::clone(&uploaded),
+    );
+    let dt = thread::spawn(move || {
+        while !dst.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = ds.recv_timeout(Duration::from_millis(20)) else {
+                continue;
+            };
+            da.lock().unwrap().push(auth_of(&req));
+            let u = req.url().to_owned();
+            if u == "/2/files/get_metadata" {
+                let _ = req.respond(
+                    Response::from_string(
+                        r#"{"error_summary":"path/not_found/.","error":{".tag":"path","path":{".tag":"not_found"}}}"#,
+                    )
+                    .with_status_code(409)
+                    .with_header(json_hdr()),
+                );
+            } else if u == "/2/files/upload" {
+                let mut buf = Vec::new();
+                req.as_reader().read_to_end(&mut buf).unwrap();
+                *up.lock().unwrap() = buf;
+                let _ = req.respond(
+                    Response::from_string(r#"{"name":"frame.dng","rev":"01rev1","size":27}"#)
+                        .with_header(json_hdr()),
+                );
+            } else {
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+        }
+    });
+
+    // Exercises both CLI flag (--gdrive-endpoint, --gdrive-token-env) and default env vars
+    // (MUDROOM_DROPBOX_ENDPOINT, MUDROOM_DROPBOX_TOKEN), plus ignores --bearer-token-env.
+    let out = mudroom_bin()
+        .args([
+            "copy",
+            "gdrive://my-drive/in",
+            "dropbox:///out",
+            "--gdrive-endpoint",
+            &gd_url,
+            "--gdrive-token-env",
+            "TEST_GD_TOK",
+            "--bearer-token-env",
+            "TEST_HTTP_TOK",
+            "--json",
+        ])
+        .env("TEST_GD_TOK", "gd-secret-111")
+        .env("MUDROOM_DROPBOX_ENDPOINT", &db_url)
+        .env("MUDROOM_DROPBOX_TOKEN", "db-secret-222")
+        .env("TEST_HTTP_TOK", "http-secret-333")
+        .env_remove("MUDROOM_DROPBOX_CONTENT_ENDPOINT")
+        .env_remove("MUDROOM_DROPBOX_NOTIFY_ENDPOINT")
+        .output()
+        .unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    gt.join().unwrap();
+    dt.join().unwrap();
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["files_succeeded"], 1);
+    assert_eq!(uploaded.lock().unwrap().as_slice(), data);
+
+    let ga = gd_auths.lock().unwrap();
+    let da = db_auths.lock().unwrap();
+    assert!(
+        !ga.is_empty() && ga.iter().all(|a| a == "Bearer gd-secret-111"),
+        "{ga:?}"
+    );
+    assert!(
+        !da.is_empty() && da.iter().all(|a| a == "Bearer db-secret-222"),
+        "{da:?}"
+    );
+}

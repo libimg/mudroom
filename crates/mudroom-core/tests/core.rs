@@ -1053,3 +1053,139 @@ fn cloud_config_toml_rejects_raw_secrets_and_validates() {
         "must not echo secret: {err}"
     );
 }
+
+#[test]
+fn gdrive_and_dropbox_uri_and_config_validation() {
+    let gd = EndpointUri::parse("gdrive://my-drive/Photos/2026/").unwrap();
+    assert_eq!(gd.scheme(), EndpointScheme::Gdrive);
+    assert!(gd.scheme().is_cloud() && gd.scheme().is_remote() && !gd.scheme().is_http());
+    assert_eq!(gd.http_origin(), None);
+    let loc = gd.cloud_location().unwrap();
+    assert_eq!(
+        (loc.bucket.as_str(), loc.prefix.as_str()),
+        ("my-drive", "Photos/2026")
+    );
+    assert_eq!(
+        EndpointUri::parse("gdrive://MY-DRIVE").unwrap(),
+        EndpointUri::parse("gdrive://my-drive/").unwrap()
+    );
+    // Shared Drive IDs preserve case; names percent-decode cleanly.
+    let sd = EndpointUri::parse("gdrive://0AbCdEf_123/Bob's%20Shots/a.jpg").unwrap();
+    let sd_loc = sd.cloud_location().unwrap();
+    assert_eq!(
+        (sd_loc.bucket.as_str(), sd_loc.prefix.as_str()),
+        ("0AbCdEf_123", "Bob's Shots/a.jpg")
+    );
+    let (base, leaf) = sd.split_last_segment().unwrap();
+    assert_eq!(leaf.as_str(), "a.jpg");
+    assert_eq!(base.cloud_location().unwrap().prefix, "Bob's Shots");
+    let named = EndpointUri::parse("gdrive://Team's%20Drive/2026").unwrap();
+    assert_eq!(named.cloud_location().unwrap().bucket, "Team's Drive");
+
+    // Dropbox root and prefix normalization (`dropbox:///` == `dropbox://root/`).
+    let db_a = EndpointUri::parse("dropbox:///Photos/2026/").unwrap();
+    let db_b = EndpointUri::parse("dropbox://root/Photos/2026").unwrap();
+    assert_eq!(
+        db_b,
+        EndpointUri::parse("dropbox://ROOT/Photos/2026").unwrap()
+    );
+    assert_eq!(db_a, db_b);
+    assert_eq!(db_a.as_str(), "dropbox:///Photos/2026");
+    assert_eq!(db_a.scheme(), EndpointScheme::Dropbox);
+    assert!(db_a.scheme().is_cloud() && db_a.scheme().is_remote() && !db_a.scheme().is_http());
+    assert_eq!(db_a.http_origin(), None);
+    let db_loc = db_a.cloud_location().unwrap();
+    assert_eq!(
+        (db_loc.bucket.as_str(), db_loc.prefix.as_str()),
+        ("root", "Photos/2026")
+    );
+    assert_eq!(
+        EndpointUri::parse("dropbox:///").unwrap(),
+        EndpointUri::parse("dropbox://root").unwrap()
+    );
+    assert_eq!(
+        EndpointUri::parse("dropbox://root/").unwrap().as_str(),
+        "dropbox:///"
+    );
+    assert_eq!(
+        EndpointUri::parse("dropbox://root/")
+            .unwrap()
+            .cloud_location()
+            .unwrap()
+            .prefix,
+        ""
+    );
+    let (db_root, db_leaf) = EndpointUri::parse("dropbox:///shot.dng")
+        .unwrap()
+        .split_last_segment()
+        .unwrap();
+    assert_eq!(db_root.as_str(), "dropbox:///");
+    assert_eq!(db_leaf.as_str(), "shot.dng");
+
+    for bad in [
+        "gdrive:///Photos",
+        "gdrive:/my-drive/Photos",
+        "gdrive:/my-drive#://",
+        "gdrive://user@my-drive/Photos",
+        "gdrive://user:pw@my-drive/Photos",
+        "gdrive://my-drive:443/Photos",
+        "gdrive://my-drive/Photos?token=abc",
+        "gdrive://my-drive/a/../b",
+        "gdrive://my-drive/a/%2e%2e/b",
+        "gdrive://my-drive/a/%2fb",
+        "gdrive://my-drive/a//b",
+        "gdrive://my-drive/%00bad",
+        "gdrive://bad%2Fdrive/a",
+        "dropbox://Photos/2026",
+        "dropbox:/Photos",
+        "dropbox://user@root/Photos",
+        "dropbox://root:443/Photos",
+        "dropbox:///Photos?access_token=x",
+        "dropbox:///a/../b",
+        "dropbox:///a/%2fb",
+        "dropbox:///a//b",
+        "dropbox:///%00",
+    ] {
+        assert!(
+            EndpointUri::parse(bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    let cfg = MudroomConfig::from_toml_str(
+        r#"
+        [cloud]
+        part_size = "256KiB"
+        [cloud.gdrive]
+        endpoint = "http://127.0.0.1:9000"
+        token_env = "MY_GD_TOKEN"
+        [cloud.gdrive.oauth]
+        token_url = "http://127.0.0.1:9000/oauth2/token"
+
+        [cloud.dropbox]
+        endpoint = "http://127.0.0.1:9001"
+        content_endpoint = "http://127.0.0.1:9002"
+        notify_endpoint = "http://127.0.0.1:9003"
+        token_env = "MY_DB_TOKEN"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(cfg.cloud.part_size, GDRIVE_CHUNK_ALIGN);
+    assert_eq!(cfg.cloud.gdrive.token_env, "MY_GD_TOKEN");
+    assert_eq!(cfg.cloud.dropbox.token_env, "MY_DB_TOKEN");
+
+    for bad_toml in [
+        "[cloud.gdrive]\ntoken = \"raw-secret\"",
+        "[cloud.gdrive.oauth]\nrefresh_token = \"raw-secret\"",
+        "[cloud.gdrive]\nendpoint = \"http://user:pw@127.0.0.1:9000\"",
+        "[cloud.gdrive]\ntoken_env = \"bad-name!\"",
+        "[cloud.dropbox]\ntoken = \"raw-secret\"",
+        "[cloud.dropbox]\nendpoint = \"ftp://example.com\"",
+        "[cloud.dropbox]\ncontent_endpoint = \"http://127.0.0.1:9002?tok=1\"",
+    ] {
+        assert!(
+            MudroomConfig::from_toml_str(bad_toml).is_err(),
+            "expected rejection for {bad_toml:?}"
+        );
+    }
+}

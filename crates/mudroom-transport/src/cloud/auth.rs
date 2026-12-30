@@ -47,7 +47,7 @@ pub(crate) fn enc_query(q: &[Kv<'_>]) -> String {
     let out: Vec<_> = ps.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
     out.join("&")
 }
-fn hex_lower(b: &[u8]) -> String {
+pub(super) fn hex_lower(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     b.iter().for_each(|x| _ = write!(s, "{x:02x}"));
     s

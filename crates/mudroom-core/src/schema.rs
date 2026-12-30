@@ -11,6 +11,8 @@ pub const MAX_IN_FLIGHT_CHUNKS: usize = 16;
 pub const MAX_HEADER_PROBE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_CLOUD_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Google Drive resumable upload chunk granularity (256 KiB).
+pub const GDRIVE_CHUNK_ALIGN: usize = 256 * 1024;
 pub const MAX_CLOUD_RETRIES: u32 = 10;
 pub const MAX_CONCURRENCY: usize = 32;
 pub const BYTES_PER_MB: u64 = 1_000_000;
@@ -505,11 +507,73 @@ impl AzureConfig {
     }
 }
 
+/// Google Drive API v3 endpoint config (env var names only, no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GDriveConfig {
+    pub endpoint: Option<String>,
+    pub token_env: String,
+    pub oauth: OAuth2EnvConfig,
+}
+impl Default for GDriveConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            token_env: "MUDROOM_GDRIVE_TOKEN".into(),
+            oauth: Default::default(),
+        }
+    }
+}
+impl GDriveConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_http_opt(self.endpoint.as_deref(), "cloud.gdrive.endpoint")?;
+        validate_env_name(&self.token_env)?;
+        self.oauth.validate("cloud.gdrive.oauth")
+    }
+}
+
+/// Dropbox API v2 endpoint config (env var names only, no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DropboxConfig {
+    pub endpoint: Option<String>,
+    pub content_endpoint: Option<String>,
+    pub notify_endpoint: Option<String>,
+    pub token_env: String,
+    pub oauth: OAuth2EnvConfig,
+}
+impl Default for DropboxConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            content_endpoint: None,
+            notify_endpoint: None,
+            token_env: "MUDROOM_DROPBOX_TOKEN".into(),
+            oauth: Default::default(),
+        }
+    }
+}
+impl DropboxConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_http_opt(self.endpoint.as_deref(), "cloud.dropbox.endpoint")?;
+        check_http_opt(
+            self.content_endpoint.as_deref(),
+            "cloud.dropbox.content_endpoint",
+        )?;
+        check_http_opt(
+            self.notify_endpoint.as_deref(),
+            "cloud.dropbox.notify_endpoint",
+        )?;
+        validate_env_name(&self.token_env)?;
+        self.oauth.validate("cloud.dropbox.oauth")
+    }
+}
+
 /// Shared cloud transport settings and per-provider auth env-var bindings (no raw secrets).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CloudConfig {
-    /// Multipart/resumable/block upload part size (default 8 MiB; S3 min 5 MiB, GCS 256 KiB step).
+    /// Multipart/resumable/block upload part size (default 8 MiB; S3 min 5 MiB, GCS/Drive 256 KiB step).
     #[serde(deserialize_with = "de_bytes_usize")]
     pub part_size: usize,
     /// Retries for transient HTTP `408`/`429`/`5xx` and retryable network errors (`0..=10`).
@@ -517,6 +581,8 @@ pub struct CloudConfig {
     pub s3: S3Config,
     pub gcs: GcsConfig,
     pub azure: AzureConfig,
+    pub gdrive: GDriveConfig,
+    pub dropbox: DropboxConfig,
 }
 impl Default for CloudConfig {
     fn default() -> Self {
@@ -526,6 +592,8 @@ impl Default for CloudConfig {
             s3: Default::default(),
             gcs: Default::default(),
             azure: Default::default(),
+            gdrive: Default::default(),
+            dropbox: Default::default(),
         }
     }
 }
@@ -539,7 +607,9 @@ impl CloudConfig {
         }
         self.s3.validate()?;
         self.gcs.validate()?;
-        self.azure.validate()
+        self.azure.validate()?;
+        self.gdrive.validate()?;
+        self.dropbox.validate()
     }
 }
 
