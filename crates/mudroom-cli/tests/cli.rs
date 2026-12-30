@@ -605,3 +605,123 @@ fn cli_wave3_tuning_flags_across_subcommands() {
         assert!(!out.status.success(), "should fail: {args:?}");
     }
 }
+
+#[test]
+fn cli_nas_flags_and_credential_guards() {
+    let dir = TempDir::new().unwrap();
+    let dst = dir.path().join("dst");
+    let dst_s = dst.to_str().unwrap();
+
+    // Help exposes SFTP/SMB flags on copy and preview-remote.
+    for sub in ["copy", "preview-remote"] {
+        let out = mudroom_bin().args([sub, "--help"]).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        for flag in [
+            "--sftp-password-env",
+            "--sftp-key",
+            "--sftp-known-hosts",
+            "--sftp-insecure-skip-host-key",
+            "--smb-password-env",
+            "--smb-domain",
+        ] {
+            assert!(text.contains(flag), "{sub} --help missing {flag}");
+        }
+    }
+
+    // Embedded passwords rejected without echoing secret.
+    for uri in [
+        "sftp://alice:topsecret@nas.invalid/photos",
+        "smb://DOM;alice:topsecret@nas.invalid/share/photos",
+    ] {
+        let out = mudroom_bin().args(["plan", uri, dst_s]).output().unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("password") && !err.contains("topsecret"),
+            "{err}"
+        );
+    }
+
+    // Raw-secret-like env var names rejected without echoing value.
+    for (flag, uri) in [
+        ("--sftp-password-env", "sftp://alice@nas.invalid/photos"),
+        ("--smb-password-env", "smb://alice@nas.invalid/share"),
+    ] {
+        let out = mudroom_bin()
+            .args(["plan", uri, dst_s, flag, "p@ss!word"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("p@ss!word"), "{err}");
+    }
+
+    // Cross-origin shared and dest password-env guards.
+    for args in [
+        vec![
+            "copy",
+            "sftp://a.invalid/x",
+            "sftp://b.invalid/y",
+            "--sftp-password-env",
+            "MUDROOM_TEST_PW",
+        ],
+        vec![
+            "copy",
+            dst_s,
+            "sftp://a.invalid/x",
+            "sftp://a.invalid:2222/y",
+            "--dest-sftp-password-env",
+            "MUDROOM_TEST_PW",
+        ],
+        vec![
+            "copy",
+            "smb://a.invalid/s1",
+            "smb://b.invalid/s2",
+            "--smb-password-env",
+            "MUDROOM_TEST_PW",
+        ],
+        vec![
+            "copy",
+            dst_s,
+            "smb://a.invalid/s1",
+            "smb://b.invalid/s2",
+            "--dest-smb-password-env",
+            "MUDROOM_TEST_PW",
+        ],
+    ] {
+        let out = mudroom_bin()
+            .env("MUDROOM_TEST_PW", "pw")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "should reject {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("distinct"),
+            "unexpected error for {args:?}: {err}"
+        );
+    }
+
+    // Missing/unset password env fails closed before connecting.
+    let out = mudroom_bin()
+        .args(["plan", "smb://alice@nas.invalid/share", dst_s])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--smb-password-env"));
+
+    let out = mudroom_bin()
+        .env_remove("MUDROOM_UNSET_NAS_PW")
+        .args([
+            "plan",
+            "sftp://alice@nas.invalid/photos",
+            dst_s,
+            "--sftp-password-env",
+            "MUDROOM_UNSET_NAS_PW",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not set"));
+}

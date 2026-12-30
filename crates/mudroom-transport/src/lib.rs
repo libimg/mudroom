@@ -8,6 +8,7 @@ pub mod engine;
 pub mod file;
 pub mod http;
 pub mod journal;
+pub mod nas;
 pub mod watcher;
 
 use std::fs::File;
@@ -19,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use libimg_codec::{MetadataProbeOptions, probe_container_metadata_bytes};
 use libimg_core::{ImgError, ImgResult, IoErrorKind, ResourceBudget};
 use mudroom_core::{
-    AssetId, CaptureMeta, EndpointScheme, EndpointUri, RelPath, Result, TransferError,
+    AssetId, CaptureMeta, EndpointScheme, EndpointUri, NasConfig, RelPath, Result, TransferError,
     parse_capture_date,
 };
 use tempfile::NamedTempFile;
@@ -32,22 +33,41 @@ pub use journal::SeenStore;
 pub use libimg_io::{
     CancellationToken, CopyMethod, CopyReport, RateLimiterStats, SlabPoolStats, SlabPriority,
 };
+pub use nas::{SftpEndpoint, SmbEndpoint};
 pub use watcher::{QuiescenceGate, WatchConfig, Watcher, WatcherHandle};
 
 pub const STAGING_PREFIX: &str = ".mudroom-part-";
 pub(crate) const ETAG_CHANGED: &str = "ETag changed";
 
 pub fn open_source(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn SourceEndpoint>> {
+    open_source_with_nas(uri, http, &NasConfig::default())
+}
+pub fn open_dest(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn DestEndpoint>> {
+    open_dest_with_nas(uri, http, &NasConfig::default())
+}
+pub fn open_source_with_nas(
+    uri: &EndpointUri,
+    http: &HttpConfig,
+    nas: &NasConfig,
+) -> Result<Arc<dyn SourceEndpoint>> {
     match uri.scheme() {
         EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
         s if s.is_http() => Ok(Arc::new(HttpEndpoint::new(uri.clone(), http.clone())?)),
+        EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
+        EndpointScheme::Smb => Ok(Arc::new(SmbEndpoint::new(uri.clone(), nas.smb.clone())?)),
         _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
     }
 }
-pub fn open_dest(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn DestEndpoint>> {
+pub fn open_dest_with_nas(
+    uri: &EndpointUri,
+    http: &HttpConfig,
+    nas: &NasConfig,
+) -> Result<Arc<dyn DestEndpoint>> {
     match uri.scheme() {
         EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
         s if s.is_http() => Ok(Arc::new(HttpEndpoint::new(uri.clone(), http.clone())?)),
+        EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
+        EndpointScheme::Smb => Ok(Arc::new(SmbEndpoint::new(uri.clone(), nas.smb.clone())?)),
         _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
     }
 }

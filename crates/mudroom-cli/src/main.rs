@@ -72,6 +72,71 @@ impl TuneArgs {
     }
 }
 #[derive(Args)]
+struct NasArgs {
+    /// SFTP username (overrides [nas.sftp].user when omitted from URI).
+    #[arg(long)]
+    sftp_user: Option<String>,
+    /// Path to SSH private key file for sftp://.
+    #[arg(long)]
+    sftp_key: Option<PathBuf>,
+    /// Env var holding the passphrase for --sftp-key (never a raw secret).
+    #[arg(long)]
+    sftp_key_passphrase_env: Option<String>,
+    /// Env var holding the sftp:// password (never a raw secret).
+    #[arg(long)]
+    sftp_password_env: Option<String>,
+    /// Path to OpenSSH known_hosts file (defaults to ~/.ssh/known_hosts).
+    #[arg(long)]
+    sftp_known_hosts: Option<PathBuf>,
+    /// Disable SSH host-key verification (INSECURE; tests/dev only).
+    #[arg(long)]
+    sftp_insecure_skip_host_key: bool,
+    /// Disable SSH_AUTH_SOCK agent authentication for sftp://.
+    #[arg(long)]
+    sftp_no_agent: bool,
+    /// SMB domain/workgroup (overrides [nas.smb].domain when omitted from URI).
+    #[arg(long)]
+    smb_domain: Option<String>,
+    /// SMB username (overrides [nas.smb].user when omitted from URI).
+    #[arg(long)]
+    smb_user: Option<String>,
+    /// Env var holding the smb:// password (never a raw secret).
+    #[arg(long)]
+    smb_password_env: Option<String>,
+    /// Require SMB3 transport encryption.
+    #[arg(long)]
+    smb_require_encryption: bool,
+}
+impl NasArgs {
+    fn apply(&self, n: &mut NasConfig) {
+        n.sftp.user = self.sftp_user.clone().or_else(|| n.sftp.user.take());
+        n.sftp.key_path = self.sftp_key.clone().or_else(|| n.sftp.key_path.take());
+        n.sftp.key_passphrase_env = self
+            .sftp_key_passphrase_env
+            .clone()
+            .or_else(|| n.sftp.key_passphrase_env.take());
+        n.sftp.password_env = self
+            .sftp_password_env
+            .clone()
+            .or_else(|| n.sftp.password_env.take());
+        n.sftp.known_hosts_path = self
+            .sftp_known_hosts
+            .clone()
+            .or_else(|| n.sftp.known_hosts_path.take());
+        n.sftp.insecure_skip_host_key |= self.sftp_insecure_skip_host_key;
+        if self.sftp_no_agent {
+            n.sftp.use_agent = false;
+        }
+        n.smb.domain = self.smb_domain.clone().or_else(|| n.smb.domain.take());
+        n.smb.user = self.smb_user.clone().or_else(|| n.smb.user.take());
+        n.smb.password_env = self
+            .smb_password_env
+            .clone()
+            .or_else(|| n.smb.password_env.take());
+        n.smb.require_encryption |= self.smb_require_encryption;
+    }
+}
+#[derive(Args)]
 struct Common {
     src: String,
     #[arg(required = true)]
@@ -104,6 +169,16 @@ struct Common {
     source_bearer_token_env: Option<String>,
     #[arg(long)]
     dest_bearer_token_env: Option<String>,
+    #[command(flatten)]
+    nas: NasArgs,
+    #[arg(long)]
+    source_sftp_password_env: Option<String>,
+    #[arg(long)]
+    dest_sftp_password_env: Option<String>,
+    #[arg(long)]
+    source_smb_password_env: Option<String>,
+    #[arg(long)]
+    dest_smb_password_env: Option<String>,
 }
 #[derive(Args)]
 struct PlanArgs {
@@ -140,6 +215,8 @@ struct PreviewArgs {
     buffer_fallback_bytes: Option<u64>,
     #[arg(long)]
     bearer_token_env: Option<String>,
+    #[command(flatten)]
+    nas: NasArgs,
 }
 #[derive(Args)]
 struct StatusArgs {
@@ -170,6 +247,8 @@ struct Session {
     dests: Vec<EndpointUri>,
     src_http: HttpConfig,
     dst_http: HttpConfig,
+    src_nas: NasConfig,
+    dst_nas: NasConfig,
     store: Option<SeenStore>,
     eng: TransportEngine,
     tx: Arc<PathTransform>,
@@ -189,6 +268,7 @@ impl Session {
         cfg.transform.ignore.extend(c.ignore.iter().cloned());
         cfg.transform.collision = c.collision.unwrap_or(cfg.transform.collision);
         c.tune.apply(&mut cfg.transport)?;
+        c.nas.apply(&mut cfg.nas);
         let sc = c.sequential.map(|n| n.clamp(1, 2)).or(c.concurrency);
         cfg.transport.source_concurrency = sc.or(cfg.transport.source_concurrency);
         cfg.validate()?;
@@ -199,6 +279,7 @@ impl Session {
             .map(|d| parse_uri(d))
             .collect::<Result<_>>()?;
         let (src_http, dst_http) = http_cfgs(c, &src, &dests)?;
+        let (src_nas, dst_nas) = nas_cfgs(c, &cfg.nas, &src, &dests)?;
         let store = match &c.db {
             Some(p) if create_db || p.exists() => Some(SeenStore::open(p)?),
             _ => None,
@@ -211,13 +292,22 @@ impl Session {
             dests,
             src_http,
             dst_http,
+            src_nas,
+            dst_nas,
             store,
             eng,
             tx,
         })
     }
+    fn open_src(&self) -> Result<Arc<dyn SourceEndpoint>> {
+        Ok(open_source_with_nas(
+            &self.src,
+            &self.src_http,
+            &self.src_nas,
+        )?)
+    }
     fn open_dests(&self) -> Result<Vec<Arc<dyn DestEndpoint>>> {
-        let open = |u: &EndpointUri| Ok(open_dest(u, &self.dst_http)?);
+        let open = |u: &EndpointUri| Ok(open_dest_with_nas(u, &self.dst_http, &self.dst_nas)?);
         self.dests.iter().map(open).collect()
     }
 }
@@ -248,6 +338,65 @@ fn http_cfgs(c: &Common, s: &EndpointUri, ds: &[EndpointUri]) -> Result<(HttpCon
     };
     Ok((mk(&c.source_bearer_token_env), mk(&c.dest_bearer_token_env)))
 }
+fn split_nas_pw(
+    (scheme, label, flag): (EndpointScheme, &str, &str),
+    (shared, src_ov, dst_ov): (&Option<String>, &Option<String>, &Option<String>),
+    s: &EndpointUri,
+    ds: &[EndpointUri],
+) -> Result<(Option<String>, Option<String>)> {
+    let orig = |u: &EndpointUri| u.nas_origin().filter(|o| o.0 == scheme);
+    let d_orig: BTreeSet<_> = ds.iter().filter_map(orig).collect();
+    if shared.is_some() {
+        let mut all = BTreeSet::new();
+        if src_ov.is_none() {
+            all.extend(orig(s));
+        }
+        if dst_ov.is_none() {
+            all.extend(d_orig.iter().cloned());
+        }
+        if all.len() > 1 {
+            bail!("refusing --{flag} across distinct {label} origins");
+        }
+    }
+    if dst_ov.is_some() && d_orig.len() > 1 {
+        bail!("refusing --dest-{flag} across distinct {label} destination origins");
+    }
+    Ok((
+        src_ov.clone().or_else(|| shared.clone()),
+        dst_ov.clone().or_else(|| shared.clone()),
+    ))
+}
+fn nas_cfgs(
+    c: &Common,
+    base: &NasConfig,
+    s: &EndpointUri,
+    ds: &[EndpointUri],
+) -> Result<(NasConfig, NasConfig)> {
+    let (mut src_n, mut dst_n) = (base.clone(), base.clone());
+    (src_n.sftp.password_env, dst_n.sftp.password_env) = split_nas_pw(
+        (EndpointScheme::Sftp, "SFTP", "sftp-password-env"),
+        (
+            &base.sftp.password_env,
+            &c.source_sftp_password_env,
+            &c.dest_sftp_password_env,
+        ),
+        s,
+        ds,
+    )?;
+    (src_n.smb.password_env, dst_n.smb.password_env) = split_nas_pw(
+        (EndpointScheme::Smb, "SMB", "smb-password-env"),
+        (
+            &base.smb.password_env,
+            &c.source_smb_password_env,
+            &c.dest_smb_password_env,
+        ),
+        s,
+        ds,
+    )?;
+    src_n.validate()?;
+    dst_n.validate()?;
+    Ok((src_n, dst_n))
+}
 fn mode_of(mv: bool) -> TransferMode {
     match mv {
         true => TransferMode::Move,
@@ -277,7 +426,7 @@ fn main() -> Result<()> {
 }
 fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {
     let s = Session::open(&a.c, false)?;
-    let src = open_source(&s.src, &s.src_http)?;
+    let src = s.open_src()?;
     let (m, res, ph) = (mode_of(a.r#move), !a.c.no_resume, a.probe_headers);
     let p = s.eng.plan(&*src, &s.dests, &s.tx, m, res, ph)?;
     emit(j, &p, || {
@@ -293,7 +442,7 @@ fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {
 fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
     let s = Session::open(&c, true)?;
     let r = s.eng.transfer_batch(BatchTransferRequest {
-        source: open_source(&s.src, &s.src_http)?,
+        source: s.open_src()?,
         destinations: s.open_dests()?,
         entries: None,
         transform: s.tx,
@@ -313,7 +462,7 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
 fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
     let s = Session::open(&a.c, true)?;
     let ds = s.open_dests()?;
-    let ws = s.store.map_or_else(SeenStore::open_in_memory, Ok)?;
+    let ws = s.store.clone().map_or_else(SeenStore::open_in_memory, Ok)?;
     let q = a.quiescence_ms.unwrap_or(s.cfg.watch.quiescence_ms);
     let p = a.poll_interval_ms.unwrap_or(s.cfg.watch.poll_interval_ms);
     let wcfg = WatchConfig {
@@ -327,7 +476,7 @@ fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
         let h = Watcher::start_local(Arc::clone(&fe), wcfg, ws)?;
         (fe, h)
     } else {
-        let se = open_source(&s.src, &s.src_http)?;
+        let se = s.open_src()?;
         let h = Watcher::start_remote(Arc::clone(&se), wcfg, ws)?;
         (se, h)
     };
@@ -399,8 +548,11 @@ fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
         bearer_token_env: a.bearer_token_env,
         ..Default::default()
     };
+    let mut nc = NasConfig::default();
+    a.nas.apply(&mut nc);
+    nc.validate()?;
     let eng = TransportEngine::new(TransportConfig::default(), None)?;
-    let r = eng.preview_remote(open_source(&base, &hc)?, key, a.probe_bytes)?;
+    let r = eng.preview_remote(open_source_with_nas(&base, &hc, &nc)?, key, a.probe_bytes)?;
     emit(j, &r, || {
         let (k, sz, pr) = (&r.key, r.size_bytes, r.probe_bytes_read);
         let (rq, h) = (r.range_requests, &r.header_blake3_8);

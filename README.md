@@ -11,7 +11,7 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 | Crate | Responsibility |
 | :--- | :--- |
 | `crates/mudroom-core` | Strictly zero-I/O transport, watcher, and transform domain types (native + `wasm32-unknown-unknown`), `.mudroom.toml` rule configuration with `ResourcePreset` (`quiet`/`balanced`/`ludicrous`), `FastCopyMode` (`auto`/`always`/`never`), strict human byte/rate parsers, and deterministic `PathTransform` with fail-closed traversal jail. |
-| `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://` and pooled `http(s)://` adapters (seams ready for `smb://`, `s3://`, `sftp://`), scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + HTTP `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
+| `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://`, pooled `http(s)://`, and pure-Rust `sftp://` / `smb://` adapters (seam ready for `s3://`), scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + HTTP `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
 | `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, and `bench` (all supporting `--json`, plus `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `copy`/`move`/`watch`/`bench`). |
 
 ## Architecture Highlights
@@ -45,6 +45,14 @@ cargo run -p mudroom-cli -- status --db ./mudroom.db --json
 
 # Run deterministic baseline transport benchmarks
 cargo run --release -p mudroom-cli -- bench --iterations 3
+
+# Copy from SFTP (fail-closed known_hosts; key, SSH_AUTH_SOCK, or password env var)
+SFTP_PW=... cargo run -p mudroom-cli -- copy sftp://alice@nas.local/photos \
+  file:///path/to/archive --sftp-password-env SFTP_PW
+
+# Copy to SMB2/3 (embedded URI passwords are rejected; credentials come from env var)
+SMB_PW=... cargo run -p mudroom-cli -- copy file:///path/to/card \
+  "smb://WORKGROUP;alice@nas.local/photos/2026" --smb-password-env SMB_PW
 ```
 
 ## Development

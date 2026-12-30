@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version.workspace = true
-description = "Thin transport, file/HTTP endpoints, quiescence-gated watchers, and WAL seen store over libimg-io"
+rust-version = "1.93"
+description = "Thin transport, file/HTTP/NAS endpoints, quiescence-gated watchers, and WAL seen store over libimg-io"
 
 [features]
 bench = ["dep:tiny_http"]
@@ -13,6 +13,7 @@ bench = ["dep:tiny_http"]
 [dependencies]
 blake3.workspace = true
 crossbeam-channel.workspace = true
+futures-util.workspace = true
 libimg-codec.workspace = true
 libimg-core.workspace = true
 libimg-io.workspace = true
@@ -20,15 +21,20 @@ mudroom-core.workspace = true
 notify.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smb.workspace = true
 tempfile.workspace = true
 tiny_http = { workspace = true, optional = true }
+tokio.workspace = true
 ureq.workspace = true
 url.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+smb-server.workspace = true
 tiny_http.workspace = true
 
 [lints]

@@ -70,6 +70,9 @@ impl AssetId {
 }
 str_newtype!(AssetId, AssetId::from_hex, to_hex);
 
+pub const DEFAULT_SFTP_PORT: u16 = 22;
+pub const DEFAULT_SMB_PORT: u16 = 445;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EndpointScheme {
@@ -84,6 +87,34 @@ impl EndpointScheme {
     pub const fn is_http(self) -> bool {
         matches!(self, Self::Http | Self::Https)
     }
+    pub const fn is_nas(self) -> bool {
+        matches!(self, Self::Sftp | Self::Smb)
+    }
+    pub const fn is_remote(self) -> bool {
+        !matches!(self, Self::File)
+    }
+}
+
+/// Parsed `sftp://[user@]host[:port]/path` endpoint components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpLocation {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: u16,
+    /// Normalized absolute POSIX path (`"/"` or `"/a/b"`).
+    pub path: String,
+}
+
+/// Parsed `smb://[[domain;][user]@]host[:port]/share[/path]` endpoint components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmbLocation {
+    pub domain: Option<String>,
+    pub user: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub share: String,
+    /// Normalized forward-slash path inside the share (`""` for share root).
+    pub path: String,
 }
 
 /// Validated, normalized endpoint URI (no embedded passwords, fragments, or NULs).
@@ -96,16 +127,27 @@ impl EndpointUri {
         if input.is_empty() || input.contains('\0') {
             return Err(bad("URI must be non-empty without NUL bytes"));
         }
+        let raw_auth = raw_authority_and_path(input.trim_ascii());
+        if let Some((auth, _)) = raw_auth
+            && let Some((ui, _)) = auth.rsplit_once('@')
+            && (ui.contains(':')
+                || ui
+                    .as_bytes()
+                    .windows(3)
+                    .any(|w| w.eq_ignore_ascii_case(b"%3a")))
+        {
+            return Err(bad("embedded passwords are forbidden"));
+        }
         let mut url = Url::parse(input).map_err(|e| bad(&format!("{input}: {e}")))?;
         let s = url.scheme();
-        if s.parse::<EndpointScheme>().is_err() {
+        let Ok(scheme) = s.parse::<EndpointScheme>() else {
             return Err(TransferError::UnsupportedScheme(s.to_owned()));
-        }
+        };
         if url.password().is_some() {
             return Err(bad("embedded passwords are forbidden"));
         }
         url.set_fragment(None);
-        if url.scheme() == "file" {
+        if scheme == EndpointScheme::File {
             if !matches!(url.host_str(), None | Some("" | "localhost")) {
                 return Err(bad("remote file:// hosts are forbidden"));
             }
@@ -115,6 +157,14 @@ impl EndpointUri {
             }
         } else if url.host_str().is_none_or(str::is_empty) {
             return Err(bad(&format!("{}:// requires a host", url.scheme())));
+        }
+        if scheme.is_nas() {
+            let (auth, raw_path) =
+                raw_auth.ok_or_else(|| bad(&format!("{}:// requires authority", url.scheme())))?;
+            validate_nas_uri(scheme, &url, auth, raw_path)?;
+            if url.path().is_empty() {
+                url.set_path("/");
+            }
         }
         let trimmed = url.path().trim_end_matches('/').to_owned();
         if trimmed.len() != url.path().len() {
@@ -134,6 +184,40 @@ impl EndpointUri {
         }
         percent_decode_utf8(self.0.path()).map_err(TransferError::InvalidUri)
     }
+    pub fn sftp_location(&self) -> Result<SftpLocation> {
+        if self.scheme() != EndpointScheme::Sftp {
+            return Err(TransferError::InvalidUri(format!("not sftp://: {self}")));
+        }
+        let user = decode_nas_userinfo(&self.0)?;
+        let segs = decode_nas_path_segments(self.0.path())?;
+        Ok(SftpLocation {
+            user,
+            host: nas_host(&self.0)?,
+            port: self.0.port().unwrap_or(DEFAULT_SFTP_PORT),
+            path: format!("/{}", segs.join("/")),
+        })
+    }
+    pub fn smb_location(&self) -> Result<SmbLocation> {
+        if self.scheme() != EndpointScheme::Smb {
+            return Err(TransferError::InvalidUri(format!("not smb://: {self}")));
+        }
+        let (domain, user) = parse_smb_userinfo(decode_nas_userinfo(&self.0)?.as_deref())?;
+        let mut segs = decode_nas_path_segments(self.0.path())?;
+        if segs.is_empty() {
+            return Err(TransferError::InvalidUri(
+                "smb:// requires a share name".into(),
+            ));
+        }
+        let share = segs.remove(0);
+        Ok(SmbLocation {
+            domain,
+            user,
+            host: nas_host(&self.0)?,
+            port: self.0.port().unwrap_or(DEFAULT_SMB_PORT),
+            share,
+            path: segs.join("/"),
+        })
+    }
     pub fn join_key(&self, key: &RelPath) -> Result<String> {
         let mut url = self.0.clone();
         let bad = |()| TransferError::InvalidUri(format!("cannot join onto {self}"));
@@ -148,6 +232,16 @@ impl EndpointUri {
         let port = self.0.port_or_known_default()?;
         Some((sc, host.to_ascii_lowercase(), port))
     }
+    pub fn nas_origin(&self) -> Option<(EndpointScheme, String, u16)> {
+        let sc = self.scheme();
+        let def = match sc {
+            EndpointScheme::Sftp => DEFAULT_SFTP_PORT,
+            EndpointScheme::Smb => DEFAULT_SMB_PORT,
+            _ => return None,
+        };
+        let host = nas_host(&self.0).ok()?.to_ascii_lowercase();
+        Some((sc, host, self.0.port().unwrap_or(def)))
+    }
     pub fn split_last_segment(&self) -> Result<(Self, RelPath)> {
         let it = self.0.path_segments().into_iter().flatten();
         let segs: Vec<&str> = it.filter(|s| !s.is_empty()).collect();
@@ -161,6 +255,132 @@ impl EndpointUri {
     }
 }
 str_newtype!(EndpointUri, EndpointUri::parse, as_str);
+
+fn raw_authority_and_path(input: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = input.split_once("://")?;
+    let special = matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "file"
+    );
+    let end = if special {
+        rest.find(['/', '?', '#', '\\'])
+    } else {
+        rest.find(['/', '?', '#'])
+    }
+    .unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(end);
+    let pend = tail.find(['?', '#']).unwrap_or(tail.len());
+    Some((auth, &tail[..pend]))
+}
+
+fn nas_host(url: &Url) -> Result<String> {
+    let raw = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| TransferError::InvalidUri(format!("{}:// requires a host", url.scheme())))?;
+    let host = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    let bad_ch = |c: char| c.is_control() || c.is_whitespace() || matches!(c, ';' | '\\' | '/');
+    if host.is_empty() || host.chars().any(bad_ch) {
+        return Err(TransferError::InvalidUri(format!(
+            "invalid {}:// host '{raw}'",
+            url.scheme()
+        )));
+    }
+    Ok(host.to_owned())
+}
+
+fn decode_nas_userinfo(url: &Url) -> Result<Option<String>> {
+    let raw = url.username();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let dec = percent_decode_utf8(raw).map_err(TransferError::InvalidUri)?;
+    if dec.contains(':') {
+        return Err(TransferError::InvalidUri(
+            "embedded passwords are forbidden".into(),
+        ));
+    }
+    if dec.chars().any(char::is_control) {
+        return Err(TransferError::InvalidUri(
+            "control characters are forbidden in URI userinfo".into(),
+        ));
+    }
+    Ok(Some(dec))
+}
+
+fn parse_smb_userinfo(ui: Option<&str>) -> Result<(Option<String>, Option<String>)> {
+    let Some(ui) = ui else {
+        return Ok((None, None));
+    };
+    let bad = |m: &str| TransferError::InvalidUri(m.to_owned());
+    if ui.contains(['/', '\\']) {
+        return Err(bad("slashes are forbidden in smb:// userinfo"));
+    }
+    match ui.split_once(';') {
+        None => Ok((None, Some(ui.to_owned()))),
+        Some((dom, user)) => {
+            if dom.is_empty() {
+                return Err(bad("empty SMB domain in URI"));
+            }
+            if user.contains(';') {
+                return Err(bad("invalid SMB userinfo (multiple ';')"));
+            }
+            let u = (!user.is_empty()).then(|| user.to_owned());
+            Ok((Some(dom.to_owned()), u))
+        }
+    }
+}
+
+fn decode_nas_path_segments(raw_path: &str) -> Result<Vec<String>> {
+    if raw_path.contains('\\') {
+        return Err(TransferError::PathTraversal(
+            "backslash forbidden in NAS URI path".into(),
+        ));
+    }
+    let inner = raw_path
+        .strip_prefix('/')
+        .unwrap_or(raw_path)
+        .trim_end_matches('/');
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    inner
+        .split('/')
+        .map(|seg| {
+            let dec = percent_decode_utf8(seg).map_err(TransferError::InvalidUri)?;
+            validate_single_segment(&dec)?;
+            Ok(dec)
+        })
+        .collect()
+}
+
+fn validate_nas_uri(scheme: EndpointScheme, url: &Url, auth: &str, raw_path: &str) -> Result<()> {
+    let bad = |m: &str| TransferError::InvalidUri(m.to_owned());
+    if url.query().is_some() {
+        return Err(bad(&format!("{}:// forbids query strings", url.scheme())));
+    }
+    if url.port() == Some(0) {
+        return Err(bad("port must be 1..=65535"));
+    }
+    if let Some((ui, _)) = auth.rsplit_once('@')
+        && ui.is_empty()
+    {
+        return Err(bad("empty userinfo in URI"));
+    }
+    nas_host(url)?;
+    let ui = decode_nas_userinfo(url)?;
+    if scheme == EndpointScheme::Smb {
+        parse_smb_userinfo(ui.as_deref())?;
+    }
+    let segs = decode_nas_path_segments(raw_path)?;
+    if scheme == EndpointScheme::Smb && segs.is_empty() {
+        return Err(bad("smb:// requires a share name"));
+    }
+    Ok(())
+}
 
 /// Strictly percent-decode UTF-8, rejecting truncated/invalid escapes and bad UTF-8.
 pub fn percent_decode_utf8(input: &str) -> std::result::Result<String, String> {

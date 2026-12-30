@@ -632,3 +632,212 @@ fn batch_report_tallies_transfer_methods_and_cancelled_not_retryable() {
     assert_eq!(rep.stats.buffered_fallbacks, 1);
     assert!(!TransferError::Cancelled("stop".into()).is_retryable());
 }
+
+#[test]
+fn nas_endpoint_uri_parsing_and_secret_rejection() {
+    assert!(EndpointScheme::Sftp.is_nas() && EndpointScheme::Sftp.is_remote());
+    assert!(EndpointScheme::Smb.is_nas() && EndpointScheme::Smb.is_remote());
+    assert!(!EndpointScheme::File.is_nas() && !EndpointScheme::File.is_remote());
+    assert!(!EndpointScheme::Https.is_nas() && EndpointScheme::Https.is_remote());
+
+    // sftp:// valid forms
+    let s1 = EndpointUri::parse("sftp://alice@NAS.local:2222/photos/2026/").unwrap();
+    assert_eq!(
+        s1.sftp_location().unwrap(),
+        SftpLocation {
+            user: Some("alice".into()),
+            host: "NAS.local".into(),
+            port: 2222,
+            path: "/photos/2026".into(),
+        }
+    );
+    assert_eq!(
+        s1.nas_origin(),
+        Some((EndpointScheme::Sftp, "nas.local".into(), 2222))
+    );
+    assert_eq!(s1.http_origin(), None);
+    assert!(s1.smb_location().is_err());
+
+    let s_root = EndpointUri::parse("sftp://nas.local").unwrap();
+    assert_eq!(s_root, EndpointUri::parse("sftp://nas.local/").unwrap());
+    assert_eq!(
+        s_root.sftp_location().unwrap(),
+        SftpLocation {
+            user: None,
+            host: "nas.local".into(),
+            port: DEFAULT_SFTP_PORT,
+            path: "/".into(),
+        }
+    );
+
+    let s_v6 = EndpointUri::parse("sftp://bob@[::1]:2022/my%20dir/a.dng#frag").unwrap();
+    assert_eq!(
+        s_v6.sftp_location().unwrap(),
+        SftpLocation {
+            user: Some("bob".into()),
+            host: "::1".into(),
+            port: 2022,
+            path: "/my dir/a.dng".into(),
+        }
+    );
+    let (base, leaf) = s_v6.split_last_segment().unwrap();
+    assert_eq!(base.sftp_location().unwrap().path, "/my dir");
+    assert_eq!(leaf.as_str(), "a.dng");
+
+    // smb:// valid forms
+    let m1 = EndpointUri::parse("smb://WORKGROUP;alice@nas.local:4445/media/raw/2026/").unwrap();
+    assert_eq!(
+        m1.smb_location().unwrap(),
+        SmbLocation {
+            domain: Some("WORKGROUP".into()),
+            user: Some("alice".into()),
+            host: "nas.local".into(),
+            port: 4445,
+            share: "media".into(),
+            path: "raw/2026".into(),
+        }
+    );
+    assert_eq!(
+        m1.nas_origin(),
+        Some((EndpointScheme::Smb, "nas.local".into(), 4445))
+    );
+    assert!(m1.sftp_location().is_err());
+
+    let m_root = EndpointUri::parse("smb://nas.local/photos/").unwrap();
+    assert_eq!(
+        m_root.smb_location().unwrap(),
+        SmbLocation {
+            domain: None,
+            user: None,
+            host: "nas.local".into(),
+            port: DEFAULT_SMB_PORT,
+            share: "photos".into(),
+            path: String::new(),
+        }
+    );
+    assert!(
+        m_root.split_last_segment().is_err(),
+        "share name must not split as a file"
+    );
+    let m_dom_only = EndpointUri::parse("smb://CORP;@nas.local/share/my%20shot.jpg").unwrap();
+    let ml = m_dom_only.smb_location().unwrap();
+    assert_eq!(
+        (ml.domain.as_deref(), ml.user.as_deref()),
+        (Some("CORP"), None)
+    );
+    assert_eq!(ml.path, "my shot.jpg");
+    let (mb, mleaf) = m_dom_only.split_last_segment().unwrap();
+    assert_eq!(mb.smb_location().unwrap().share, "share");
+    assert_eq!(mb.smb_location().unwrap().path, "");
+    assert_eq!(mleaf.as_str(), "my shot.jpg");
+
+    // Embedded passwords must fail closed and never echo the secret.
+    for bad_pw in [
+        "sftp://alice:s3cr3t@nas.local/photos",
+        "sftp://alice:@nas.local/photos",
+        "sftp://:s3cr3t@nas.local/photos",
+        "sftp://alice%3As3cr3t@nas.local/photos",
+        "sftp://alice:s3cr3t@[invalid",
+        "sftp://alice%3As3cr3t@[invalid",
+        "sftp://alice:s3cr3t\\x@nas.local/photos",
+        "smb://alice:s3cr3t@nas.local/share",
+        "smb://DOM;alice:s3cr3t@nas.local/share/p",
+        "smb://alice:@nas.local/share",
+        "smb://alice%3As3cr3t@nas.local/share",
+        "smb://alice%3as3cr3t@[invalid",
+    ] {
+        let err = EndpointUri::parse(bad_pw).expect_err(bad_pw).to_string();
+        assert!(
+            !err.contains("s3cr3t"),
+            "leaked secret in error for {bad_pw}: {err}"
+        );
+        assert!(
+            err.contains("password"),
+            "unexpected error for {bad_pw}: {err}"
+        );
+    }
+
+    // Malformed / traversal / query / missing share / bad port
+    for bad in [
+        "sftp:///photos",
+        "sftp://@nas.local/photos",
+        "sftp://nas.local:0/photos",
+        "sftp://nas.local/photos?password=x",
+        "sftp://nas.local/a/../etc/passwd",
+        "sftp://nas.local/a/%2e%2e/etc",
+        "sftp://nas.local/a/./b",
+        "sftp://nas.local/a//b",
+        "sftp://nas.local//a",
+        "sftp://nas.local/a%2Fb",
+        "sftp://nas.local/a%00b",
+        "sftp://nas.local/a\\b",
+        "sftp://nas.local\\a",
+        "smb://nas.local",
+        "smb://nas.local/",
+        "smb://@nas.local/share",
+        "smb://;alice@nas.local/share",
+        "smb://;@nas.local/share",
+        "smb://a;b;c@nas.local/share",
+        "smb://DOM%5Calice@nas.local/share",
+        "smb://DOM;nas.local/share",
+        "smb://nas.local:0/share",
+        "smb://nas.local/share?token=1",
+        "smb://nas.local/share/../other",
+        "smb://nas.local/share/%2e%2e/other",
+        "smb://nas.local/share/a%00b",
+        "smb://nas.local/share/a\\b",
+    ] {
+        assert!(
+            EndpointUri::parse(bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn nas_config_toml_validation() {
+    let cfg = MudroomConfig::from_toml_str(
+        r#"
+        schema_version = 1
+        [nas.sftp]
+        user = "alice"
+        key_path = "/etc/keys/id_ed25519"
+        key_passphrase_env = "SFTP_KEY_PASS"
+        known_hosts_path = "/etc/ssh/known_hosts"
+        timeout_secs = 15
+        concurrency = 4
+        [nas.smb]
+        domain = "WORKGROUP"
+        user = "alice"
+        password_env = "SMB_PASS"
+        require_encryption = true
+        "#,
+    )
+    .unwrap();
+    assert!(!cfg.nas.sftp.insecure_skip_host_key);
+    assert!(cfg.nas.sftp.use_agent);
+    assert_eq!(cfg.nas.sftp.concurrency, 4);
+    assert_eq!(cfg.nas.smb.domain.as_deref(), Some("WORKGROUP"));
+    assert!(cfg.nas.smb.require_encryption);
+
+    for bad in [
+        "[nas.sftp]\npassword = \"raw\"",
+        "[nas.smb]\npassword = \"raw\"",
+        "[nas.sftp]\npassword_env = \"p@ss!\"",
+        "[nas.sftp]\npassword_env = \"\"",
+        "[nas.sftp]\npassword_env = \"1BAD\"",
+        "[nas.sftp]\nkey_passphrase_env = \"PASS\"",
+        "[nas.sftp]\ntimeout_secs = 0",
+        "[nas.sftp]\nconcurrency = 33",
+        "[nas.sftp]\nuser = \"\"",
+        "[nas.smb]\npassword_env = \"a=b\"",
+        "[nas.smb]\ndomain = \"A\\\\B\"",
+        "[nas.smb]\nuser = \"\"",
+        "[nas.smb]\nconcurrency = 0",
+    ] {
+        let err = MudroomConfig::from_toml_str(bad)
+            .expect_err(bad)
+            .to_string();
+        assert!(!err.contains("p@ss!"), "leaked value in error: {err}");
+    }
+}

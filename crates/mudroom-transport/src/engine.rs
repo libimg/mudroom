@@ -559,7 +559,7 @@ impl TransportEngine {
         } else {
             let can_fast = self.cfg.fast_copy != FastCopyMode::Never && !throttled;
             let want_fast = can_fast && active.len() == 1;
-            let can_stripe = src_uri.scheme().is_http() || active.len() == 1;
+            let can_stripe = src_uri.scheme().is_remote() || active.len() == 1;
             let do_stripe = |sz: Option<u64>| {
                 can_stripe && sz.is_some_and(|s| s >= self.cfg.stripe_threshold_bytes)
             };
@@ -826,6 +826,44 @@ fn maybe_remove(
     }
     req.source.remove(src_key).map(|()| true)
 }
+type NasKey = (EndpointScheme, String, u16, Option<String>, String);
+
+fn nas_of(u: &EndpointUri, k: Option<&RelPath>) -> Option<NasKey> {
+    match u.scheme() {
+        EndpointScheme::Sftp => {
+            let l = u.sftp_location().ok()?;
+            let path = match k {
+                None => l.path,
+                Some(k) if l.path == "/" => format!("/{k}"),
+                Some(k) => format!("{}/{k}", l.path),
+            };
+            Some((
+                EndpointScheme::Sftp,
+                l.host.to_ascii_lowercase(),
+                l.port,
+                None,
+                path,
+            ))
+        }
+        EndpointScheme::Smb => {
+            let l = u.smb_location().ok()?;
+            let path = match k {
+                None => l.path,
+                Some(k) if l.path.is_empty() => k.to_string(),
+                Some(k) => format!("{}/{k}", l.path),
+            };
+            Some((
+                EndpointScheme::Smb,
+                l.host.to_ascii_lowercase(),
+                l.port,
+                Some(l.share.to_ascii_lowercase()),
+                path,
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOutcome]) -> bool {
     let src_j = src_uri.join_key(src_key).ok();
     let file_of = |u: &EndpointUri, k: &RelPath| {
@@ -834,10 +872,16 @@ fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOu
     };
     let src_p = file_of(src_uri, src_key);
     let src_c = src_p.as_ref().and_then(|p| fs::canonicalize(p).ok());
+    let (src_nj, src_nb) = (nas_of(src_uri, Some(src_key)), nas_of(src_uri, None));
     for o in outs.iter().filter(|o| o.status.is_done()) {
         let Some(dk) = &o.dest_key else { return true };
         if let Ok(dj) = o.dest_uri.join_key(dk)
             && (src_j.as_deref() == Some(dj.as_str()) || src_uri.as_str() == dj)
+        {
+            return true;
+        }
+        if let Some(dn) = nas_of(&o.dest_uri, Some(dk))
+            && (src_nj.as_ref() == Some(&dn) || src_nb.as_ref() == Some(&dn))
         {
             return true;
         }
@@ -893,5 +937,92 @@ fn mk_rec(
         blake3,
         attempts,
         updated_at_ns: now_unix_ns(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_dest_normalizes_equivalent_nas_uris() {
+        let same = |su: &str, sk: &str, du: &str, dk: &str| {
+            let s = EndpointUri::parse(su).unwrap();
+            let d = EndpointUri::parse(du).unwrap();
+            let out = ok_out(
+                &d,
+                Some(RelPath::parse(dk).unwrap()),
+                TransferStatus::Committed,
+                1,
+            );
+            matches_dest(&s, &RelPath::parse(sk).unwrap(), &[out])
+        };
+        assert!(same(
+            "sftp://alice@nas/dir",
+            "a.jpg",
+            "sftp://nas/dir",
+            "a.jpg"
+        ));
+        assert!(same(
+            "sftp://nas:22/dir",
+            "a.jpg",
+            "sftp://nas/dir",
+            "a.jpg"
+        ));
+        assert!(same(
+            "sftp://NAS.local/dir",
+            "a.jpg",
+            "sftp://nas.local/dir",
+            "a.jpg"
+        ));
+        assert!(same("sftp://nas/a%2Bb", "x.jpg", "sftp://nas/a+b", "x.jpg"));
+        assert!(same(
+            "sftp://nas/caf%c3%a9",
+            "x.jpg",
+            "sftp://nas/café",
+            "x.jpg"
+        ));
+        assert!(same(
+            "sftp://alice@nas/dir/a.jpg",
+            "a.jpg",
+            "sftp://nas/dir",
+            "a.jpg"
+        ));
+        assert!(same("sftp://alice@nas/", "a.jpg", "sftp://nas:22", "a.jpg"));
+        assert!(same(
+            "smb://WORKGROUP;alice@NAS:445/Photos/dir",
+            "a.jpg",
+            "smb://alice@nas/photos/dir",
+            "a.jpg"
+        ));
+        assert!(same(
+            "smb://DOM;alice@nas/PHOTOS/a.jpg",
+            "a.jpg",
+            "smb://nas/photos",
+            "a.jpg"
+        ));
+        assert!(same(
+            "smb://nas/photos/a%2Bb",
+            "x.jpg",
+            "smb://nas/photos/a+b",
+            "x.jpg"
+        ));
+
+        assert!(!same(
+            "sftp://nas:2222/dir",
+            "a.jpg",
+            "sftp://nas/dir",
+            "a.jpg"
+        ));
+        assert!(!same("sftp://nas/dir", "a.jpg", "sftp://nas/dir", "b.jpg"));
+        assert!(!same(
+            "sftp://nas/dir",
+            "a.jpg",
+            "sftp://nas/other",
+            "a.jpg"
+        ));
+        assert!(!same("smb://nas/s1", "a.jpg", "smb://nas/s2", "a.jpg"));
+        assert!(!same("smb://nas:4445/s1", "a.jpg", "smb://nas/s1", "a.jpg"));
+        assert!(!same("sftp://nas/s1", "a.jpg", "smb://nas/s1", "a.jpg"));
     }
 }

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::domain::serde_from_str;
@@ -200,6 +202,140 @@ impl TransportConfig {
     }
 }
 
+fn check_env_name(field: &str, name: Option<&str>) -> Result<()> {
+    let Some(n) = name else { return Ok(()) };
+    let mut b = n.bytes();
+    let head = b
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_');
+    let tail = b.all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    if !head || !tail {
+        return Err(bad_cfg(format!(
+            "{field} must be a valid env var name ([A-Za-z_][A-Za-z0-9_]*), not a raw secret"
+        )));
+    }
+    Ok(())
+}
+
+fn check_nas_limits(label: &str, timeout_secs: u64, concurrency: usize) -> Result<()> {
+    if timeout_secs == 0 {
+        return Err(bad_cfg(format!("{label}.timeout_secs must be >= 1")));
+    }
+    if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
+        return Err(bad_cfg(format!(
+            "{label}.concurrency must be 1..={MAX_CONCURRENCY}"
+        )));
+    }
+    Ok(())
+}
+
+/// Non-secret SFTP configuration (secrets are read strictly from named env vars or SSH agent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SftpConfig {
+    pub user: Option<String>,
+    pub key_path: Option<PathBuf>,
+    pub key_passphrase_env: Option<String>,
+    pub password_env: Option<String>,
+    pub known_hosts_path: Option<PathBuf>,
+    pub insecure_skip_host_key: bool,
+    pub use_agent: bool,
+    pub timeout_secs: u64,
+    pub concurrency: usize,
+}
+impl Default for SftpConfig {
+    fn default() -> Self {
+        Self {
+            user: None,
+            key_path: None,
+            key_passphrase_env: None,
+            password_env: None,
+            known_hosts_path: None,
+            insecure_skip_host_key: false,
+            use_agent: true,
+            timeout_secs: 30,
+            concurrency: 8,
+        }
+    }
+}
+impl SftpConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_nas_limits("nas.sftp", self.timeout_secs, self.concurrency)?;
+        check_env_name("nas.sftp.password_env", self.password_env.as_deref())?;
+        check_env_name(
+            "nas.sftp.key_passphrase_env",
+            self.key_passphrase_env.as_deref(),
+        )?;
+        if self.key_passphrase_env.is_some() && self.key_path.is_none() {
+            return Err(bad_cfg("nas.sftp.key_passphrase_env requires key_path"));
+        }
+        if self
+            .user
+            .as_deref()
+            .is_some_and(|u| u.is_empty() || u.chars().any(char::is_control))
+        {
+            return Err(bad_cfg("nas.sftp.user is empty or contains invalid chars"));
+        }
+        Ok(())
+    }
+}
+
+/// Non-secret SMB2/3 configuration (password is read strictly from `password_env`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmbConfig {
+    pub domain: Option<String>,
+    pub user: Option<String>,
+    pub password_env: Option<String>,
+    pub require_encryption: bool,
+    pub timeout_secs: u64,
+    pub concurrency: usize,
+}
+impl Default for SmbConfig {
+    fn default() -> Self {
+        Self {
+            domain: None,
+            user: None,
+            password_env: None,
+            require_encryption: false,
+            timeout_secs: 30,
+            concurrency: 8,
+        }
+    }
+}
+impl SmbConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_nas_limits("nas.smb", self.timeout_secs, self.concurrency)?;
+        check_env_name("nas.smb.password_env", self.password_env.as_deref())?;
+        for (label, val) in [
+            ("nas.smb.domain", self.domain.as_deref()),
+            ("nas.smb.user", self.user.as_deref()),
+        ] {
+            if let Some(v) = val
+                && (v.is_empty() || v.contains(['/', '\\']) || v.chars().any(char::is_control))
+            {
+                return Err(bad_cfg(format!(
+                    "{label} is empty or contains invalid chars"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NasConfig {
+    pub sftp: SftpConfig,
+    pub smb: SmbConfig,
+}
+impl NasConfig {
+    pub fn validate(&self) -> Result<()> {
+        self.sftp.validate()?;
+        self.smb.validate()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MudroomConfig {
@@ -207,6 +343,7 @@ pub struct MudroomConfig {
     pub transform: PathTransformConfig,
     pub watch: WatchConfigSchema,
     pub transport: TransportConfig,
+    pub nas: NasConfig,
 }
 impl Default for MudroomConfig {
     fn default() -> Self {
@@ -215,6 +352,7 @@ impl Default for MudroomConfig {
             transform: Default::default(),
             watch: Default::default(),
             transport: Default::default(),
+            nas: Default::default(),
         }
     }
 }
@@ -233,6 +371,7 @@ impl MudroomConfig {
             return Err(bad_cfg("poll_interval_ms >= 1"));
         }
         self.transport.validate()?;
+        self.nas.validate()?;
         PathTransform::compile(self.transform.clone()).map(|_| ())
     }
 }
