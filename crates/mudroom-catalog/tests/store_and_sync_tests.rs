@@ -2001,17 +2001,21 @@ fn r1_regression_sqlite_v1_migration_pg_i16_canonical_tags_and_xmp() {
             .matches_in(&r2_asset, &r2_state)
     );
     // Pinned Confirm stayed "beach" with Human provenance
+    let scene_entry = r2_asset
+        .metadata
+        .typed_tags
+        .get(&TagKey::parse_user("semantic.scene").unwrap())
+        .unwrap();
     assert_eq!(
-        r2_asset
-            .metadata
-            .typed_tags
-            .get(&TagKey::parse_user("semantic.scene").unwrap())
-            .unwrap()
-            .value,
+        scene_entry.value,
         TagValue::Keyword {
             value: "beach".to_owned()
         }
     );
+    assert!(matches!(
+        scene_entry.provenance,
+        TagProvenance::Human { .. }
+    ));
     // Legacy Human kw tag ("street") not downgraded by Auto
     assert!(
         SmartPredicate::parse_dsl("tag:street@human tag:Place|*@human")

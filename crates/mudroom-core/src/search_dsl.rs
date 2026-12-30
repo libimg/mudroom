@@ -1949,7 +1949,20 @@ mod tests {
 
         // geo.city:Nan & geo.place:!=US/CA parse as TypedKeyword (not NaN/fraction errors)
         let nan_city = parse_query("geo.city:Nan geo.place:!=US/CA").unwrap();
-        assert!(matches!(nan_city.root, Some(QueryExpr::And(_))));
+        let Some(QueryExpr::And(nan_parts)) = nan_city.root else {
+            panic!("expected And");
+        };
+        assert_eq!(nan_parts.len(), 2);
+        assert!(matches!(
+            &nan_parts[0],
+            QueryExpr::Term(QueryTerm::TypedKeyword { namespace, name, value, .. })
+                if namespace == "geo" && name == "city" && value == "Nan"
+        ));
+        assert!(matches!(
+            &nan_parts[1],
+            QueryExpr::Term(QueryTerm::TypedKeyword { namespace, name, op, value, .. })
+                if namespace == "geo" && name == "place" && *op == CmpOp::Neq && value == "US/CA"
+        ));
 
         // -京都 tokenizes as Not(Text("京都"))
         let utf8_neg = parse_query("-京都").unwrap();
