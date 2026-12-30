@@ -1,14 +1,14 @@
 ---
-title: Mudroom I/O View, Locations, Offline Index, Multi-Repo Sync, & Watchers
+title: Mudroom I/O View, Locations, Offline Index, Multi-Repo Sync, Watchers, & Culling
 status: review
-summary: I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, and Ingest Composer.
+summary: I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component.
 updated: 2026-12-30
 ---
 
-# Mudroom `I/O` View, Locations, Offline Index, Multi-Repo Sync, & Watchers
+# Mudroom `I/O` View, Locations, Offline Index, Multi-Repo Sync, Watchers, & Culling
 
-- **Status:** `review` — Architecture, domain state model (`IoViewState`), Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync, read-through media cache, Watcher CRUD, Ingest Composer, and cross-platform UI/CLI parity specification ready for owner review.
-- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §2 Step 1 single-read `1 -> N` ingest), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Io`, `LayoutClass`, `RegionState`, `ScrollArea::show_rows` virtualization, credential isolation), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem catalog import/sync), [`edit.md`](edit.md) (downstream edit workflows), [`../todo.md`](../todo.md) (deferred arbitrary image pipeline hooks on ingest/watchers).
+- **Status:** `review` — Architecture, domain state model (`IoViewState`), Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync, read-through media cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed `I/O` Culling, shared `LoupeDetailView` / `CompareView` contract, and cross-platform UI/CLI parity specification ready for owner review.
+- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §2 Step 1 single-read `1 -> N` ingest, §2 Step 2 tiered preview ladder), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Io`, `LayoutClass`, `RegionState`, `ScrollArea::show_rows` virtualization, credential isolation), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem catalog import/sync), [`edit.md`](edit.md) (downstream edit workflows & shared loupe consumer), [`../todo.md`](../todo.md) (deferred arbitrary image transforms/pipelines and agentic culling filter provider).
 - **Grounded codebase surfaces:**
   - `crates/mudroom-core/src/domain.rs` (`AssetId`, `EndpointScheme`, `EndpointUri`, `RelPath`, `CollisionPolicy`, `TransferMode`, `EntryMeta`, `EntryFingerprint`, `WatchEvent`)
   - `crates/mudroom-core/src/transform.rs` (`PathTransformConfig`, `PathTransform`, `TransformStep`, `RouteRule`)
@@ -24,13 +24,13 @@ updated: 2026-12-30
 
 ## 1. Purpose, Core Invariants & Grounded Baseline
 
-Photographers work across **multiple machines** (field laptop, studio workstation, tablet/phone PWA) and **intermittent storage** (SD/CFexpress cards, USB SSDs, home NAS, cloud buckets, Postgres hubs). The **`I/O` View** (`UiMode::Io`, superseding the legacy `Transport` label) is Mudroom's unified workspace for managing where files live, where library state is stored and synced, what automated watchers are active, and how bytes flow from sources to destinations.
+Photographers work across **multiple machines** (field laptop, studio workstation, tablet/phone PWA) and **intermittent storage** (SD/CFexpress cards, USB SSDs, home NAS, cloud buckets, Postgres hubs). The **`I/O` View** (`UiMode::Io`, superseding the legacy `Transport` label) is Mudroom's unified workspace for managing where files live (`Locations` CRUD), where library state is stored and synced (`Repos & Sync`), what automated watchers are active (`Watchers` CRUD), **queued human filter/cull requests (`I/O -> Cull`)**, and **many-to-many (`M -> N`) deduplicated ingest** (`Queue -> Human Filter -> Path Transformations -> [todo.md: Image Transforms] -> M -> N Commit`).
 
 Four foundational invariants govern this design:
 
 1. **Strict Layering (`mudroom-ui` coordinates; engines stay workflow-agnostic):**
    - `mudroom-io`, `mudroom-catalog`, and `mudroom-edit` remain strictly **UI-, view-, and workflow-agnostic** primitives: moving/probing bytes (`mudroom-io`), storing identity/CRDT state + `LocationBinding`s + raw typed KV tags (`mudroom-catalog`), and executing non-destructive image edits (`mudroom-edit`).
-   - **`mudroom-ui` (`mud ui`)** is the bundled default set of Views and owns workflow coordination across engines — deciding when to serve from local read-through cache vs. pulling bytes from online `Location`s, when to trigger opportunistic multi-repo CRDT sync, and which raw KV provenance tags (`ingest|batch`, `ingest|source`, `ingest|at`) to stamp during ingest.
+   - **`mudroom-ui` (`mud ui`)** is the bundled default set of Views and owns workflow coordination across engines — deciding when to serve from local read-through cache vs. pulling bytes from online `Location`s, when to trigger opportunistic multi-repo CRDT sync, which raw KV provenance tags (`ingest|batch`, `ingest|source`, `ingest|at`) to stamp during ingest, **which KV tag bindings/hotkeys `I/O -> Cull` reads/writes (`cull|flag`, `cull|rating`, `cull|label`, custom `ns|key`)**, **how queued filter requests gate path transforms and `M -> N` transfers**, and **how the shared `LoupeDetailView` lazily escalates resolution from `< 1 ms` embedded/Smart Previews to full RAW originals**.
 2. **Offline-First Visibility Across All Three Axes of `IoViewState`:**
    Even when drives are ejected, NAS shares are unreachable, or cloud tokens expire, the `I/O` View always maintains and renders:
    - **All known `Location`s** (with last-known reachability and diagnostic reason),
@@ -39,25 +39,25 @@ Four foundational invariants govern this design:
 3. **Read-Through Media Cache + Centralized / Mirrored Library State (Git Model):**
    - Media bytes follow a **local read-through cache + centralized/mirrored canonical store** pattern: UI/Edit/Cull workflows read from fast local cache (`EmbeddedPreview`, `SmartProxy`, or cached `FullOriginal`), transparently fetching missing bytes on demand from the highest-priority `Online` `Location` holding that file, and queueing/spooling writes durably when centralized destinations are offline.
    - Library metadata (`CatalogState`, including `.xmp` edits, ratings/flags, tags, `LocationBinding`s, and external imports such as Lightroom `.lrcat` updates) uses a **Git-model multi-repo CRDT sync**: every machine operates on a local `CatalogCheckout` and syncs (`fetch` + commutative HLC/CRDT merge + `push`) across **1 or more named Library Repositories** (`PostgresCatalogStore` hubs, `TransportCatalogStore` cloud/NAS bundles, and mirrors) whenever reachable.
-4. **Zero-Secret Persistence & Deferred Image Pipelines:**
+4. **Zero-Secret Persistence & Deferred Image/Agentic Pipelines:**
    - Credentials never touch disk in `.mudroom.toml`, location registries, repo manifests, SQLite caches, or UI state (`redact_uri_credentials` / env-var bindings / OS Keychain only).
-   - Attaching arbitrary image processing pipelines (`libimg` / `mudroom-edit` / external filter DAG hooks) to ingest routes and watchers is **explicitly deferred** to [`../todo.md`](../todo.md); no stub pipeline code or dead config fields are added in this phase.
+   - Both **Agentic Culling filter providers** (automated agent filter requests on ingest/watcher queues) and **arbitrary image transforms / pipeline hooks** (`libimg` / `mudroom-edit` / external filter DAG hooks) are **explicitly deferred** to [`../todo.md`](../todo.md); no stub pipeline code or dead config fields are added in this phase.
 
 ### 1.1 Grounded Reality: Implemented Today vs. Proposed Here
 
 | Capability | Current Status | Grounded Reality & Gap Closed by This Spec |
 | :--- | :--- | :--- |
 | Endpoint schemes (`file`, `http(s)`, `smb`, `sftp`, `s3`, `gs`, `az`, `gdrive`, `dropbox`, `box`, `onedrive`) & `SourceEndpoint::probe()` | **Implemented** in `mudroom-core` & `mudroom-io` | R2 and S3-compatible stores run over `s3://` with `CloudConfig.s3.endpoint`; NFS runs via OS mount `file://` (optional native `nfs://` adapter planned). Gap: no persisted named `Location` registry or offline inventory index in `IoViewState`. |
-| Streaming `1 -> N` copy/move, `PathTransform`, `SeenStore` WAL, & `QuiescenceGate` watcher | **Implemented** in `mudroom-io` & `mudroom-cli` | `mud io {plan, copy, move, watch, status}` and `RouteBuilderState` / `PlanPreview` already exist. Gap: watchers are ephemeral CLI processes (`mud io watch`), not persisted CRUD rules bound to named `Location`s. |
+| Streaming `1 -> N` copy/move, `PathTransform`, `SeenStore` WAL, & `QuiescenceGate` watcher | **Implemented** in `mudroom-io` & `mudroom-cli` | `mud io {plan, copy, move, watch, status}` and `RouteBuilderState` / `PlanPreview` currently take **1 source -> `N` destinations** (`TransferRequest`). **Target gap:** upgrade to persisted Watcher CRUD rules, queued **human filter requests** before path transforms, and **Many-to-Many (`M -> N`)** ingest with `blake3`/fingerprint deduplication. |
 | HLC/CRDT `CatalogCheckout`, `SqliteCatalogStore`, `PostgresCatalogStore`, `TransportCatalogStore`, & `sync_with_events` | **Implemented** in `mudroom-catalog` | Bidirectional CRDT sync works for one `--hub` at a time via CLI/UI button. Gap: no multi-repo remote registry (`origin` + `mirrors`), ahead/behind status, opportunistic auto-sync loop, or UI `Repos & Sync` panel. |
 | `LocationKey` & `LocationBinding` per `AssetId` | **Implemented** in `mudroom-catalog` | `CatalogState` tracks per-asset `LocationBinding`s (`(asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3)`). Gap: needs pre-hash uningested path indexing (`IndexedFileRecord`) and unified per-file replica + cache-residency projection in `IoViewState`. |
-| `I/O` View (`UiMode::Io`), `Locations`, `Watchers`, `Ingest`, `Repos & Sync`, & read-through media cache | **Proposed** (`[P0]`–`[P2]`) | Replaces legacy `UiMode::Transport` with a 4-subtab `I/O` workspace wired identically across native desktop, mobile, and `wasm32` PWA (`RemoteHttpBackend`). |
+| `I/O` View (`UiMode::Io`), `Locations`, `Watchers`, `Ingest`, `Cull`, `Repos & Sync`, & read-through media cache | **Proposed** (`[P0]`–`[P2]`) | Replaces legacy `UiMode::Transport` with a 5-subtab `I/O` workspace wired identically across native desktop, mobile, and `wasm32` PWA (`RemoteHttpBackend`), including Photo-Mechanic-speed culling and the shared `LoupeDetailView` / `CompareView` component. |
 
 ---
 
 ## 2. Core `I/O` View State Model (`IoViewState`)
 
-To guarantee that the UI, CLI, and `wasm32` PWA render the exact same view of Locations, files, replicas, cache residency, watchers, and library repos without UI-thread I/O, `mudroom-ui-core` maintains a pure, serializable `IoViewState` snapshot populated asynchronously by `LocalBackend` or `RemoteHttpBackend` (`/api/io/*`):
+To guarantee that the UI, CLI, and `wasm32` PWA render the exact same view of Locations, files, replicas, cache residency, watchers, culling queues, and library repos without UI-thread I/O, `mudroom-ui-core` maintains a pure, serializable `IoViewState` snapshot populated asynchronously by `LocalBackend` or `RemoteHttpBackend` (`/api/io/*`):
 
 ```text
 IoViewState
@@ -67,7 +67,8 @@ IoViewState
 ├── repos: BTreeMap<RepoName, RepoRemoteStatus>              // Git-model library remotes (origin + mirrors)
 ├── media_cache: ReadThroughCacheStatus                      // Local cache usage, pins, pending write-back queue
 ├── watchers: BTreeMap<WatcherId, WatcherRecord>             // Persisted Watcher CRUD specs + live runtime state
-└── ingest: IngestComposerState                              // RouteBuilderState + PlanPreview + TransferSnapshot
+├── ingest: IngestComposerState                              // RouteBuilderState + PlanPreview + TransferSnapshot
+└── cull: IoCullWorkspaceState                               // View-owned cull scope, KV hotkey bindings, & shared Loupe/Compare state
 ```
 
 ### 2.1 The Three Required Data Projections
@@ -228,11 +229,11 @@ Catalog sync guarantees metadata is everywhere; the **Read-Through Media Cache**
 
 ### 5.1 Watcher Specification (`WatcherSpec`)
 
-Watchers automate ingest from a bound Source `Location` to `1+` Destination `Location`s, evolving `mudroom-io::Watcher` (`WatchConfig`, `QuiescenceGate`, `SeenStore`) from a one-off CLI process into persisted, UI-manageable rules:
+Watchers automate ingest from `1+` bound Source `Location`s (`source_location_ids`) to `1+` Destination `Location`s (`dest_location_ids`), evolving `mudroom-io::Watcher` (`WatchConfig`, `QuiescenceGate`, `SeenStore`) from a one-off CLI process into persisted, UI-manageable rules:
 
 ```rust
 pub enum WatcherTriggerMode {
-    /// Scan & ingest once whenever the bound Source Location transitions Offline -> Online
+    /// Scan & queue/ingest once whenever a bound Source Location transitions Offline -> Online
     /// (ideal for SD/CFexpress card readers and removable USB SSDs).
     OnMount,
     /// Continuous filesystem `notify` (local `file://`) or bounded polling (NAS/cloud)
@@ -240,106 +241,249 @@ pub enum WatcherTriggerMode {
     Continuous,
 }
 
+pub enum IngestFilterMode {
+    /// Enqueue discovered files into `I/O -> Cull` as a pending filter request
+    /// (Human culling now; Agentic culling provider deferred to `todo.md`) so
+    /// path transformations and M -> N destinations run only on passing items.
+    QueueHumanFilter,
+    /// Skip interactive filter and run path transformations + M -> N commit immediately.
+    Immediate,
+}
+
 pub enum WatcherRunState {
     Active,
     Paused,
     WaitingForLocation, // Bound Source Location is currently Offline
+    AwaitingFilter,     // Batch queued for human filter in `I/O -> Cull`
     Draining,           // Transfer batch in flight
     Error { message: String },
+}
+
+pub struct WatcherSource {
+    pub location_id: LocationId,
+    pub subpath: Option<RelPath>,
 }
 
 pub struct WatcherSpec {
     pub id: WatcherId,
     pub name: String,
     pub enabled: bool,
-    pub source_location_id: LocationId,
-    pub source_subpath: Option<RelPath>,
+    pub sources: Vec<WatcherSource>,       // 1+ source Locations + optional per-source subpath
     pub trigger_mode: WatcherTriggerMode,
-    pub quiescence_ms: u64,            // Default: 500 ms (QuiescenceGate)
-    pub poll_interval_ms: u64,         // Default: 2000 ms (for remote/fallback polling)
-    pub emit_initial: bool,            // True: ingest unseen existing files; False: new arrivals only
-    pub mode: TransferMode,            // Copy | Move (Move deletes source only after ALL dests commit)
+    pub filter_mode: IngestFilterMode,      // Default: QueueHumanFilter (or Immediate)
+    pub quiescence_ms: u64,                 // Default: 500 ms (QuiescenceGate)
+    pub poll_interval_ms: u64,              // Default: 2000 ms (for remote/fallback polling)
+    pub emit_initial: bool,                 // True: queue/ingest unseen existing files; False: new arrivals only
+    pub mode: TransferMode,                 // Copy | Move (Move deletes source only after ALL dests commit)
     pub dest_location_ids: Vec<LocationId>, // 1+ destination Locations
     pub path_transform: PathTransformConfig, // template, transforms, routes, ignore globs, CollisionPolicy
-    pub stamp_ingest_tags: bool,       // Stamps raw KV tags: ingest|batch, ingest|source, ingest|at
-    pub resource_preset: ResourcePreset, // Quiet | Balanced | Ludicrous
+    pub stamp_ingest_tags: bool,            // Stamps raw KV tags: ingest|batch, ingest|source, ingest|at
+    pub resource_preset: ResourcePreset,      // Quiet | Balanced | Ludicrous
 }
 ```
 
 ### 5.2 Watchers CRUD & Runtime Behavior
 
 - **Create / Edit / Duplicate / Delete:** Full CRUD in `I/O -> Watchers` (and `mud io watchers {list, add, show, update, pause, resume, run-once, remove}`, keeping legacy `mud io watch <src> <dests...>` unambiguous in `clap`). Editing an active watcher cleanly restarts its `WatcherHandle` with the updated `WatchConfig` and `PathTransformConfig` while preserving `SeenStore` history so already-ingested `(uri, key, size, mtime, etag)` entries are not duplicated.
-- **Mount-Aware Lifecycle:**
-  - `OnMount` watchers fire once per `Offline -> Online` transition (latched per mount epoch until unmount/remount so an idle card never re-triggers in a loop), transitioning `WaitingForLocation -> Draining -> WaitingForLocation` while honoring `quiescence_ms` and `ignore` globs (`*.THM`, `.DS_Store`, `*.tmp`).
-  - `Continuous` watchers use OS `RecommendedWatcher` (`notify`) on `file://` Locations and `SourceEndpoint::list` polling on NAS/cloud Locations, gated by `QuiescenceGate` so partially written tethered/FTP files are never ingested mid-write.
+- **Mount-Aware Lifecycle & Filter Queue Integration:**
+  - `OnMount` watchers fire once per `Offline -> Online` transition (latched per mount epoch until unmount/remount so an idle card never re-triggers in a loop), transitioning `WaitingForLocation -> AwaitingFilter` (when `filter_mode == QueueHumanFilter`) or `WaitingForLocation -> Draining -> WaitingForLocation` (when `Immediate`), while honoring `quiescence_ms` and `ignore` globs (`*.THM`, `.DS_Store`, `*.tmp`).
+  - `Continuous` watchers use OS `RecommendedWatcher` (`notify`) on `file://` Locations and `SourceEndpoint::list` polling on NAS/cloud Locations, gated by `QuiescenceGate` so partially written tethered/FTP files are never queued or ingested mid-write.
 - **Workflow-Agnostic Tag Stamping ([`architecture.md`](architecture.md) §1.1):** When `stamp_ingest_tags` is enabled, the `mudroom-ui` / CLI watcher coordinator calls `mudroom-catalog` to record raw, view-agnostic KV provenance tags (`ingest|batch`, `ingest|source`, `ingest|at`, `ingest|watcher_id`) — never hardcoded UI buckets (`Inbox`, `Previous Import`).
-- **Controls & Observability:** Per-watcher row displays `WatcherRunState`, bound `Source -> Dests` badges, `quiescence_ms`, `Copy`/`Move` pill, live queue depth, `processed / skipped / failed` counters, `last_triggered_at`, and `Pause` / `Resume` / `Run Scan Now` / `Edit` / `Delete` actions (with explicit confirmation when `mode == Move` or deleting a watcher). When `mode == Move` and any destination Location is `Offline` (spooled via `WalUploadQueue`), source deletion **MUST NOT** execute until every destination commits and verifies `blake3` (and UI disables `Move` unless all destinations are online or explicitly warns that source deletion awaits spool drain).
+- **Controls & Observability:** Per-watcher row displays `WatcherRunState`, bound `Sources -> Dests` badges, `filter_mode` pill (`Human Filter` / `Immediate`), `quiescence_ms`, `Copy`/`Move` pill, live queue depth, `processed / skipped / failed` counters, `last_triggered_at`, and `Pause` / `Resume` / `Run Scan Now` / `Cull Queued` / `Edit` / `Delete` actions (with explicit confirmation when `mode == Move` or deleting a watcher). When `mode == Move` and any destination Location is `Offline` (spooled via `WalUploadQueue`), source deletion **MUST NOT** execute until every destination commits and verifies `blake3` (and UI disables `Move` unless all destinations are online or explicitly warns that source deletion awaits spool drain).
 
 ---
 
-## 6. Ingest Composer (`1 -> N` Transfer & Dry-Run Plan)
+## 6. Many-to-Many (`M -> N`) Ingest Composer, Filter Queue, & Deduplicated Transfer
+
+**End-to-End Pipeline Order:**
+
+```text
+Manual / Watcher Import
+  └─> 1. Queue Filter Request (Human Cull now; Agentic Cull provider in todo.md)
+        └─> 2. Apply Filter (I/O -> Cull: Photo-Mechanic-speed triage; e.g. Picks only)
+              └─> 3. Path Transformations (PathTransformConfig, 0 ms PlanPreview)
+                    └─> 4. [todo.md: Image Transforms / DAG pipelines]
+                          └─> 5. Many-to-Many (M -> N) Commit (blake3 dedup + WAL)
+```
+
+> **Grounded Baseline Note (`1 -> N` today vs. `M -> N` target spec):** Today `mudroom-io::TransportEngine` (`TransferRequest`) and `RouteBuilderState` (`crates/mudroom-ui-core/src/state.rs`) accept **1 source -> `N` destinations** (`1 -> N`). This spec upgrades the target contract to **Many-to-Many (`M -> N`)** (`MultiSourceTransferRequest` / `IoRouteBuilderState` with `M` sources -> `N` destinations) coordinated by `mudroom-ui` / `mudroom-io` with content-hash deduplication.
 
 The **Ingest Composer** (`I/O -> Ingest`) upgrades `RouteBuilderState` (`crates/mudroom-ui-core/src/state.rs`) to work seamlessly with **both** registered `Location`s and ad-hoc `EndpointUri`s:
 
-1. **Source Selection:**
-   - Pick any registered `Location` (or paste an `EndpointUri` / pick a directory via `PlatformFileBridge`), optional subpath, and optional subset of files pre-selected from the `Locations` file tree.
-   - If the Source `Location` is `Offline`, the composer shows `RegionState::OfflineStale` and allows drafting/saving the route or converting it into a Watcher, while disabling `Start Transfer` with a clear reason until `Online`.
-2. **Destinations (`1 -> N` Multi-Sink Tee):**
-   - Add/reorder `1+` Destination `Location`s (e.g., `Studio NVMe` + `Home NAS` + `Archive S3`), choose `Copy` vs. `Move` (confirming `Move` deletes source only after *all* destinations commit and verify `blake3`), and optionally enable offline spooling (`WalUploadQueue`) if a secondary destination is currently `Offline` (**safety invariant:** when `mode == Move`, source removal never runs while any destination remains spooled in `WalUploadQueue`, or `Move` is disallowed until all destinations are online).
-3. **Deterministic Path Transformations (`0 ms` Live Preview):**
-   - Configure `PathTransformConfig`: `template` (e.g., `{yyyy}/{mm}/{dd}/{camera}/{stem}.{ext_lower}`), ordered `TransformStep`s (`Lower`, `Upper`, `Slugify`, `StripPrefix`, `RegexReplace`), per-extension `RouteRule`s, `ignore` globs, and `CollisionPolicy` (`SkipIfSameHash`, `AutoSuffix`, `Overwrite`, `Fail`).
-   - Every keystroke recomputes `PlanPreview` at `0 ms` in `mudroom-ui-core` (for both sample entries and live scanned source entries).
+1. **Multi-Source Selection (`M` Sources -> Filter Request Queue):**
+   - Pick **`1..M` registered `Location`s** (e.g., two CFexpress cards + a tethered folder, or paste `EndpointUri`s / pick directories via `PlatformFileBridge`), optional subpaths, and optional pre-selected file subsets from `Locations`.
+   - Choose whether to **Queue Human Filter first** (`QueueHumanFilter`, opening directly in `I/O -> Cull` before running path transforms and committing transfers) or **Bypass Filter (`Immediate`)**.
+   - If any required Source `Location` is `Offline`, the composer shows `RegionState::OfflineStale` and allows drafting/saving the route or converting it into a Watcher, while disabling `Start Transfer` for offline sources until `Online`.
+2. **Multi-Destination Fan-Out (`M -> N` Copy / Move with `blake3` Deduplication):**
+   - Add/reorder `1..N` Destination `Location`s (e.g., `Studio NVMe` + `Home NAS` + `Archive S3`), choose `Copy` vs. `Move` (confirming `Move` deletes each source file only after *all* destinations commit and verify `blake3`), and optionally enable offline spooling (`WalUploadQueue`) if a secondary destination is currently `Offline` (**safety invariant:** when `mode == Move`, source removal never runs while any destination remains spooled in `WalUploadQueue`, or `Move` is disallowed until all destinations are online).
+   - **Cross-Source `blake3` / Fingerprint Deduplication:** Overlapping cards or backup folders across the `M` sources are pre-bucketed by `byte_len` (never skipping a transfer or deleting a source on `(byte_len, mtime_ns)` alone, so re-copied backups with shifted mtimes still dedup) and deduplicated authoritatively by streaming `blake3` digest (against both the current batch's seen-hash set and `SeenStore` / destination index) so identical bytes across `M` sources are transferred **once** to each of the `N` destinations. In `Move` mode, a deduplicated duplicate source file is removed **only after** its `blake3` matches a committed copy on **all `N` destinations**.
+3. **Deterministic Path Transformations (`0 ms` Live Preview — Post-Filter):**
+   - After the filter step narrows the candidate set (or across all candidates when `Immediate`), configure `PathTransformConfig`: `template` (e.g., `{yyyy}/{mm}/{dd}/{camera}/{stem}.{ext_lower}`), ordered `TransformStep`s (`Lower`, `Upper`, `Slugify`, `StripPrefix`, `RegexReplace`), per-extension `RouteRule`s, `ignore` globs, and `CollisionPolicy` (`SkipIfSameHash`, `AutoSuffix`, `Overwrite`, `Fail`).
+   - Every keystroke recomputes `PlanPreview` at `0 ms` in `mudroom-ui-core` (for both sample entries and live scanned/filtered source entries).
 4. **Dry-Run Plan Review & Durable WAL Execution:**
-   - Clicking `Dry-Run Plan` runs `TransportEngine::plan` against the live Source & Destination endpoints without writing bytes, rendering a virtualized `ScrollArea::show_rows` table of `(source_rel -> resolved_dest_rel, action, byte_len)` plus conflict/ignore summaries.
-   - Clicking `Start Ingest` executes single-read `MultiSink` tee transfer backed by SQLite WAL (`SeenStore` + per-dest commit journal), reporting live `TransferSnapshot` & `PoolTelemetry` (`SlabPool` buffer availability, `reflink`/copy-path counters, `RateLimiter` throughput/IOPS; optional `[P1]` stage breakdown for source-read, hash/parse, dest-write, and catalog-commit) at `PROGRESS_COALESCE_INTERVAL_MS` (`33 ms`), with crash-safe `Resume` and `Cancel`.
-5. **Deferred Arbitrary Image Pipelines (`../todo.md`):**
-   - Post-ingest / inline image pipeline attachment (`libimg` / `mudroom-edit` / filter DAG hooks on Ingest routes and Watchers) is intentionally omitted here and tracked in [`../todo.md`](../todo.md).
+   - Clicking `Dry-Run Plan` runs multi-source planning against the live `M` Source & `N` Destination endpoints without writing bytes, rendering a virtualized `ScrollArea::show_rows` table of `(source_location, source_rel -> resolved_dest_rel, dedup_status, action, byte_len)` plus dedup/conflict/ignore summaries.
+   - Clicking `Start Ingest` executes single-read-per-unique-file `MultiSink` tee transfers backed by SQLite WAL (`SeenStore` + per-dest commit journal), reporting live `TransferSnapshot` & `PoolTelemetry` (`SlabPool` buffer availability, `reflink`/copy-path counters, `RateLimiter` throughput/IOPS; optional `[P1]` stage breakdown for source-read, hash/parse, dest-write, and catalog-commit) at `PROGRESS_COALESCE_INTERVAL_MS` (`33 ms`), with crash-safe `Resume` and `Cancel`.
+5. **Deferred Agentic Culling & Arbitrary Image Transforms (`../todo.md`):**
+   - **Agentic Culling filter providers** (automated agent proposals feeding the filter queue) and **post-filter / inline image transform pipelines** (`libimg` / `mudroom-edit` / filter DAG hooks on Ingest routes and Watchers) are intentionally omitted here and tracked in [`../todo.md`](../todo.md).
 
 ---
 
-## 7. Cross-Platform UI Layout, CLI Parity & Security
+## 7. Photo-Mechanic-Speed Culling in `I/O`, Shared `LoupeDetailView`, & Lazy Resolution
 
-### 7.1 `UiMode::Io` 4-Subtab Workspace Across `LayoutClass`
+Manual and watcher imports enqueue a **filter/cull request** (`CullFilterRequest`) so photographers can triage a memory card, hot-watched folder, or multi-source import at **Photo Mechanic speed** **before** committing path transformations and `M -> N` transfers — or compare burst frames at `1:1` sharpness directly inside the `I/O` View. Mudroom delivers this inside `I/O -> Cull` while factoring out **one shared GPU `LoupeDetailView` / `CompareView` component** reused identically by both `I/O -> Cull` and `Edit` (zero duplicate loupe implementations).
 
-`UiMode::Io` (replacing `UiMode::Transport`) organizes its four sub-areas cleanly across [`ui-platforms.md`](ui-platforms.md)'s `LayoutClass` matrix:
+Consistent with [`architecture.md`](architecture.md) §1.1, `mudroom-io`, `mudroom-catalog`, and `mudroom-edit` stay strictly workflow-agnostic: **`mudroom-ui` (`I/O -> Cull` and `Edit`) owns the filter-request queue, all tag/hotkey bindings, culling navigation flows, and lazy resolution escalation policies.**
+
+### 7.1 `I/O -> Cull` Surface, Queued Filter Requests & Photo-Mechanic Ergonomics
+
+1. **Queued Filter Requests & Zero-Wait Scope (`Human` now; `Agentic` in `../todo.md`):**
+   - `IoCullWorkspaceState` manages a clean **Filter Request Queue** (`Vec<CullFilterRequest>`) populated automatically by:
+     - **Watcher imports** (`filter_mode == QueueHumanFilter`),
+     - **Manual Ingest drafts** (`M` sources queued for pre-transfer cull), or
+     - **Direct browsing** over any mounted/cached `Location`, subpath, or `SmartPredicate` selection (`IndexedFileRecord` entries even prior to full catalog ingest or hashing).
+   - Once the user finishes their fast Photo-Mechanic pass in `I/O -> Cull`, clicking **`Apply Filter -> Transform & Ingest`** passes the filtered subset (`flag:pick` / `rating >= k` / selected items) straight into Step 3 (`PathTransformConfig` -> `M -> N` commit) so rejected shots never trigger path transforms or waste destination I/O.
+   - Switching between **Contact Sheet (`G`)**, **Full-Frame Loupe (`Space` / `Enter`)**, and **2-Up / N-Up Compare (`C`)** keeps selection and scroll index synchronized at `0 ms` with zero modal reload.
+2. **Instant Contact Sheet (`< 1 ms` Embedded Decode + Virtualized Grid):**
+   - Thumbnails extract the camera's embedded JPEG/thumbnail via `libimg-raw` (`extract_raw_preview`) and decode with `libimg-codec` DCT shrink-on-load (`decode_jpeg_scaled` at `Quarter`/`Eighth` scale, zero full-frame intermediate allocation), rendered through a virtualized `egui::ScrollArea::show_rows` grid (`O(visible_rows)` frame build, `<= 2 ms` CPU time for `100,000+` files).
+   - Optional non-blocking cull telemetry badges (focus score, clipped-highlight %, burst cluster ID from `libimg_ops::compute_cull_telemetry`) stream asynchronously in the background and never delay thumbnail paint or keyboard advance.
+3. **Keyboard-First Photo Mechanic Ergonomics & View-Owned KV Tag Bindings:**
+   - Single-key triage mutates UI state optimistically at `0 ms` (with instant `Undo` and coalesced background `CatalogOp` / `.xmp` writes via `LocalBackend` or `RemoteHttpBackend` for cataloged assets; when culling unhashed `IndexedFileRecord`s prior to `M -> N` commit, `cull|*` decisions stage on the `CullFilterRequest` keyed by `(LocationId, RelPath)` and emit `CatalogOp`s once hashed/committed so rejected shots never pollute the catalog) and optionally auto-advances to the next frame (`auto_advance: bool`, Photo Mechanic default `true` in single-frame Loupe):
+
+   | Key / Gesture | Default `I/O -> Cull` Action | View-Owned `mudroom-catalog` KV Binding (View-Declared, Never Hardcoded in `catalog`) |
+   |---|---|---|
+   | `→` / `←` / `↑` / `↓` (or swipe) | Instant frame advance / retreat | Updates `active_index` & increments `frame_epoch` (`0 ms` non-blocking) |
+   | `P` / `X` / `U` | Pick / Reject / Unflag | `cull\|flag` = `"pick"` / `"reject"` / `None` (tombstone) |
+   | `0`–`5` | Star rating | `cull\|rating` = `0..=5` |
+   | `6`–`9` / `Shift+9` (or custom color keys) | Color label | `cull\|label` = `"red"` (`6`) / `"yellow"` (`7`) / `"green"` (`8`) / `"blue"` (`9`) / `"purple"` (`Shift+9` or custom `ColorLabelMap`) |
+   | `G` / `Space` / `Enter` | Contact Sheet (`G`) / Toggle Contact Sheet ↔ Shared `LoupeDetailView` | Switches `CullSurfaceMode::{ContactSheet, Loupe, Compare}` |
+   | `Z` / Double-tap | Toggle `Fit` ↔ `1:1` (`100%`) punch-in | Sets `LoupeViewportState.zoom_mode` at cursor/AF-point |
+   | `C` / `Alt+2`..`Alt+4` | Enter 2-up / N-up `CompareView` (with synchronized pan/zoom; `2..=4` selected or `Alt+2`..`Alt+4`) | Locks `CompareViewState` across pinned reference + active candidates |
+   | `E` | Open active frame(s) in `Edit` (`UiMode::Edit`) | Hands off `AssetId` + `LoupeViewportState` seamlessly to `Edit` |
+   | `I` / `H` / `J` / `F` | Toggle EXIF HUD / Histogram / Clipping / Face-AF overlays | Updates `LoupeOverlayFlags` identically in `I/O -> Cull` and `Edit` |
+
+   - Because tag bindings live exclusively on `IoCullWorkspaceState` (inside `mudroom-ui-core`), users or custom Views can rebind hotkeys to arbitrary `TagKey`/`TagValue` pairs (e.g., flag-only, color-only, or client-select custom `ns|key`) with zero schema changes in `mudroom-catalog`.
+
+### 7.2 Shared `LoupeDetailView` & `CompareView` Component Contract (`I/O -> Cull` + `Edit`)
+
+**Single-Component Rule:** `mudroom-ui`'s proposed `loupe` module (backed by pure state in `mudroom-ui-core`) provides **one** GPU `LoupeDetailView` and `CompareView` reused identically by **`I/O -> Cull`** and **`Edit`**. Separate or forked loupe widgets inside `I/O` or `Edit` are explicitly forbidden.
+
+```rust
+pub enum LoupeHostMode {
+    /// I/O Culling host: surrounds the shared canvas with Photo-Mechanic cull bar,
+    /// View-owned KV tag pills, location/cache badge, and rapid-advance keyboard routing.
+    IoCull,
+    /// Edit host: surrounds the exact same shared canvas with the 5-card Stock Edit
+    /// Inspector, Scopes, Speed-Edit hold-key+drag HUD, and Crop/Straighten handles.
+    Edit,
+}
+
+pub enum ZoomMode {
+    Fit,
+    OneToOne,      // 100% (1 source pixel = 1 display pixel; triggers Tier 2/3 RAW escalation)
+    TwoToOne,      // 200% (critical focus / hair / grain check)
+    Custom(f32),   // Pinch-zoom / scroll-wheel factor
+}
+
+pub struct LoupeViewportState {
+    pub zoom_mode: ZoomMode,
+    /// Normalized image-space pan center `(0.0..=1.0, 0.0..=1.0)` so switching
+    /// Fit <-> 1:1, stepping between burst frames, or locking Compare panes stays anchored.
+    pub pan_norm: [f32; 2],
+    pub overlays: LoupeOverlayFlags, // exif_hud, histogram, clipping_j, before_after, faces_f, crop_r
+    /// Monotonic counter incremented on every frame switch to cancel stale background jobs.
+    pub frame_epoch: u64,
+}
+
+pub struct ComparePane {
+    pub target: CullTargetRef,       // AssetId or unhashed (LocationId, RelPath)
+    pub pinned_reference: bool,      // Lock candidate on left/top while cycling right/N-up frames
+    pub resolved_tier: PreviewTier,  // EmbeddedPreview | SmartProxy512 | SmartProxy2048 | FullOriginal
+}
+
+pub struct CompareViewState {
+    pub panes: Vec<ComparePane>,     // 2-up default; up to N-up (2..=4 on Desktop, 2-up split on Mobile)
+    pub sync_pan_zoom: bool,         // Default true: dragging/punching-in pans & zooms all panes together
+    pub active_pane_idx: usize,
+}
+```
+
+**Exact Host-Seam Contract:**
+- **Shared inside `LoupeDetailView` / `CompareView`:**
+  - `wgpu` texture presentation (native `libimg-wgpu` / `ImageStore` mip tiles; `RemoteHttpBackend` streamed tiles/proxies in PWA),
+  - Normalized zoom/pan (`Fit` / `1:1` / `2:1` / pinch-zoom / cursor-anchored punch-in),
+  - Synchronized 2-up / N-up `CompareView` (with pin-reference lock, swap `S`, and instant per-pane `P`/`X`/`0-5` badges),
+  - Unified overlays: EXIF exposure/lens HUD (`I`), live RGB/Luma histogram (`H`), `J` clipping triangles, `Before|After` split/toggle (`\`), and `F` face/AF focus boxes (`RegionRect`).
+- **Host-owned outside `LoupeDetailView`:**
+  - `LoupeHostMode::IoCull` attaches the `I/O -> Cull` top bar (`Location` / `Watcher` / `Ingest Batch` scope, `Contact Sheet | Loupe | Compare` switch, `Send Picks to Ingest / Edit` CTA) and lightweight bottom filmstrip / tag strip.
+  - `LoupeHostMode::Edit` attaches the left History/Variants column, right Scopes + 5-card Stock Edit Inspector (`edit.md` §7.3), `R` geometry/crop interaction handles, Speed-Edit HUD, and bottom 1-to-N Sync Filmstrip (carrying over the active `LoupeViewportState` seamlessly when pressing `E` from `I/O -> Cull`).
+
+### 7.3 UI-Coordinated Lazy Resolution Escalation & Zero-Stutter Cancellation
+
+To match Photo Mechanic's zero-stutter speed while giving Lightroom-grade `1:1` RAW sharpness inspection without storing fetch policies in `mudroom-catalog` or `mudroom-io`, **`mudroom-ui` orchestrates a 4-tier lazy resolution ladder**:
+
+| Tier | Source & Decode Path | Target Latency | Trigger Policy (Coordinated by `mudroom-ui`) |
+|---|---|---|---|
+| **Tier 0** | `EmbeddedPreview` (`libimg_raw::extract_raw_preview` + `decode_jpeg_scaled` / SIMD JPEG) | **`< 1 ms`** (`0 ms` UI block) | **Immediate on every frame paint & rapid `→ → →` scrub.** Reads only the embedded JPEG byte range (via local FS or bounded `mudroom-io` range read) with zero RAW mosaic decode. |
+| **Tier 1** | `SmartProxy512` / `SmartProxy2048` (`libimg-store` `ImageStore` / `TileSource`) | **`1–5 ms`** warm | Served immediately if already in `ReadThroughMediaCache`; generated/fetched lazily in the background when viewing color-managed `Edit` previews or when a camera lacks a large embedded JPEG. |
+| **Tier 2** | `FullOriginal` seekable ROI (`libimg-raw` + `libimg-wgpu` tiled demosaic) | **`~15–40 ms`** ROI | Triggered **lazily** on pause (`dwell_escalate_ms`, default `120 ms`) when zoomed to `1:1`/`2:1` **or immediately** on explicit `1:1` punch-in (`Z` / double-tap) or entering `Edit`. |
+| **Tier 3** | Full-frame `FullOriginal` + `EditDelta` / `StyleProfile` (`mudroom-edit` + `libimg-wgpu`) | Background / GPU | Triggered when `Edit` slider scrubbing or full-res `Before\|After` / scope inspection requires full linear RAW pixels; fetched from online `Location`s via `mudroom-io` read-through cache when absent locally. |
+
+**Zero-Stutter Cancellation & Concurrency Invariants (Must-Handle Guarantees):**
+
+1. **Epoch-Stamped Cancellation (`frame_epoch`):** Every frame advance (`→`/`←`/filmstrip click) increments `LoupeViewportState.frame_epoch` synchronously (`0 ms`). Any pending Tier 1/2/3 `mudroom-io` fetch or `libimg` RAW demosaic job carries `(target, requested_tier, frame_epoch)`. Workers check `job.frame_epoch == current_frame_epoch` before starting and at decode/tile boundaries; **stale jobs from skipped frames are dropped/aborted immediately**, ensuring a 20-keystroke `→ → →` burst never queues a decode or network backlog.
+2. **Dwell Debounce Before Heavy RAW Escalation:** While holding `→` to flip rapidly through a burst, `mudroom-ui` stays strictly on **Tier 0** (`< 1 ms` embedded preview) and does **not** dispatch full-RAW demosaics or remote `FullOriginal` pulls until either the user pauses for `dwell_escalate_ms` (`120 ms`) or explicitly requests `1:1` / `2:1` punch-in.
+3. **Priority Preemption (`SlabPriority::Priority` + `FgGuard`):** Active `LoupeDetailView` / `CompareView` ROI requests run at `libimg_io::SlabPriority::Priority` with an active `libimg_store::FgGuard` so interactive pan/zoom (`<= 8.3 ms` p95 frame budget, `60–120 Hz`) immediately preempts background `±K` neighbor prefetch (`IdleSyncPolicy`) and bulk ingest/proxy jobs.
+4. **Offline Original Honesty (`CacheMissOffline`):** If the user punches in `1:1` on an asset whose `FullOriginal` is `Absent` in `ReadThroughMediaCache` and all `asset_replicas` holding `FullOriginal` are `Offline`, `LoupeDetailView` keeps displaying the best cached tier (`EmbeddedPreview` / `SmartProxy2048`) without error-flicker and renders a crisp status pill naming the exact offline `Location`(s) (`"1:1 RAW on Studio NVMe (Offline) — showing SmartProxy2048"`).
+
+---
+
+## 8. Cross-Platform UI Layout, CLI Parity & Security
+
+### 8.1 `UiMode::Io` 5-Subtab Workspace Across `LayoutClass`
+
+`UiMode::Io` (replacing `UiMode::Transport`) organizes its five sub-areas cleanly across [`ui-platforms.md`](ui-platforms.md)'s `LayoutClass` matrix:
 
 | Sub-Tab | `Desktop` / `Tablet` Layout | `CompactMobile` / `CompactLandscape` Layout | Key Controls & Virtualized Lists |
 |---|---|---|---|
-| **`Locations`** | 2–3 pane split: Left `Locations` list (all known online/offline) + Center virtualized `LocationInventory` path/file tree + Right `File & Replicas Inspector` (`AssetLocationsView` + `CacheResidency`) | Segmented sub-bar (`Locations \| Watchers \| Ingest \| Repos`) + drill-down stack (`Locations -> Files -> Replicas Inspector`) | `Add/Edit/Delete Location`, `Probe`, `Scan`, `Pin/Evict Cache`, `Fetch Original`, `Send to Ingest` |
-| **`Watchers`** | Split list + detail/form editor (`WatcherSpec`, `PathTransformConfig`, `QuiescenceGate`, live counters) | Single-column card list (`>= 44x44 pt` controls) + drawer editor | `New Watcher`, `Edit`, `Pause/Resume`, `Run Now`, `Delete` |
-| **`Ingest`** | Left `Route & PathTransform` composer + Right `Dry-Run PlanPreview` (`show_rows`) & `TransferSnapshot` / `PoolTelemetry` | Stacked sub-steps (`Route -> Plan -> Telemetry`) with `short_height` inline scroll | `Source`, `1+ Dests`, `Template`, `Collision`, `Dry-Run`, `Copy/Move`, `Resume/Cancel` |
+| **`Locations`** | 2–3 pane split: Left `Locations` list (all known online/offline) + Center virtualized `LocationInventory` path/file tree + Right `File & Replicas Inspector` (`AssetLocationsView` + `CacheResidency`) | Segmented sub-bar (`Locations \| Watchers \| Ingest \| Cull \| Repos`) + drill-down stack (`Locations -> Files -> Replicas Inspector`) | `Add/Edit/Delete Location`, `Probe`, `Scan`, `Pin/Evict Cache`, `Fetch Original`, `Cull Location`, `Send to Ingest` |
+| **`Watchers`** | Split list + detail/form editor (`WatcherSpec`, `IngestFilterMode`, `PathTransformConfig`, `QuiescenceGate`, live counters) | Single-column card list (`>= 44x44 pt` controls) + drawer editor | `New Watcher`, `Edit`, `Pause/Resume`, `Run Now`, `Cull Queued`, `Delete` |
+| **`Ingest`** | Left `M -> N Route, Filter-Queue & PathTransform` composer + Right `Dry-Run PlanPreview` (`show_rows`, dedup status) & `TransferSnapshot` / `PoolTelemetry` | Stacked sub-steps (`Sources -> Filter -> Transforms -> Dests -> Plan -> Telemetry`) with `short_height` inline scroll | `1..M Sources`, `Queue Human Filter / Immediate`, `1..N Dests`, `Template`, `Dedup/Collision`, `Dry-Run`, `Copy/Move`, `Resume/Cancel` |
+| **`Cull`** | Left/top **Queued Filter Requests** (`Manual` / `Watcher` / `Location`) + Full-height center **Contact Sheet (`show_rows`) / Shared `LoupeDetailView` / 2-up–N-up `CompareView`** + collapsible right EXIF/Tag/Cache drawer + bottom filmstrip | Top 55% pinned shared `LoupeDetailView` (or 2-up split `CompareView` / grid) + bottom `>= 44x44 pt` single-thumb `P/X/U/1-5/Color`, `1:1`, & `Apply Filter` bar | `Filter Queue`, `Contact Sheet \| Loupe \| Compare`, `Fit \| 1:1 \| 2:1`, `Sync Pan`, `P/X/U`, `0–5`, `Colors`, `Apply Filter -> Transform & Ingest`, `Send to Edit` |
 | **`Repos & Sync`** | Top `Read-Through Cache` summary bar + `RepoRemote` table (`origin` + mirrors, ahead/behind, lag, health) + `Sync Activity Log` | Single-column repo cards with clear `Ahead/Behind/Offline` pills + `Sync All` CTA | `Add Repo`, `Sync All`, per-repo `Fetch / Push / Sync`, `Auto-Sync` toggle, `Cache Budget / Clear Unpinned` |
 
 All panels obey `MudroomPalette` semantic tokens (`Online`/`Synced`, `Offline`, `Degraded`/`Ahead`/`Behind`, `AuthNeeded`/`ConflictReview`), middle-elide long URIs/paths (`.../<dir>/<file.CR3>`), wrap `blake3` hashes without horizontal overflow, and preserve `UiState` LKG across `RemoteHttpBackend` SSE reconnects.
 
-### 7.2 CLI & `RemoteHttpBackend` (PWA) Parity
+### 8.2 CLI & `RemoteHttpBackend` (PWA) Parity
 
 | Capability | CLI (`mud io` / `mud catalog`) | HTTP/SSE PWA Backend (`mud ui --web`) |
 |---|---|---|
 | **Locations CRUD & Index** | `mud io locations {list, add, show, update, remove, probe, scan, tree, where <asset>}` (`--json` / `--agent`) | `GET/POST/PATCH/DELETE /api/io/locations`, `POST /api/io/locations/{id}/{probe,scan}`, `GET /api/io/locations/{id}/files`, `GET /api/io/assets/{id}/locations` |
 | **Multi-Repo Sync & Cache** | `mud catalog repo {list, add, update, remove, status}`, `mud catalog sync [--all \| --repo <name>] [--fetch-only \| --push-only]`, `mud io cache {status, prefetch, pin, evict}` | `GET/POST /api/catalog/repos`, `PATCH/DELETE /api/catalog/repos/{name}`, `POST /api/catalog/sync`, `GET /api/io/cache`, `POST /api/io/cache/{prefetch,pin,evict}` + SSE progress events on `/api/events` |
 | **Watchers CRUD** | `mud io watchers {list, add, show, update, pause, resume, run-once, remove}` (keeping `mud io watch <src> <dests...>` one-shot mode unambiguous) | `GET/POST/PATCH/DELETE /api/io/watchers`, `POST /api/io/watchers/{id}/{pause,resume,scan}` |
-| **Ingest Composer** | `mud io {plan, copy, move, status}` (accepting `--location <name>` or URI) | `POST /api/io/plan`, `POST /api/io/transfer`, `POST /api/io/transfer/cancel` + `BackendEvent` SSE on `/api/events` |
+| **Ingest Composer (`M -> N` + Dedup)** | `mud io {plan, copy, move, status}` (upgrading `1 -> N` to `--from <loc_or_uri>... --to <loc_or_uri>...` with `--dedup` & `--queue-filter`) | `POST /api/io/plan`, `POST /api/io/transfer`, `POST /api/io/transfer/cancel` + `BackendEvent` SSE on `/api/events` |
+| **I/O Culling, Filter Queue & Lazy Preview** | `mud io preview-remote <url>` (plus `[planned] --out <dir>`) / `mud catalog tag` + `--agent` cull telemetry manifest (`libimg.probe@v1`) | `GET /api/io/cull/queue`, `POST /api/io/cull/queue/{id}/apply`, `GET /api/io/preview?asset_id=...&tier=embedded\|512\|2048\|roi` (supports `location_id`+`rel_path` & `frame_epoch` cancellation headers) + `POST /api/io/cull/tag` |
 
 All HTTP endpoints enforce bearer auth (`HttpOnly; SameSite=Strict; Path=/api` cookie or `Authorization` header), `Redactor` credential scrubbing (`redact_uri_credentials` / `scrub_uri_userinfo_password`), traversal jailing (`RelPath`), and fail-closed offline behavior for destructive actions in PWA mode.
 
 ---
 
-## 8. Phased Rollout & Non-Goals
+## 9. Phased Rollout & Non-Goals
 
 ### Rollout Phases
 
 - **`[P0]` Core `IoViewState`, Location Registry, Offline File Index & `Repos & Sync` Backend:**
-  - Add pure `IoViewState`, `LocationRecord`, `LocationInventory`, `AssetLocationsView`, `CacheResidency`, `RepoRemoteStatus`, and `WatcherRecord` types to `mudroom-ui-core` (remaining `wasm32`-clean and zero-I/O).
-  - Persist `locations` and `location_index` in local SQLite (`LocalBackend` / `mudroom-io`), unify `CatalogState` `LocationBinding` projection into `AssetLocationsView`, and expose `UiMode::Io` 4-subtab shell (`Locations`, `Watchers`, `Ingest`, `Repos & Sync`) with `ScrollArea::show_rows` virtualization.
-- **`[P1]` Git-Model Multi-Repo Auto-Sync, Read-Through Media Cache & Persisted Watchers:**
+  - Add pure `IoViewState`, `LocationRecord`, `LocationInventory`, `AssetLocationsView`, `CacheResidency`, `RepoRemoteStatus`, `WatcherRecord`, and `IoCullWorkspaceState` / `LoupeViewportState` types to `mudroom-ui-core` (remaining `wasm32`-clean and zero-I/O).
+  - Persist `locations` and `location_index` in local SQLite (`LocalBackend` / `mudroom-io`), unify `CatalogState` `LocationBinding` projection into `AssetLocationsView`, and expose `UiMode::Io` 5-subtab shell (`Locations`, `Watchers`, `Ingest`, `Cull`, `Repos & Sync`) with `ScrollArea::show_rows` virtualization.
+- **`[P1]` Git-Model Multi-Repo Auto-Sync, Read-Through Media Cache, Persisted Watchers, `M -> N` Dedup & Shared `LoupeDetailView`:**
   - Extend `CatalogCheckoutManifest` for named `RepoRemote`s + per-remote `actor_watermarks`, add `mud catalog repo` / multi-repo `sync`, and wire the opportunistic reachability-driven auto-sync coordinator (including `.lrcat` / external adapter import propagation).
-  - Implement bounded LRU `ReadThroughMediaCache` + offline `WalUploadQueue` spooling, persisted `WatcherSpec` CRUD (`OnMount` + `Continuous`), and full `/api/io/*` + `/api/catalog/repos` PWA parity.
+  - Implement bounded LRU `ReadThroughMediaCache` + offline `WalUploadQueue` spooling, persisted `WatcherSpec` CRUD (`OnMount` + `Continuous`), `M -> N` deduplicated `MultiSourceTransferRequest`, queued `Human` filter handoff (`Queue -> Human Filter -> Path Transforms -> M -> N Commit`), and full `/api/io/*` + `/api/catalog/repos` PWA parity.
+  - Land the single shared `LoupeDetailView` / `CompareView` (`mudroom-ui` + `mudroom-ui-core` `loupe` module), `< 1 ms` `extract_raw_preview` + `decode_jpeg_scaled` contact sheet, `frame_epoch`-canceled lazy resolution escalation, and View-owned KV culling hotkeys in `I/O -> Cull` (reused identically by `Edit`).
 - **`[P2]` Volume UUID Auto-Discovery, Native File/Keychain Bridges & Multi-Machine Polish:**
-  - Wire OS removable-drive UUID detection (`OnMount` auto-trigger on macOS/Linux/mobile), OS Keychain/Keystore secret resolution, and `feature-map.toml` + `ui_geometry_invariants` + CDP gate coverage across all 4 `I/O` subtabs.
+  - Wire OS removable-drive UUID detection (`OnMount` auto-trigger on macOS/Linux/mobile), OS Keychain/Keystore secret resolution, and `feature-map.toml` + `ui_geometry_invariants` + CDP gate coverage across all 5 `I/O` subtabs (including `LoupeDetailView` / `CompareView` layout invariants).
 
 ### Non-Goals
 
-- **No arbitrary image pipeline hooks in this phase:** Attaching `libimg` / `mudroom-edit` / external filter DAG pipelines to Ingest routes and Watchers is deferred to [`../todo.md`](../todo.md).
-- **No view/workflow concepts inside `mudroom-io` or `mudroom-catalog`:** Core engines stay strictly workflow-agnostic (the engine-vs-view layering invariant in [`architecture.md`](architecture.md) §1.1); all view orchestration lives in `mudroom-ui` / `mudroom-ui-core` and CLI orchestrators.
+- **No agentic culling provider or arbitrary image transform hooks in this phase:** Both **Agentic Culling filter providers** (automated agent proposals on queued filter requests) and **arbitrary image transforms / pipeline hooks** (`libimg` / `mudroom-edit` / filter DAG hooks on Ingest routes and Watchers) are deferred to [`../todo.md`](../todo.md).
+- **No duplicate loupe implementations:** `I/O -> Cull` and `Edit` MUST share `LoupeDetailView` / `CompareView`; neither view may fork its own zoom/pan/overlay/decode pipeline.
+- **No view/workflow concepts inside `mudroom-io`, `mudroom-catalog`, or `mudroom-edit`:** Core engines stay strictly workflow-agnostic (the engine-vs-view layering invariant in [`architecture.md`](architecture.md) §1.1); all view orchestration, hotkey/KV tag bindings, filter queues, and lazy resolution policies live in `mudroom-ui` / `mudroom-ui-core` and CLI orchestrators.
 - **No Rust code modifications in this specification:** All implementation slices land in follow-on `[P0]`–`[P2]` tasks after review of this spec.

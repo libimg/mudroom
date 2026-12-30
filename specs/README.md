@@ -61,7 +61,7 @@ _No specs currently in `draft`._
 | Spec | Summary | Updated |
 |---|---|---|
 | [`edit.md`](edit.md) | Query-driven bulk editing, bounded parallel proxy execution, atomic CRDT batch undo, human/agent CLI, editor matrix, and Stock Edit View. | 2026-12-30 |
-| [`io-view.md`](io-view.md) | I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, and Ingest Composer. | 2026-12-30 |
+| [`io-view.md`](io-view.md) | I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component. | 2026-12-30 |
 | [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |
 | [`ui-platforms.md`](ui-platforms.md) | Single mudroom-ui-core and egui/wgpu UI across Android, iOS, PWA, macOS, and Linux with structural anti-drift, geometry, CDP, and CI enforcement. | 2026-12-30 |
 
@@ -80,4 +80,4 @@ _No specs currently in `draft`._
 
 ## Deferred Backlog
 
-- [`todo.md`](../todo.md) — Deferred future work tracked outside active implementation specs (including arbitrary image pipeline attachment on ingest routes and watchers).
+- [`todo.md`](../todo.md) — Deferred future work tracked outside active implementation specs (arbitrary image transforms/pipelines on ingest routes and watchers, plus agentic culling filter providers).
