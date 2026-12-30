@@ -1,16 +1,28 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use mudroom_catalog::{
-    ActorId, CanonicalCatalogSnapshot, CaptureOnePickMapping, CatalogFormat, CatalogState,
-    ColorLabelPolicy, ConversionPolicy, ConversionReport, ExportOptions, FidelityTier,
+    ActorId, CanonicalCatalogSnapshot, CaptureOnePickMapping, CatalogCheckout, CatalogFormat,
+    CatalogSearchQuery, CatalogState, CatalogStore, CheckoutInitOptions, CheckoutMode,
+    ColorLabelPolicy, ConversionPolicy, ConversionReport, ExportOptions, FidelityTier, Flag,
     FolderCollectionPolicy, ImportOptions, ParametricEditPolicy, PickRejectPolicy,
-    SidecarConflictPolicy, SidecarNaming, VirtualCopyPolicy, convert_catalog, import_with_format,
+    PostgresCatalogStore, PostgresHubConfig, SidecarConflictPolicy, SidecarNaming,
+    SqliteCatalogStore, TransportCatalogStore, VirtualCopyPolicy, convert_catalog,
+    import_with_format, redact_uri_credentials, sync_with_events,
 };
+use mudroom_core::{CloudConfig, EndpointUri, MudroomConfig, NasConfig};
+use mudroom_transport::HttpConfig;
 use serde::Serialize;
 
-use crate::emit;
+use crate::{
+    config::{ConfigArgs, load_cfg},
+    doctor::Redactor,
+    emit,
+};
 
 #[derive(Args)]
 pub(crate) struct CatalogArgs {
@@ -20,16 +32,22 @@ pub(crate) struct CatalogArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum CatalogCmd {
-    /// Inspect a catalog (.mudroom.cat.json, .lrcat, .cocatalogdb, .cosessiondb, .eip, .cos, .xmp) read-only.
+    /// Inspect a catalog (.mudroom.cat.json, .lrcat, .cocatalogdb, .cosessiondb, .eip, .cos, darktable library.db, digikam4.db, .photoslibrary, apple_photos_manifest.json, .xmp) read-only.
     Inspect(InspectArgs),
     /// Initialize a new empty canonical .mudroom.cat.json catalog file.
     Init(InitArgs),
-    /// Convert a catalog across formats via Mudroom Canonical (canonical <-> lightroom <-> capture-one <-> xmp).
+    /// Convert a catalog across formats via Mudroom Canonical (canonical, lightroom, capture-one, darktable, digikam, photo-mechanic, apple-photos, xmp).
     Convert(ConvertArgs),
     /// Merge two or more catalogs deterministically using HLC/CRDT state.
     Merge(MergeArgs),
     /// Verify catalog invariants, schema, and sidecar conflict status read-only.
     Verify(VerifyArgs),
+    /// Search catalog metadata via disposable SQLite WAL+FTS5 cache or remote Postgres/Transport hub.
+    Search(SearchArgs),
+    /// Create a local online or offline field checkout from a Postgres or Transport hub (or local seed).
+    Checkout(CheckoutArgs),
+    /// Bidirectionally sync a local checkout with a Postgres or Transport hub using HLC/CRDT events.
+    Sync(SyncArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -195,7 +213,7 @@ impl PolicyArgs {
 pub(crate) struct InspectArgs {
     /// Catalog file or directory path.
     path: PathBuf,
-    /// Override inferred source format (canonical, lightroom, capture-one, xmp).
+    /// Override inferred source format (canonical, lightroom, capture-one, darktable, digikam, photo-mechanic, apple-photos, xmp).
     #[arg(long)]
     from: Option<CatalogFormat>,
     /// Bypass active SQLite lock files using a read-only snapshot copy.
@@ -226,10 +244,10 @@ pub(crate) struct ConvertArgs {
     src: PathBuf,
     /// Destination catalog file or directory.
     dst: PathBuf,
-    /// Override inferred source format (canonical, lightroom, capture-one, xmp).
+    /// Override inferred source format (canonical, lightroom, capture-one, darktable, digikam, photo-mechanic, apple-photos, xmp).
     #[arg(long)]
     from: Option<CatalogFormat>,
-    /// Override inferred destination format (canonical, lightroom, capture-one, xmp).
+    /// Override inferred destination format (canonical, lightroom, capture-one, darktable, digikam, photo-mechanic, apple-photos, xmp).
     #[arg(long)]
     to: Option<CatalogFormat>,
     /// Plan conversion and emit ConversionReport without writing target files.
@@ -238,7 +256,7 @@ pub(crate) struct ConvertArgs {
     /// Bypass active SQLite lock files using a read-only snapshot copy.
     #[arg(long)]
     ignore_locks: bool,
-    /// Allow writing a backup-verified foreign catalog SQLite copy (.lrcat / .cocatalogdb) or .cos tree.
+    /// Allow writing a backup-verified foreign catalog SQLite copy (.lrcat / .cocatalogdb / library.db / digikam4.db) or .cos tree.
     #[arg(long)]
     allow_db_copy_write: bool,
     #[arg(long, default_value = "mudroom-cli")]
@@ -276,7 +294,7 @@ pub(crate) struct MergeArgs {
 pub(crate) struct VerifyArgs {
     /// Catalog file or directory path to verify.
     path: PathBuf,
-    /// Override inferred format (canonical, lightroom, capture-one, xmp).
+    /// Override inferred format (canonical, lightroom, capture-one, darktable, digikam, photo-mechanic, apple-photos, xmp).
     #[arg(long)]
     from: Option<CatalogFormat>,
     #[arg(long)]
@@ -288,6 +306,114 @@ pub(crate) struct VerifyArgs {
     actor: String,
     #[arg(long)]
     catalog_id: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct SearchArgs {
+    /// Free-text query matching asset IDs, filenames, titles, captions, tags, collections, locations, and camera/lens.
+    #[arg(default_value = "")]
+    query: String,
+    /// Optional catalog file, checkout directory, or foreign catalog path.
+    #[arg(long)]
+    catalog: Option<PathBuf>,
+    /// Override inferred format for --catalog.
+    #[arg(long)]
+    from: Option<CatalogFormat>,
+    /// Path to disposable SQLite WAL+FTS5 cache file.
+    #[arg(long)]
+    cache_db: Option<PathBuf>,
+    /// Remote hub URI (postgres://... or mudroom-transport endpoint) to query directly or seed cache.
+    #[arg(long)]
+    hub: Option<String>,
+    /// Environment variable name holding the Postgres password (avoids secrets in URI/CLI args).
+    #[arg(long)]
+    pg_password_env: Option<String>,
+    /// Force rebuild of the SQLite WAL+FTS5 cache before running the search.
+    #[arg(long)]
+    rebuild: bool,
+    /// Bypass active SQLite lock files when reading a foreign catalog source.
+    #[arg(long)]
+    ignore_locks: bool,
+    /// Minimum star rating filter (-1..=5).
+    #[arg(
+        long,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i8).range(-1..=5)
+    )]
+    min_rating: Option<i8>,
+    /// Filter by pick/reject flag (none, pick, reject).
+    #[arg(long)]
+    flag: Option<Flag>,
+    /// Filter by color label.
+    #[arg(long)]
+    color_label: Option<String>,
+    /// Filter by hierarchical tag prefix (e.g. "Trip|Japan").
+    #[arg(long)]
+    tag: Option<String>,
+    /// Filter by collection name or ID.
+    #[arg(long)]
+    collection: Option<String>,
+    /// Maximum hits to return (1..=10000).
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    #[arg(long, default_value = "mudroom-cli")]
+    actor: String,
+    #[arg(long)]
+    catalog_id: Option<String>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct CheckoutArgs {
+    /// Local checkout directory path.
+    dest: PathBuf,
+    /// Remote hub URI (postgres://... or file:// / smb:// / s3:// / sftp:// endpoint).
+    #[arg(long)]
+    hub: Option<String>,
+    /// Optional local catalog file or directory to seed an offline checkout when --hub is omitted.
+    #[arg(long, conflicts_with = "hub")]
+    source: Option<PathBuf>,
+    /// Override inferred format for --source.
+    #[arg(long)]
+    from: Option<CatalogFormat>,
+    /// Explicit path for the disposable SQLite WAL+FTS5 cache file.
+    #[arg(long)]
+    cache_db: Option<PathBuf>,
+    /// Initialize checkout in explicit offline field mode.
+    #[arg(long)]
+    offline: bool,
+    /// Overwrite an existing checkout directory.
+    #[arg(long)]
+    force: bool,
+    /// Environment variable name holding the Postgres password.
+    #[arg(long)]
+    pg_password_env: Option<String>,
+    #[arg(long)]
+    ignore_locks: bool,
+    #[arg(long, default_value = "mudroom-cli")]
+    actor: String,
+    #[arg(long)]
+    catalog_id: Option<String>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct SyncArgs {
+    /// Local checkout directory containing manifest.json.
+    path: PathBuf,
+    /// Remote hub URI override (postgres://... or mudroom-transport endpoint).
+    #[arg(long)]
+    hub: Option<String>,
+    /// Explicit path for the disposable SQLite WAL+FTS5 cache file.
+    #[arg(long)]
+    cache_db: Option<PathBuf>,
+    /// Environment variable name holding the Postgres password.
+    #[arg(long)]
+    pg_password_env: Option<String>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
 }
 
 #[derive(Serialize)]
@@ -332,6 +458,46 @@ struct VerifyReport {
     report: ConversionReport,
 }
 
+#[derive(Serialize)]
+struct SearchReport {
+    backend: String,
+    catalog_id: String,
+    query: String,
+    total: usize,
+    elapsed_us: u64,
+    hits: Vec<mudroom_catalog::CatalogSearchHit>,
+}
+
+#[derive(Serialize)]
+struct CheckoutReport {
+    root_dir: PathBuf,
+    cache_db_path: PathBuf,
+    catalog_id: String,
+    mode: CheckoutMode,
+    actor_id: ActorId,
+    hub_uri: Option<String>,
+    pending_local_events: usize,
+    total_events: usize,
+    assets: usize,
+    collections: usize,
+}
+
+#[derive(Serialize)]
+struct SyncCliReport {
+    root_dir: PathBuf,
+    hub_uri: String,
+    mode: CheckoutMode,
+    catalog_id: String,
+    pushed_events: usize,
+    pulled_events: usize,
+    pending_local_events: usize,
+    local_assets: usize,
+    remote_assets: usize,
+    local_collections: usize,
+    remote_collections: usize,
+    converged: bool,
+}
+
 pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
     match args.cmd {
         CatalogCmd::Inspect(a) => cmd_inspect(a, json),
@@ -339,6 +505,83 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
         CatalogCmd::Convert(a) => cmd_convert(a, json),
         CatalogCmd::Merge(a) => cmd_merge(a, json),
         CatalogCmd::Verify(a) => cmd_verify(a, json),
+        CatalogCmd::Search(a) => {
+            let loaded = load_cfg(&a.cfg).ok().map(|l| l.config);
+            let redactor =
+                build_catalog_redactor(loaded.as_ref(), a.pg_password_env.as_deref(), None);
+            cmd_search(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
+        }
+        CatalogCmd::Checkout(a) => {
+            let loaded = load_cfg(&a.cfg).ok().map(|l| l.config);
+            let redactor =
+                build_catalog_redactor(loaded.as_ref(), a.pg_password_env.as_deref(), None);
+            cmd_checkout(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
+        }
+        CatalogCmd::Sync(a) => {
+            let loaded = load_cfg(&a.cfg).ok().map(|l| l.config);
+            let manifest_env = CatalogCheckout::open(&a.path, a.cache_db.clone())
+                .ok()
+                .and_then(|c| c.manifest().pg_password_env.clone());
+            let redactor = build_catalog_redactor(
+                loaded.as_ref(),
+                a.pg_password_env.as_deref(),
+                manifest_env.as_deref(),
+            );
+            cmd_sync(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
+        }
+    }
+}
+
+fn build_catalog_redactor(
+    cfg: Option<&MudroomConfig>,
+    pg_password_env: Option<&str>,
+    manifest_pg_env: Option<&str>,
+) -> Redactor {
+    let mut extra: Vec<&str> = Vec::new();
+    if let Some(s) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
+        extra.push(s);
+    }
+    if let Some(s) = manifest_pg_env.map(str::trim).filter(|s| !s.is_empty()) {
+        extra.push(s);
+    }
+    let default_cloud = CloudConfig::default();
+    let default_nas = NasConfig::default();
+    let cloud = cfg.map_or(&default_cloud, |c| &c.cloud);
+    let nas = cfg.map_or(&default_nas, |c| &c.nas);
+    Redactor::from_parts(cloud, nas, None, &extra, &|k| std::env::var(k).ok())
+}
+
+fn is_postgres_uri(uri: &str) -> bool {
+    let low = uri.trim().to_ascii_lowercase();
+    low.starts_with("postgres://") || low.starts_with("postgresql://")
+}
+
+fn open_remote_hub(
+    uri: &str,
+    catalog_id: &str,
+    pg_password_env: Option<&str>,
+    cfg: &MudroomConfig,
+    readonly: bool,
+) -> Result<(Box<dyn CatalogStore>, String)> {
+    let redacted = redact_uri_credentials(uri);
+    if is_postgres_uri(uri) {
+        let pg_cfg = PostgresHubConfig::parse(uri, catalog_id, pg_password_env)?;
+        let store = if readonly {
+            PostgresCatalogStore::connect_readonly(pg_cfg)?
+        } else {
+            PostgresCatalogStore::connect(pg_cfg)?
+        };
+        Ok((Box::new(store), redacted))
+    } else {
+        let ep = EndpointUri::parse(uri)?;
+        let store = TransportCatalogStore::open_with(
+            &ep,
+            catalog_id,
+            &HttpConfig::default(),
+            &cfg.cloud,
+            &cfg.nas,
+        )?;
+        Ok((Box::new(store), redacted))
     }
 }
 
@@ -586,4 +829,331 @@ fn cmd_verify(a: VerifyArgs, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn import_catalog_state_for_search(
+    path: &Path,
+    from: Option<CatalogFormat>,
+    actor: ActorId,
+    catalog_id: String,
+    ignore_locks: bool,
+) -> Result<CatalogState> {
+    let fmt = match from {
+        Some(f) => f,
+        None => CatalogFormat::infer_from_path(path)?,
+    };
+    let mut opts = ImportOptions::new(actor, catalog_id);
+    opts.ignore_locks = ignore_locks;
+    Ok(import_with_format(fmt, path, &opts)?.state)
+}
+
+fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
+    let started = Instant::now();
+    let actor = ActorId::parse(&a.actor)?;
+    let query = CatalogSearchQuery {
+        text: a.query.clone(),
+        min_rating: a.min_rating,
+        flag: a.flag,
+        color_label: a.color_label.clone(),
+        tag: a.tag.clone(),
+        collection: a.collection.clone(),
+        limit: a.limit,
+    };
+
+    let (backend, catalog_id, hits) = if let Some(ref cat_path) = a.catalog {
+        if cat_path.is_dir()
+            && cat_path
+                .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
+                .is_file()
+        {
+            let checkout = CatalogCheckout::open(cat_path, a.cache_db.clone())?;
+            let store = if a.rebuild {
+                checkout.rebuild_cache()?
+            } else {
+                checkout.open_or_rebuild_cache()?
+            };
+            let cid = store.catalog_id()?;
+            let hits = store.search_with_query(&query)?;
+            ("sqlite_fts5".to_owned(), cid, hits)
+        } else {
+            let cat_id = a
+                .catalog_id
+                .clone()
+                .unwrap_or_else(|| default_catalog_id(cat_path));
+            let store = match &a.cache_db {
+                Some(db_path) if db_path.is_file() && !a.rebuild => {
+                    SqliteCatalogStore::open(db_path)?
+                }
+                Some(db_path) => {
+                    let state = import_catalog_state_for_search(
+                        cat_path,
+                        a.from,
+                        actor,
+                        cat_id,
+                        a.ignore_locks,
+                    )?;
+                    let s = SqliteCatalogStore::open(db_path)?;
+                    s.rebuild_from_state(&state)?;
+                    s
+                }
+                None => {
+                    let state = import_catalog_state_for_search(
+                        cat_path,
+                        a.from,
+                        actor,
+                        cat_id,
+                        a.ignore_locks,
+                    )?;
+                    let s = SqliteCatalogStore::open_in_memory()?;
+                    s.rebuild_from_state(&state)?;
+                    s
+                }
+            };
+            let cid = store.catalog_id()?;
+            let hits = store.search_with_query(&query)?;
+            ("sqlite_fts5".to_owned(), cid, hits)
+        }
+    } else if let Some(ref db_path) = a.cache_db {
+        if db_path.is_file() && !a.rebuild {
+            let store = SqliteCatalogStore::open(db_path)?;
+            let cid = store.catalog_id()?;
+            let hits = store.search_with_query(&query)?;
+            ("sqlite_fts5".to_owned(), cid, hits)
+        } else if let Some(ref hub_uri) = a.hub {
+            let cfg = load_cfg(&a.cfg)?.config;
+            let cat_id = a.catalog_id.clone().unwrap_or_else(|| "mudroom".to_owned());
+            let (remote, _) =
+                open_remote_hub(hub_uri, &cat_id, a.pg_password_env.as_deref(), &cfg, true)?;
+            let state = remote.load_state()?;
+            let events = remote.pull_events_since(&Default::default())?;
+            let store = SqliteCatalogStore::open(db_path)?;
+            store.rebuild_from_state_and_events(&state, &events)?;
+            let cid = store.catalog_id()?;
+            let hits = store.search_with_query(&query)?;
+            ("sqlite_fts5".to_owned(), cid, hits)
+        } else if db_path.is_file() && a.rebuild {
+            bail!(
+                "cannot rebuild cache database '{}' without --catalog or --hub",
+                db_path.display()
+            );
+        } else {
+            bail!(
+                "cache database '{}' does not exist; supply --catalog or --hub to build it",
+                db_path.display()
+            );
+        }
+    } else if let Some(ref hub_uri) = a.hub {
+        let cfg = load_cfg(&a.cfg)?.config;
+        let cat_id = a.catalog_id.clone().unwrap_or_else(|| "mudroom".to_owned());
+        let (remote, _) =
+            open_remote_hub(hub_uri, &cat_id, a.pg_password_env.as_deref(), &cfg, true)?;
+        let cid = remote.catalog_id()?;
+        let hits = remote.search_with_query(&query)?;
+        let backend_name = if is_postgres_uri(hub_uri) {
+            "postgres"
+        } else {
+            "transport"
+        };
+        (backend_name.to_owned(), cid, hits)
+    } else {
+        bail!("specify --catalog, --cache-db, or --hub to search");
+    };
+
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let rep = SearchReport {
+        backend,
+        catalog_id,
+        query: a.query,
+        total: hits.len(),
+        elapsed_us,
+        hits,
+    };
+    emit(json, &rep, || {
+        println!(
+            "search backend={} catalog_id={} hits={} elapsed_us={}",
+            rep.backend, rep.catalog_id, rep.total, rep.elapsed_us
+        );
+        for h in &rep.hits {
+            println!(
+                "  {} rating={} flag={} title={:?} files={:?} tags={:?}",
+                h.asset_id.short_hex_8(),
+                h.rating,
+                h.flag,
+                h.title,
+                h.filenames,
+                h.tags.iter().map(|t| t.as_str()).collect::<Vec<_>>()
+            );
+        }
+    })
+}
+
+fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {
+    let actor = ActorId::parse(&a.actor)?;
+    let mode = if a.offline || a.hub.is_none() {
+        CheckoutMode::Offline
+    } else {
+        CheckoutMode::Online
+    };
+
+    let (cat_id, initial_state, initial_events, redacted_hub, seeded_from_hub) =
+        if let Some(ref hub_uri) = a.hub {
+            let cfg = load_cfg(&a.cfg)?.config;
+            let cid = a.catalog_id.clone().unwrap_or_else(|| "mudroom".to_owned());
+            let (remote, redacted) =
+                open_remote_hub(hub_uri, &cid, a.pg_password_env.as_deref(), &cfg, false)?;
+            let state = remote.load_state()?;
+            let events = remote.pull_events_since(&Default::default())?;
+            let eff_cid = if state.catalog_id.is_empty() {
+                cid
+            } else {
+                state.catalog_id.clone()
+            };
+            (eff_cid, state, events, Some(redacted), true)
+        } else if let Some(ref src_path) = a.source {
+            let cid = a
+                .catalog_id
+                .clone()
+                .unwrap_or_else(|| default_catalog_id(src_path));
+            let imported = import_catalog_state_for_search(
+                src_path,
+                a.from,
+                actor.clone(),
+                cid.clone(),
+                a.ignore_locks,
+            )?;
+            let eff_cid = if imported.catalog_id.is_empty() {
+                cid
+            } else {
+                imported.catalog_id.clone()
+            };
+            let seed_events = imported.to_seed_events_now(&actor)?;
+            (
+                eff_cid.clone(),
+                CatalogState::new(eff_cid)?,
+                seed_events,
+                None,
+                false,
+            )
+        } else {
+            let cid = a
+                .catalog_id
+                .clone()
+                .unwrap_or_else(|| default_catalog_id(&a.dest));
+            let state = CatalogState::new(cid.clone())?;
+            (cid, state, Vec::new(), None, false)
+        };
+
+    let checkout = CatalogCheckout::init(
+        &a.dest,
+        CheckoutInitOptions {
+            cache_db_path: a.cache_db,
+            catalog_id: cat_id,
+            actor_id: actor,
+            mode,
+            hub_uri: redacted_hub,
+            pg_password_env: a.pg_password_env,
+            seeded_from_hub,
+            force: a.force,
+        },
+        &initial_state,
+        &initial_events,
+    )?;
+
+    let status = checkout.status()?;
+    let rep = CheckoutReport {
+        root_dir: checkout.root_dir().to_path_buf(),
+        cache_db_path: status.cache_db_path,
+        catalog_id: status.catalog_id,
+        mode: status.mode,
+        actor_id: status.actor_id,
+        hub_uri: status.hub_uri,
+        pending_local_events: status.pending_local_events,
+        total_events: status.total_events,
+        assets: status.assets,
+        collections: status.collections,
+    };
+    emit(json, &rep, || {
+        println!(
+            "checkout dir='{}' mode={} catalog_id={} actor={} assets={} collections={} pending_events={} hub={}",
+            rep.root_dir.display(),
+            rep.mode.as_str(),
+            rep.catalog_id,
+            rep.actor_id,
+            rep.assets,
+            rep.collections,
+            rep.pending_local_events,
+            rep.hub_uri.as_deref().unwrap_or("none"),
+        );
+    })
+}
+
+fn cmd_sync(a: SyncArgs, json: bool) -> Result<()> {
+    let cfg = load_cfg(&a.cfg)?.config;
+    let mut checkout = CatalogCheckout::open(&a.path, a.cache_db)?;
+    let hub_uri = a
+        .hub
+        .as_deref()
+        .or(checkout.manifest().hub_uri.as_deref())
+        .ok_or_else(|| anyhow!("no hub URI configured in checkout manifest; pass --hub <URI>"))?
+        .to_owned();
+    let pg_env = a
+        .pg_password_env
+        .as_deref()
+        .or(checkout.manifest().pg_password_env.as_deref())
+        .map(str::to_owned);
+
+    if is_postgres_uri(&hub_uri) && hub_uri.contains("[REDACTED]") && pg_env.is_none() {
+        bail!(
+            "manifest hub URI '{}' has redacted credentials; pass --pg-password-env or --hub <URI> to authenticate",
+            redact_uri_credentials(&hub_uri)
+        );
+    }
+
+    // Ensure disposable SQLite cache reflects any local events/<actor>.ndjson edits before syncing.
+    let cache = checkout.rebuild_cache()?;
+
+    let (remote, redacted_hub) = open_remote_hub(
+        &hub_uri,
+        &checkout.manifest().catalog_id,
+        pg_env.as_deref(),
+        &cfg,
+        false,
+    )?;
+    let detail = sync_with_events(&cache, remote.as_ref())?;
+    checkout.record_synced(
+        &detail.pushed_events,
+        &detail.pulled_events,
+        &detail.remote_watermarks,
+    )?;
+    let status_after = checkout.status()?;
+    let report = detail.report;
+
+    let rep = SyncCliReport {
+        root_dir: checkout.root_dir().to_path_buf(),
+        hub_uri: redacted_hub,
+        mode: status_after.mode,
+        catalog_id: report.catalog_id,
+        pushed_events: report.pushed_events,
+        pulled_events: report.pulled_events,
+        pending_local_events: status_after.pending_local_events,
+        local_assets: report.local_assets,
+        remote_assets: report.remote_assets,
+        local_collections: report.local_collections,
+        remote_collections: report.remote_collections,
+        converged: report.converged,
+    };
+    emit(json, &rep, || {
+        println!(
+            "synced dir='{}' hub={} catalog_id={} pushed={} pulled={} pending={} assets={} collections={} converged={}",
+            rep.root_dir.display(),
+            rep.hub_uri,
+            rep.catalog_id,
+            rep.pushed_events,
+            rep.pulled_events,
+            rep.pending_local_events,
+            rep.local_assets,
+            rep.local_collections,
+            rep.converged,
+        );
+    })
 }

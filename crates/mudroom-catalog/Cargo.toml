@@ -12,14 +12,22 @@ blake3.workspace = true
 libimg-core.workspace = true
 libimg-io.workspace = true
 mudroom-core.workspace = true
+mudroom-transport.workspace = true
+percent-encoding.workspace = true
 roxmltree.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
 url.workspace = true
 walkdir.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 

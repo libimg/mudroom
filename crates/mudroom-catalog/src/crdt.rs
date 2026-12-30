@@ -547,7 +547,7 @@ impl AssetCrdt {
         Ok(())
     }
 
-    fn resolve(&self, id: AssetId) -> Option<Asset> {
+    pub(crate) fn resolve(&self, id: AssetId) -> Option<Asset> {
         if !self.is_active() {
             return None;
         }
@@ -697,7 +697,7 @@ impl CollectionCrdt {
         Ok(())
     }
 
-    fn resolve(&self, id: CollectionId) -> Option<Collection> {
+    pub(crate) fn resolve(&self, id: CollectionId) -> Option<Collection> {
         if !self.is_active() {
             return None;
         }
@@ -1461,6 +1461,183 @@ impl CatalogState {
                 format!("'{id}' is not a smart collection"),
             )),
         }
+    }
+
+    /// Materializes a deterministic sequence of canonical [`CatalogEvent`]s representing all
+    /// active assets and collections in `self` using the current wall clock (`now_unix_ms`).
+    pub fn to_seed_events_now(&self, actor_id: &ActorId) -> Result<Vec<CatalogEvent>> {
+        self.to_seed_events(actor_id, crate::common::now_unix_ms())
+    }
+
+    /// Materializes a deterministic sequence of canonical [`CatalogEvent`]s representing all
+    /// active assets and collections in `self` (used when seeding a checkout from a snapshot or foreign catalog).
+    pub fn to_seed_events(&self, actor_id: &ActorId, now_ms: i64) -> Result<Vec<CatalogEvent>> {
+        let mut clock = HlcClock::new(actor_id.clone(), now_ms);
+        if let Some(wm) = self.actor_watermarks.get(actor_id) {
+            clock.receive(now_ms, wm);
+        }
+        let mut events = Vec::new();
+        for asset in self.active_assets() {
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertAsset {
+                    asset_id: asset.id,
+                    byte_len: asset.byte_len,
+                    format: asset.format.clone(),
+                    pair_key: asset.pair_key.clone(),
+                },
+            )?);
+            let m = &asset.metadata;
+            if m.rating != Rating::UNRATED {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetRating {
+                        asset_id: asset.id,
+                        rating: m.rating,
+                    },
+                )?);
+            }
+            if m.flag != Flag::None {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetFlag {
+                        asset_id: asset.id,
+                        flag: m.flag,
+                    },
+                )?);
+            }
+            if m.color_label.is_some() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetColorLabel {
+                        asset_id: asset.id,
+                        label: m.color_label.clone(),
+                    },
+                )?);
+            }
+            if m.title.is_some() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetTitle {
+                        asset_id: asset.id,
+                        title: m.title.clone(),
+                    },
+                )?);
+            }
+            if m.description.is_some() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetDescription {
+                        asset_id: asset.id,
+                        description: m.description.clone(),
+                    },
+                )?);
+            }
+            if !m.creator.is_empty() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetCreator {
+                        asset_id: asset.id,
+                        creator: m.creator.clone(),
+                    },
+                )?);
+            }
+            if m.rights.is_some() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetRights {
+                        asset_id: asset.id,
+                        rights: m.rights.clone(),
+                    },
+                )?);
+            }
+            if m.capture_time.is_some()
+                || m.camera_make.is_some()
+                || m.camera_model.is_some()
+                || m.lens.is_some()
+                || m.orientation.is_some()
+                || m.gps.is_some()
+            {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetCaptureInfo {
+                        asset_id: asset.id,
+                        capture_time: m.capture_time.clone(),
+                        camera_make: m.camera_make.clone(),
+                        camera_model: m.camera_model.clone(),
+                        lens: m.lens.clone(),
+                        orientation: m.orientation,
+                        gps: m.gps,
+                    },
+                )?);
+            }
+            if m.iptc != IptcCore::default() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetIptc {
+                        asset_id: asset.id,
+                        iptc: m.iptc.clone(),
+                    },
+                )?);
+            }
+            for tag in &m.tags {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::AddTag {
+                        asset_id: asset.id,
+                        tag: tag.clone(),
+                    },
+                )?);
+            }
+            for binding in &asset.locations {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertLocation {
+                        asset_id: asset.id,
+                        binding: binding.clone(),
+                    },
+                )?);
+            }
+            for variant in asset.variants.values() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertVariant {
+                        asset_id: asset.id,
+                        variant: variant.clone(),
+                    },
+                )?);
+            }
+        }
+        for col in self.active_collections() {
+            let smart_query = match &col.kind {
+                CollectionKind::Smart { query } => Some(query.clone()),
+                _ => None,
+            };
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertCollection {
+                    id: col.id.clone(),
+                    name: col.name.clone(),
+                    parent_id: col.parent_id.clone(),
+                    role: col.role,
+                    sort_order: col.sort_order,
+                    smart_query,
+                },
+            )?);
+            if let CollectionKind::Static { items } = &col.kind {
+                for (idx, item) in items.iter().enumerate() {
+                    events.push(CatalogEvent::new(
+                        clock.tick(now_ms),
+                        CatalogOp::AddCollectionItem {
+                            collection_id: col.id.clone(),
+                            item: item.clone(),
+                            order_key: (idx + 1) as f64,
+                        },
+                    )?);
+                }
+            }
+        }
+        Ok(events)
     }
 }
 

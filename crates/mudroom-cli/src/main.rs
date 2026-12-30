@@ -47,7 +47,7 @@ enum Cmd {
     Bench(BenchArgs),
     /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
     Doctor(doctor::DoctorArgs),
-    /// Inspect, initialize, convert, merge, and verify photo catalogs across Lightroom, Capture One, XMP, and Canonical.
+    /// Inspect, initialize, convert, merge, verify, search, checkout, and sync photo catalogs across Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
     Catalog(catalog::CatalogArgs),
     /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
     Ui(ui::UiArgs),

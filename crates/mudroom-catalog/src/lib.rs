@@ -13,6 +13,8 @@ pub mod error;
 pub mod lightroom;
 pub mod model;
 pub mod photo_mechanic;
+pub mod postgres_store;
+pub mod store;
 pub mod xmp;
 
 pub use adapter::{
@@ -53,6 +55,17 @@ pub use model::{
 pub use photo_mechanic::{
     NS_PHOTOMECHANIC, PhotoMechanicAdapter, photo_mechanic_color_from_urgency,
     photo_mechanic_urgency_from_color,
+};
+pub use postgres_store::{
+    CatalogSyncDetail, CatalogSyncReport, POSTGRES_SCHEMA_STATEMENTS, PostgresCatalogStore,
+    PostgresHubConfig, PostgresTlsMode, TransportCatalogStore, postgres_schema_sql, sync,
+    sync_with_events,
+};
+pub use store::{
+    CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CATALOG_MANIFEST_NAME, CATALOG_SNAPSHOT_NAME,
+    CatalogCheckout, CatalogCheckoutManifest, CatalogCheckoutStatus, CatalogSearchHit,
+    CatalogSearchQuery, CatalogStore, CheckoutInitOptions, CheckoutMode, SqliteCatalogStore,
+    redact_uri_credentials, search_catalog_state, tokenize_search_text,
 };
 pub use xmp::{
     DEFAULT_MAX_XMP_BYTES, ForeignAttribute, SidecarConflict, SidecarNaming, SidecarResolution,

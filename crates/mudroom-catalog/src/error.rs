@@ -47,6 +47,10 @@ pub enum CatalogError {
     #[error("catalog I/O error: {0}")]
     Io(String),
 
+    /// SQLite or Postgres catalog storage operation failed.
+    #[error("catalog storage error: {0}")]
+    Storage(String),
+
     /// An untrusted metadata payload exceeded the configured byte limit.
     #[error("{kind} payload of {bytes} bytes exceeds limit of {max_bytes} bytes")]
     PayloadTooLarge {
@@ -91,6 +95,12 @@ impl From<serde_json::Error> for CatalogError {
 impl From<std::io::Error> for CatalogError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for CatalogError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Storage(err.to_string())
     }
 }
 

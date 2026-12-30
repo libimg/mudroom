@@ -1,9 +1,12 @@
 use std::{fs, path::Path, process::Command};
 
 use mudroom_catalog::{
-    ActorId, CatalogExporter, CatalogImporter, ExportOptions, ExportTarget, ImportOptions,
-    ImportSource, LightroomAdapter, XmpSidecarAdapter,
+    ActorId, CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CatalogEvent, CatalogExporter,
+    CatalogImporter, CatalogOp, CatalogStore, ExportOptions, ExportTarget, HlcClock, ImportOptions,
+    ImportSource, LightroomAdapter, TagPath, TransportCatalogStore, XmpSidecarAdapter,
+    append_actor_event_ndjson,
 };
+use mudroom_core::{AssetId, EndpointUri};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -185,4 +188,468 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     );
     let verify_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
     assert_eq!(verify_json["ok"], true);
+}
+
+#[test]
+fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::write(media_dir.join("DSC_0100.NEF"), b"NIKON-NEF-SIX-ECOSYSTEM").unwrap();
+    fs::write(
+        media_dir.join("DSC_0100.NEF.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+          xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+          xmlns:dc="http://purl.org/dc/elements/1.1/"
+          xmlns:lr="http://ns.adobe.com/lightroom/1.0/"
+          xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+          xmlns:mudroom="https://mudroom.dev/ns/1.0/">
+  <rdf:Description rdf:about=""
+   xmp:Rating="5"
+   xmp:Label="Green"
+   mudroom:Flag="pick"
+   photoshop:City="Kyoto">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Bamboo Grove</rdf:li></rdf:Alt></dc:title>
+   <lr:hierarchicalSubject><rdf:Bag><rdf:li>Trip|Japan|Kyoto</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+    )
+    .unwrap();
+
+    // Seed Canonical JSON from XMP
+    let canon_seed = tmp.path().join("seed.mudroom.cat.json");
+    let seed_out = Command::new(bin())
+        .args(["catalog", "convert"])
+        .arg(&media_dir)
+        .arg(&canon_seed)
+        .args(["--from", "xmp", "--to", "canonical", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        seed_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed_out.stderr)
+    );
+
+    // Export Canonical -> all 6 ecosystem formats via CLI
+    let lr_db = tmp.path().join("out.lrcat");
+    let c1_db = tmp.path().join("out.cocatalogdb");
+    let dt_db = tmp.path().join("library.db");
+    let dk_db = tmp.path().join("digikam4.db");
+    let pm_dir = tmp.path().join("pm_xmp");
+    let ap_dir = tmp.path().join("apple_export");
+
+    for (dst, to_fmt, extra) in [
+        (&lr_db, "lightroom", vec!["--allow-db-copy-write"]),
+        (&c1_db, "capture-one", vec!["--allow-db-copy-write"]),
+        (&dt_db, "darktable", vec!["--allow-db-copy-write"]),
+        (&dk_db, "digikam", vec!["--allow-db-copy-write"]),
+        (&pm_dir, "photo-mechanic", vec![]),
+        (&ap_dir, "apple-photos", vec![]),
+    ] {
+        let mut cmd = Command::new(bin());
+        cmd.args(["catalog", "convert"])
+            .arg(&canon_seed)
+            .arg(dst)
+            .args(["--from", "canonical", "--to", to_fmt, "--json"]);
+        for flag in extra {
+            cmd.arg(flag);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "convert to {to_fmt} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rep["import"]["assets_processed"], 1);
+    }
+
+    // Inspect, verify, and convert each of the 6 formats back to Canonical (testing path inference + explicit --from)
+    for (idx, (src, from_fmt)) in [
+        (&lr_db, "lightroom"),
+        (&c1_db, "capture-one"),
+        (&dt_db, "darktable"),
+        (&dk_db, "digikam"),
+        (&pm_dir, "photo-mechanic"),
+        (&ap_dir, "apple-photos"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let insp = Command::new(bin())
+            .args(["catalog", "inspect"])
+            .arg(src)
+            .args(["--from", from_fmt, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            insp.status.success(),
+            "inspect {from_fmt} failed: {}",
+            String::from_utf8_lossy(&insp.stderr)
+        );
+        let insp_v: Value = serde_json::from_slice(&insp.stdout).unwrap();
+        assert_eq!(insp_v["assets"], 1);
+
+        let ver = Command::new(bin())
+            .args(["catalog", "verify"])
+            .arg(src)
+            .args(["--from", from_fmt, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            ver.status.success(),
+            "verify {from_fmt} failed: {}",
+            String::from_utf8_lossy(&ver.stderr)
+        );
+        let ver_v: Value = serde_json::from_slice(&ver.stdout).unwrap();
+        assert_eq!(ver_v["ok"], true);
+
+        let back_canon = tmp.path().join(format!("back_{idx}.mudroom.cat.json"));
+        let conv_back = Command::new(bin())
+            .args(["catalog", "convert"])
+            .arg(src)
+            .arg(&back_canon)
+            .args(["--from", from_fmt, "--to", "canonical", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            conv_back.status.success(),
+            "convert back from {from_fmt} failed: {}",
+            String::from_utf8_lossy(&conv_back.stderr)
+        );
+        let back_v: Value = serde_json::from_slice(&conv_back.stdout).unwrap();
+        assert_eq!(back_v["import"]["assets_processed"], 1);
+    }
+
+    // Cross-ecosystem CLI conversion: darktable library.db (inferred) -> digikam4.db (inferred)
+    let dt_to_dk = tmp.path().join("cross").join("digikam4.db");
+    let cross = Command::new(bin())
+        .args(["catalog", "convert"])
+        .arg(&dt_db)
+        .arg(&dt_to_dk)
+        .args(["--allow-db-copy-write", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        cross.status.success(),
+        "darktable -> digikam failed: {}",
+        String::from_utf8_lossy(&cross.stderr)
+    );
+    let cross_v: Value = serde_json::from_slice(&cross.stdout).unwrap();
+    assert_eq!(cross_v["source_format"], "darktable");
+    assert_eq!(
+        cross_v["target_format"],
+        serde_json::to_value(mudroom_catalog::CatalogFormat::DigiKam).unwrap()
+    );
+}
+
+#[test]
+fn cli_catalog_search_checkout_sync_and_secret_redaction() {
+    let tmp = TempDir::new().unwrap();
+    let hub_dir = tmp.path().join("hub").join(".mudroom").join("catalog");
+    fs::create_dir_all(&hub_dir).unwrap();
+    let hub_uri = EndpointUri::parse(&format!("file://{}", hub_dir.display())).unwrap();
+    let hub = TransportCatalogStore::open(&hub_uri, "cli-sync-shoot").unwrap();
+
+    let aid1 = AssetId(blake3::hash(b"cli-kyoto-asset-1"));
+    let mut seed_clock = HlcClock::new(ActorId::parse("hub-seed").unwrap(), 1_700_000_000_000);
+    let seed_events = vec![
+        CatalogEvent::new(
+            seed_clock.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: aid1,
+                byte_len: Some(25_000_000),
+                format: Some("RAF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            seed_clock.tick(1_700_000_000_002),
+            CatalogOp::SetTitle {
+                asset_id: aid1,
+                title: Some("Arashiyama Morning".to_owned()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            seed_clock.tick(1_700_000_000_003),
+            CatalogOp::AddTag {
+                asset_id: aid1,
+                tag: TagPath::parse("Trip|Japan|Kyoto").unwrap(),
+            },
+        )
+        .unwrap(),
+    ];
+    hub.append_events(&seed_events).unwrap();
+
+    // 1. `mudroom catalog checkout --hub file://... --offline`
+    let local_dir = tmp.path().join("field-checkout");
+    let co_out = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(&local_dir)
+        .args([
+            "--hub",
+            hub_uri.as_str(),
+            "--offline",
+            "--actor",
+            "field-cli",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        co_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&co_out.stderr)
+    );
+    let co_json: Value = serde_json::from_slice(&co_out.stdout).unwrap();
+    assert_eq!(co_json["mode"], "offline");
+    assert_eq!(co_json["assets"], 1);
+    assert_eq!(co_json["pending_local_events"], 0);
+
+    // 2. `mudroom catalog search` before & after deleting disposable SQLite cache
+    let search_before = Command::new(bin())
+        .args(["catalog", "search", "Kyoto", "--catalog"])
+        .arg(&local_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        search_before.status.success(),
+        "{}",
+        String::from_utf8_lossy(&search_before.stderr)
+    );
+    let sb_json: Value = serde_json::from_slice(&search_before.stdout).unwrap();
+    assert_eq!(sb_json["backend"], "sqlite_fts5");
+    assert_eq!(sb_json["total"], 1);
+
+    let cache_file = local_dir.join(CATALOG_CACHE_DB_NAME);
+    assert!(cache_file.is_file());
+    fs::remove_file(&cache_file).unwrap();
+
+    let search_after = Command::new(bin())
+        .args(["catalog", "search", "Kyoto", "--catalog"])
+        .arg(&local_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        search_after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&search_after.stderr)
+    );
+    let sa_json: Value = serde_json::from_slice(&search_after.stdout).unwrap();
+    assert_eq!(sb_json["hits"], sa_json["hits"]);
+
+    // 3. Offline edit -> `mudroom catalog sync` -> idempotent second sync
+    let mut field_clock = HlcClock::new(ActorId::parse("field-cli").unwrap(), 1_700_000_020_000);
+    let aid2 = AssetId(blake3::hash(b"cli-field-new-asset-2"));
+    let field_ev = CatalogEvent::new(
+        field_clock.tick(1_700_000_020_001),
+        CatalogOp::UpsertAsset {
+            asset_id: aid2,
+            byte_len: Some(9_000_000),
+            format: Some("DNG".to_owned()),
+            pair_key: None,
+        },
+    )
+    .unwrap();
+    append_actor_event_ndjson(&local_dir.join(CATALOG_EVENTS_DIR), &field_ev).unwrap();
+
+    let sync1 = Command::new(bin())
+        .args(["catalog", "sync"])
+        .arg(&local_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        sync1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+    let s1_json: Value = serde_json::from_slice(&sync1.stdout).unwrap();
+    assert_eq!(s1_json["pushed_events"], 1);
+    assert_eq!(s1_json["pulled_events"], 0);
+    assert_eq!(s1_json["pending_local_events"], 0);
+    assert_eq!(s1_json["converged"], true);
+    assert_eq!(s1_json["remote_assets"], 2);
+
+    let sync2 = Command::new(bin())
+        .args(["catalog", "sync"])
+        .arg(&local_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(sync2.status.success());
+    let s2_json: Value = serde_json::from_slice(&sync2.stdout).unwrap();
+    assert_eq!(s2_json["pushed_events"], 0);
+    assert_eq!(s2_json["pulled_events"], 0);
+
+    // 4. Secret hygiene: Postgres password in URI and --pg-password-env must NEVER leak in stderr/stdout
+    let fail_pg = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(tmp.path().join("pg-fail"))
+        .args([
+            "--hub",
+            "postgres://alice:CliUriSecret99@127.0.0.1:1/mudroom?sslmode=disable",
+            "--pg-password-env",
+            "MUDROOM_TEST_PG_PW",
+            "--json",
+        ])
+        .env("MUDROOM_TEST_PG_PW", "CliEnvSecret888")
+        .output()
+        .unwrap();
+    assert!(!fail_pg.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&fail_pg.stdout),
+        String::from_utf8_lossy(&fail_pg.stderr)
+    );
+    assert!(
+        !combined.contains("CliUriSecret99"),
+        "URI secret leaked in CLI output: {combined}"
+    );
+    assert!(
+        !combined.contains("CliEnvSecret888"),
+        "env secret leaked in CLI output: {combined}"
+    );
+    assert!(combined.contains("[REDACTED]"));
+
+    // 5. P1.6: Hierarchical pipe-delimited tag search on --hub file://...
+    let hub_tag_search = Command::new(bin())
+        .args(["catalog", "search", "Trip|Japan|Kyoto", "--hub"])
+        .arg(hub_uri.as_str())
+        .args(["--catalog-id", "cli-sync-shoot", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        hub_tag_search.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hub_tag_search.stderr)
+    );
+    let hts_json: Value = serde_json::from_slice(&hub_tag_search.stdout).unwrap();
+    assert_eq!(hts_json["backend"], "transport");
+    assert_eq!(hts_json["total"], 1);
+
+    // 6. P2.1: Negative --min-rating -1 accepted; out-of-range --min-rating 9 rejected
+    let neg_rating = Command::new(bin())
+        .args(["catalog", "search", "", "--catalog"])
+        .arg(&local_dir)
+        .args(["--min-rating", "-1", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        neg_rating.status.success(),
+        "{}",
+        String::from_utf8_lossy(&neg_rating.stderr)
+    );
+    let bad_rating = Command::new(bin())
+        .args(["catalog", "search", "", "--catalog"])
+        .arg(&local_dir)
+        .args(["--min-rating", "9", "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad_rating.status.success());
+
+    // 7. P3.1: --cache-db existing.db --rebuild without --catalog/--hub reports clear error
+    let rebuild_err = Command::new(bin())
+        .args(["catalog", "search", "Kyoto", "--cache-db"])
+        .arg(local_dir.join(CATALOG_CACHE_DB_NAME))
+        .args(["--rebuild", "--json"])
+        .output()
+        .unwrap();
+    assert!(!rebuild_err.status.success());
+    let rebuild_stderr = String::from_utf8_lossy(&rebuild_err.stderr);
+    assert!(
+        rebuild_stderr.contains("cannot rebuild cache database"),
+        "unexpected stderr: {rebuild_stderr}"
+    );
+}
+
+#[test]
+fn cli_catalog_checkout_source_seeds_syncable_events_and_respects_force() {
+    let tmp = TempDir::new().unwrap();
+    let lrcat = create_min_lrcat(tmp.path());
+
+    // --source conflicts_with --hub
+    let conflict = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(tmp.path().join("bad-co"))
+        .args(["--source"])
+        .arg(&lrcat)
+        .args(["--hub", "file:///tmp/unused"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    // P1.5: checkout --source <lrcat> --offline synthesizes pending events that sync to an empty hub
+    let seeded_dir = tmp.path().join("seeded-co");
+    let co = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(&seeded_dir)
+        .args(["--source"])
+        .arg(&lrcat)
+        .args(["--offline", "--actor", "seed-laptop", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        co.status.success(),
+        "{}",
+        String::from_utf8_lossy(&co.stderr)
+    );
+    let co_v: Value = serde_json::from_slice(&co.stdout).unwrap();
+    assert_eq!(co_v["assets"], 1);
+    assert!(co_v["pending_local_events"].as_u64().unwrap() > 0);
+
+    let empty_hub_dir = tmp
+        .path()
+        .join("empty-hub")
+        .join(".mudroom")
+        .join("catalog");
+    fs::create_dir_all(&empty_hub_dir).unwrap();
+    let empty_hub_uri = format!("file://{}", empty_hub_dir.display());
+    let synced = Command::new(bin())
+        .args(["catalog", "sync"])
+        .arg(&seeded_dir)
+        .args(["--hub", &empty_hub_uri, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+    let synced_v: Value = serde_json::from_slice(&synced.stdout).unwrap();
+    assert_eq!(synced_v["converged"], true);
+    assert_eq!(synced_v["remote_assets"], 1);
+    assert!(synced_v["pushed_events"].as_u64().unwrap() > 0);
+    assert_eq!(synced_v["pending_local_events"], 0);
+
+    // P2.8: re-checkout into existing dir fails without --force, succeeds with --force
+    let no_force = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(&seeded_dir)
+        .args(["--offline", "--json"])
+        .output()
+        .unwrap();
+    assert!(!no_force.status.success());
+
+    let with_force = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(&seeded_dir)
+        .args(["--offline", "--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        with_force.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_force.stderr)
+    );
+    let wf_v: Value = serde_json::from_slice(&with_force.stdout).unwrap();
+    assert_eq!(wf_v["assets"], 0);
+    assert_eq!(wf_v["pending_local_events"], 0);
 }
