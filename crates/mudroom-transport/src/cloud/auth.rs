@@ -138,13 +138,20 @@ struct TokenResp {
     access_token: String,
     expires_in: Option<u64>,
     token_type: Option<String>,
+    refresh_token: Option<String>,
 }
 
-/// Thread-safe OAuth2 access-token cache with expiry margin and single-flight refresh lock.
+struct OAuth2State {
+    token: Option<(Arc<str>, Instant)>,
+    refresh_token: String,
+}
+
+/// Thread-safe OAuth2 access-token cache with expiry margin, refresh-token rotation,
+/// and single-flight refresh lock.
 pub struct OAuth2Cache {
     agent: Agent,
     creds: OAuth2Credentials,
-    state: Mutex<Option<(Arc<str>, Instant)>>,
+    state: Mutex<OAuth2State>,
 }
 impl fmt::Debug for OAuth2Cache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -159,36 +166,43 @@ impl OAuth2Cache {
             return Err(bad_cfg("OAuth2 client_id and refresh_token required"));
         }
         let agent = build_agent(timeout, false, Some(0));
+        let refresh_token = creds.refresh_token.clone();
         Ok(Self {
             agent,
             creds,
-            state: Mutex::new(None),
+            state: Mutex::new(OAuth2State {
+                token: None,
+                refresh_token,
+            }),
         })
     }
     pub fn access_token(&self) -> Result<Arc<str>> {
         let mut g = lock(&self.state);
-        if let Some((t, exp)) = g.as_ref()
+        if let Some((t, exp)) = g.token.as_ref()
             && Instant::now() < *exp
         {
             return Ok(Arc::clone(t));
         }
-        let (tok, exp) = self.exchange()?;
-        *g = Some((Arc::clone(&tok), exp));
+        let (tok, exp, next_rt) = self.exchange(&g.refresh_token)?;
+        if let Some(rt) = next_rt {
+            g.refresh_token = rt;
+        }
+        g.token = Some((Arc::clone(&tok), exp));
         Ok(tok)
     }
     pub fn invalidate(&self, stale: &str) {
         let mut g = lock(&self.state);
-        if g.as_ref().is_some_and(|(t, _)| t.as_ref() == stale) {
-            *g = None;
+        if g.token.as_ref().is_some_and(|(t, _)| t.as_ref() == stale) {
+            g.token = None;
         }
     }
-    fn exchange(&self) -> Result<(Arc<str>, Instant)> {
+    fn exchange(&self, refresh_token: &str) -> Result<(Arc<str>, Instant, Option<String>)> {
         let c = &self.creds;
         let mut form = form_urlencoded::Serializer::new(String::new());
         form.append_pair("grant_type", "refresh_token")
             .append_pair("client_id", &c.client_id)
             .append_pair("client_secret", &c.client_secret)
-            .append_pair("refresh_token", &c.refresh_token);
+            .append_pair("refresh_token", refresh_token);
         if let Some(sc) = &c.scope {
             form.append_pair("scope", sc);
         }
@@ -222,9 +236,15 @@ impl OAuth2Cache {
             )));
         }
         let tok = safe_val(&tr.access_token, "OAuth2 access_token")?;
+        let next_rt = tr
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| safe_val(s, "OAuth2 refresh_token").map(str::to_owned))
+            .transpose()?;
         let ttl = Duration::from_secs(tr.expires_in.unwrap_or(3600).min(86_400 * 365));
         let usable = ttl.checked_sub(c.expiry_margin).unwrap_or(ttl / 2);
-        Ok((Arc::from(tok), Instant::now() + usable))
+        Ok((Arc::from(tok), Instant::now() + usable, next_rt))
     }
 }
 

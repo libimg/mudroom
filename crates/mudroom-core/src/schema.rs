@@ -13,6 +13,11 @@ pub const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_CLOUD_PART_BYTES: usize = 8 * 1024 * 1024;
 /// Google Drive resumable upload chunk granularity (256 KiB).
 pub const GDRIVE_CHUNK_ALIGN: usize = 256 * 1024;
+pub const DEFAULT_BOX_CHUNK_THRESHOLD_BYTES: usize = 20 * 1024 * 1024;
+pub const DEFAULT_ONEDRIVE_CHUNK_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+/// Default OneDrive upload-session fragment size (5 MiB = 16 * 320 KiB, matching Graph alignment).
+pub const DEFAULT_ONEDRIVE_CHUNK_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_ONEDRIVE_CHUNK_BYTES: usize = 60 * 1024 * 1024;
 pub const MAX_CLOUD_RETRIES: u32 = 10;
 pub const MAX_CONCURRENCY: usize = 32;
 pub const BYTES_PER_MB: u64 = 1_000_000;
@@ -569,6 +574,87 @@ impl DropboxConfig {
     }
 }
 
+/// Box Content API v2 endpoint config (env var names only, no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BoxConfig {
+    pub endpoint: Option<String>,
+    pub upload_endpoint: Option<String>,
+    pub token_env: String,
+    pub oauth: OAuth2EnvConfig,
+    /// Minimum file size for Box chunked `upload_sessions` (default 20 MiB).
+    #[serde(deserialize_with = "de_bytes_usize")]
+    pub chunk_threshold_bytes: usize,
+    pub page_limit: u32,
+    pub use_marker: bool,
+}
+impl Default for BoxConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            upload_endpoint: None,
+            token_env: "MUDROOM_BOX_TOKEN".into(),
+            oauth: Default::default(),
+            chunk_threshold_bytes: DEFAULT_BOX_CHUNK_THRESHOLD_BYTES,
+            page_limit: 1000,
+            use_marker: true,
+        }
+    }
+}
+impl BoxConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_http_opt(self.endpoint.as_deref(), "cloud.box.endpoint")?;
+        check_http_opt(self.upload_endpoint.as_deref(), "cloud.box.upload_endpoint")?;
+        validate_env_name(&self.token_env)?;
+        if self.chunk_threshold_bytes == 0 {
+            return Err(bad_cfg("cloud.box.chunk_threshold_bytes must be >= 1"));
+        }
+        if !(1..=1000).contains(&self.page_limit) {
+            return Err(bad_cfg("cloud.box.page_limit must be 1..=1000"));
+        }
+        self.oauth.validate("cloud.box.oauth")
+    }
+}
+
+/// Microsoft Graph OneDrive endpoint config (env var names only, no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OneDriveConfig {
+    pub endpoint: Option<String>,
+    pub token_env: String,
+    pub oauth: OAuth2EnvConfig,
+    /// Minimum file size for `createUploadSession` (default 4 MiB).
+    #[serde(deserialize_with = "de_bytes_usize")]
+    pub chunk_threshold_bytes: usize,
+    /// Upload-session fragment size (default 5 MiB = 16 * 320 KiB; Graph max 60 MiB).
+    #[serde(deserialize_with = "de_bytes_usize")]
+    pub chunk_size_bytes: usize,
+}
+impl Default for OneDriveConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            token_env: "MUDROOM_ONEDRIVE_TOKEN".into(),
+            oauth: Default::default(),
+            chunk_threshold_bytes: DEFAULT_ONEDRIVE_CHUNK_THRESHOLD_BYTES,
+            chunk_size_bytes: DEFAULT_ONEDRIVE_CHUNK_BYTES,
+        }
+    }
+}
+impl OneDriveConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_http_opt(self.endpoint.as_deref(), "cloud.onedrive.endpoint")?;
+        validate_env_name(&self.token_env)?;
+        if self.chunk_threshold_bytes == 0 {
+            return Err(bad_cfg("cloud.onedrive.chunk_threshold_bytes must be >= 1"));
+        }
+        if !(1..=MAX_ONEDRIVE_CHUNK_BYTES).contains(&self.chunk_size_bytes) {
+            return Err(bad_cfg("cloud.onedrive.chunk_size_bytes must be 1..=60MiB"));
+        }
+        self.oauth.validate("cloud.onedrive.oauth")
+    }
+}
+
 /// Shared cloud transport settings and per-provider auth env-var bindings (no raw secrets).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -583,6 +669,9 @@ pub struct CloudConfig {
     pub azure: AzureConfig,
     pub gdrive: GDriveConfig,
     pub dropbox: DropboxConfig,
+    #[serde(rename = "box")]
+    pub box_drive: BoxConfig,
+    pub onedrive: OneDriveConfig,
 }
 impl Default for CloudConfig {
     fn default() -> Self {
@@ -594,6 +683,8 @@ impl Default for CloudConfig {
             azure: Default::default(),
             gdrive: Default::default(),
             dropbox: Default::default(),
+            box_drive: Default::default(),
+            onedrive: Default::default(),
         }
     }
 }
@@ -609,7 +700,9 @@ impl CloudConfig {
         self.gcs.validate()?;
         self.azure.validate()?;
         self.gdrive.validate()?;
-        self.dropbox.validate()
+        self.dropbox.validate()?;
+        self.box_drive.validate()?;
+        self.onedrive.validate()
     }
 }
 

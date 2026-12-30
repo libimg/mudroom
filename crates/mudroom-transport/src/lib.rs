@@ -27,8 +27,9 @@ use mudroom_core::{
 use tempfile::NamedTempFile;
 
 pub use cloud::{
-    AzureAuth, AzureEndpoint, CloudOptions, DropboxEndpoint, GDriveEndpoint, GcsEndpoint,
-    OAuth2Cache, OAuth2Credentials, S3Endpoint, SigV4Signer, TokenProvider,
+    AzureAuth, AzureEndpoint, BoxEndpoint, CloudOptions, DropboxEndpoint, GDriveEndpoint,
+    GcsEndpoint, OAuth2Cache, OAuth2Credentials, OneDriveEndpoint, S3Endpoint, SigV4Signer,
+    TokenProvider,
 };
 pub use endpoint::*;
 pub use engine::{BatchTransferRequest, RemotePreviewReport, TransferRequest, TransportEngine};
@@ -91,6 +92,16 @@ pub fn open_source_with(
             &cloud.dropbox,
             opts(),
         )?)),
+        EndpointScheme::Box => Ok(Arc::new(BoxEndpoint::new(
+            uri.clone(),
+            &cloud.box_drive,
+            opts(),
+        )?)),
+        EndpointScheme::OneDrive => Ok(Arc::new(OneDriveEndpoint::new(
+            uri.clone(),
+            &cloud.onedrive,
+            opts(),
+        )?)),
         EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
         EndpointScheme::Smb => Ok(Arc::new(SmbEndpoint::new(uri.clone(), nas.smb.clone())?)),
         _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
@@ -121,6 +132,16 @@ pub fn open_dest_with(
         EndpointScheme::Dropbox => Ok(Arc::new(DropboxEndpoint::new(
             uri.clone(),
             &cloud.dropbox,
+            opts(),
+        )?)),
+        EndpointScheme::Box => Ok(Arc::new(BoxEndpoint::new(
+            uri.clone(),
+            &cloud.box_drive,
+            opts(),
+        )?)),
+        EndpointScheme::OneDrive => Ok(Arc::new(OneDriveEndpoint::new(
+            uri.clone(),
+            &cloud.onedrive,
             opts(),
         )?)),
         EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
@@ -203,7 +224,7 @@ pub(crate) fn is_img_retryable(e: &ImgError) -> bool {
 pub(crate) fn img_err(ctx: &str, e: ImgError) -> TransferError {
     match e {
         ImgError::Cancelled { reason } => TransferError::Cancelled(reason),
-        ImgError::IoError { message, .. } if message.starts_with(ETAG_CHANGED) => {
+        ImgError::IoError { message, .. } if is_etag_changed_msg(&message) => {
             TransferError::EtagChanged(message)
         }
         ImgError::IoError {
@@ -212,6 +233,13 @@ pub(crate) fn img_err(ctx: &str, e: ImgError) -> TransferError {
         } => TransferError::NotFound(format!("{ctx}: {e}")),
         other => TransferError::Io(format!("{ctx}: {other}"), is_img_retryable(&other)),
     }
+}
+fn is_etag_changed_msg(msg: &str) -> bool {
+    let bare = msg
+        .strip_prefix("MultiSink::pump_reader: ")
+        .or_else(|| msg.strip_prefix("HeaderRing::fill_from_reader: "))
+        .unwrap_or(msg);
+    bare.starts_with(ETAG_CHANGED)
 }
 pub(crate) fn to_img_io(io_kind: IoErrorKind, message: String, offset: Option<u64>) -> ImgError {
     ImgError::IoError {

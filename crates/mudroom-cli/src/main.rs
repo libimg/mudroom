@@ -135,6 +135,23 @@ struct CloudArgs {
     dropbox_token_env: Option<String>,
     #[arg(long)]
     dropbox_oauth_token_url: Option<String>,
+    /// Custom Box Content API v2 endpoint URL (default `https://api.box.com`).
+    #[arg(long)]
+    box_endpoint: Option<String>,
+    /// Custom Box upload base URL (default `https://upload.box.com/api`).
+    #[arg(long)]
+    box_upload_endpoint: Option<String>,
+    #[arg(long)]
+    box_token_env: Option<String>,
+    #[arg(long)]
+    box_oauth_token_url: Option<String>,
+    /// Custom Microsoft Graph OneDrive base URL (default `https://graph.microsoft.com/v1.0`).
+    #[arg(long)]
+    onedrive_endpoint: Option<String>,
+    #[arg(long)]
+    onedrive_token_env: Option<String>,
+    #[arg(long)]
+    onedrive_oauth_token_url: Option<String>,
     /// Multipart/resumable/block upload part size (default 8MiB).
     #[arg(long, value_parser = parse_bytes)]
     cloud_part_size: Option<u64>,
@@ -181,6 +198,16 @@ impl CloudArgs {
         set_opt(
             &mut c.dropbox.oauth.token_url,
             &self.dropbox_oauth_token_url,
+        );
+        set_opt(&mut c.box_drive.endpoint, &self.box_endpoint);
+        set_opt(&mut c.box_drive.upload_endpoint, &self.box_upload_endpoint);
+        set(&mut c.box_drive.token_env, &self.box_token_env);
+        set_opt(&mut c.box_drive.oauth.token_url, &self.box_oauth_token_url);
+        set_opt(&mut c.onedrive.endpoint, &self.onedrive_endpoint);
+        set(&mut c.onedrive.token_env, &self.onedrive_token_env);
+        set_opt(
+            &mut c.onedrive.oauth.token_url,
+            &self.onedrive_oauth_token_url,
         );
         if let Some(ps) = self.cloud_part_size {
             c.part_size = usize::try_from(ps).context("cloud_part_size overflow")?;

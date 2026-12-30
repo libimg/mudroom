@@ -1,10 +1,14 @@
-//! Shared cloud REST/auth layer and `s3://`, `gs://`, `az://`, `gdrive://`, and `dropbox://` adapters.
+//! Shared cloud REST/auth layer and object-storage / cloud-drive adapters
+//! (`s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`).
 
 pub mod auth;
 pub mod azure;
+pub mod box_drive;
+mod drive_io;
 pub mod dropbox;
 pub mod gcs;
 pub mod gdrive;
+pub mod onedrive;
 pub mod s3;
 
 use std::collections::HashSet;
@@ -37,8 +41,8 @@ pub use auth::{
     SignInput as SigV4Input, TokenProvider, UNSIGNED_PAYLOAD,
 };
 pub use {
-    azure::AzureEndpoint, dropbox::DropboxEndpoint, gcs::GcsEndpoint, gdrive::GDriveEndpoint,
-    s3::S3Endpoint,
+    azure::AzureEndpoint, box_drive::BoxEndpoint, dropbox::DropboxEndpoint, gcs::GcsEndpoint,
+    gdrive::GDriveEndpoint, onedrive::OneDriveEndpoint, s3::S3Endpoint,
 };
 
 pub(crate) const MAX_LIST_PAGES: usize = 10_000;

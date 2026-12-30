@@ -85,6 +85,8 @@ pub enum EndpointScheme {
     Az,
     Gdrive,
     Dropbox,
+    Box,
+    OneDrive,
     Sftp,
 }
 impl EndpointScheme {
@@ -97,7 +99,13 @@ impl EndpointScheme {
     pub const fn is_cloud(self) -> bool {
         matches!(
             self,
-            Self::S3 | Self::Gs | Self::Az | Self::Gdrive | Self::Dropbox
+            Self::S3
+                | Self::Gs
+                | Self::Az
+                | Self::Gdrive
+                | Self::Dropbox
+                | Self::Box
+                | Self::OneDrive
         )
     }
     pub const fn is_remote(self) -> bool {
@@ -127,13 +135,23 @@ pub struct SmbLocation {
     pub path: String,
 }
 
-/// Parsed cloud coordinates from `s3://`, `gs://`, `az://`, `gdrive://`, or `dropbox://`.
+/// Target drive parsed from an `onedrive://` URI.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OneDriveTarget {
+    Me,
+    Drive(String),
+}
+
+/// Parsed cloud coordinates from `s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`,
+/// or `onedrive://`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CloudLocation {
     pub scheme: EndpointScheme,
-    /// Storage account name (`Some` for `az://<account>/<container>[/<prefix>]`).
+    /// Storage account (`az://`) or `"drives"` discriminator (`onedrive://drives/<id>` / `<id>`).
     pub account: Option<String>,
-    /// Bucket (`s3://`, `gs://`), container (`az://`), drive (`gdrive://`), or `"root"` (`dropbox://`).
+    /// Bucket (`s3://`, `gs://`), container (`az://`), drive (`gdrive://`, `onedrive://`),
+    /// `"root"` (`dropbox://`), or folder ID (`box://`).
     pub bucket: String,
     /// Decoded key prefix without leading or trailing slashes (`""` at root).
     pub prefix: String,
@@ -234,6 +252,34 @@ fn parse_cloud_location(sc: EndpointScheme, url: &Url) -> Result<CloudLocation> 
             (None, drive, &segs[..])
         }
         EndpointScheme::Dropbox => (None, host.to_owned(), &segs[..]),
+        EndpointScheme::Box => {
+            let ok = host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+            if !ok {
+                return Err(bad(format!("invalid box:// folder id '{host}'")));
+            }
+            let id = if host.eq_ignore_ascii_case("root") {
+                "0".to_owned()
+            } else {
+                host.to_owned()
+            };
+            (None, id, &segs[..])
+        }
+        EndpointScheme::OneDrive => {
+            let dec = percent_decode_utf8(host).map_err(bad)?;
+            validate_single_segment(&dec)?;
+            if dec.eq_ignore_ascii_case("me") {
+                (None, "me".to_owned(), &segs[..])
+            } else if dec.eq_ignore_ascii_case("drives") {
+                let Some((id, rest)) = segs.split_first() else {
+                    return Err(bad("onedrive://drives requires a drive id".into()));
+                };
+                (Some("drives".to_owned()), id.clone(), rest)
+            } else {
+                (Some("drives".to_owned()), dec, &segs[..])
+            }
+        }
         _ => return Err(bad(format!("not a cloud URI: {url}"))),
     };
     Ok(CloudLocation {
@@ -366,6 +412,29 @@ impl EndpointUri {
     }
     pub fn cloud_location(&self) -> Result<CloudLocation> {
         parse_cloud_location(self.scheme(), &self.0)
+    }
+    /// Parse `box://<folder_id_or_root>[/<prefix>]` into `(folder_id, prefix)` (`root` -> `"0"`).
+    pub fn box_location(&self) -> Result<(String, String)> {
+        if self.scheme() != EndpointScheme::Box {
+            return Err(TransferError::InvalidUri(format!("not box://: {self}")));
+        }
+        let loc = self.cloud_location()?;
+        Ok((loc.bucket, loc.prefix))
+    }
+    /// Parse `onedrive://me[/<prefix>]`, `onedrive://drives/<id>[/<prefix>]`, or
+    /// `onedrive://<drive_id>[/<prefix>]` into `(target, prefix)`.
+    pub fn onedrive_location(&self) -> Result<(OneDriveTarget, String)> {
+        if self.scheme() != EndpointScheme::OneDrive {
+            return Err(TransferError::InvalidUri(format!(
+                "not onedrive://: {self}"
+            )));
+        }
+        let loc = self.cloud_location()?;
+        let target = match loc.account {
+            None => OneDriveTarget::Me,
+            Some(_) => OneDriveTarget::Drive(loc.bucket),
+        };
+        Ok((target, loc.prefix))
     }
     pub fn file_path_str(&self) -> Result<String> {
         if self.scheme() != EndpointScheme::File {
