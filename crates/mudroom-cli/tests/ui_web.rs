@@ -97,6 +97,21 @@ fn spawn_web_ui(
             break rest.trim().trim_end_matches('/').to_owned();
         }
     };
+    thread::spawn(move || {
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+            sink.clear();
+        }
+    });
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut err_reader = BufReader::new(stderr);
+            let mut sink = String::new();
+            while err_reader.read_line(&mut sink).unwrap_or(0) > 0 {
+                sink.clear();
+            }
+        });
+    }
     (ChildGuard(child), url)
 }
 

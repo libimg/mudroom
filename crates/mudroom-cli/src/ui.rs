@@ -90,7 +90,8 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
     let bound = server.addr();
     let url = browsable_url(bound);
     if json {
-        println!(
+        let _ = writeln!(
+            std::io::stdout(),
             "{}",
             serde_json::to_string(&serde_json::json!({
                 "url": url,
@@ -99,14 +100,19 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
             }))?
         );
     } else {
-        println!("Mudroom Web UI listening on {url}");
+        let _ = writeln!(std::io::stdout(), "Mudroom Web UI listening on {url}");
         if url != format!("http://{bound}/") {
-            println!("Bound socket: {bound}");
+            let _ = writeln!(std::io::stdout(), "Bound socket: {bound}");
         }
-        println!("Serving PWA bundle from {}", pwa_dir.display());
+        let _ = writeln!(
+            std::io::stdout(),
+            "Serving PWA bundle from {}",
+            pwa_dir.display()
+        );
     }
     if !args.bind.is_loopback() && args.auth_token_env.is_none() {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "warning: serving remotely without --auth-token-env; anyone reachable on {} can trigger transfers",
             args.bind
         );
