@@ -549,6 +549,11 @@ status = "implemented"
 priority = 0
 paths = [
   "specs/feature-map.toml",
+  "specs/README.md",
+  "specs/architecture.md",
+  "specs/adapters.md",
+  "specs/people-search.md",
+  "specs/search-and-tags.md",
   "verifiers/README.md",
   "verifiers/_cargo_env.sh",
   "verifiers/doctor.sh",

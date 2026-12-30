@@ -67,8 +67,16 @@ bash verifiers/test.sh --fast
    without a tracked reference in non-doc comments, and guards against internal
    references in OSS files.
 6. **Documentation link & path integrity:** Verifies `README.md`, `docs/SPEC.md`,
-   `docs/ADAPTERS.md`, `verifiers/README.md`, and `specs/feature-map.toml` exist,
-   are non-empty, and contain no broken relative Markdown links or dead paths.
+   `docs/ADAPTERS.md`, `specs/README.md`, `specs/architecture.md`,
+   `specs/adapters.md`, `verifiers/README.md`, and `specs/feature-map.toml`
+   exist, are non-empty, and contain no broken relative Markdown links or dead
+   paths.
+7. **Specs lifecycle & index parity (`specs-index-sync`):** Enforces that
+   every `specs/*.md` (other than `specs/README.md`) uses lowercase kebab-case
+   `<slug>.md`, starts with valid single-line YAML frontmatter (`title`,
+   `status`, `summary`, `updated`) where `status` is one of `draft`, `review`,
+   `active`, or `landed`, and has an exact 1:1 synchronized row under the
+   matching `### <status>` index table in `specs/README.md`.
 
 ## Environment Overrides
 

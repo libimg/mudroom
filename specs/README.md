@@ -1,0 +1,75 @@
+# Mudroom Specifications (`specs/`)
+
+`specs/` is the canonical home for all Mudroom specifications, architecture
+designs, and living contracts (replacing legacy `docs/`). All files here stay
+strictly open-source pure with zero internal hosts, paths, handles, or secrets.
+
+## Frontmatter Schema
+
+Every `specs/<slug>.md` starts with minimal YAML frontmatter as its source of
+truth:
+
+```yaml
+---
+title: Human-Readable Spec Title
+status: draft
+summary: One-line description of scope and outcome.
+updated: YYYY-MM-DD
+---
+```
+
+Key       | Required | Meaning
+--------- | -------- | -------------------------------------------------
+`title`   | Yes      | Concise, single-line specification title.
+`status`  | Yes      | One of `draft`, `review`, `active`, or `landed`.
+`summary` | Yes      | Single-line summary matching the index row below.
+`updated` | Yes      | Last substantive edit date (`YYYY-MM-DD`).
+
+## Lifecycle States
+
+Specs are living documents and may be updated at any stage as the system
+evolves:
+
+-   **`draft`** — Needs fleshing out (early ideas, stubs, and incomplete
+    designs).
+-   **`review`** — Fleshed out and awaiting review or open design decisions.
+-   **`active`** — Approved and currently in progress.
+-   **`landed`** — Shipped living specs and contracts, edited freely as behavior
+    changes.
+
+Keep each spec's frontmatter `status` and its section below in sync (enforced by
+`verifiers/doctor.sh --strict`).
+
+## Priority Legend
+
+Backlog items inside roadmap specs use the following priority markers:
+
+-   **`[P0]`**: Critical / next-up architectural or trust priority.
+-   **`[P1]`**: High-value follow-up once `P0` dependencies land.
+-   **`[P2]`**: Exploratory or lower-urgency capability.
+-   **Human-gated**: Items under `Requires human thinking` require explicit
+    owner sign-off before execution.
+
+## Index
+
+### `draft`
+
+_No specs currently in `draft`._
+
+### `review`
+
+| Spec | Summary | Updated |
+|---|---|---|
+| [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |
+| [`search-and-tags.md`](search-and-tags.md) | Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks. | 2026-12-30 |
+
+### `active`
+
+_No specs currently in `active`._
+
+### `landed`
+
+| Spec | Summary | Updated |
+|---|---|---|
+| [`adapters.md`](adapters.md) | Six-ecosystem bidirectional adapter contract, lossless XMP sidecars, and fidelity/conversion policies. | 2026-12-30 |
+| [`architecture.md`](architecture.md) | Four-stage photo workflow, libimg pure-image boundary, .xmp truth, and rebuildable SQLite/Postgres store. | 2026-12-30 |

@@ -205,6 +205,7 @@ DOCTOR_CHANGED_FILES="${DOCTOR_CHANGED_FILES}" \
 DOCTOR_DIFF_SCOPED="${DOCTOR_DIFF_SCOPED}" \
 VERBOSE="${VERBOSE}" \
 "${PYTHON_BIN}" - "${ROOT}" <<'PY'
+import datetime
 import os
 import pathlib
 import re
@@ -978,11 +979,14 @@ for fp in leak_scan_files:
                 f"forbidden internal reference `{m_leak.group(0)}` in OSS tree",
             )
 
-# --- 6. SPEC.md / ADAPTERS.md / README.md / verifiers/README.md link & path integrity ---
+# --- 6. Specs / README.md / verifiers/README.md link & path integrity ---
 required_docs = (
     "README.md",
     "docs/SPEC.md",
     "docs/ADAPTERS.md",
+    "specs/README.md",
+    "specs/architecture.md",
+    "specs/adapters.md",
     "verifiers/README.md",
     "specs/feature-map.toml",
 )
@@ -1047,6 +1051,234 @@ for dp, dns, fns in os.walk(root):
             add_finding("docs-dead-paths", rel, f"stray merge artifact `{rel}`")
         elif fn.endswith(".md") and fp.stat().st_size == 0:
             add_finding("docs-dead-paths", rel, f"0-byte Markdown file `{rel}`")
+
+# --- 7. specs-index-sync (specs/*.md YAML frontmatter schema & 1:1 bijection with specs/README.md) ---
+specs_dir = root / "specs"
+if specs_dir.is_dir():
+    SPEC_STATUSES = ("draft", "review", "active", "landed")
+    SPEC_REQUIRED_KEYS = ("title", "status", "summary", "updated")
+    spec_slug_re = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+    spec_kv_re = re.compile(r"^([a-z][a-z0-9_-]*):(?:\s+(.*)|\s*)$")
+    spec_date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    spec_files: set[str] = set()
+    spec_meta: dict[str, tuple[str, str, str]] = {}
+
+    for sp in sorted(specs_dir.glob("*.md")):
+        if not sp.is_file() or sp.name == "README.md":
+            continue
+        spec_files.add(sp.name)
+        rel_sp = sp.relative_to(root).as_posix()
+        if not spec_slug_re.match(sp.name):
+            add_finding(
+                "specs-index-sync",
+                rel_sp,
+                f"spec filename `{sp.name}` must be lowercase kebab-case `<slug>.md`",
+            )
+        sp_lines = sp.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if not sp_lines or sp_lines[0].strip() != "---":
+            add_finding("specs-index-sync", f"{rel_sp}:1", "missing opening YAML frontmatter `---`")
+            continue
+        end_idx = None
+        for idx in range(1, len(sp_lines)):
+            if sp_lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is None:
+            add_finding(
+                "specs-index-sync",
+                f"{rel_sp}:1",
+                "unclosed YAML frontmatter (missing closing `---`)",
+            )
+            continue
+        fm: dict[str, str] = {}
+        fm_ok = True
+        for idx in range(1, end_idx):
+            raw_fm = sp_lines[idx]
+            if not raw_fm.strip() or raw_fm.lstrip().startswith("#"):
+                continue
+            m_kv = spec_kv_re.match(raw_fm)
+            if not m_kv:
+                add_finding(
+                    "specs-index-sync",
+                    f"{rel_sp}:{idx + 1}",
+                    f"malformed single-line frontmatter entry `{raw_fm.strip()}`",
+                )
+                fm_ok = False
+                continue
+            k = m_kv.group(1)
+            v = (m_kv.group(2) or "").strip()
+            if k in fm:
+                add_finding(
+                    "specs-index-sync",
+                    f"{rel_sp}:{idx + 1}",
+                    f"duplicate frontmatter key `{k}`",
+                )
+                fm_ok = False
+                continue
+            if v in ("|", "|-", "|+", ">", ">-", ">+"):
+                add_finding(
+                    "specs-index-sync",
+                    f"{rel_sp}:{idx + 1}",
+                    f"frontmatter key `{k}` must be a single-line scalar",
+                )
+                fm_ok = False
+                continue
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1].strip()
+            fm[k] = v
+        for req_k in SPEC_REQUIRED_KEYS:
+            if not fm.get(req_k):
+                add_finding(
+                    "specs-index-sync",
+                    rel_sp,
+                    f"missing or empty required frontmatter key `{req_k}`",
+                )
+                fm_ok = False
+        st = fm.get("status", "")
+        if st and st not in SPEC_STATUSES:
+            add_finding(
+                "specs-index-sync",
+                rel_sp,
+                f"invalid status `{st}` (expected one of {', '.join(SPEC_STATUSES)})",
+            )
+            fm_ok = False
+        upd = fm.get("updated", "")
+        if upd:
+            valid_date = bool(spec_date_re.match(upd))
+            if valid_date:
+                try:
+                    datetime.date.fromisoformat(upd)
+                except ValueError:
+                    valid_date = False
+            if not valid_date:
+                add_finding(
+                    "specs-index-sync",
+                    rel_sp,
+                    f"invalid updated date `{upd}` (expected valid YYYY-MM-DD)",
+                )
+                fm_ok = False
+        if fm_ok:
+            spec_meta[sp.name] = (st, fm["summary"], upd)
+
+    specs_readme = specs_dir / "README.md"
+    if not specs_readme.is_file():
+        add_finding("specs-index-sync", "specs/README.md", "missing specs/README.md index")
+    else:
+        rm_lines = specs_readme.read_text(encoding="utf-8", errors="ignore").splitlines()
+        in_index = False
+        saw_index = False
+        in_fence = False
+        cur_section: str | None = None
+        seen_sections: set[str] = set()
+        indexed: dict[str, tuple[str, str, str, int]] = {}
+        sec_re = re.compile(r"^###\s+`([a-z]+)`\s*$")
+        row_re = re.compile(r"^\|\s*\[`([^`]+)`\]\((?:\./)?([^)]+)\)\s*\|\s*(.*?)\s*\|\s*(\S+)\s*\|$")
+        sep_re = re.compile(r"^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|$")
+        hdr_re = re.compile(r"^\|\s*Spec\s*\|\s*Summary\s*\|\s*Updated\s*\|$")
+        for lineno, raw_rm in enumerate(rm_lines, 1):
+            s_rm = raw_rm.strip()
+            if s_rm.startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            if s_rm == "## Index":
+                in_index = True
+                saw_index = True
+                cur_section = None
+                continue
+            if in_index and s_rm.startswith("## "):
+                in_index = False
+                cur_section = None
+                continue
+            if not in_index:
+                continue
+            if s_rm.startswith("### "):
+                m_sec = sec_re.match(s_rm)
+                if not m_sec or m_sec.group(1) not in SPEC_STATUSES:
+                    add_finding(
+                        "specs-index-sync",
+                        f"specs/README.md:{lineno}",
+                        f"unexpected index section `{s_rm}` (expected ### `draft|review|active|landed`)",
+                    )
+                    cur_section = None
+                else:
+                    cur_section = m_sec.group(1)
+                    if cur_section in seen_sections:
+                        add_finding(
+                            "specs-index-sync",
+                            f"specs/README.md:{lineno}",
+                            f"duplicate index section `{cur_section}`",
+                        )
+                    seen_sections.add(cur_section)
+                continue
+            if s_rm.startswith("|"):
+                if hdr_re.match(s_rm) or sep_re.match(s_rm):
+                    continue
+                m_row = row_re.match(s_rm)
+                if not m_row or cur_section is None:
+                    add_finding(
+                        "specs-index-sync",
+                        f"specs/README.md:{lineno}",
+                        f"malformed spec index row `{s_rm}`",
+                    )
+                    continue
+                label, target, row_summary, row_updated = m_row.groups()
+                if label != target:
+                    add_finding(
+                        "specs-index-sync",
+                        f"specs/README.md:{lineno}",
+                        f"index link label `{label}` does not match target `{target}`",
+                    )
+                if target in indexed:
+                    add_finding(
+                        "specs-index-sync",
+                        f"specs/README.md:{lineno}",
+                        f"duplicate index entry for `{target}` (first at line {indexed[target][3]})",
+                    )
+                    continue
+                indexed[target] = (cur_section, row_summary, row_updated, lineno)
+        if not saw_index:
+            add_finding("specs-index-sync", "specs/README.md", "missing `## Index` heading")
+        else:
+            for req_sec in SPEC_STATUSES:
+                if req_sec not in seen_sections:
+                    add_finding(
+                        "specs-index-sync",
+                        "specs/README.md",
+                        f"missing `### `{req_sec}`` section under `## Index`",
+                    )
+        for name in sorted(spec_files):
+            if name not in indexed:
+                add_finding("specs-index-sync", f"specs/{name}", "missing from specs/README.md index")
+            elif name in spec_meta:
+                st, summ, upd = spec_meta[name]
+                row_sec, row_summ, row_upd, row_ln = indexed[name]
+                if row_sec != st:
+                    add_finding(
+                        "specs-index-sync",
+                        f"specs/README.md:{row_ln}",
+                        f"`{name}` indexed under `{row_sec}` but frontmatter status is `{st}`",
+                    )
+                if row_summ != summ:
+                    add_finding(
+                        "specs-index-sync",
+                        f"specs/README.md:{row_ln}",
+                        f"`{name}` summary mismatch vs frontmatter",
+                    )
+                if row_upd != upd:
+                    add_finding(
+                        "specs-index-sync",
+                        f"specs/README.md:{row_ln}",
+                        f"`{name}` updated mismatch (`{row_upd}` vs frontmatter `{upd}`)",
+                    )
+        for name in sorted(indexed):
+            if name not in spec_files:
+                add_finding(
+                    "specs-index-sync",
+                    f"specs/README.md:{indexed[name][3]}",
+                    f"indexed spec `specs/{name}` does not exist on disk",
+                )
 
 if not findings:
     print("  ✓ All static architecture, feature-map, hygiene, & doc gates passed [STRICT]")

@@ -2,7 +2,7 @@
 
 Fast, local-first, agent-friendly photo ingest and transport engine built on [`libimg`](https://github.com/libimg/libimg).
 
-> **Scope (M1):** This release delivers **transport, watchers, and path transforms only** (plus a minimal SQLite `WAL` checkpoint/`seen` journal for safe resume and restart deduplication). Photo catalog, `FTS5` search, `.xmp` sidecar management, cull, edit, and publish layers are deferred for later waves; see [`docs/SPEC.md`](docs/SPEC.md) and [`docs/ADAPTERS.md`](docs/ADAPTERS.md) for the broader reference design.
+> **Scope:** Mudroom delivers zero-I/O transport/path-transform primitives (`mudroom-core`), 11-backend streaming ingest/sync (`mudroom-transport`), a CRDT + `.xmp` + SQLite/Postgres catalog (`mudroom-catalog`), unified `mudroom` CLI (`mudroom-cli`), and a native `wgpu` + installable `wasm32` PWA (`mudroom-ui`); see [`specs/README.md`](specs/README.md), [`specs/architecture.md`](specs/architecture.md), and [`specs/adapters.md`](specs/adapters.md) for the living specifications.
 
 Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure zero-I/O domain logic (`mudroom-core`), physical movement (`mudroom-transport`), and thin UI surfaces (`mudroom-cli`).
 
@@ -123,8 +123,11 @@ cargo test --workspace
 
 ## Specifications
 
-- [`docs/SPEC.md`](docs/SPEC.md) — End-to-end photo pipeline and catalog specification.
-- [`docs/ADAPTERS.md`](docs/ADAPTERS.md) — Bidirectional catalog and sidecar adapter specification.
+- [`specs/README.md`](specs/README.md) — Lifecycle-tracked Mudroom specifications index (`draft`, `review`, `active`, `landed`).
+- [`specs/architecture.md`](specs/architecture.md) — End-to-end photo pipeline and catalog architecture (`landed`).
+- [`specs/adapters.md`](specs/adapters.md) — Bidirectional catalog and sidecar adapter specification (`landed`).
+- [`specs/people-search.md`](specs/people-search.md) — People naming, face regions, CRDT provenance, and background pipeline (`review`).
+- [`specs/search-and-tags.md`](specs/search-and-tags.md) — Unified typed-tag model, query DSL, and pluggable index hooks (`review`).
 
 ## License
 

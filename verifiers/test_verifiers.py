@@ -212,6 +212,68 @@ class VerifierDoctorTests(unittest.TestCase):
             self.assertIn("docs-dead-paths", res.stderr)
             self.assertIn("NO_SUCH_DOC.md", res.stderr)
 
+    def test_specs_missing_frontmatter_and_unindexed_file_fail(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mudroom_specs_nofm_") as tmp:
+            troot = pathlib.Path(tmp)
+            copy_repo_subset(troot)
+            (troot / "specs" / "orphan.md").write_text("# Orphan\n\nNo frontmatter.\n", encoding="utf-8")
+            res = run_doctor(troot)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("specs-index-sync", res.stderr)
+            self.assertIn("missing opening YAML frontmatter", res.stderr)
+            self.assertIn("missing from specs/README.md index", res.stderr)
+
+    def test_specs_invalid_status_and_invalid_date_fail(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mudroom_specs_badmeta_") as tmp:
+            troot = pathlib.Path(tmp)
+            copy_repo_subset(troot)
+            ps = troot / "specs" / "people-search.md"
+            text = ps.read_text(encoding="utf-8")
+            text = text.replace("status: review", "status: wip", 1).replace("updated: 2026-12-30", "updated: 2026-99-99", 1)
+            ps.write_text(text, encoding="utf-8")
+            res = run_doctor(troot)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("specs-index-sync", res.stderr)
+            self.assertIn("invalid status `wip`", res.stderr)
+            self.assertIn("invalid updated date `2026-99-99`", res.stderr)
+
+    def test_specs_table_status_summary_and_date_mismatch_fail(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mudroom_specs_mismatch_") as tmp:
+            troot = pathlib.Path(tmp)
+            copy_repo_subset(troot)
+            ps = troot / "specs" / "people-search.md"
+            ps.write_text(
+                ps.read_text(encoding="utf-8").replace("status: review", "status: draft", 1),
+                encoding="utf-8",
+            )
+            rm = troot / "specs" / "README.md"
+            rm.write_text(
+                rm.read_text(encoding="utf-8").replace(
+                    "| [`search-and-tags.md`](search-and-tags.md) | Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks. | 2026-12-30 |",
+                    "| [`search-and-tags.md`](search-and-tags.md) | Stale summary text. | 2025-01-01 |\n| [`ghost-spec.md`](ghost-spec.md) | Does not exist on disk. | 2026-12-30 |",
+                ),
+                encoding="utf-8",
+            )
+            res = run_doctor(troot)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("specs-index-sync", res.stderr)
+            self.assertIn("indexed under `review` but frontmatter status is `draft`", res.stderr)
+            self.assertIn("`search-and-tags.md` summary mismatch vs frontmatter", res.stderr)
+            self.assertIn("`search-and-tags.md` updated mismatch", res.stderr)
+            self.assertIn("indexed spec `specs/ghost-spec.md` does not exist on disk", res.stderr)
+
+    def test_specs_oss_leak_guard_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mudroom_specs_leak_") as tmp:
+            troot = pathlib.Path(tmp)
+            copy_repo_subset(troot)
+            ps = troot / "specs" / "people-search.md"
+            leak = "//" + "de" + "pot/goo" + "gle3/internal"
+            ps.write_text(ps.read_text(encoding="utf-8") + f"\nRef: {leak}\n", encoding="utf-8")
+            res = run_doctor(troot)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("oss-leak-guard", res.stderr)
+            self.assertIn("specs/people-search.md", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
