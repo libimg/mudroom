@@ -810,6 +810,29 @@ impl SourceEndpoint for DropboxEndpoint {
         // so Watcher never falsely prunes unchanged files.
         self.full_list()
     }
+    fn probe(&self) -> Result<()> {
+        let (lbl, mut r) = self.rpc(
+            "2/files/list_folder",
+            &json!({
+                "path": self.prefix,
+                "recursive": false,
+                "limit": 1,
+                "include_deleted": false,
+                "include_non_downloadable_files": false,
+            }),
+        )?;
+        let st = r.status().as_u16();
+        if st == 409 {
+            let (kind, sum) = classify_409(&mut r, "dropbox list_folder");
+            if kind == DbErrorKind::NotFound {
+                return Err(TransferError::NotFound(self.uri.to_string()));
+            }
+            return Err(TransferError::Http(409, format!("list_folder: {sum}")));
+        }
+        check_ok(st, &lbl, "list_folder")?;
+        let _: ListFolderResp = read_json(&self.api, &mut r, "dropbox list_folder")?;
+        Ok(())
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         let (lbl, mut r) = self.rpc(
             "2/files/get_metadata",

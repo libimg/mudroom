@@ -944,6 +944,35 @@ impl SourceEndpoint for GDriveEndpoint {
         lock(&self.state.folder_cache).clear();
         self.full_list(Some(new_token))
     }
+    fn probe(&self) -> Result<()> {
+        let Some((folder_id, drive_id)) =
+            self.resolve_folder(self.prefix.iter().map(String::as_str), false, None, None)?
+        else {
+            return Err(TransferError::NotFound(self.uri.to_string()));
+        };
+        let p = self.http.path("drive/v3/files");
+        let q = format!(
+            "'{}' in parents and trashed = false",
+            escape_drive_query(&folder_id)
+        );
+        let mut qp = vec![
+            ("q", q.as_str()),
+            ("pageSize", "1"),
+            ("fields", "files(id,name)"),
+            ("supportsAllDrives", "true"),
+        ];
+        if let Some(d) = drive_id.as_deref() {
+            qp.extend([
+                ("includeItemsFromAllDrives", "true"),
+                ("corpora", "drive"),
+                ("driveId", d),
+            ]);
+        }
+        let mut r = self.http.send(("GET", &p, &qp, &[], &[]), None)?;
+        check_ok(r.status().as_u16(), &self.http.label(&p), "files.list")?;
+        let _: FileListResp = read_json(&self.http, &mut r, "gdrive files.list")?;
+        Ok(())
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         self.resolve_file(key)?
             .map(|f| f.to_entry(key.to_string()))

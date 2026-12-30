@@ -56,6 +56,10 @@ pub trait SourceEndpoint: Send + Sync {
         8
     }
     fn list(&self, if_none_match: Option<&str>) -> Result<ListingResult>;
+    /// Non-destructive read-only connectivity, auth, and reachability check.
+    fn probe(&self) -> Result<()> {
+        self.list(None).map(|_| ())
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>>;
     fn open_stream(&self, key: &RelPath) -> Result<OpenedStream>;
     fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>>;

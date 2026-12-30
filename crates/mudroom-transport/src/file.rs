@@ -157,6 +157,33 @@ impl SourceEndpoint for FileEndpoint {
             etag: None,
         })
     }
+    fn probe(&self) -> Result<()> {
+        let m = fs::metadata(&self.root).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                TransferError::NotFound(self.root.display().to_string())
+            } else {
+                io_err("stat", e)
+            }
+        })?;
+        if self.single.is_some() {
+            if !m.is_file() {
+                return Err(TransferError::NotFound(format!(
+                    "not a file: {}",
+                    self.root.display()
+                )));
+            }
+            File::open(&self.root).map_err(|e| io_err("open", e))?;
+            return Ok(());
+        }
+        if !m.is_dir() {
+            return Err(TransferError::NotFound(format!(
+                "not a directory: {}",
+                self.root.display()
+            )));
+        }
+        fs::read_dir(&self.root).map_err(|e| io_err("read_dir", e))?;
+        Ok(())
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         self.stat_key(key)
     }

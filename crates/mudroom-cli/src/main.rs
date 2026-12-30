@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod config;
+mod doctor;
+
 use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
@@ -9,6 +12,8 @@ use mudroom_core::*;
 use mudroom_transport::bench::{BenchConfig, run_bench};
 use mudroom_transport::*;
 use serde_json::{json, to_string, to_string_pretty};
+
+use config::{ConfigArgs, load_cfg};
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +43,8 @@ enum Cmd {
     Status(StatusArgs),
     /// Run deterministic baseline transport benchmarks.
     Bench(BenchArgs),
+    /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
+    Doctor(doctor::DoctorArgs),
 }
 #[derive(Args)]
 struct TuneArgs {
@@ -285,8 +292,8 @@ struct Common {
     src: String,
     #[arg(required = true)]
     dests: Vec<String>,
-    #[arg(long)]
-    config: Option<PathBuf>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
     #[arg(long)]
     db: Option<PathBuf>,
     #[arg(long)]
@@ -355,8 +362,8 @@ struct WatchArgs {
 #[derive(Args)]
 struct PreviewArgs {
     url: String,
-    #[arg(long)]
-    config: Option<PathBuf>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
     #[arg(long, default_value_t = 256 * 1024)]
     probe_bytes: usize,
     #[arg(long)]
@@ -388,6 +395,8 @@ struct BenchArgs {
     #[arg(long)]
     quick: bool,
     #[command(flatten)]
+    cfg: ConfigArgs,
+    #[command(flatten)]
     tune: TuneArgs,
 }
 
@@ -405,7 +414,7 @@ struct Session {
 }
 impl Session {
     fn open(c: &Common, create_db: bool) -> Result<Self> {
-        let mut cfg = load_cfg(c.config.as_deref())?;
+        let mut cfg = load_cfg(&c.cfg)?.config;
         if let Some(t) = &c.template {
             cfg.transform.template.clone_from(t);
         }
@@ -466,14 +475,11 @@ impl Session {
     }
 }
 
-fn load_cfg(path: Option<&std::path::Path>) -> Result<MudroomConfig> {
-    let Some(p) = path else {
-        return Ok(MudroomConfig::default());
-    };
-    let s = std::fs::read_to_string(p).with_context(|| format!("read {p:?}"))?;
-    Ok(MudroomConfig::from_toml_str(&s)?)
-}
-fn check_azure_accounts(az: &AzureConfig, s: &EndpointUri, ds: &[EndpointUri]) -> Result<()> {
+pub(crate) fn check_azure_accounts(
+    az: &AzureConfig,
+    s: &EndpointUri,
+    ds: &[EndpointUri],
+) -> Result<()> {
     if az.anonymous {
         return Ok(());
     }
@@ -497,7 +503,7 @@ fn check_azure_accounts(az: &AzureConfig, s: &EndpointUri, ds: &[EndpointUri]) -
     Ok(())
 }
 
-fn parse_uri(raw: &str) -> Result<EndpointUri> {
+pub(crate) fn parse_uri(raw: &str) -> Result<EndpointUri> {
     if raw.contains("://") {
         return Ok(EndpointUri::parse(raw)?);
     }
@@ -588,7 +594,7 @@ fn mode_of(mv: bool) -> TransferMode {
         false => TransferMode::Copy,
     }
 }
-fn emit(j: bool, v: &impl serde::Serialize, text: impl FnOnce()) -> Result<()> {
+pub(crate) fn emit(j: bool, v: &impl serde::Serialize, text: impl FnOnce()) -> Result<()> {
     if j {
         println!("{}", to_string_pretty(v)?);
     } else {
@@ -607,6 +613,7 @@ fn main() -> Result<()> {
         Cmd::PreviewRemote(a) => cmd_preview(a, cli.json),
         Cmd::Status(a) => cmd_status(a, cli.json),
         Cmd::Bench(a) => cmd_bench(a, cli.json),
+        Cmd::Doctor(a) => doctor::cmd_doctor(a, cli.json),
     }
 }
 fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {
@@ -726,7 +733,7 @@ fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
     Ok(())
 }
 fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
-    let mut cfg = load_cfg(a.config.as_deref())?;
+    let mut cfg = load_cfg(&a.cfg)?.config;
     a.cloud.apply(&mut cfg.cloud)?;
     cfg.cloud.validate()?;
     let (base, key) = EndpointUri::parse(&a.url)?.split_last_segment()?;
@@ -738,7 +745,7 @@ fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
     };
     a.nas.apply(&mut cfg.nas);
     cfg.nas.validate()?;
-    let eng = TransportEngine::new(TransportConfig::default(), None)?;
+    let eng = TransportEngine::new(cfg.transport, None)?;
     let src = open_source_with(&base, &hc, &cfg.cloud, &cfg.nas)?;
     let r = eng.preview_remote(src, key, a.probe_bytes)?;
     emit(j, &r, || {
@@ -764,8 +771,9 @@ fn cmd_status(a: StatusArgs, j: bool) -> Result<()> {
     })
 }
 fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
-    let mut transport = TransportConfig::default();
+    let mut transport = load_cfg(&a.cfg)?.config.transport;
     a.tune.apply(&mut transport)?;
+    transport.validate()?;
     let r = run_bench(&BenchConfig {
         work_dir: a.work_dir,
         iterations: a.iterations,

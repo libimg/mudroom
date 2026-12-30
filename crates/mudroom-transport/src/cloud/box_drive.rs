@@ -291,6 +291,19 @@ impl BoxEndpoint {
         Ok(())
     }
 
+    fn probe_folder_page(&self, folder_id: &str) -> Result<()> {
+        let base = self.api_url(&format!("2.0/folders/{}/items", enc(folder_id)));
+        let url = format!("{base}?fields=id,type,name&limit=1");
+        let mut resp = self.api.send_url(&url, ("GET", &[], &[]), None)?;
+        let st = resp.status().as_u16();
+        if !(200..=299).contains(&st) {
+            drain(&mut resp);
+            check_ok(st, redact(&url), "box probe")?;
+        }
+        let _: BoxItemsPage = read_json(&self.api, &mut resp, &url)?;
+        Ok(())
+    }
+
     fn list_folder_items(&self, folder_id: &str) -> Result<Option<Vec<BoxItem>>> {
         let base = self.api_url(&format!("2.0/folders/{}/items", enc(folder_id)));
         let (mut out, mut marker, mut seen) = (Vec::new(), None::<String>, HashSet::new());
@@ -1018,6 +1031,15 @@ impl SourceEndpoint for BoxEndpoint {
             .map(|p| format!("{BOX_STREAM_PREFIX}{p}"));
         let entries = self.list_tree()?;
         Ok(ListingResult::Entries { entries, etag })
+    }
+    fn probe(&self) -> Result<()> {
+        let fid = if self.prefix.is_empty() {
+            self.root_folder_id.clone()
+        } else {
+            self.resolve_folder(&self.prefix)?
+                .ok_or_else(|| TransferError::NotFound(self.uri.to_string()))?
+        };
+        self.probe_folder_page(&fid)
     }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         let Some(item) = self.find_file(key)? else {

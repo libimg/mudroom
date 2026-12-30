@@ -264,6 +264,17 @@ impl SourceEndpoint for HttpEndpoint {
         };
         Ok(ListingResult::Entries { entries, etag })
     }
+    fn probe(&self) -> Result<()> {
+        let resp = self.send("HEAD", self.uri.as_str(), &[])?;
+        let st = resp.status().as_u16();
+        if (200..=299).contains(&st) {
+            return Ok(());
+        }
+        if matches!(st, 404 | 405 | 501) {
+            return self.list(None).map(|_| ());
+        }
+        check_ok(st, self.uri.as_str(), "HEAD")
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         let url = self.uri.join_key(key)?;
         let resp = self.send("HEAD", &url, &[])?;

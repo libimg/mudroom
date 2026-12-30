@@ -704,6 +704,28 @@ impl SourceEndpoint for SftpEndpoint {
         })??;
         Ok(listing_result(entries, if_none_match))
     }
+    fn probe(&self) -> Result<()> {
+        let inner = &self.0;
+        block_on(async {
+            if inner.single.is_some() {
+                let h = inner
+                    .op(
+                        "sftp open",
+                        inner
+                            .raw
+                            .open(&inner.root, OpenFlags::READ, FileAttributes::empty()),
+                    )
+                    .await?;
+                let _ = inner.op("sftp close", inner.raw.close(&h.handle)).await;
+                return Ok(());
+            }
+            let dh = inner
+                .op("sftp opendir", inner.raw.opendir(&inner.root))
+                .await?;
+            let _ = inner.op("sftp close", inner.raw.close(&dh.handle)).await;
+            Ok(())
+        })?
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         self.stat_key(key)
     }

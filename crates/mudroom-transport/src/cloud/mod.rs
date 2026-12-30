@@ -537,6 +537,9 @@ impl<P> SourceEndpoint for CloudEndpoint<P> {
         }
         Err(bad_io("cloud listing exceeded max pages", false))
     }
+    fn probe(&self) -> Result<()> {
+        self.store.list_page(None).map(|_| ())
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         self.store.stat_obj(key)
     }

@@ -1708,3 +1708,30 @@ fn nas_self_move_preserves_only_copy() {
     assert_eq!(fs::read(rw.join("dir/keep.dng")).unwrap(), payload);
     assert!(staging_files(&rw).is_empty());
 }
+
+#[test]
+fn nas_probe_dir_single_and_missing() {
+    let tmp = TempDir::new().unwrap();
+    let sftp_root = tmp.path().join("sftp");
+    fs::create_dir_all(sftp_root.join("dir")).unwrap();
+    fs::write(sftp_root.join("dir/shot.dng"), b"raw").unwrap();
+
+    let sftp = SftpHarness::start(&sftp_root, true);
+    let kh = tmp.path().join("kh");
+    sftp.write_known_hosts(&kh, &sftp.host_pub);
+
+    sftp.connect_pw("/dir", &kh).probe().unwrap();
+    sftp.connect_pw("/dir/shot.dng", &kh).probe().unwrap();
+    assert!(sftp.connect_pw("/missing_dir", &kh).probe().is_err());
+
+    let rw = tmp.path().join("rw");
+    let ro = tmp.path().join("ro");
+    fs::create_dir_all(rw.join("dir")).unwrap();
+    fs::create_dir_all(&ro).unwrap();
+    fs::write(rw.join("dir/shot.dng"), b"raw").unwrap();
+    let smb = SmbHarness::start(&rw, &ro);
+
+    smb.connect("photos/dir").probe().unwrap();
+    smb.connect("photos/dir/shot.dng").probe().unwrap();
+    assert!(smb.connect("photos/missing_dir").probe().is_err());
+}

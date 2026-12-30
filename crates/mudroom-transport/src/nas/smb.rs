@@ -509,6 +509,35 @@ impl SourceEndpoint for SmbEndpoint {
         })??;
         Ok(listing_result(entries, if_none_match))
     }
+    fn probe(&self) -> Result<()> {
+        let inner = &self.0;
+        block_on(async {
+            if let Some(s) = &inner.single {
+                inner
+                    .stat_path(&inner.root, s)
+                    .await?
+                    .ok_or_else(|| TransferError::NotFound(inner.uri.to_string()))?;
+                return Ok(());
+            }
+            let args = FileCreateArgs::make_list_dir();
+            let res = inner
+                .op("smb opendir", inner.tree.create(&inner.root, &args))
+                .await?;
+            match res {
+                Resource::Directory(dir) => {
+                    let _ = inner.op("smb close", dir.close()).await;
+                    Ok(())
+                }
+                other => {
+                    inner.close_resource(other).await;
+                    Err(TransferError::NotFound(format!(
+                        "not a directory: {}",
+                        inner.root
+                    )))
+                }
+            }
+        })?
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         self.stat_key(key)
     }

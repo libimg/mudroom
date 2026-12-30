@@ -12,7 +12,7 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 | :--- | :--- |
 | `crates/mudroom-core` | Strictly zero-I/O transport, watcher, and transform domain types (native + `wasm32-unknown-unknown`), `.mudroom.toml` rule configuration with `ResourcePreset` (`quiet`/`balanced`/`ludicrous`), `FastCopyMode` (`auto`/`always`/`never`), strict human byte/rate parsers, and deterministic `PathTransform` with fail-closed traversal jail. |
 | `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://`, pooled `http(s)://`, vendor-SDK-free cloud adapters (`s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`) over a shared origin-pinned `ureq` REST/auth layer, and pure-Rust `sftp://` / `smb://` adapters, scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + remote `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
-| `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, and `bench` (all supporting `--json`, plus `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `copy`/`move`/`watch`/`bench`). |
+| `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, `bench`, and `doctor` (all supporting `--json`, plus `--config` / `--no-config` auto-discovery and `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `copy`/`move`/`watch`/`bench`). |
 
 ## Architecture Highlights
 
@@ -46,6 +46,10 @@ cargo run -p mudroom-cli -- status --db ./mudroom.db --json
 # Run deterministic baseline transport benchmarks
 cargo run --release -p mudroom-cli -- bench --iterations 3
 
+# Validate active config, audit env-var bindings (secrets never printed), and probe endpoints read-only
+cargo run -p mudroom-cli -- doctor --json
+cargo run -p mudroom-cli -- doctor file:///path/to/card s3://my-bucket --s3-region us-west-2
+
 # Copy from SFTP (fail-closed known_hosts; key, SSH_AUTH_SOCK, or password env var)
 SFTP_PW=... cargo run -p mudroom-cli -- copy sftp://alice@nas.local/photos \
   file:///path/to/archive --sftp-password-env SFTP_PW
@@ -54,6 +58,31 @@ SFTP_PW=... cargo run -p mudroom-cli -- copy sftp://alice@nas.local/photos \
 SMB_PW=... cargo run -p mudroom-cli -- copy file:///path/to/card \
   "smb://WORKGROUP;alice@nas.local/photos/2026" --smb-password-env SMB_PW
 ```
+
+## Configuration & Preflight (`doctor`)
+
+When `--config` is omitted (for `plan`, `copy`, `move`, `watch`, `preview-remote`, `bench`, and `doctor`), `mudroom` resolves configuration in strict precedence order:
+
+1. `--config <path>` — explicit CLI flag (fails closed if missing, unreadable, or invalid).
+2. `$MUDROOM_CONFIG` — if set and non-empty (fails closed if missing, unreadable, or invalid).
+3. `./.mudroom.toml` — project-local hidden config (takes deterministic precedence over `./mudroom.toml`; `doctor` warns if both exist).
+4. `./mudroom.toml` — project-local config.
+5. `${XDG_CONFIG_HOME:-~/.config}/mudroom/config.toml` — user-level config (skipped if absent; fails closed if unreadable or invalid TOML/schema).
+
+Pass `--no-config` to skip `$MUDROOM_CONFIG` and all auto-discovery and force built-in defaults.
+
+```bash
+# Inspect discovered config path, env-var binding status, and read-only endpoint health
+mudroom doctor --json
+
+# Bypass $MUDROOM_CONFIG / ./.mudroom.toml and probe local + remote endpoints
+mudroom doctor --no-config file:///path/to/card sftp://alice@nas.local/photos
+
+# Override config via environment variable
+MUDROOM_CONFIG=/etc/mudroom/prod.toml mudroom doctor s3://archive-bucket --json
+```
+
+`mudroom doctor` is strictly non-destructive (read-only config validation, env-var presence/absence audit without ever printing secret values, and bounded read-only endpoint probes). It exits `0` when all explicit checks pass (unconfigured optional providers are skipped) and non-zero if any explicit config or URI probe fails.
 
 ## Cloud Storage & Drive Adapters (`s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`)
 

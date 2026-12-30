@@ -684,6 +684,20 @@ impl SourceEndpoint for OneDriveEndpoint {
             }
         }
     }
+    fn probe(&self) -> Result<()> {
+        let url = format!(
+            "{}?$top=1&$select=id",
+            self.action_url(&self.prefix, "children")
+        );
+        let mut resp = self.http.send_url(&url, ("GET", &[], &[]), None)?;
+        let st = resp.status().as_u16();
+        if !(200..=299).contains(&st) {
+            drain(&mut resp);
+            check_ok(st, redact(&url), "onedrive probe")?;
+        }
+        let _: DriveItemPage = read_json(&self.http, &mut resp, &url)?;
+        Ok(())
+    }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>> {
         Ok(self.stat_item(key)?.map(|it| it.to_entry(key.to_string())))
     }
