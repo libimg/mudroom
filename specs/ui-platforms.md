@@ -26,7 +26,7 @@ Multi-platform UIs rot in predictable ways when they split into separate per-OS 
 
 Mudroom avoids this structurally through two core invariants:
 
-1. **One Rust/GPU UI codebase (`mudroom-ui-core` + `mudroom-ui`):** Every capability — `io` (ingress, 1->N transfer, export/publish/book), `catalog`, `search`, `people`, `edit`, and `doctor` — lives in a single zero-I/O `mudroom-ui-core` view-model and renders through one `egui` + `wgpu` renderer (`mudroom-ui`) hosted inside thin platform shells.
+1. **One Rust/GPU UI codebase (`mudroom-ui-core` + `mudroom-ui`):** **`mudroom-ui` (`mud ui`) is the default set of views shipped with Mudroom** — every built-in workspace/view (`I/O` [`UiMode::Io`], `Catalog`, `Search`, `People`, `Edit` [single-image / detail view with built-in change batching], plus `Doctor`) lives in a single zero-I/O `mudroom-ui-core` view-model and renders through one `egui` + `wgpu` renderer (`mudroom-ui`) hosted inside thin platform shells, while `mudroom-io`, `mudroom-catalog`, and `mudroom-edit` stay strictly UI-, view-, and workflow-agnostic primitives.
 2. **Structural enforcement over prose discipline:** Every historical visual, touch, performance, and cross-platform failure mode maps to a compile-time invariant, headless `egui` geometry/contrast assertion, live browser CDP gate, or CI matrix check.
 
 ### 1.1 Existing Mudroom UI Baseline
@@ -47,7 +47,7 @@ Mudroom's current implementation already establishes the foundation:
   - `crates/mudroom-ui/pwa/`: Contains `index.html` (`viewport-fit=cover`, `100dvh`, `touch-action: none`, auth overlay, install bar), `manifest.webmanifest`, `sw.js` (`CACHE_NAME = 'mudroom-ui-shell-v2'`), `icon.svg` + PNG/ICO icon suite, and `build-wasm.sh`.
 - **`crates/mudroom-cli/src/ui.rs`:** Serves `mud ui` (native) and `mud ui --web` (`tiny_http` static PWA + JSON/SSE `/api/*` server with traversal jail, `Redactor` secret scrubbing, `--allow-remote`, and `--auth-token-env`).
 
-**Gaps closed by this spec:** (1) expanding `UiMode` from `{Transport, Catalog}` to cover all top-level Mudroom capabilities (`Io`, `Catalog`, `Search`, `People`, `Edit` + `Doctor`), (2) replacing binary `LayoutMode` with 4-tier `LayoutClass` + orthogonal `short_height` + `SafeAreaInsets` + `KeyboardInset` + `PlatformCapabilities`, (3) adding isolated Android/iOS/macOS/Linux native shell contracts, (4) upgrading `.take(...)` list slices to full `ScrollArea::show_rows` virtualization, and (5) building the 5-layer anti-drift and anti-regression gate suite.
+**Gaps closed by this spec:** (1) replacing legacy `Transport` with the user-facing **`I/O`** (`UiMode::Io`) label and expanding `UiMode` to cover all top-level Mudroom views (`I/O`, `Catalog`, `Search`, `People`, `Edit` — the single-image / detail view with built-in change batching — + `Doctor`), (2) replacing binary `LayoutMode` with 4-tier `LayoutClass` + orthogonal `short_height` + `SafeAreaInsets` + `KeyboardInset` + `PlatformCapabilities`, (3) adding isolated Android/iOS/macOS/Linux native shell contracts, (4) upgrading `.take(...)` list slices to full `ScrollArea::show_rows` virtualization, and (5) building the 5-layer anti-drift and anti-regression gate suite.
 
 ---
 
@@ -101,11 +101,11 @@ Mudroom's top-level capabilities follow one unified grammar across CLI and UI (e
 
 | `UiMode` | CLI Counterpart | Core Capabilities Rendered | Local vs. Remote Backend |
 |---|---|---|---|
-| **`Io`** *(supersedes `Transport`)* | Landed: `mud io {plan, copy, move, watch, preview-remote, status, bench}`; `[planned]`: `mud io {export, publish, book}` | 1->N Route Builder, 0 ms `PathTransform` preview, 4-pool `SlabPool`/`RateLimiter` telemetry, `[planned]` Web/Print/Book export presets & manifest preview | `LocalBackend` executes directly; `RemoteHttpBackend` previews at 0 ms in-WASM & dispatches jobs over HTTP/SSE |
+| **`I/O`** (`UiMode::Io`, *supersedes `Transport`*) | Landed: `mud io {plan, copy, move, watch, preview-remote, status, bench}`; `[planned]`: `mud io {export, publish, book}` | 1->N Route Builder, 0 ms `PathTransform` preview, 4-pool `SlabPool`/`RateLimiter` telemetry, `[planned]` Web/Print/Book export presets & manifest preview | `LocalBackend` executes directly; `RemoteHttpBackend` previews at 0 ms in-WASM & dispatches jobs over HTTP/SSE |
 | **`Catalog`** | Landed: `mud catalog {inspect, init, convert, merge, verify, checkout, sync}` | Online/Offline checkout status, Hub sync, 3-way facets, Asset grid & inspector, 8-format star-topology converter + fidelity diagnostics | `LocalBackend` (`SqliteCatalogStore`/`PostgresCatalogStore`); `RemoteHttpBackend` (`/api/catalog/*`) |
 | **`Search`** | Landed: `mud catalog {search, tag}` | Unified `mudroom-core::search_dsl` query bar with live syntax validation, `--explain` AST inspector, provenance filter (`human`/`auto`/`rejected`), smart collections | `search_dsl` parses at 0 ms on all 5 targets; queries execute on `LocalBackend` or `/api/catalog/search` |
 | **`People`** | `[planned]` `mud catalog` people/region flows ([`people-search.md`](people-search.md)) | Cluster browser, named person merge/split/rename, oriented `[x, y, w, h]` `FaceRegion` overlay (`mwg-rs:Regions`), dismiss/confirm provenance actions | Thumbnail + region overlays streamed via bounded proxy/ROI endpoints; mutations emit idempotent `CatalogOp`s |
-| **`Edit`** | `[planned]` `mud edit {apply, sync, match-look, fit-style, batch}` ([`edit.md`](edit.md)) | 5-card Stock Edit Inspector, `libimg-wgpu` loupe + Histogram/Waveform/Vectorscope, Filmstrip 1-to-N sync, Speed-Edit / mobile scrub drawer | Native uses `libimg-wgpu` local GPU; PWA delegates heavy RAW/style solves to host `mud ui --web` & renders proxies |
+| **`Edit`** *(single-image / detail view + batch sync)* | `[planned]` `mud edit {apply, sync, match-look, fit-style, batch}` ([`edit.md`](edit.md)) | Doubles as the single-image **Detail / Loupe** view (EXIF/tag inspector, `libimg-wgpu` loupe + Histogram/Waveform/Vectorscope, 5-card Stock Edit Inspector, Speed-Edit / mobile scrub drawer) **and** supports batching/syncing edits across selected photos or the Filmstrip (no separate redundant Loupe mode) | Native uses `libimg-wgpu` local GPU; PWA delegates heavy RAW/style solves to host `mud ui --web` & renders proxies |
 
 `Doctor` (`mud doctor`) remains globally accessible from the top chrome health badge (`Doctor: R/T Ready`) and dedicated inspection sheet/tab (`crates/mudroom-ui/src/app.rs`), never duplicating or hiding credential-isolation diagnostics.
 
@@ -183,6 +183,51 @@ pub enum RegionState {
 - **Single non-compounded inset rule:** Because `keyboard.height_pt` on iOS/Android is measured from the physical screen bottom (overlapping the home indicator / gesture bar), the effective bottom margin applied once at the outer `MudroomApp::render_ui` frame is `bottom_inset = safe_area.bottom.max(keyboard.height_pt)` (never summed!). Nested cards, drawers, and scroll areas never add extra bottom reserve padding.
 - Every region renders **exactly one** `RegionState` at a time (`ColdLoading` is strictly gated on `!has_error && !has_cached`).
 
+### 2.4 View-Owned Tag Bindings, Workflow Coordination & Strict Catalog Separation
+
+**`mudroom-ui` (`mud ui`) is the default set of views shipped with Mudroom.**
+Every built-in workspace/view (`I/O`, `Catalog`, `Search`, `People`, `Edit`,
+plus `Doctor`) — and any custom UI or CLI view — holds workflow logic and
+cross-engine coordination (tag bindings, culling flows, and `SmartPreview` vs.
+on-demand full-RAW fetch orchestration), while `mudroom-io`, `mudroom-catalog`,
+and `mudroom-edit` remain strictly **workflow-agnostic primitives**:
+
+- **`mudroom-catalog` holds raw typed KV tags only:** `mudroom-catalog` stores
+  only assets, edits, collections, and raw view-agnostic `TagKey`/`TagValue`
+  assertions + HLC/CRDT provenance (`cull|flag`, `cull|label`, `cull|rating`,
+  `ingest|batch`, `ingest|source`, `ingest|at`, custom `ns|key`). It **MUST NOT**
+  store view definitions, view layouts, hotkey/control bindings, staging-lane
+  schemas, smart-preview fetch policies, or single-slot workflow buckets
+  (`Previous Import`, `Inbox`, `Edit Queue`).
+- **`mudroom-io` & `mudroom-edit` stay workflow-agnostic:** `mudroom-io`'s `io
+  <-> catalog` ingest hook may stamp raw ingest provenance KV tags
+  (`ingest|batch`, `ingest|source`, `ingest|at`) during ingest, and
+  `mudroom-edit` runs edits over caller-supplied inputs, without baking workflow
+  queues, preview policies, or view state into `mudroom-io`, `mudroom-catalog`,
+  or `mudroom-edit`.
+- **Views hold workflow coordination & resolution/fetch orchestration:**
+  `mudroom-ui` (and custom views) coordinate across `mudroom-io`,
+  `mudroom-catalog`, and `mudroom-edit` — deciding *when* to operate fast on
+  local `SmartPreview`s/proxies (grid browsing, culling, bulk proxy edits) vs.
+  *when* to pull full RAW originals on demand via `mudroom-io` (e.g., 1:1
+  `Edit`/detail zoom or final publish/export).
+- **Views declare exact tag bindings & `SmartPredicate`s:** In
+  `mudroom-ui-core` / `mudroom-ui` (and any custom view), each view explicitly
+  declares its tag bindings, hotkey/action mappings, and filter predicates
+  against the catalog:
+  - A flag-only culling view binds exclusively to `cull|flag` (`pick` / `reject`
+    / `none`) via `SmartPredicate` queries (`flag:pick`, `flag:unflagged`).
+  - A color-only select view binds exclusively to `cull|label` (e.g., mapping
+    hotkeys/chips to `green` / `red` / `blue`).
+  - A combined triage view reads, renders, and writes `cull|flag`, `cull|label`,
+    and `cull|rating` (or custom `ns|key` tags) together.
+  - A multi-batch ingest queue view groups and filters assets by querying raw
+    `ingest|batch` + `ingest|at` tags via `SmartPredicate`, rather than relying
+    on a hardcoded `Previous Import` or `Inbox` bucket inside `mudroom-catalog`.
+- **Pluggable custom views:** Custom UI or CLI views plug into the exact same
+  `TagKey`/`TagValue`, `SmartPredicate`, and workflow-agnostic engine APIs with
+  zero schema changes in `mudroom-catalog`.
+
 ---
 
 ## 3. 5-Platform Host Shells, Surfaces, Secrets & Offline Sync
@@ -247,7 +292,7 @@ pub enum RegionState {
 
 | Rule / Dimension | `CompactMobile` (`safe_width < 720 pt`) | `CompactLandscape` (`safe_width >= 720, safe_height < 520`) | `Tablet` (`720 <= safe_width < 960, safe_height >= 520`) | `Desktop` (`safe_width >= 960, safe_height >= 520`) |
 |---|---|---|---|---|
-| **Navigation Chrome** | 1-row compact header + 5-mode switcher (`Io\|Catalog\|Search\|People\|Edit`, horizontally scrollable/compact) + 4-tab per-mode sub-bar (`>= 44 pt` height, `columns(N)` equal width; `[planned]` move sub-bar to bottom thumb zone — currently rendered at top in `crates/mudroom-ui/src/app.rs:121-127`); when `short_height` (`h < 520` or `keyboard.visible`), header scrolls inline | Header scrolls inline with body (`short_height = true`) so form/loupe keeps `>= 65%` fold | Top 5-mode switcher + collapsible side facet drawer | Docked top 5-mode bar + multi-column split workspace (`>= 75%` content height) |
+| **Navigation Chrome** | 1-row compact header + 5-mode switcher (`I/O\|Catalog\|Search\|People\|Edit`, horizontally scrollable/compact) + 4-tab per-mode sub-bar (`>= 44 pt` height, `columns(N)` equal width; `[planned]` move sub-bar to bottom thumb zone — currently rendered at top in `crates/mudroom-ui/src/app.rs:121-127`); when `short_height` (`h < 520` or `keyboard.visible`), header scrolls inline | Header scrolls inline with body (`short_height = true`) so form/loupe keeps `>= 65%` fold | Top 5-mode switcher + collapsible side facet drawer | Docked top 5-mode bar + multi-column split workspace (`>= 75%` content height) |
 | **Column Density** | 1 column; secondary panels switch via per-mode tabs (`Route\|Plan\|Telemetry\|Doctor`, `Browse\|Facets\|Inspect\|Convert`, `Adjust\|Scopes\|Filmstrip\|Variants`) | 1–2 adaptive columns; keyboard-up mode hides non-essential badges | 2 columns (e.g., Facets + Search/Grid; Inspector below or slide-over) | 2–3 columns (`width >= 1000 pt`: 3-col Facets + Grid + Inspector; `Edit`: Left History + Center Loupe + Right 5-card Inspector + Bottom Filmstrip) |
 | **Touch Target Floor** | `>= 44 x 44 pt` (`TOUCH_TARGET_MIN_PX`) on **all** interactive controls (both width and height), `>= 8 pt` sibling gap | `>= 44 x 44 pt` (`TOUCH_TARGET_MIN_PX`) on **all** interactive controls, `>= 8 pt` sibling gap | `>= 44 x 44 pt` when `PlatformCapabilities.coarse_pointer`; `>= 28 pt` fine | `>= 28 pt` fine pointer (`>= 30 pt` inputs), `>= 44 x 44 pt` if `coarse_pointer` |
 | **Typography & Numerals** | `>= 11 pt` floor; monospace `tabular-nums` for metrics/bytes/rates; `wrap` on paths/hashes | `>= 11 pt` floor; `nowrap` timestamps & status pills | `>= 11 pt` floor; aligned key/value columns | `>= 11 pt` floor; `<= 68 ch` prose measure; `nowrap` timestamps/units |
@@ -317,7 +362,7 @@ Lessons encoded purely in docs drift within weeks. Every failure mode observed i
 Evolve the existing viewport smoke tests in `crates/mudroom-ui/src/app.rs` (`headless_frame_renders_all_screen_types_without_panic_or_overflow`, `catalog_mode_renders_cleanly_across_desktop_tablet_and_mobile_viewports`) into a dedicated deterministic `ui_geometry_invariants` suite running in `< 5 s` with zero GPU/display server required:
 
 1. **Full Cartesian Test Matrix:**
-   - **Modes:** Every `UiMode` (`Io`, `Catalog`, `Search`, `People`, `Edit`) x every compact sub-tab x open/closed `Doctor` & `Converter` overlays.
+   - **Modes:** Every `UiMode` (`I/O` [`UiMode::Io`], `Catalog`, `Search`, `People`, `Edit`) x every compact sub-tab x open/closed `Doctor` & `Converter` overlays.
    - **Viewports, Safe Areas & DPI:**
      - `375 x 667 @ 2.0` (`CompactMobile` narrow SE)
      - `390 x 844 @ 3.0` (`CompactMobile` modern phone + `SafeAreaInsets { top: 59, bottom: 34 }`)
@@ -349,7 +394,7 @@ Extend `crates/mudroom-cli/tests/ui_web.rs` and a dedicated headless Chromium CD
    - Build real `wasm32` assets via `crates/mudroom-ui/pwa/build-wasm.sh`, launch `mud ui --web`, and query CDP `Page.getInstallabilityErrors` -> must be `[]`.
    - Assert active Service Worker registration (`navigator.serviceWorker.ready`), versioned `CACHE_NAME` in the built `sw.js` matching current build hash, zero `/api/*` or `/events` entries in `caches`, and `Cache-Control: no-cache` on `sw.js`, `index.html`, and `manifest.webmanifest`.
 3. **Runtime Health & Full-Bleed Safe Area:**
-   - Zero `console.error`, zero `pageerror`, zero HTTP `>= 400` responses across `Io`, `Catalog`, `Search`, `People`, and `Edit` smoke flows.
+   - Zero `console.error`, zero `pageerror`, zero HTTP `>= 400` responses across `I/O`, `Catalog`, `Search`, `People`, and `Edit` smoke flows.
    - `document.documentElement.scrollHeight <= window.innerHeight` and `<meta name="theme-color">` matches `pal.bg` (`MudroomPalette`) on Dark/Light toggle (`0 ms` lag).
 4. **Screenshot Capture, Frame-Strip & Pixel-Diff Regression:**
    - Capture deterministic PNGs across `(390x844, 443x511, 851x785, 1440x900) x (dark, light)` for visual inspection and bounded pixel-diff comparison against updated baselines on UI PRs; capture timestamped before/after canvas frame strips on dynamic/animation/reconnect flows.
@@ -383,7 +428,7 @@ Extend `.github/workflows/ci.yml` with explicit per-platform jobs:
   - Upgrade `LayoutMode` -> `LayoutClass` + `is_short_height` + `SafeAreaInsets` + `KeyboardInset` + `PlatformCapabilities` + `RegionState` in `crates/mudroom-ui-core/src/layout.rs` and `state.rs`.
   - Virtualize `PlanPreview`, `CatalogFacets`, `CatalogAssetRow` grid, and diagnostics via `ScrollArea::show_rows`.
   - Add `border_strong` (`>= 3.0:1` WCAG 1.4.11) to `MudroomPalette`, land Layer 1 (`doctor.sh` pure-UI-core I/O, raw-`Color32`, `:hover` media-gate, & UI-thread-I/O checks), and land Layer 2 (`ui_geometry_invariants` Cartesian matrix + WCAG contrast + `galley.elided` + `44x44 pt` touch-target checks).
-- **`[P1]` PWA Hardening, CDP Gate, & `Io` / `Search` / `People` / `Edit` Parity:**
+- **`[P1]` PWA Hardening, CDP Gate, & `I/O` / `Search` / `People` / `Edit` Parity:**
   - Add content-hashed `CACHE_NAME` injection to `crates/mudroom-ui/pwa/build-wasm.sh` (rewriting `${DIST_DIR}/sw.js`), `; Secure` HTTPS auth-cookie support, `@media (hover: hover) and (pointer: fine)` gating on `#install-dismiss:hover`, `theme-color` 0 ms sync, and `MUDROOM_REQUIRE_CDP=1` Chromium installability + frame-strip/pixel-diff gate in CI.
   - Wire `UiMode::{Io, Catalog, Search, People, Edit}` panels against `mudroom-core::search_dsl`, [`people-search.md`](people-search.md), and [`edit.md`](edit.md).
 - **`[P2]` Native Desktop Polish & Android/iOS Host Shells:**

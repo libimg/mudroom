@@ -8,7 +8,7 @@ updated: 2026-12-30
 # Unified Typed-Tag Model & Search Query DSL
 
 - **Status:** `active` — Approved for Wave 1 implementation (`mudroom-core::search_dsl`, typed-tag CRDT provenance, SQLite/Postgres pushdown, and `mud catalog search` / `tag` CLI).
-- **Companion specs:** [`architecture.md`](architecture.md) (catalog & `.xmp` truth), [`people-search.md`](people-search.md) (face regions, provenance, and background passes).
+- **Companion specs:** [`architecture.md`](architecture.md) (catalog & `.xmp` truth), [`people-search.md`](people-search.md) (face regions, provenance, and background passes), [`ui-platforms.md`](ui-platforms.md) (`mudroom-ui` default views and view-owned tag bindings).
 - **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs` (`TagPath`, `AssetMetadata`, `SmartPredicate`), `crates/mudroom-catalog/src/crdt.rs` (`AssetCrdt`, `CatalogOp`), `crates/mudroom-catalog/src/store.rs` (`CatalogSearchQuery`, `CatalogStore`, `SQLite FTS5`), `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`), and `crates/mudroom-ui-core/src/catalog.rs`.
 
 ---
@@ -26,6 +26,15 @@ This yields three concrete properties:
 1. **One composable query language** across the Catalog search bar, CLI (`mud catalog search`), smart albums (`CollectionKind::Smart`), and agent queries (`person:Alice aperture:<=2.0 captured:2026-06-01..2026-06-30 -flag:reject`).
 2. **One provenance & CRDT model** covering both human-curated tags and background pipeline assertions (`Auto`, `Human`, `Rejected` tombstone) so users can inspect, correct, or suppress any machine tag without background jobs clobbering edits.
 3. **One pluggable index interface** (`CatalogStore` SQLite `WAL + FTS5`, `PostgresCatalogStore`, and `wasm32`-clean in-memory query evaluation) where new capabilities (People search, EXIF facets, Geo radius, Semantic vector similarity) register a `TagSchemaProvider` and index hook without rewriting the query parser or UI shell.
+
+### 1.1 Strict Catalog vs. View Separation
+
+`mudroom-catalog` is strictly a **raw, view-agnostic typed key-value tag store**
+(plus assets, edits, collections, and CRDT provenance):
+
+- **`mudroom-catalog` stores raw KV assertions only:** It persists `TagKey`/`TagValue` entries (`cull|flag`, `cull|label`, `cull|rating`, `ingest|batch`, `ingest|source`, `ingest|at`, custom `<namespace>|<key>`) and their `Human`/`Auto`/`Rejected` provenance. It **MUST NOT** store view definitions, view layouts, hotkey/control bindings, staging-lane schemas, or single-slot workflow buckets (`Previous Import`, `Inbox`, `Edit Queue`).
+- **Views own their tag bindings & predicates:** Every view (`mudroom-ui-core` / `mudroom-ui` — the default set of views shipped with Mudroom — as well as custom UI or CLI views) declares which exact `TagKey`s, `TagValue` domains, and `SmartPredicate` queries it reads, renders, and writes. For example, one culling view may read and write only `cull|flag`, another select view may use only `cull|label` colors, a combined triage view may compose `cull|flag` + `cull|label` + `cull|rating`, and a multi-batch ingest queue view may group/filter on `ingest|batch` + `ingest|at` — all without `mudroom-catalog` knowing about any view.
+- **`mudroom-io` ingest provenance tags:** `mudroom-io`'s `io <-> catalog` ingest hook may stamp raw, view-agnostic ingest provenance KV tags (`ingest|batch`, `ingest|source`, `ingest|at`) onto ingested assets without embedding view or staging-lane semantics into `mudroom-io` or `mudroom-catalog`.
 
 ---
 
@@ -45,12 +54,14 @@ preserving clean interoperability with Mudroom's hierarchical pipe-delimited
 | `kw` *(default)* | `Place\|Japan\|Kyoto`, `sunset` | User & imported `dc:subject` / `lr:hierarchicalSubject` (`TagPath`) |
 | `person` | `person\|Alice`, `person\|cluster:c_019a` | People & face-region assignments ([`people-search.md`](people-search.md)) |
 | `exif` | `exif\|iso`, `exif\|aperture`, `exif\|focal_mm`, `exif\|shutter_s`, `exif\|camera`, `exif\|lens` | Canonical `AssetMetadata` + extended EXIF projection |
-| `cull` | `cull\|rating`, `cull\|flag`, `cull\|label`, `cull\|sharpness` | `Rating`, `Flag`, `ColorLabel`, programmatic cull telemetry |
+| `cull` | `cull\|rating`, `cull\|flag`, `cull\|label`, `cull\|sharpness` | `Rating`, `Flag`, `ColorLabel`, programmatic cull telemetry (raw KV values; views decide which keys to read/write) |
+| `ingest` | `ingest\|batch`, `ingest\|source`, `ingest\|at` | Raw ingest provenance stamped by `mudroom-io` via the `io <-> catalog` ingest hook (no view/bucket semantics) |
 | `geo` | `geo\|coords`, `geo\|country`, `geo\|city`, `geo\|place` | `GpsCoords`, `IptcCore`, reverse-geocoded hierarchy |
 | `time` | `time\|captured`, `time\|ingested`, `time\|year` | `capture_time`, journal/event HLC timestamps |
 | `region` | `region\|face`, `region\|pet`, `region\|object` | Normalized `[x, y, w, h]` image regions (`mwg-rs:Regions`) |
 | `semantic` | `semantic\|clip_v1`, `semantic\|scene\|beach` | Background embedding vectors & auto-classified concepts |
 | `pass` | `pass\|unnamed_faces`, `pass\|face_count`, `pass\|auto_pending` | Derived counts/status from pipeline passes |
+| `<custom>` | `client\|approval`, `workflow\|select`, `ns\|key` | Arbitrary view-defined or user-defined typed KV tags queried directly via `TagKey` / `SmartPredicate` without catalog schema changes |
 
 ### 2.2 `TagKind` & `TagValue` Variants
 

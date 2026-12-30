@@ -2,14 +2,22 @@
 
 Fast, local-first photo ingest, catalog sync, and GPU workbench built on [`libimg`](https://github.com/libimg/libimg).
 
-Mudroom keeps pure image and catalog logic separate from streaming I/O and UI surfaces:
+Mudroom keeps its core engines (`io`, `catalog`, and `edit`) strictly UI-,
+view-, and workflow-agnostic primitives, while `ui` provides the bundled default
+set of views and workflow coordination:
 
--   **Media I/O** — single-read `1 -> N` ingest, BLAKE3 verification, quiescence
-    watching, and 11 backends (`file`, HTTP, S3/GCS/Azure/Drive/Dropbox/Box/OneDrive, SFTP/SMB).
--   **Catalog & Search** — HLC/CRDT event log, lossless `.xmp` sidecars,
-    6-ecosystem adapters, and typed-tag search across SQLite and Postgres.
--   **GPU & Agent Workbench** — native `wgpu` desktop window, installable
-    `wasm32` PWA (`--web`), and `--json` / `--agent` automation across every command.
+-   **Media I/O (`io`)** — workflow-agnostic single-read `1 -> N` ingest, BLAKE3
+    verification, quiescence watching, and 11 backends (`file`, HTTP,
+    S3/GCS/Azure/Drive/Dropbox/Box/OneDrive, SFTP/SMB).
+-   **Catalog & Search (`catalog`)** — workflow-agnostic HLC/CRDT event log
+    storing raw assets, edits, collections, and typed key-value tags (zero
+    view/workflow state), lossless `.xmp` sidecars, 6-ecosystem adapters, and
+    SQLite/Postgres search.
+-   **Bundled UI & Agent Workbench (`ui`)** — the default set of views shipped
+    with Mudroom (native `wgpu` desktop window and installable `wasm32` PWA
+    `--web`) holding workflow coordination (tag views, smart-preview vs. on-demand
+    full-RAW fetch orchestration), alongside workflow-agnostic `edit` / `--json`
+    / `--agent` CLI primitives.
 
 ## Getting started
 
@@ -37,12 +45,12 @@ and `--head` (or run `mud upgrade` anytime).
 ### Workflow
 
 -   `mud io` — plan, copy (`cp`), move (`mv`), watch, probe (`preview-remote`),
-    inspect (`status`), and benchmark (`bench`) media transport I/O.
+    inspect (`status`), and benchmark (`bench`) media I/O.
 -   `mud catalog` — inspect, init, convert, merge, verify, search, tag,
     checkout, and sync catalogs across Lightroom, Capture One, darktable,
     digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
--   `mud ui` — launch the native `wgpu` desktop workbench or `--web` HTTP/SSE
-    PWA server.
+-   `mud ui` — launch the bundled default set of views (native `wgpu` desktop
+    workbench or `--web` HTTP/SSE PWA server).
 
 ### Maintenance
 

@@ -38,6 +38,49 @@ Mudroom**:
 | Bidirectional 3rd-party catalog adapters (Lightroom, Photo Mechanic, Capture One, darktable, digiKam, Apple Photos) | **Mudroom** | Specified in [`adapters.md`](adapters.md). |
 | UI, keyboard culling loop, agent orchestration/prompts, book layout (PDF/pagination), web gallery HTML/hosting | **Mudroom** | Calls `libimg` / `libimg-agent` APIs. |
 
+### 1.1 Internal Mudroom Boundary: Workflow-Agnostic Engines vs. Bundled Views
+
+Inside Mudroom itself, core engines remain strictly **UI-, view-, and
+workflow-agnostic primitives**, separated cleanly from the **View /
+coordination layer**:
+
+- **`mudroom-io` (UI-, view-, and workflow-agnostic):** Owns streaming `1 -> N`
+  ingest, cloud/NAS transports, retry/resume journals, and path templates. Its
+  `io <-> catalog` ingest hook may stamp raw, view-agnostic ingest provenance
+  key-value tags (`ingest|batch`, `ingest|source`, `ingest|at`) onto newly
+  ingested assets, without encoding view schemas, smart-preview fetch policies,
+  or staging-lane concepts into `mudroom-io` or `mudroom-catalog`.
+- **`mudroom-catalog` (UI-, view-, and workflow-agnostic):** Stores ONLY assets
+  (and their locations/artifact roles), edit recipes/overrides, collections, and
+  raw, view-agnostic typed key-value tags (`TagKey`/`TagValue` assertions +
+  HLC/CRDT provenance such as `cull|flag`, `cull|label`, `cull|rating`,
+  `ingest|batch`, and custom `ns|key`). `mudroom-catalog` **MUST NOT** store
+  view definitions, view layouts, hotkey/control bindings, staging-lane schemas,
+  smart-preview fetch policies, or hardcoded single-slot workflow buckets
+  (`Previous Import`, `Inbox`, `Edit Queue`).
+- **`mudroom-edit` & publish primitives (UI-, view-, and workflow-agnostic):**
+  Single-image/detail edits, multi-photo style fitting, proxy fan-out, and
+  export operate over caller-supplied inputs, edits, and predicates with zero
+  hardcoded UI, view, or workflow state.
+- **Views & Workflow Coordination (`mudroom-ui` / `mudroom-ui-core` / CLI views):**
+  **`mudroom-ui` (`mud ui`) is the default set of views shipped with Mudroom**
+  (`I/O` — never `Transport`, `Catalog`, `Search`, `People`, `Edit` — which
+  serves as the single-image / detail view and also supports batching/syncing
+  changes across selections, plus `Publish`/`Doctor`). **`mudroom-ui` and custom
+  Views hold workflow logic and cross-engine coordination**:
+  - **Tag & predicate ownership:** Every built-in or custom view defines which
+    exact `TagKey`/`TagValue` tags and `SmartPredicate` queries it reads,
+    renders, and writes (for example, a flag-only culling view, a color-only
+    select view, a combined triage view, or a multi-batch ingest queue).
+  - **Resolution & fetch orchestration:** Views coordinate across `mudroom-io`,
+    `mudroom-catalog`, and `mudroom-edit` — deciding *when* to operate fast on
+    local `SmartPreview`s/proxies (grid browsing, culling, bulk proxy edits) vs.
+    *when* to pull full RAW originals on demand via `mudroom-io` (1:1
+    `Edit`/detail loupe inspection, full-res publish/export). Custom views plug
+    into the exact same workflow-agnostic engine primitives without placing view
+    schemas or fetch policies into `mudroom-catalog`, `mudroom-io`, or
+    `mudroom-edit`.
+
 ## 2. The Four-Step Pipeline
 
 ### Step 1 — Modular Single-Read, Multi-Destination Ingest
@@ -295,6 +338,9 @@ lossy intermediate round-trips).
   - Standard `.xmp` sidecars (`xmp:`, `dc:`, `photoshop:`, `Iptc4xmpCore:`, `lr:`, `crs:`, `mudroom:`) serve as the portable interchange/mirror format across external apps (`Lightroom`, `Capture One`, `darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos`).
   - Sidecar writes are **atomic** (temp file + `fsync` + rename) and preserve all unknown/foreign XML namespaces, attributes, and RDF subtrees verbatim.
   - **Conflict policy:** When both Mudroom and an external app modify a sidecar since the last recorded `sidecar_blake3`, merge disjoint fields automatically and surface true same-field conflicts explicitly (never silently clobber either side).
+- **View-Agnostic KV Store Invariant:**
+  - `mudroom-catalog` stores only assets, edits, collections, and raw, view-agnostic typed key-value tags (`TagKey`/`TagValue` + CRDT provenance such as `cull|flag`, `cull|label`, `cull|rating`, `ingest|batch`, custom `ns|key`) — never view definitions, hotkey bindings, staging-lane schemas, smart-preview fetch policies, or single-slot workflow buckets (`Previous Import`, `Inbox`, `Edit Queue`).
+  - `mudroom-io` may stamp raw ingest provenance tags (`ingest|batch`, `ingest|source`, `ingest|at`) via the `io <-> catalog` ingest hook, while views in `mudroom-ui-core` / `mudroom-ui` / CLI own which tag keys/values they query, render, and write.
 
 ## 4. Pure-Image `libimg` Primitives Contract
 
