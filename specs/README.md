@@ -63,6 +63,7 @@ _No specs currently in `draft`._
 | [`catalog-view.md`](catalog-view.md) | Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, People/LinkSuggestion triage, and Publish from Catalog View. | 2026-12-30 |
 | [`edit.md`](edit.md) | Query-driven bulk editing, bounded parallel proxy execution, atomic CRDT batch undo, human/agent CLI, editor matrix, and Stock Edit View. | 2026-12-30 |
 | [`io-view.md`](io-view.md) | I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component. | 2026-12-30 |
+| [`library-and-onboarding.md`](library-and-onboarding.md) | Library vs. Catalog terminology, zero-config local SQLite Library onboarding, and first-class mirror, migrate, merge, and split lifecycle operations. | 2026-12-30 |
 | [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |
 | [`ui-platforms.md`](ui-platforms.md) | Single mudroom-ui-core and egui/wgpu UI across Android, iOS, PWA, macOS, and Linux with structural anti-drift, geometry, CDP, and CI enforcement. | 2026-12-30 |
 

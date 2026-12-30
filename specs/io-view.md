@@ -8,7 +8,7 @@ updated: 2026-12-30
 # Mudroom `I/O` View, Locations, Offline Index, Multi-Repo Sync, Watchers, & Culling
 
 - **Status:** `review` — Architecture, domain state model (`IoViewState`), Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync, read-through media cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed `I/O` Culling, shared `LoupeDetailView` / `CompareView` contract, and cross-platform UI/CLI parity specification ready for owner review.
-- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §2 Step 1 single-read `1 -> N` ingest, §2 Step 2 tiered preview ladder), [`catalog-view.md`](catalog-view.md) (shared GPU-virtualized `ContactSheetGrid` reused by `I/O -> Ingest`, `I/O -> Cull`, & `Catalog`; plus **Publish from `Catalog` View** §8 consuming `mudroom-io` WAL & cloud/NAS delivery), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Io`, `LayoutClass`, `RegionState`, `ScrollArea::show_rows` virtualization, credential isolation), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem catalog import/sync), [`edit.md`](edit.md) (downstream edit workflows & shared loupe consumer), [`../todo.md`](../todo.md) (deferred arbitrary image transforms/pipelines and agentic culling filter provider).
+- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §2 Step 1 single-read `1 -> N` ingest, §2 Step 2 tiered preview ladder), [`library-and-onboarding.md`](library-and-onboarding.md) (`Library` vs. `Catalog` terminology, zero-config local SQLite `Library` onboarding, and `mirror`/`migrate`/`merge`/`split` lifecycle), [`catalog-view.md`](catalog-view.md) (shared GPU-virtualized `ContactSheetGrid` reused by `I/O -> Ingest`, `I/O -> Cull`, & `Catalog`; plus **Publish from `Catalog` View** §8 consuming `mudroom-io` WAL & cloud/NAS delivery), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Io`, `LayoutClass`, `RegionState`, `ScrollArea::show_rows` virtualization, credential isolation), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem catalog import/sync), [`edit.md`](edit.md) (downstream edit workflows & shared loupe consumer), [`../todo.md`](../todo.md) (deferred arbitrary image transforms/pipelines and agentic culling filter provider).
 - **Grounded codebase surfaces:**
   - `crates/mudroom-core/src/domain.rs` (`AssetId`, `EndpointScheme`, `EndpointUri`, `RelPath`, `CollisionPolicy`, `TransferMode`, `EntryMeta`, `EntryFingerprint`, `WatchEvent`)
   - `crates/mudroom-core/src/transform.rs` (`PathTransformConfig`, `PathTransform`, `TransformStep`, `RouteRule`)
@@ -145,7 +145,7 @@ IoViewState
 
 ## 4. Multi-Machine / Multi-Repo Library Sync & Read-Through Cache (Git Model)
 
-Mudroom separates **Library Metadata State** (small, structured, CRDT-merged, synced everywhere) from **Media Byte Payloads** (large RAWs/proxies, cached read-through locally and stored in centralized/mirrored media Locations).
+Mudroom separates **Library Metadata State** (the unified persistent state holding **`I/O`** `LocationBinding`s/watchers + **`Catalog`** hierarchical many-to-many tags/collections + **`Edit`** variants/recipes — unlike Lightroom's conflated Catalog; see [`library-and-onboarding.md`](library-and-onboarding.md)) from **Media Byte Payloads** (large RAWs/proxies, cached read-through locally and stored in centralized/mirrored media Locations).
 
 ### 4.1 Multi-Repo Library Topology (Git Model)
 

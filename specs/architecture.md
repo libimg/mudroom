@@ -80,6 +80,8 @@ coordination layer**:
     into the exact same workflow-agnostic engine primitives without placing view
     schemas or fetch policies into `mudroom-catalog`, `mudroom-io`, or
     `mudroom-edit`.
+- **`Library` vs. `Catalog` Terminology ([`library-and-onboarding.md`](library-and-onboarding.md)):**
+  - Unlike Lightroom (which conflates Library and Catalog into a single `.lrcat` concept), Mudroom distinguishes **`Library`** — the complete unified persistent state holding `I/O` state (locations, offline path/file index, watchers), `Catalog` state (hierarchical tags and collections that are many-to-many with photos), and `Edit` state (non-destructive variants/recipes) in a zero-config local SQLite DB (`$XDG_DATA_HOME/mudroom/library.sqlite`) — from **`Catalog`** (strictly the hierarchical tags and collections layer). Existing crate and CLI identifiers (`mudroom-catalog`, `mud catalog`, `CatalogState`) remain preserved for backward compatibility.
 
 ## 2. The Four-Step Pipeline
 
@@ -320,7 +322,9 @@ lossy intermediate round-trips).
     byte sizes, `blake3`/SHA-256, color space) for static-site generators or
     gallery uploaders.
 
-## 3. Catalog Architecture: CRDT Truth, Disposable SQLite Cache, & `.xmp` Interchange
+## 3. Library & Catalog Architecture: CRDT Truth, SQLite Store, & `.xmp` Interchange
+
+*(Terminology note per [`library-and-onboarding.md`](library-and-onboarding.md): **`Library`** is the unified persistent state holding `I/O` locations/watchers + `Catalog` hierarchical many-to-many tags/collections + `Edit` variants/recipes in a zero-config local SQLite DB [`$XDG_DATA_HOME/mudroom/library.sqlite`]; **`Catalog`** refers strictly to the hierarchical tags & collections layer, while `mudroom-catalog` / `CatalogCheckout` retain their existing Rust identifier names.)*
 
 - **Truth: CRDT + Snapshot (`CanonicalCatalogSnapshot` + `events/*.ndjson`):**
   - Every rating, pick/reject flag, color label, hierarchical keyword, typed tag (`Keyword`, `Number`, `Timestamp`, `Geo`) with split `Auto`/`Human`/`Rejected` provenance, caption, copyright, GPS tag, crop, edit recipe, location binding, and static/smart collection lives in the HLC/CRDT state (`snapshot.mudroom.cat.json` + actor-sharded `events/<actor_id>.ndjson`).
