@@ -88,29 +88,61 @@ External Catalog / Sidecars (atomic write; dry-run supported)
 
 | Application | Primary Artifacts | Import | Export | Ratings / Labels / Keywords | Flags / Picks | Albums / Collections | Core Edits (EV, WB, Crop, Curves) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Adobe Lightroom Classic** | `.lrcat` (SQLite) + `<stem>.xmp` (`crs:`) | DB + XMP | XMP *(+ opt-in `.lrcat` copy)* | `L` | `L` *(DB)* / `A` *(XMP)* | `L` *(DB)* | `A` *(+ `P` for full `crs:`)* |
+| **Adobe Lightroom (Classic / Cloud / Downloader)** | `.lrcat` + `.lrdata` Smart Previews, `.lrlibrary`, Downloader/Takeout + `<stem>.xmp` (`crs:`) | DB + Packages + XMP | XMP *(+ opt-in `.lrcat` copy)* | `L` | `L` *(DB / `.lrlibrary`)* / `A` *(XMP)* | `L` *(DB / `.lrlibrary` / folders)* | `A` *(+ `P` for full `crs:`)* |
 | **Photo Mechanic** | `<stem>.xmp` (+ optional PM Plus catalog) | XMP | XMP | `L` | `L` *(tagged)* | `P` *(PM Plus optional)* | `A` *(crop only)* |
 | **Capture One** | `.cocatalogdb` / `.cosessiondb` (SQLite), `.cos`, `.eip`, `.xmp` | DB + `.cos` + XMP | XMP *(+ opt-in `.cos` / baked TIFF)* | `L` | `A` *(via color/tag/rating)* | `L` *(DB)* | `A` *(+ `P` for `.cos` layers)* |
 | **darktable** | `library.db` + `data.db` (SQLite), `<file>.<ext>.xmp` | DB + XMP | XMP *(+ opt-in DB copy)* | `L` | `L` *(reject = `-1`)* | `L` *(tags/film rolls)* | `A` *(+ `P` for `darktable:history`)* |
 | **digiKam** | `digikam4.db` (SQLite) + `<file>.<ext>.xmp` | DB + XMP | XMP *(+ opt-in DB copy)* | `L` | `L` *(PickLabel 0–3)* | `L` *(albums/tags)* | `P` *(versioned/baked)* |
 | **Apple Photos** | PhotoKit (macOS/iOS) / `.photoslibrary` export + XMP | PhotoKit / export | PhotoKit / XMP + rendered | `A` *(favorite/keywords)* | `A` *(favorite/hidden)* | `L` *(albums/folders)* | `P` *(+ baked/original pair)* |
 
-### 2.1 Adobe Lightroom Classic
+### 2.1 Adobe Lightroom (Classic `.lrcat` + `.lrdata`, Cloud `.lrlibrary`, & Downloader Trees)
 
-- **Artifacts:** `.lrcat` SQLite catalog (read-only snapshot; check
-  `.lrcat-lock` / `.lrcat.lock`) and `<stem>.xmp` sidecars (`crs:` Camera Raw
-  Settings namespace; embedded XMP for DNG/JPEG/TIFF).
+- **Artifacts & Auto-Detection (`CatalogFormat::Lightroom`):**
+  1. **Lightroom Classic:** `.lrcat` SQLite catalog (read-only snapshot; check
+     `.lrcat-lock` / `.lrcat.lock`), adjacent `<Catalog> Smart Previews.lrdata`
+     DNG caches (plus optional `root-pixels.db` opened strictly read-only), and
+     `<stem>.xmp` sidecars (`crs:` Camera Raw Settings namespace; embedded XMP
+     for DNG/JPEG/TIFF).
+  2. **Lightroom Cloud (`.lrlibrary`):** Local `*.lrlibrary` package bundles
+     (`managed catalog.mcat` / SQLite / JSON manifests + `originals/` +
+     `previews/` / `smart_previews/`), checked for active lock files and opened
+     strictly read-only without mutating the package.
+  3. **Adobe Lightroom Downloader / Takeout Trees:** Folder + XMP trees
+     (including split `Originals/` + `Settings/`/`XMP/` layouts and `crs:` XMP
+     directories), auto-detected under `--from lightroom` /
+     `--from lightroom-downloader` / `--from xmp`.
+- **Offline Smart Previews & Surrogate Promotion:**
+  - When original camera RAWs are offline on disk, `.lrdata` Smart Preview DNGs
+    (indexed by `AgLibraryFile.id_global` / `Adobe_images.id_global` /
+    `root-pixels.db`) and `.lrlibrary` previews attach as
+    `LocationRole::SmartPreview` / `PreviewCache` (`present = true`) while
+    keeping `is_surrogate = true` and `Asset::is_offline() == true`
+    (`Asset::has_present_original() == false`).
+  - `CaptureFingerprint` (`dhash_64`, `phash_64`, EXIF, `xmpMM:DocumentID`,
+    `external_id`) is extracted from the Smart Preview / preview so later
+    `ingest` / `relink` of the full RAW promotes the surrogate to its canonical
+    `blake3` `AssetId` while preserving the `SmartPreview` location, `crs:`
+    edits, collections, and picks.
+  - All relative paths inside `.lrdata` and `.lrlibrary` manifests pass through
+    `sanitize_rel_path` and root-containment validation.
 - **Metadata & organization:**
-  - Folder trees, static collections, collection sets, stacks, and virtual
-    copies imported from `.lrcat`. Smart collections are imported as saved
-    query definitions where predicates match, otherwise flagged `P`.
+  - Folder trees, static collections, collection sets, published collections
+    (`AgLibraryPublishedCollection*`), stacks (`AgLibraryFolderStackImage`),
+    virtual copies, and develop snapshots (`Adobe_libraryImageDevelopSnapshot`)
+    are imported from `.lrcat`. Multi-rule Lua smart collections are parsed
+    deterministically into `SmartPredicate` (`And`/`Or`/`Not`/rating/pick/color/
+    keywords/camera/text) where supported and otherwise flagged `P` with a
+    fail-closed empty predicate.
+  - Downloader trees preserve folder-derived album hierarchy (`Set` containers
+    for parent folders, `Album` collections for asset folders) and reconcile
+    against existing catalog assets via `matching`.
   - Stars (`xmp:Rating`), color labels (`xmp:Label` using the catalog's active
     color-label set), flat/hierarchical keywords (`dc:subject`,
     `lr:hierarchicalSubject`), and IPTC fields map losslessly (`L`).
-  - Pick/reject flags live in `.lrcat` (`pick = -1 | 0 | 1`) and are not
-    standard in Adobe's `.xmp` sidecar; export records `xmp:Rating = -1` only
-    when configured, preserves `mudroom:Flag`, and writes native pick flags
-    when exporting to an opt-in `.lrcat` copy.
+  - Pick/reject flags live in `.lrcat` (`pick = -1 | 0 | 1`) and `.lrlibrary`,
+    and are not standard in Adobe's `.xmp` sidecar; export records
+    `xmp:Rating = -1` only when configured, preserves `mudroom:Flag`, and
+    writes native pick flags when exporting to an opt-in `.lrcat` copy.
   - Virtual copies map to Mudroom virtual-copy records (one `blake3` original,
     multiple named recipes); XMP-only export writes the master sidecar plus
     optional named snapshot entries (`crs:HasSettings` / `mudroom:Variant`).

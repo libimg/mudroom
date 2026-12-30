@@ -6,12 +6,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use mudroom_core::{AssetId, EndpointUri, RelPath};
+use libimg_codec::{DecodedImage, decode_jpeg};
+use libimg_core::{ChannelLayout, ResourceBudget, SampleType};
+use mudroom_core::{
+    AssetId, EndpointUri, RelPath, compute_perceptual_hashes_luma8,
+    compute_perceptual_hashes_luma16, compute_perceptual_hashes_rgb8,
+    compute_perceptual_hashes_rgb16, compute_perceptual_hashes_rgba8,
+    compute_perceptual_hashes_rgba16,
+};
 use roxmltree::{Document, ParsingOptions};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempDir};
 use url::Url;
+use walkdir::WalkDir;
 
 use crate::{
     adapter::{
@@ -284,6 +292,9 @@ pub(crate) fn open_sqlite_readonly(
         for suffix in ["-wal", "-shm", "-journal"] {
             let aux = PathBuf::from(format!("{s}{suffix}"));
             if aux.exists() {
+                if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    ensure_path_inside_root(parent, &aux)?;
+                }
                 let snap_aux = snap_dir
                     .path()
                     .join(format!("{}{suffix}", file_name.to_string_lossy()));
@@ -737,6 +748,7 @@ pub(crate) fn apply_sidecar_to_state(
         pair_key,
         location,
     } = info;
+    let existing = state.get_asset(asset_id);
     let mut apply = |op: CatalogOp| -> Result<()> {
         let ev = make_event(clock, now_ms, op)?;
         state.apply_event(&ev)
@@ -800,14 +812,24 @@ pub(crate) fn apply_sidecar_to_state(
         || m.orientation.is_some()
         || m.gps.is_some()
     {
+        let em = existing.as_ref().map(|a| &a.metadata);
         apply(CatalogOp::SetCaptureInfo {
             asset_id,
-            capture_time: m.capture_time.clone(),
-            camera_make: m.camera_make.clone(),
-            camera_model: m.camera_model.clone(),
-            lens: m.lens.clone(),
-            orientation: m.orientation,
-            gps: m.gps,
+            capture_time: m
+                .capture_time
+                .clone()
+                .or_else(|| em.and_then(|x| x.capture_time.clone())),
+            camera_make: m
+                .camera_make
+                .clone()
+                .or_else(|| em.and_then(|x| x.camera_make.clone())),
+            camera_model: m
+                .camera_model
+                .clone()
+                .or_else(|| em.and_then(|x| x.camera_model.clone())),
+            lens: m.lens.clone().or_else(|| em.and_then(|x| x.lens.clone())),
+            orientation: m.orientation.or_else(|| em.and_then(|x| x.orientation)),
+            gps: m.gps.or_else(|| em.and_then(|x| x.gps)),
         })?;
     }
 
@@ -839,10 +861,20 @@ pub(crate) fn apply_sidecar_to_state(
     crate::matching::enrich_fingerprint_from_xmp(&mut fp, sidecar);
     fp.sanitize();
     if !fp.is_empty() {
-        apply(CatalogOp::SetCaptureFingerprint {
-            asset_id,
-            fingerprint: fp,
-        })?;
+        if let Some(ref ex) = existing {
+            let fp_delta = crate::matching::missing_fingerprint_fields(&ex.fingerprint, &fp);
+            if !fp_delta.is_empty() {
+                apply(CatalogOp::SetCaptureFingerprint {
+                    asset_id,
+                    fingerprint: fp_delta,
+                })?;
+            }
+        } else {
+            apply(CatalogOp::SetCaptureFingerprint {
+                asset_id,
+                fingerprint: fp,
+            })?;
+        }
     }
 
     if !sidecar.variants.is_empty() {
@@ -865,26 +897,78 @@ pub(crate) fn apply_sidecar_to_state(
             || sidecar.edit_delta.is_some()
             || foreign_env.is_some()
         {
-            let mut foreign_passthrough = BTreeMap::new();
+            let existing_master = existing
+                .as_ref()
+                .and_then(|a| a.variants.get(&VariantId::master()).cloned());
+            let mut variant = existing_master.unwrap_or_else(Variant::master);
+            if variant.look_profile_id.is_none() {
+                variant.look_profile_id.clone_from(&sidecar.look_profile_id);
+            }
+            if let Some(ref incoming_delta) = sidecar.edit_delta {
+                merge_edit_delta_if_unset_common(&mut variant.edit_delta, incoming_delta);
+            }
             if let Some(env) = foreign_env {
-                foreign_passthrough.insert(
+                variant.foreign_passthrough.insert(
                     PASSTHROUGH_XMP_FOREIGN_KEY.to_owned(),
                     serde_json::to_string(&env)?,
                 );
             }
-            let variant = Variant {
-                id: VariantId::master(),
-                name: None,
-                is_master: true,
-                look_profile_id: sidecar.look_profile_id.clone(),
-                edit_delta: sidecar.edit_delta.clone().unwrap_or_default(),
-                foreign_passthrough,
-            };
             apply(CatalogOp::UpsertVariant { asset_id, variant })?;
         }
     }
 
     Ok(())
+}
+
+pub(crate) fn merge_edit_delta_if_unset_common(
+    dst: &mut crate::model::EditDelta,
+    src: &crate::model::EditDelta,
+) {
+    if dst.ev_delta.is_none() {
+        dst.ev_delta = src.ev_delta;
+    }
+    if dst.wb_temp_k.is_none() {
+        dst.wb_temp_k = src.wb_temp_k;
+    }
+    if dst.wb_tint.is_none() {
+        dst.wb_tint = src.wb_tint;
+    }
+    if dst.contrast.is_none() {
+        dst.contrast = src.contrast;
+    }
+    if dst.highlights.is_none() {
+        dst.highlights = src.highlights;
+    }
+    if dst.shadows.is_none() {
+        dst.shadows = src.shadows;
+    }
+    if dst.whites.is_none() {
+        dst.whites = src.whites;
+    }
+    if dst.blacks.is_none() {
+        dst.blacks = src.blacks;
+    }
+    if dst.clarity.is_none() {
+        dst.clarity = src.clarity;
+    }
+    if dst.vibrance.is_none() {
+        dst.vibrance = src.vibrance;
+    }
+    if dst.saturation.is_none() {
+        dst.saturation = src.saturation;
+    }
+    if dst.crop.is_none() {
+        dst.crop = src.crop;
+    }
+    if dst.rotation_deg.is_none() {
+        dst.rotation_deg = src.rotation_deg;
+    }
+    if dst.tone_curve.is_empty() {
+        dst.tone_curve = src.tone_curve.clone();
+    }
+    for (k, v) in &src.extra {
+        dst.extra.entry(k.clone()).or_insert_with(|| v.clone());
+    }
 }
 
 /// Shared disk `.xmp` sidecar resolution (`<stem>.xmp` vs `<file>.<ext>.xmp`) + conflict handling.
@@ -902,12 +986,14 @@ pub(crate) fn load_best_sidecar_for_asset(
 
     let mut candidates: Vec<(RelPath, String)> = Vec::new();
     if stem_disk.is_file() {
+        ensure_path_inside_root(parent_dir, &stem_disk)?;
         candidates.push((
             stem_rel.clone(),
             read_limited_string(&stem_disk, "XMP", DEFAULT_MAX_XMP_BYTES)?,
         ));
     }
     if full_rel != stem_rel && full_disk.is_file() {
+        ensure_path_inside_root(parent_dir, &full_disk)?;
         candidates.push((
             full_rel.clone(),
             read_limited_string(&full_disk, "XMP", DEFAULT_MAX_XMP_BYTES)?,
@@ -1325,7 +1411,7 @@ pub(crate) fn apply_iptc_to_sidecar(iptc: &IptcCore, sidecar: &mut XmpSidecar) {
 
 pub(crate) fn collect_xmp_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut xmp_paths = Vec::new();
-    for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+    for entry in WalkDir::new(dir).follow_links(false) {
         let entry = entry.map_err(|e| CatalogError::Io(e.to_string()))?;
         if entry.file_type().is_file()
             && entry
@@ -1338,4 +1424,358 @@ pub(crate) fn collect_xmp_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {
     }
     xmp_paths.sort();
     Ok(xmp_paths)
+}
+
+/// Detects active lock files or non-empty WAL/journal files on a directory package (`.lrdata` / `.lrlibrary`).
+pub(crate) fn detect_package_locks(pkg_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let raw_s = pkg_dir.as_os_str().to_string_lossy();
+    let s = raw_s.trim_end_matches(['/', '\\']);
+    if !s.is_empty() {
+        for suffix in ["-lock", ".lock", ".lck"] {
+            let cand = PathBuf::from(format!("{s}{suffix}"));
+            if cand.exists() {
+                found.push(cand);
+            }
+        }
+    }
+    if pkg_dir.is_dir() {
+        for entry in WalkDir::new(pkg_dir).max_depth(3).follow_links(false) {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if name == ".lock"
+                || name == "write.lock"
+                || name.ends_with(".lock")
+                || name.ends_with("-lock")
+                || name.ends_with(".lck")
+            {
+                found.push(p.to_path_buf());
+            } else if (name.ends_with("-wal") || name.ends_with("-journal"))
+                && let Ok(meta) = fs::metadata(p)
+                && meta.len() > 0
+            {
+                found.push(p.to_path_buf());
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Fails closed if `pkg_dir` has active locks unless `ignore_locks` is true (recording a warning).
+pub(crate) fn ensure_package_unlocked(
+    pkg_dir: &Path,
+    ignore_locks: bool,
+    report: &mut ConversionReport,
+) -> Result<()> {
+    let locks = detect_package_locks(pkg_dir);
+    if locks.is_empty() {
+        return Ok(());
+    }
+    let lock_list: Vec<String> = locks
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    if !ignore_locks {
+        return Err(CatalogError::Conflict(format!(
+            "active package lock(s) detected for '{}': [{}]; close the host application or pass --ignore-locks for a read-only import",
+            pkg_dir.display(),
+            lock_list.join(", ")
+        )));
+    }
+    report.warnings.push(format!(
+        "lock(s) [{}] bypassed via --ignore-locks; reading '{}' strictly read-only",
+        lock_list.join(", "),
+        pkg_dir.display()
+    ));
+    Ok(())
+}
+
+/// Verifies that `candidate` stays strictly inside `root` (preventing symlink or path-traversal escapes).
+pub(crate) fn ensure_path_inside_root(root: &Path, candidate: &Path) -> Result<()> {
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| CatalogError::Io(format!("canonicalize root '{}': {e}", root.display())))?;
+    let canon_cand = fs::canonicalize(candidate).map_err(|e| {
+        CatalogError::Io(format!("canonicalize path '{}': {e}", candidate.display()))
+    })?;
+    if !canon_cand.starts_with(&canon_root) {
+        return Err(CatalogError::InvalidPath(format!(
+            "path '{}' escapes package root '{}'",
+            candidate.display(),
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `true` for standard camera RAW, DNG, and raster image extensions.
+pub(crate) fn is_media_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "cr2"
+            | "cr3"
+            | "nef"
+            | "nrw"
+            | "arw"
+            | "sr2"
+            | "srf"
+            | "raf"
+            | "orf"
+            | "rw2"
+            | "pef"
+            | "dng"
+            | "raw"
+            | "iiq"
+            | "3fr"
+            | "fff"
+            | "srw"
+            | "erf"
+            | "mrw"
+            | "x3f"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "hif"
+            | "webp"
+            | "avif"
+            | "jxl"
+            | "psd"
+    )
+}
+
+fn hashes_from_decoded_image(img: &DecodedImage) -> Option<(u64, u64)> {
+    if img.spec.format.is_planar {
+        return None;
+    }
+    let w = usize::try_from(img.spec.width).ok()?;
+    let h = usize::try_from(img.spec.height).ok()?;
+    match (img.spec.format.layout, img.spec.format.sample_type) {
+        (ChannelLayout::Rgb, SampleType::U8) => compute_perceptual_hashes_rgb8(&img.data, w, h),
+        (ChannelLayout::Rgba, SampleType::U8) => compute_perceptual_hashes_rgba8(&img.data, w, h),
+        (ChannelLayout::Gray, SampleType::U8) => compute_perceptual_hashes_luma8(&img.data, w, h),
+        (ChannelLayout::Rgb, SampleType::U16) if img.data.len().is_multiple_of(2) => {
+            let u16s: Vec<u16> = img
+                .data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .collect();
+            compute_perceptual_hashes_rgb16(&u16s, w, h)
+        }
+        (ChannelLayout::Rgba, SampleType::U16) if img.data.len().is_multiple_of(2) => {
+            let u16s: Vec<u16> = img
+                .data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .collect();
+            compute_perceptual_hashes_rgba16(&u16s, w, h)
+        }
+        (ChannelLayout::Gray, SampleType::U16) if img.data.len().is_multiple_of(2) => {
+            let u16s: Vec<u16> = img
+                .data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                .collect();
+            compute_perceptual_hashes_luma16(&u16s, w, h)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) struct EmbeddedPreviewProbe {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub dhash_64: Option<u64>,
+    pub phash_64: Option<u64>,
+    pub embedded_xmp: Option<XmpSidecar>,
+}
+
+fn find_jpeg_eoi_after_markers(bytes: &[u8], soi: usize) -> Option<usize> {
+    let mut pos = soi + 2;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            0xD9 => return Some(pos),
+            0xDA => {
+                // Start of Scan: skip SOS header then scan to outer EOI (`0xFF 0xD9`).
+                if pos + 2 > bytes.len() {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return None;
+                }
+                let scan_start = pos + seg_len;
+                let eoi_rel = bytes[scan_start..]
+                    .windows(2)
+                    .position(|w| w == [0xFF, 0xD9])?;
+                return Some(scan_start + eoi_rel + 2);
+            }
+            _ => {
+                if pos + 2 > bytes.len() {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > bytes.len() {
+                    return None;
+                }
+                pos += seg_len;
+            }
+        }
+    }
+    None
+}
+
+/// Fallback extractor for Smart Preview `.dng` / container files whose primary IFD is lossy-JPEG
+/// or stores an embedded JPEG preview and/or embedded XMP packet.
+pub(crate) fn extract_embedded_jpeg_hashes_and_xmp(
+    path: &Path,
+    skip_jpeg_decode: bool,
+) -> EmbeddedPreviewProbe {
+    const MAX_PREVIEW_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+    let empty = EmbeddedPreviewProbe {
+        width: None,
+        height: None,
+        dhash_64: None,
+        phash_64: None,
+        embedded_xmp: None,
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return empty;
+    };
+    if !meta.is_file() || meta.len() > MAX_PREVIEW_SCAN_BYTES {
+        return empty;
+    }
+    let Ok(file) = File::open(path) else {
+        return empty;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_PREVIEW_SCAN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_PREVIEW_SCAN_BYTES
+    {
+        return empty;
+    }
+
+    // Extract optional embedded `<x:xmpmeta ...>...</x:xmpmeta>` packet.
+    let embedded_xmp = bytes
+        .windows(b"<x:xmpmeta".len())
+        .position(|w| w == b"<x:xmpmeta")
+        .and_then(|start| {
+            let tail = &bytes[start..];
+            tail.windows(b"</x:xmpmeta>".len())
+                .position(|w| w == b"</x:xmpmeta>")
+                .and_then(|end_rel| {
+                    let pkt = &tail[..end_rel + b"</x:xmpmeta>".len()];
+                    if pkt.len() <= DEFAULT_MAX_XMP_BYTES {
+                        std::str::from_utf8(pkt)
+                            .ok()
+                            .and_then(|s| XmpSidecar::parse(s).ok())
+                    } else {
+                        None
+                    }
+                })
+        });
+
+    if skip_jpeg_decode {
+        return EmbeddedPreviewProbe {
+            width: None,
+            height: None,
+            dhash_64: None,
+            phash_64: None,
+            embedded_xmp,
+        };
+    }
+
+    let budget = ResourceBudget {
+        max_live_bytes: 64 * 1024 * 1024,
+        max_total_bytes: 128 * 1024 * 1024,
+        max_pixels: 25_000_000,
+        ..ResourceBudget::default()
+    };
+
+    // Scan boundedly for embedded JPEG streams (e.g. DNG IFD0/SubIFD lossy JPEG preview) and pick the highest-resolution decode.
+    let mut best: Option<(u32, u32, u64, u64)> = None;
+    let mut idx = 0usize;
+    let mut attempts = 0usize;
+    while idx + 4 < bytes.len() && attempts < 8 {
+        if bytes[idx] == 0xFF && bytes[idx + 1] == 0xD8 && bytes[idx + 2] == 0xFF {
+            attempts += 1;
+            let end_opt = find_jpeg_eoi_after_markers(&bytes, idx).or_else(|| {
+                bytes[idx + 3..]
+                    .windows(2)
+                    .position(|w| w == [0xFF, 0xD9])
+                    .map(|rel| idx + 3 + rel + 2)
+            });
+            let Some(end) = end_opt else {
+                // No EOI anywhere in the remainder of the buffer; stop immediately to avoid O(N^2) rescans.
+                break;
+            };
+            if let Ok(decoded) = decode_jpeg(&bytes[idx..end], &budget)
+                && let Some((dhash, phash)) = hashes_from_decoded_image(&decoded)
+            {
+                let pixels = u64::from(decoded.spec.width) * u64::from(decoded.spec.height);
+                let replace =
+                    best.is_none_or(|(bw, bh, _, _)| pixels > u64::from(bw) * u64::from(bh));
+                if replace {
+                    best = Some((decoded.spec.width, decoded.spec.height, dhash, phash));
+                }
+                idx = end;
+            } else {
+                idx += 2;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    match best {
+        Some((w, h, dh, ph)) => EmbeddedPreviewProbe {
+            width: Some(w),
+            height: Some(h),
+            dhash_64: Some(dh),
+            phash_64: Some(ph),
+            embedded_xmp,
+        },
+        None => EmbeddedPreviewProbe {
+            width: None,
+            height: None,
+            dhash_64: None,
+            phash_64: None,
+            embedded_xmp,
+        },
+    }
 }

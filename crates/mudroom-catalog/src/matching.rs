@@ -898,7 +898,7 @@ fn next_clock_for_state(state: &CatalogState, actor_id: &crate::model::ActorId) 
     (clock, max_wall)
 }
 
-fn missing_fingerprint_fields(
+pub(crate) fn missing_fingerprint_fields(
     existing: &CaptureFingerprint,
     incoming: &CaptureFingerprint,
 ) -> CaptureFingerprint {

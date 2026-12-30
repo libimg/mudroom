@@ -632,6 +632,14 @@ impl CatalogImporter for XmpSidecarAdapter {
                     let xml =
                         crate::error::read_limited_string(path, "XMP", DEFAULT_MAX_XMP_BYTES)?;
                     items.push((rel, xml, Some(path.clone()), Some(ep)));
+                } else if crate::lightroom::is_lightroom_downloader_split_tree(path) {
+                    crate::lightroom::import_lightroom_downloader_into_state(
+                        path,
+                        &mut state,
+                        opts,
+                        &mut report,
+                    )?;
+                    return Ok(ImportOutput { state, report });
                 } else {
                     let ep = crate::common::dir_endpoint_uri(path)?;
                     let mut xmp_paths = Vec::new();
@@ -852,13 +860,16 @@ impl CatalogFormat {
         if lower_name == "photos.sqlite" {
             return Ok(Self::ApplePhotos);
         }
+        if lower_name == "managed catalog.mcat" {
+            return Ok(Self::Lightroom);
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         match ext.as_str() {
-            "lrcat" => Ok(Self::Lightroom),
+            "lrcat" | "lrlibrary" | "lrdata" | "mcat" => Ok(Self::Lightroom),
             "cocatalogdb" | "cosessiondb" | "cos" | "eip" => Ok(Self::CaptureOne),
             "photoslibrary" => Ok(Self::ApplePhotos),
             "xmp" => Ok(Self::Xmp),
@@ -870,7 +881,11 @@ impl CatalogFormat {
                         .collect();
                     names.sort();
                     for name in names {
-                        if name.ends_with(".lrcat") {
+                        if name.ends_with(".lrcat")
+                            || name.ends_with(".lrlibrary")
+                            || name.ends_with(".lrdata")
+                            || name == "managed catalog.mcat"
+                        {
                             return Ok(Self::Lightroom);
                         }
                         if name.ends_with(".cocatalogdb") || name.ends_with(".cosessiondb") {
@@ -895,6 +910,11 @@ impl CatalogFormat {
                 if path.join("CaptureOne").is_dir() {
                     return Ok(Self::CaptureOne);
                 }
+                if crate::lightroom::is_lrlibrary_dir(path)
+                    || crate::lightroom::is_lightroom_downloader_dir(path)
+                {
+                    return Ok(Self::Lightroom);
+                }
                 Ok(Self::Xmp)
             }
             _ => Err(CatalogError::invalid_field(
@@ -913,7 +933,15 @@ impl std::str::FromStr for CatalogFormat {
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "canonical" | "canonical_json" | "mudroom" | "json" => Ok(Self::Canonical),
-            "lightroom" | "lr" | "lrcat" => Ok(Self::Lightroom),
+            "lightroom"
+            | "lr"
+            | "lrcat"
+            | "lrlibrary"
+            | "lrdata"
+            | "lightroom-downloader"
+            | "lightroom_downloader"
+            | "lightroom-cloud"
+            | "lightroom_cloud" => Ok(Self::Lightroom),
             "capture_one" | "capture-one" | "captureone" | "c1" | "eip" | "cos" => {
                 Ok(Self::CaptureOne)
             }
