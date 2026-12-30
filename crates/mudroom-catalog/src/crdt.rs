@@ -13,8 +13,8 @@ use crate::{
     model::{
         ActorId, Asset, AssetKey, AssetMetadata, Collection, CollectionId, CollectionKind,
         CollectionRole, ColorLabel, EditDelta, Flag, GpsCoords, IptcCore, LocationBinding,
-        LocationKey, Orientation, PairKey, Rating, SmartPredicate, TagPath, Variant, VariantId,
-        VariantRef,
+        LocationKey, Orientation, PairKey, Rating, RejectReason, SmartPredicate, TagKey, TagPath,
+        TagProvenance, TagValue, TypedTagEntry, Variant, VariantId, VariantRef,
     },
 };
 
@@ -410,6 +410,230 @@ impl VariantCrdt {
     }
 }
 
+/// Auto-proposed typed tag state stored inside [`TypedTagCrdt::auto_reg`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoTagState {
+    /// Proposed typed tag value.
+    pub value: TagValue,
+    /// Model identifier.
+    pub model: String,
+    /// Model version string.
+    pub model_version: String,
+    /// Confidence score in `0.0..=1.0`.
+    pub confidence: f32,
+}
+
+impl AutoTagState {
+    fn validate(&self) -> Result<()> {
+        self.value.validate()?;
+        if self.model.trim().is_empty()
+            || self.model.len() > 128
+            || self.model.chars().any(char::is_control)
+        {
+            return Err(CatalogError::invalid_field(
+                "auto_tag.model",
+                "must be 1..=128 bytes without control characters",
+            ));
+        }
+        if self.model_version.trim().is_empty()
+            || self.model_version.len() > 128
+            || self.model_version.chars().any(char::is_control)
+        {
+            return Err(CatalogError::invalid_field(
+                "auto_tag.model_version",
+                "must be 1..=128 bytes without control characters",
+            ));
+        }
+        if !self.confidence.is_finite() || !(0.0..=1.0).contains(&self.confidence) {
+            return Err(CatalogError::invalid_field(
+                "auto_tag.confidence",
+                format!("must be finite in 0.0..=1.0, got {}", self.confidence),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Human-curated typed tag override or dismissal tombstone stored inside [`TypedTagCrdt::human_reg`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HumanTagState {
+    /// Explicitly set or edited by a human actor.
+    Active {
+        /// Human-authored value.
+        value: TagValue,
+        /// Acting user/device identifier.
+        actor_id: ActorId,
+    },
+    /// Explicit dismissal tombstone permanently suppressing `Auto` until a newer `Human` override.
+    Rejected {
+        /// Acting user/device identifier.
+        actor_id: ActorId,
+        /// Optional rejection reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<RejectReason>,
+    },
+    /// Explicit removal clearing prior human/rejected state and any older `Auto` proposal.
+    Removed,
+}
+
+impl HumanTagState {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Active { value, .. } => value.validate(),
+            Self::Removed => Ok(()),
+            Self::Rejected { reason, .. } => {
+                if let Some(r) = reason {
+                    r.validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Split commutative CRDT register pair (`auto_reg` vs `human_reg`) per `(asset_id, tag_key)`.
+///
+/// `Human` and `Rejected` states in `human_reg` ALWAYS beat `auto_reg` at resolution time
+/// regardless of HLC timestamp ordering, guaranteeing commutative replay.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypedTagCrdt {
+    /// Pipeline/ML-proposed state (`Auto`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_reg: Option<LwwRegister<Option<AutoTagState>>>,
+    /// Human override, confirmation, rejection tombstone, or removal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub human_reg: Option<LwwRegister<HumanTagState>>,
+}
+
+impl TypedTagCrdt {
+    fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.auto_reg, &other.auto_reg);
+        merge_opt_reg(&mut self.human_reg, &other.human_reg);
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(ar) = &self.auto_reg
+            && let Some(auto) = &ar.value
+        {
+            auto.validate()?;
+        }
+        if let Some(hr) = &self.human_reg {
+            hr.value.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self, key: &TagKey) -> (Option<TypedTagEntry>, Option<TagProvenance>) {
+        if let Some(hr) = &self.human_reg {
+            match &hr.value {
+                HumanTagState::Active { value, actor_id } => {
+                    return (
+                        Some(TypedTagEntry {
+                            key: key.clone(),
+                            value: value.clone(),
+                            provenance: TagProvenance::Human {
+                                actor_id: actor_id.clone(),
+                            },
+                        }),
+                        None,
+                    );
+                }
+                HumanTagState::Rejected { actor_id, reason } => {
+                    return (
+                        None,
+                        Some(TagProvenance::Rejected {
+                            actor_id: actor_id.clone(),
+                            reason: reason.clone(),
+                        }),
+                    );
+                }
+                HumanTagState::Removed => {
+                    if let Some(ar) = &self.auto_reg
+                        && let Some(auto) = &ar.value
+                        && ar.ts > hr.ts
+                    {
+                        return (
+                            Some(TypedTagEntry {
+                                key: key.clone(),
+                                value: auto.value.clone(),
+                                provenance: TagProvenance::Auto {
+                                    model: auto.model.clone(),
+                                    model_version: auto.model_version.clone(),
+                                    confidence: auto.confidence,
+                                },
+                            }),
+                            None,
+                        );
+                    }
+                    return (None, None);
+                }
+            }
+        }
+        if let Some(ar) = &self.auto_reg
+            && let Some(auto) = &ar.value
+        {
+            return (
+                Some(TypedTagEntry {
+                    key: key.clone(),
+                    value: auto.value.clone(),
+                    provenance: TagProvenance::Auto {
+                        model: auto.model.clone(),
+                        model_version: auto.model_version.clone(),
+                        confidence: auto.confidence,
+                    },
+                }),
+                None,
+            );
+        }
+        (None, None)
+    }
+}
+
+/// Action payload for [`CatalogOp::EditTypedTagProvenance`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TypedTagProvenanceAction {
+    /// Promotes an `Auto` proposal into `human_reg` with a pinned `TagValue`.
+    Confirm {
+        /// Acting user/device identifier.
+        actor_id: ActorId,
+        /// Pinned confirmed value (cannot be silently overwritten by future `Auto` emissions).
+        value: TagValue,
+    },
+    /// Sets or updates a `Human` typed tag value.
+    SetHuman {
+        /// Acting user/device identifier.
+        actor_id: ActorId,
+        /// Human-authored value.
+        value: TagValue,
+    },
+    /// Marks the tag `Rejected` in `human_reg`, suppressing future `Auto` emissions.
+    Reject {
+        /// Acting user/device identifier.
+        actor_id: ActorId,
+        /// Optional rejection reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<RejectReason>,
+    },
+    /// Removes a human/rejected tag override.
+    Remove,
+}
+
+impl TypedTagProvenanceAction {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Confirm { value: v, .. } | Self::SetHuman { value: v, .. } => v.validate(),
+            Self::Remove => Ok(()),
+            Self::Reject {
+                reason: Some(r), ..
+            } => r.validate(),
+            Self::Reject { reason: None, .. } => Ok(()),
+        }
+    }
+}
+
 /// Per-field CRDT state for a content-addressed [`Asset`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -454,6 +678,9 @@ pub struct AssetCrdt {
     /// Tag membership map with per-tag tombstone (`true` = tagged, `false` = removed).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<TagPath, LwwRegister<bool>>,
+    /// Typed metadata assertions with split `auto_reg` / `human_reg` provenance registers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub typed_tags: BTreeMap<TagKey, TypedTagCrdt>,
     /// Decoupled physical location bindings with per-binding tombstone (`None` = removed).
     #[serde(
         default,
@@ -512,6 +739,14 @@ impl AssetCrdt {
                 }
             }
         }
+        for (k, tc) in &other.typed_tags {
+            match self.typed_tags.get_mut(k) {
+                Some(cur) => cur.merge(tc),
+                None => {
+                    self.typed_tags.insert(k.clone(), tc.clone());
+                }
+            }
+        }
         for (k, reg) in &other.locations {
             match self.locations.get_mut(k) {
                 Some(cur) => cur.merge(reg.clone()),
@@ -544,6 +779,9 @@ impl AssetCrdt {
         for v in self.variants.values() {
             v.validate()?;
         }
+        for tc in self.typed_tags.values() {
+            tc.validate()?;
+        }
         Ok(())
     }
 
@@ -557,6 +795,17 @@ impl AssetCrdt {
             .filter(|(_, r)| r.value)
             .map(|(t, _)| t.clone())
             .collect();
+        let mut typed_tags = BTreeMap::new();
+        let mut rejected_tags = BTreeMap::new();
+        for (key, crdt) in &self.typed_tags {
+            let (active, rejected) = crdt.resolve(key);
+            if let Some(entry) = active {
+                typed_tags.insert(key.clone(), entry);
+            }
+            if let Some(prov) = rejected {
+                rejected_tags.insert(key.clone(), prov);
+            }
+        }
         let locations: Vec<LocationBinding> = self
             .locations
             .iter()
@@ -601,6 +850,8 @@ impl AssetCrdt {
                 gps: self.gps.as_ref().and_then(|r| r.value),
                 iptc: self.iptc.resolve(),
                 tags,
+                typed_tags,
+                rejected_tags,
             },
             locations,
             variants,
@@ -934,6 +1185,27 @@ pub enum CatalogOp {
         /// Item reference.
         item: VariantRef,
     },
+    /// Sets or clears a typed metadata assertion on an asset with explicit provenance.
+    SetTypedTag {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Normalized tag key (`namespace|name`).
+        key: TagKey,
+        /// Typed tag value (`None` removes for `Human` or clears `Auto`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<TagValue>,
+        /// Provenance (`Human`, `Auto`, or `Rejected`).
+        provenance: TagProvenance,
+    },
+    /// Transitions provenance on a typed tag (`Confirm`, `SetHuman`, `Reject`, `Remove`).
+    EditTypedTagProvenance {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Normalized tag key (`namespace|name`).
+        key: TagKey,
+        /// Provenance transition action.
+        action: TypedTagProvenanceAction,
+    },
 }
 
 impl CatalogOp {
@@ -945,6 +1217,15 @@ impl CatalogOp {
             } => pk.validate(),
             Self::SetCaptureInfo { gps: Some(g), .. } => g.validate(),
             Self::UpsertVariant { variant, .. } => variant.validate(),
+            Self::SetTypedTag {
+                value, provenance, ..
+            } => {
+                if let Some(v) = value {
+                    v.validate()?;
+                }
+                provenance.validate()
+            }
+            Self::EditTypedTagProvenance { action, .. } => action.validate(),
             Self::SetVariantForeignPassthrough { namespace, .. } => {
                 if namespace.is_empty()
                     || namespace.len() > 128
@@ -1197,6 +1478,106 @@ impl CatalogState {
                     Some(cur) => cur.merge(inc),
                     None => {
                         a.tags.insert(tag.clone(), inc);
+                    }
+                }
+            }
+            CatalogOp::SetTypedTag {
+                asset_id,
+                key,
+                value,
+                provenance,
+            } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                match provenance {
+                    TagProvenance::Auto {
+                        model,
+                        model_version,
+                        confidence,
+                    } => {
+                        if value.is_some() {
+                            set_reg(&mut a.active, true, ts.clone());
+                        }
+                        let tc = a.typed_tags.entry(key.clone()).or_default();
+                        let state = value.as_ref().map(|v| AutoTagState {
+                            value: v.clone(),
+                            model: model.clone(),
+                            model_version: model_version.clone(),
+                            confidence: *confidence,
+                        });
+                        set_reg(&mut tc.auto_reg, state, ts);
+                    }
+                    TagProvenance::Human { actor_id } => {
+                        if value.is_some() {
+                            set_reg(&mut a.active, true, ts.clone());
+                        }
+                        let tc = a.typed_tags.entry(key.clone()).or_default();
+                        let state = match value {
+                            Some(v) => HumanTagState::Active {
+                                value: v.clone(),
+                                actor_id: actor_id.clone(),
+                            },
+                            None => HumanTagState::Removed,
+                        };
+                        set_reg(&mut tc.human_reg, state, ts);
+                    }
+                    TagProvenance::Rejected { actor_id, reason } => {
+                        let tc = a.typed_tags.entry(key.clone()).or_default();
+                        set_reg(
+                            &mut tc.human_reg,
+                            HumanTagState::Rejected {
+                                actor_id: actor_id.clone(),
+                                reason: reason.clone(),
+                            },
+                            ts,
+                        );
+                    }
+                }
+            }
+            CatalogOp::EditTypedTagProvenance {
+                asset_id,
+                key,
+                action,
+            } => {
+                let a = self.assets.entry(AssetKey(*asset_id)).or_default();
+                match action {
+                    TypedTagProvenanceAction::Confirm { actor_id, value } => {
+                        set_reg(&mut a.active, true, ts.clone());
+                        let tc = a.typed_tags.entry(key.clone()).or_default();
+                        set_reg(
+                            &mut tc.human_reg,
+                            HumanTagState::Active {
+                                value: value.clone(),
+                                actor_id: actor_id.clone(),
+                            },
+                            ts,
+                        );
+                    }
+                    TypedTagProvenanceAction::SetHuman { actor_id, value } => {
+                        set_reg(&mut a.active, true, ts.clone());
+                        let tc = a.typed_tags.entry(key.clone()).or_default();
+                        set_reg(
+                            &mut tc.human_reg,
+                            HumanTagState::Active {
+                                value: value.clone(),
+                                actor_id: actor_id.clone(),
+                            },
+                            ts,
+                        );
+                    }
+                    TypedTagProvenanceAction::Reject { actor_id, reason } => {
+                        let tc = a.typed_tags.entry(key.clone()).or_default();
+                        set_reg(
+                            &mut tc.human_reg,
+                            HumanTagState::Rejected {
+                                actor_id: actor_id.clone(),
+                                reason: reason.clone(),
+                            },
+                            ts,
+                        );
+                    }
+                    TypedTagProvenanceAction::Remove => {
+                        let tc = a.typed_tags.entry(key.clone()).or_default();
+                        set_reg(&mut tc.human_reg, HumanTagState::Removed, ts);
                     }
                 }
             }
@@ -1454,7 +1835,7 @@ impl CatalogState {
             CollectionKind::Smart { query } => Ok(self
                 .active_assets()
                 .into_iter()
-                .filter(|a| query.matches(a))
+                .filter(|a| query.matches_in(a, self))
                 .collect()),
             _ => Err(CatalogError::invalid_field(
                 "collection",
@@ -1586,6 +1967,28 @@ impl CatalogState {
                     CatalogOp::AddTag {
                         asset_id: asset.id,
                         tag: tag.clone(),
+                    },
+                )?);
+            }
+            for entry in m.typed_tags.values() {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetTypedTag {
+                        asset_id: asset.id,
+                        key: entry.key.clone(),
+                        value: Some(entry.value.clone()),
+                        provenance: entry.provenance.clone(),
+                    },
+                )?);
+            }
+            for (key, prov) in &m.rejected_tags {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::SetTypedTag {
+                        asset_id: asset.id,
+                        key: key.clone(),
+                        value: None,
+                        provenance: prov.clone(),
                     },
                 )?);
             }

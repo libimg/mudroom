@@ -61,11 +61,12 @@ _No specs currently in `draft`._
 | Spec | Summary | Updated |
 |---|---|---|
 | [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |
-| [`search-and-tags.md`](search-and-tags.md) | Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks. | 2026-12-30 |
 
 ### `active`
 
-_No specs currently in `active`._
+| Spec | Summary | Updated |
+|---|---|---|
+| [`search-and-tags.md`](search-and-tags.md) | Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks. | 2026-12-30 |
 
 ### `landed`
 

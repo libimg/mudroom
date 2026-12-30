@@ -653,3 +653,478 @@ fn cli_catalog_checkout_source_seeds_syncable_events_and_respects_force() {
     assert_eq!(wf_v["assets"], 0);
     assert_eq!(wf_v["pending_local_events"], 0);
 }
+
+#[test]
+fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
+    let tmp = TempDir::new().unwrap();
+    let cat_dir = tmp.path().join("dsl-hub").join(".mudroom").join("catalog");
+    fs::create_dir_all(&cat_dir).unwrap();
+    let hub_uri = EndpointUri::parse(&format!("file://{}", cat_dir.display())).unwrap();
+    let hub = TransportCatalogStore::open(&hub_uri, "dsl-cli").unwrap();
+
+    let aid1 = AssetId(blake3::hash(b"dsl-cli-kyoto-1"));
+    let aid2 = AssetId(blake3::hash(b"dsl-cli-tokyo-2"));
+    let mut clock = HlcClock::new(ActorId::parse("cli-seed").unwrap(), 1_700_000_000_000);
+    let events = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: aid1,
+                byte_len: Some(25_000_000),
+                format: Some("RAF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_002),
+            CatalogOp::SetRating {
+                asset_id: aid1,
+                rating: mudroom_catalog::Rating::new(5).unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_003),
+            CatalogOp::SetCaptureInfo {
+                asset_id: aid1,
+                capture_time: Some("2026-06-15T18:30:00Z".to_owned()),
+                camera_make: None,
+                camera_model: None,
+                lens: None,
+                orientation: None,
+                gps: Some(mudroom_catalog::GpsCoords {
+                    latitude: 35.0116,
+                    longitude: 135.7681,
+                    altitude_m: None,
+                }),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_005),
+            CatalogOp::UpsertAsset {
+                asset_id: aid2,
+                byte_len: Some(20_000_000),
+                format: Some("NEF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_006),
+            CatalogOp::SetRating {
+                asset_id: aid2,
+                rating: mudroom_catalog::Rating::new(3).unwrap(),
+            },
+        )
+        .unwrap(),
+    ];
+    hub.append_events(&events).unwrap();
+
+    let co_dir = tmp.path().join("dsl-checkout");
+    let co = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(&co_dir)
+        .args(["--hub", hub_uri.as_str(), "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        co.status.success(),
+        "{}",
+        String::from_utf8_lossy(&co.stderr)
+    );
+
+    // DSL geo + rating query with --sort, --desc, --explain
+    let search = Command::new(bin())
+        .args([
+            "catalog",
+            "search",
+            "rating:>=4 near:35.0116,135.7681:10km",
+            "--catalog",
+        ])
+        .arg(&co_dir)
+        .args(["--sort", "captured", "--desc", "--explain", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        search.status.success(),
+        "{}",
+        String::from_utf8_lossy(&search.stderr)
+    );
+    let v: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["hits"][0]["asset_id"], aid1.to_hex());
+    assert!(
+        v["explain"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("mudroom_haversine_m")
+    );
+    assert!(v["explain"]["parsed_ast"].is_object());
+
+    // Malformed DSL produces actionable error with column & caret
+    let bad = Command::new(bin())
+        .args(["catalog", "search", "title:\"unclosed", "--catalog"])
+        .arg(&co_dir)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("column") && stderr.contains("^"),
+        "expected actionable caret parse error, got: {stderr}"
+    );
+
+    // --raw-text allows searching literal unmatched-quote / DSL-like tokens safely
+    let raw_ok = Command::new(bin())
+        .args([
+            "catalog",
+            "search",
+            "title:\"unclosed",
+            "--raw-text",
+            "--catalog",
+        ])
+        .arg(&co_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        raw_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw_ok.stderr)
+    );
+
+    // --save-smart persists CollectionKind::Smart onto the writable checkout
+    let save_smart = Command::new(bin())
+        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .arg(&co_dir)
+        .args(["--save-smart", "Top Picks", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        save_smart.status.success(),
+        "{}",
+        String::from_utf8_lossy(&save_smart.stderr)
+    );
+    let ss_v: Value = serde_json::from_slice(&save_smart.stdout).unwrap();
+    assert_eq!(ss_v["saved_smart_collection"], "smart-top-picks");
+
+    // `mudroom catalog tag` auto -> list -> confirm -> set(number) -> reject -> remove + search integration
+    let pfx1 = &aid1.to_hex()[..12];
+    let tag_auto = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args([
+            "auto",
+            "--asset",
+            pfx1,
+            "--key",
+            "semantic.scene",
+            "--value",
+            "sunset",
+            "--model",
+            "siglip2",
+            "--confidence",
+            "0.93",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tag_auto.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tag_auto.stderr)
+    );
+
+    let tag_set_iso = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args([
+            "set", "--asset", pfx1, "--key", "exif.iso", "--value", "1600", "--kind", "number",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tag_set_iso.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tag_set_iso.stderr)
+    );
+
+    let tag_confirm = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args([
+            "confirm",
+            "--asset",
+            pfx1,
+            "--key",
+            "semantic.scene",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tag_confirm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tag_confirm.stderr)
+    );
+
+    let tag_list = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args(["list", "--asset", pfx1, "--source", "human", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        tag_list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tag_list.stderr)
+    );
+    let tl_v: Value = serde_json::from_slice(&tag_list.stdout).unwrap();
+    let keys: Vec<&str> = tl_v["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"semantic|scene"));
+    assert!(keys.contains(&"exif|iso"));
+
+    // Immediate search reflects newly tagged exif.iso=1600 and confirmed semantic.scene
+    let iso_search = Command::new(bin())
+        .args([
+            "catalog",
+            "search",
+            "iso:1600 semantic.scene:sunset@human",
+            "--catalog",
+        ])
+        .arg(&co_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        iso_search.status.success(),
+        "{}",
+        String::from_utf8_lossy(&iso_search.stderr)
+    );
+    let iso_v: Value = serde_json::from_slice(&iso_search.stdout).unwrap();
+    assert_eq!(iso_v["total"], 1);
+    assert_eq!(iso_v["hits"][0]["asset_id"], aid1.to_hex());
+
+    // Reject & remove round-trip
+    let tag_reject = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args([
+            "reject",
+            "--asset",
+            pfx1,
+            "--key",
+            "semantic.scene",
+            "--reason",
+            "dismissed",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tag_reject.status.success());
+
+    let tag_remove = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args([
+            "remove",
+            "--asset",
+            pfx1,
+            "--key",
+            "semantic.scene",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(tag_remove.status.success());
+
+    // --format paths emits clean pipeable lines with zero headers when locations exist
+    let mut loc_clock = HlcClock::new(ActorId::parse("loc-seed").unwrap(), 1_700_000_050_000);
+    hub.append_events(&[CatalogEvent::new(
+        loc_clock.tick(1_700_000_050_001),
+        CatalogOp::UpsertLocation {
+            asset_id: aid1,
+            binding: mudroom_catalog::LocationBinding {
+                endpoint_uri: EndpointUri::parse("file:///nas/kyoto").unwrap(),
+                rel_path: mudroom_core::RelPath::parse("DSCF0001.RAF").unwrap(),
+                present: true,
+                byte_len: Some(25_000_000),
+                mtime_ns: None,
+                sidecar_path: None,
+                sidecar_blake3: None,
+            },
+        },
+    )
+    .unwrap()])
+        .unwrap();
+    let co_paths = tmp.path().join("dsl-paths");
+    let co_p = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(&co_paths)
+        .args(["--hub", hub_uri.as_str(), "--offline"])
+        .output()
+        .unwrap();
+    assert!(co_p.status.success());
+    let paths_out = Command::new(bin())
+        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .arg(&co_paths)
+        .args(["--format", "paths"])
+        .output()
+        .unwrap();
+    assert!(paths_out.status.success());
+    let paths_stdout = String::from_utf8_lossy(&paths_out.stdout);
+    assert_eq!(paths_stdout.trim(), "file:///nas/kyoto/DSCF0001.RAF");
+
+    // R1 regression checks:
+    // 1. --version alias + negative value (--value -1.5) + confirm without --value
+    let tag_ev = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args([
+            "auto",
+            "--asset",
+            pfx1,
+            "--key",
+            "custom.ExposureBias",
+            "--value",
+            "-1.5",
+            "--kind",
+            "number",
+            "--unit",
+            "ev",
+            "--model",
+            "exif-pass",
+            "--version",
+            "v2",
+            "--confidence",
+            "0.95",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tag_ev.status.success(),
+        "negative value + --version failed: {}",
+        String::from_utf8_lossy(&tag_ev.stderr)
+    );
+    let confirm_no_val = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args([
+            "confirm",
+            "--asset",
+            pfx1,
+            "--key",
+            "custom|ExposureBias",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        confirm_no_val.status.success(),
+        "confirm without --value failed: {}",
+        String::from_utf8_lossy(&confirm_no_val.stderr)
+    );
+
+    // 2. tag list --source human excludes canonical-only tags; --source canonical shows them
+    let human_only = Command::new(bin())
+        .args(["catalog", "tag"])
+        .arg(&co_dir)
+        .args(["list", "--asset", pfx1, "--source", "human", "--json"])
+        .output()
+        .unwrap();
+    assert!(human_only.status.success());
+    let ho_v: Value = serde_json::from_slice(&human_only.stdout).unwrap();
+    assert!(
+        ho_v["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["source"] == "human"),
+        "expected only human provenance rows, got: {ho_v}"
+    );
+    assert!(
+        ho_v["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["key"] == "custom|ExposureBias"),
+        "expected confirmed custom|ExposureBias in human list: {ho_v}"
+    );
+
+    // 3. --explain table output includes explain_ast and explain_predicate
+    let explain_tbl = Command::new(bin())
+        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .arg(&co_dir)
+        .args(["--explain", "--format", "table"])
+        .output()
+        .unwrap();
+    assert!(explain_tbl.status.success());
+    let ex_s = String::from_utf8_lossy(&explain_tbl.stdout);
+    assert!(ex_s.contains("explain_ast:"), "missing explain_ast: {ex_s}");
+    assert!(
+        ex_s.contains("explain_predicate:"),
+        "missing explain_predicate: {ex_s}"
+    );
+    assert!(ex_s.contains("explain_sql:"), "missing explain_sql: {ex_s}");
+
+    // 4. --save-smart refuses to overwrite a non-smart (static) collection
+    let mut col_clk = HlcClock::new(ActorId::parse("col-seed").unwrap(), 1_700_000_060_000);
+    hub.append_events(&[CatalogEvent::new(
+        col_clk.tick(1_700_000_060_001),
+        CatalogOp::UpsertCollection {
+            id: mudroom_catalog::CollectionId::parse("static-album").unwrap(),
+            name: "Static Album".to_owned(),
+            parent_id: None,
+            role: mudroom_catalog::CollectionRole::Album,
+            sort_order: 0,
+            smart_query: None,
+        },
+    )
+    .unwrap()])
+        .unwrap();
+    let co_sync = Command::new(bin())
+        .args(["catalog", "sync"])
+        .arg(&co_dir)
+        .output()
+        .unwrap();
+    assert!(co_sync.status.success());
+    let bad_save = Command::new(bin())
+        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .arg(&co_dir)
+        .args(["--save-smart", "Static Album"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_save.status.success(),
+        "--save-smart should refuse to overwrite non-smart collection"
+    );
+
+    // 5. Canonical .mudroom.cat.json --save-smart leaves exported_at None (not actor id)
+    let snap_file = tmp.path().join("canon.mudroom.cat.json");
+    let snap =
+        mudroom_catalog::CanonicalCatalogSnapshot::new(hub.load_state().unwrap(), None).unwrap();
+    snap.write_to_file(&snap_file).unwrap();
+    let snap_save = Command::new(bin())
+        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .arg(&snap_file)
+        .args(["--save-smart", "Top Picks", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        snap_save.status.success(),
+        "{}",
+        String::from_utf8_lossy(&snap_save.stderr)
+    );
+    let reloaded_snap =
+        mudroom_catalog::CanonicalCatalogSnapshot::read_from_file(&snap_file).unwrap();
+    assert_eq!(reloaded_snap.exported_at, None);
+}

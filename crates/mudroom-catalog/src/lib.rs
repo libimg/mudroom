@@ -34,8 +34,9 @@ pub use capture_one::{
 };
 pub use crdt::{
     CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState,
-    HlcClock, HlcTimestamp, LwwRegister, append_actor_event_ndjson, decode_events_ndjson,
-    decode_events_ndjson_with_limit, encode_events_ndjson, read_actor_shards, write_actor_shard,
+    HlcClock, HlcTimestamp, LwwRegister, TypedTagProvenanceAction, append_actor_event_ndjson,
+    decode_events_ndjson, decode_events_ndjson_with_limit, encode_events_ndjson, read_actor_shards,
+    write_actor_shard,
 };
 pub use darktable::{
     DarktableAdapter, NS_DARKTABLE, darktable_code_from_color, darktable_color_from_code,
@@ -47,25 +48,29 @@ pub use digikam::{
 pub use error::{CatalogError, Result};
 pub use lightroom::{LightroomAdapter, NS_CRS};
 pub use model::{
-    ActorId, Asset, AssetKey, AssetMetadata, Collection, CollectionId, CollectionKind,
-    CollectionRole, ColorLabel, CropRect, CurvePoint, EditDelta, Flag, GpsCoords, IptcCore,
-    LocationBinding, LocationKey, Orientation, PairKey, PairKind, Rating, SmartPredicate, TagPath,
-    Variant, VariantId, VariantRef,
+    ActorId, Asset, AssetFieldKind, AssetKey, AssetMetadata, Collection, CollectionId,
+    CollectionKind, CollectionRole, ColorLabel, CropRect, CurvePoint, EditDelta, Flag, GpsCoords,
+    IptcCore, KeywordMatchMode, LocationBinding, LocationKey, NumberOp, Orientation, PairKey,
+    PairKind, ProjectedTagSource, ProjectedTypedTag, ProvenanceKind, Rating, RejectReason,
+    SmartPredicate, TagKey, TagKind, TagPath, TagProvenance, TagValue, TypedTagEntry, Variant,
+    VariantId, VariantRef, project_asset_typed_tags,
 };
 pub use photo_mechanic::{
     NS_PHOTOMECHANIC, PhotoMechanicAdapter, photo_mechanic_color_from_urgency,
     photo_mechanic_urgency_from_color,
 };
 pub use postgres_store::{
-    CatalogSyncDetail, CatalogSyncReport, POSTGRES_SCHEMA_STATEMENTS, PostgresCatalogStore,
-    PostgresHubConfig, PostgresTlsMode, TransportCatalogStore, postgres_schema_sql, sync,
-    sync_with_events,
+    CatalogSyncDetail, CatalogSyncReport, POSTGRES_SCHEMA_STATEMENTS, PgParam,
+    PostgresCatalogStore, PostgresHubConfig, PostgresTlsMode, TransportCatalogStore,
+    build_postgres_predicate_sql, postgres_schema_sql, sync, sync_with_events,
 };
 pub use store::{
     CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CATALOG_MANIFEST_NAME, CATALOG_SNAPSHOT_NAME,
-    CatalogCheckout, CatalogCheckoutManifest, CatalogCheckoutStatus, CatalogSearchHit,
-    CatalogSearchQuery, CatalogStore, CheckoutInitOptions, CheckoutMode, SqliteCatalogStore,
-    redact_uri_credentials, search_catalog_state, tokenize_search_text,
+    CatalogCheckout, CatalogCheckoutManifest, CatalogCheckoutStatus, CatalogPredicateQuery,
+    CatalogSearchHit, CatalogSearchQuery, CatalogStore, CheckoutInitOptions, CheckoutMode,
+    SearchSort, SqliteCatalogStore, build_sqlite_predicate_sql, explain_sqlite_predicate_sql,
+    redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate,
+    tokenize_search_text,
 };
 pub use xmp::{
     DEFAULT_MAX_XMP_BYTES, ForeignAttribute, SidecarConflict, SidecarNaming, SidecarResolution,

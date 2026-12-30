@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
-        Asset, AssetMetadata, ColorLabel, EditDelta, Flag, Orientation, Rating, TagPath, Variant,
+        Asset, AssetMetadata, ColorLabel, EditDelta, Flag, Orientation, Rating, TagKey, TagPath,
+        TagProvenance, TypedTagEntry, Variant,
     },
 };
 
@@ -223,6 +224,12 @@ fn diff_canonical_fields(a: &XmpSidecar, b: &XmpSidecar) -> Vec<String> {
     }
     if a.metadata.tags != b.metadata.tags {
         diffs.push("dc:subject/lr:hierarchicalSubject".to_owned());
+    }
+    if a.metadata.typed_tags != b.metadata.typed_tags {
+        diffs.push("mudroom:TypedTag".to_owned());
+    }
+    if a.metadata.rejected_tags != b.metadata.rejected_tags {
+        diffs.push("mudroom:RejectedTag".to_owned());
     }
     if a.metadata.capture_time != b.metadata.capture_time {
         diffs.push("exif:DateTimeOriginal".to_owned());
@@ -751,6 +758,28 @@ impl XmpSidecar {
             children_buf.push_str(&p_mr);
             children_buf.push_str(":Variant>\n");
         }
+        if !self.metadata.typed_tags.is_empty() {
+            let json = serde_json::to_string(&self.metadata.typed_tags)?;
+            validate_xml_chars("mudroom:TypedTag", &json)?;
+            children_buf.push_str("   <");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":TypedTag>");
+            children_buf.push_str(&escape_xml_text(&json));
+            children_buf.push_str("</");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":TypedTag>\n");
+        }
+        if !self.metadata.rejected_tags.is_empty() {
+            let json = serde_json::to_string(&self.metadata.rejected_tags)?;
+            validate_xml_chars("mudroom:RejectedTag", &json)?;
+            children_buf.push_str("   <");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":RejectedTag>");
+            children_buf.push_str(&escape_xml_text(&json));
+            children_buf.push_str("</");
+            children_buf.push_str(&p_mr);
+            children_buf.push_str(":RejectedTag>\n");
+        }
         for child in &self.foreign_children {
             children_buf.push_str("   ");
             children_buf.push_str(child);
@@ -833,7 +862,13 @@ fn is_managed_field(ns: Option<&str>, local: &str) -> bool {
             | (Some(NS_TIFF), "Orientation")
             | (
                 Some(NS_MUDROOM),
-                "Blake3" | "Flag" | "Variant" | "EditDelta" | "LookProfileId"
+                "Blake3"
+                    | "Flag"
+                    | "Variant"
+                    | "EditDelta"
+                    | "LookProfileId"
+                    | "TypedTag"
+                    | "RejectedTag"
             )
     )
 }
@@ -1127,6 +1162,31 @@ fn apply_managed_scalar(
                 v.validate()?;
             }
             sidecar.variants = vars;
+        }
+        (Some(NS_MUDROOM), "TypedTag") => {
+            let tags: BTreeMap<TagKey, TypedTagEntry> = serde_json::from_str(val).map_err(|e| {
+                CatalogError::invalid_field("mudroom:TypedTag", format!("bad JSON: {e}"))
+            })?;
+            for entry in tags.values() {
+                entry.validate()?;
+            }
+            sidecar.metadata.typed_tags = tags;
+        }
+        (Some(NS_MUDROOM), "RejectedTag") => {
+            let rejected: BTreeMap<TagKey, TagProvenance> =
+                serde_json::from_str(val).map_err(|e| {
+                    CatalogError::invalid_field("mudroom:RejectedTag", format!("bad JSON: {e}"))
+                })?;
+            for prov in rejected.values() {
+                if !matches!(prov, TagProvenance::Rejected { .. }) {
+                    return Err(CatalogError::invalid_field(
+                        "mudroom:RejectedTag",
+                        "tombstone must have Rejected provenance",
+                    ));
+                }
+                prov.validate()?;
+            }
+            sidecar.metadata.rejected_tags = rejected;
         }
         _ => {}
     }

@@ -1,20 +1,26 @@
 use std::{
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use mudroom_catalog::{
-    ActorId, CanonicalCatalogSnapshot, CaptureOnePickMapping, CatalogCheckout, CatalogFormat,
-    CatalogSearchQuery, CatalogState, CatalogStore, CheckoutInitOptions, CheckoutMode,
-    ColorLabelPolicy, ConversionPolicy, ConversionReport, ExportOptions, FidelityTier, Flag,
-    FolderCollectionPolicy, ImportOptions, ParametricEditPolicy, PickRejectPolicy,
-    PostgresCatalogStore, PostgresHubConfig, SidecarConflictPolicy, SidecarNaming,
-    SqliteCatalogStore, TransportCatalogStore, VirtualCopyPolicy, convert_catalog,
-    import_with_format, redact_uri_credentials, sync_with_events,
+    ActorId, CanonicalCatalogSnapshot, CaptureOnePickMapping, CatalogCheckout, CatalogEvent,
+    CatalogFormat, CatalogOp, CatalogPredicateQuery, CatalogState, CatalogStore,
+    CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, ColorLabelPolicy,
+    ConversionPolicy, ConversionReport, ExportOptions, FidelityTier, Flag, FolderCollectionPolicy,
+    HlcClock, ImportOptions, ParametricEditPolicy, PgParam, PickRejectPolicy, PostgresCatalogStore,
+    PostgresHubConfig, ProjectedTagSource, Rating, RejectReason, SearchSort, SidecarConflictPolicy,
+    SidecarNaming, SmartPredicate, SqliteCatalogStore, TagKey, TagKind, TagPath, TagProvenance,
+    TagValue, TransportCatalogStore, TypedTagProvenanceAction, VirtualCopyPolicy,
+    build_postgres_predicate_sql, convert_catalog, explain_sqlite_predicate_sql,
+    import_with_format, project_asset_typed_tags, redact_uri_credentials, sync_with_events,
 };
-use mudroom_core::{CloudConfig, EndpointUri, MudroomConfig, NasConfig};
+use mudroom_core::{
+    AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, parse_query,
+    parse_timestamp_utc_ms,
+};
 use mudroom_transport::HttpConfig;
 use serde::Serialize;
 
@@ -44,6 +50,8 @@ pub(crate) enum CatalogCmd {
     Verify(VerifyArgs),
     /// Search catalog metadata via disposable SQLite WAL+FTS5 cache or remote Postgres/Transport hub.
     Search(SearchArgs),
+    /// Inspect, set, confirm, reject, or remove typed tags and provenance on a checkout or canonical catalog.
+    Tag(TagArgs),
     /// Create a local online or offline field checkout from a Postgres or Transport hub (or local seed).
     Checkout(CheckoutArgs),
     /// Bidirectionally sync a local checkout with a Postgres or Transport hub using HLC/CRDT events.
@@ -308,11 +316,54 @@ pub(crate) struct VerifyArgs {
     catalog_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum SortArg {
+    #[default]
+    Relevance,
+    Captured,
+    Rating,
+    Id,
+}
+
+impl From<SortArg> for SearchSort {
+    fn from(v: SortArg) -> Self {
+        match v {
+            SortArg::Relevance => Self::Relevance,
+            SortArg::Captured => Self::Captured,
+            SortArg::Rating => Self::Rating,
+            SortArg::Id => Self::Id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
+pub(crate) enum SearchFormatArg {
+    #[default]
+    Table,
+    Compact,
+    Paths,
+    Json,
+}
+
+const SEARCH_HELP_EXAMPLES: &str = "\
+DSL Examples:
+  mudroom catalog search \"rating:>=4 flag:pick\" --catalog ./checkout
+  mudroom catalog search \"iso:100..<1600 f:<=2.8 camera:fuji\" --catalog ./checkout
+  mudroom catalog search \"captured:2026-06-01..2026-06-30 near:35.0116,135.7681:10km\" --catalog ./checkout
+  mudroom catalog search \"person:\\\"Alice Kim\\\" (sunset OR sunrise) -@rejected\" --catalog ./checkout
+  mudroom catalog search \"tag:Trip|Japan|*\" --catalog ./checkout --sort captured --desc --format paths
+  mudroom catalog search \"rating:>=4\" --catalog ./checkout --save-smart \"Top Picks\"
+  mudroom catalog search \"literal:weird[chars\" --raw-text --catalog ./checkout --explain";
+
 #[derive(Args)]
+#[command(after_help = SEARCH_HELP_EXAMPLES)]
 pub(crate) struct SearchArgs {
-    /// Free-text query matching asset IDs, filenames, titles, captions, tags, collections, locations, and camera/lens.
+    /// Search query in Mudroom DSL (free text, `rating:>=4`, `flag:pick`, `camera:fuji`, `captured:2025..2026`, `near:lat,lon:10km`, `person:Alice`, `AND`/`OR`/`NOT`).
     #[arg(default_value = "")]
     query: String,
+    /// Treat `<QUERY>` as literal free-text tokens instead of parsing DSL operators.
+    #[arg(long)]
+    raw_text: bool,
     /// Optional catalog file, checkout directory, or foreign catalog path.
     #[arg(long)]
     catalog: Option<PathBuf>,
@@ -353,15 +404,189 @@ pub(crate) struct SearchArgs {
     /// Filter by collection name or ID.
     #[arg(long)]
     collection: Option<String>,
+    /// Result sort order.
+    #[arg(long, value_enum, default_value_t = SortArg::Relevance)]
+    sort: SortArg,
+    /// Reverse sort direction.
+    #[arg(long)]
+    desc: bool,
+    /// Number of hits to skip before returning results.
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
     /// Maximum hits to return (1..=10000).
     #[arg(long, default_value_t = 200)]
     limit: usize,
+    /// Output format (table, compact, paths, json). Global --json overrides this flag.
+    #[arg(long, value_enum, default_value_t = SearchFormatArg::Table)]
+    format: SearchFormatArg,
+    /// Save the compiled predicate as a named smart collection (`CollectionKind::Smart`) in a writable checkout or canonical catalog.
+    #[arg(long)]
+    save_smart: Option<String>,
+    /// Emit parsed query AST and compiled SQL/parameter plan.
+    #[arg(long)]
+    explain: bool,
     #[arg(long, default_value = "mudroom-cli")]
     actor: String,
     #[arg(long)]
     catalog_id: Option<String>,
     #[command(flatten)]
     cfg: ConfigArgs,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum TagKindArg {
+    #[default]
+    Keyword,
+    Number,
+    Timestamp,
+    Geo,
+}
+
+impl From<TagKindArg> for TagKind {
+    fn from(v: TagKindArg) -> Self {
+        match v {
+            TagKindArg::Keyword => Self::Keyword,
+            TagKindArg::Number => Self::Number,
+            TagKindArg::Timestamp => Self::Timestamp,
+            TagKindArg::Geo => Self::Geo,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum TagSourceFilterArg {
+    Human,
+    Auto,
+    Rejected,
+    Canonical,
+}
+
+#[derive(Args)]
+pub(crate) struct TagArgs {
+    /// Target checkout directory or canonical `.mudroom.cat.json` catalog file.
+    catalog: PathBuf,
+    #[arg(long, default_value = "mudroom-cli")]
+    actor: String,
+    #[command(subcommand)]
+    cmd: TagCmd,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TagCmd {
+    /// List typed tags and provenance across assets (or a single asset).
+    List(TagListArgs),
+    /// Set a human-authored typed tag (`Human` provenance).
+    Set(TagSetArgs),
+    /// Emit an automated pipeline typed tag (`Auto` provenance with model & confidence).
+    Auto(TagAutoArgs),
+    /// Confirm/promote an automated typed tag into a `Human` assertion.
+    Confirm(TagConfirmArgs),
+    /// Reject/dismiss a typed tag (`Rejected` tombstone suppressing future `Auto` emissions).
+    Reject(TagRejectArgs),
+    /// Remove a `Human` or `Rejected` typed-tag override.
+    Remove(TagKeyTargetArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct TagListArgs {
+    /// Optional full 64-char asset ID or unambiguous hex prefix.
+    #[arg(long)]
+    asset: Option<String>,
+    /// Filter by tag namespace (`kw`, `exif`, `person`, `semantic`, `geo`, `time`, ...).
+    #[arg(long)]
+    namespace: Option<String>,
+    /// Filter by provenance source (`human`, `auto`, `rejected`, `canonical`).
+    #[arg(long, value_enum)]
+    source: Option<TagSourceFilterArg>,
+}
+
+#[derive(Args)]
+pub(crate) struct TagSetArgs {
+    /// Full 64-char asset ID or unambiguous hex prefix.
+    #[arg(long)]
+    asset: String,
+    /// Tag key (`exif.iso`, `semantic.scene`, `person.alice`, or `Trip|Japan` -> `kw|...`).
+    #[arg(long)]
+    key: String,
+    /// Tag value (`400`, `beach`, `2026-06-15T12:00:00Z`, or `35.0116,135.7681`).
+    #[arg(long, allow_hyphen_values = true)]
+    value: String,
+    /// Explicit value kind (`keyword`, `number`, `timestamp`, `geo`).
+    #[arg(long, value_enum, default_value_t = TagKindArg::Keyword)]
+    kind: TagKindArg,
+    /// Optional numeric unit (e.g. `mm`, `s`, `iso`).
+    #[arg(long)]
+    unit: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct TagAutoArgs {
+    /// Full 64-char asset ID or unambiguous hex prefix.
+    #[arg(long)]
+    asset: String,
+    /// Tag key (`semantic.scene`, `exif.iso`, `person.cluster:c1`, ...).
+    #[arg(long)]
+    key: String,
+    /// Tag value.
+    #[arg(long, allow_hyphen_values = true)]
+    value: String,
+    /// Explicit value kind (`keyword`, `number`, `timestamp`, `geo`).
+    #[arg(long, value_enum, default_value_t = TagKindArg::Keyword)]
+    kind: TagKindArg,
+    /// Optional numeric unit.
+    #[arg(long)]
+    unit: Option<String>,
+    /// Automated pipeline model identifier (e.g. `siglip2`).
+    #[arg(long)]
+    model: String,
+    /// Automated model version string.
+    #[arg(long, visible_alias = "version", default_value = "v1")]
+    model_version: String,
+    /// Confidence score in `0.0..=1.0`.
+    #[arg(long)]
+    confidence: f32,
+}
+
+#[derive(Args)]
+pub(crate) struct TagConfirmArgs {
+    /// Full 64-char asset ID or unambiguous hex prefix.
+    #[arg(long)]
+    asset: String,
+    /// Tag key to confirm as `Human`.
+    #[arg(long)]
+    key: String,
+    /// Optional pinned value (omit to pin existing `Auto` value).
+    #[arg(long, allow_hyphen_values = true)]
+    value: Option<String>,
+    /// Explicit value kind when `--value` is supplied.
+    #[arg(long, value_enum, default_value_t = TagKindArg::Keyword)]
+    kind: TagKindArg,
+    /// Optional numeric unit when `--value` is supplied.
+    #[arg(long)]
+    unit: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct TagRejectArgs {
+    /// Full 64-char asset ID or unambiguous hex prefix.
+    #[arg(long)]
+    asset: String,
+    /// Tag key to mark rejected.
+    #[arg(long)]
+    key: String,
+    /// Rejection reason (`dismissed`, `not-a-face`, `ignored-cluster`, or custom text).
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct TagKeyTargetArgs {
+    /// Full 64-char asset ID or unambiguous hex prefix.
+    #[arg(long)]
+    asset: String,
+    /// Tag key to remove.
+    #[arg(long)]
+    key: String,
 }
 
 #[derive(Args)]
@@ -459,13 +684,25 @@ struct VerifyReport {
 }
 
 #[derive(Serialize)]
+struct SearchExplain {
+    parsed_ast: Option<mudroom_core::QueryExpr>,
+    predicate: Option<SmartPredicate>,
+    sql: String,
+    params: Vec<String>,
+}
+
+#[derive(Serialize)]
 struct SearchReport {
     backend: String,
     catalog_id: String,
     query: String,
     total: usize,
     elapsed_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_smart_collection: Option<String>,
     hits: Vec<mudroom_catalog::CatalogSearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explain: Option<SearchExplain>,
 }
 
 #[derive(Serialize)]
@@ -511,6 +748,7 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
                 build_catalog_redactor(loaded.as_ref(), a.pg_password_env.as_deref(), None);
             cmd_search(a, json).map_err(|e| anyhow!("{}", redactor.scrub(&e.to_string())))
         }
+        CatalogCmd::Tag(a) => cmd_tag(a, json),
         CatalogCmd::Checkout(a) => {
             let loaded = load_cfg(&a.cfg).ok().map(|l| l.config);
             let redactor =
@@ -847,20 +1085,261 @@ fn import_catalog_state_for_search(
     Ok(import_with_format(fmt, path, &opts)?.state)
 }
 
+fn build_cli_predicate_query(
+    a: &SearchArgs,
+) -> Result<(Option<mudroom_core::QueryExpr>, CatalogPredicateQuery)> {
+    let mut clauses = Vec::new();
+    let parsed_root = if a.raw_text {
+        if !a.query.trim().is_empty() {
+            clauses.push(SmartPredicate::TextQuery(a.query.clone()));
+        }
+        None
+    } else {
+        let parsed =
+            parse_query(&a.query).map_err(|e| anyhow!("{}", e.format_with_input(&a.query)))?;
+        if let Some(p) = SmartPredicate::from_parsed_query(&parsed)? {
+            clauses.push(p);
+        }
+        parsed.root
+    };
+    if let Some(min_r) = a.min_rating {
+        clauses.push(SmartPredicate::RatingGte(Rating::new(min_r)?));
+    }
+    if let Some(flag) = a.flag {
+        clauses.push(SmartPredicate::FlagIs(flag));
+    }
+    if let Some(ref color) = a.color_label
+        && !color.trim().is_empty()
+    {
+        clauses.push(SmartPredicate::ColorLabelIs(ColorLabel::parse(color)?));
+    }
+    if let Some(ref tag) = a.tag
+        && !tag.trim().is_empty()
+    {
+        clauses.push(SmartPredicate::TagSubtree(TagPath::parse(tag)?));
+    }
+    if let Some(ref col) = a.collection
+        && !col.trim().is_empty()
+    {
+        clauses.push(SmartPredicate::CollectionMatch(col.trim().to_owned()));
+    }
+    let predicate = match clauses.len() {
+        0 => None,
+        1 => clauses.into_iter().next(),
+        _ => Some(SmartPredicate::And(clauses)),
+    };
+    let pq = CatalogPredicateQuery {
+        predicate,
+        sort: a.sort.into(),
+        desc: a.desc,
+        limit: a.limit,
+        offset: a.offset,
+    };
+    Ok((parsed_root, pq))
+}
+
+fn now_wall_ms() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn apply_op_to_writable_catalog(
+    catalog_path: &Path,
+    actor: &ActorId,
+    op: CatalogOp,
+) -> Result<(CatalogState, CatalogEvent)> {
+    let is_checkout = catalog_path.is_dir()
+        && catalog_path
+            .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
+            .is_file();
+    if is_checkout {
+        let checkout = CatalogCheckout::open(catalog_path, None)?;
+        let (mut state, _) = checkout.load_canonical_state()?;
+        let max_wall = state
+            .actor_watermarks
+            .values()
+            .map(|t| t.wall_ms)
+            .max()
+            .unwrap_or(0);
+        let mut clock = HlcClock::new(actor.clone(), max_wall);
+        let ts = clock.tick(now_wall_ms().max(max_wall.saturating_add(1)));
+        let ev = CatalogEvent::new(ts, op)?;
+        state.apply_events(std::slice::from_ref(&ev))?;
+        checkout.record_local_event(&ev)?;
+        return Ok((state, ev));
+    }
+    if catalog_path.is_file() {
+        let snap = CanonicalCatalogSnapshot::read_from_file(catalog_path)?;
+        let mut state = snap.state;
+        let max_wall = state
+            .actor_watermarks
+            .values()
+            .map(|t| t.wall_ms)
+            .max()
+            .unwrap_or(0);
+        let mut clock = HlcClock::new(actor.clone(), max_wall);
+        let ts = clock.tick(now_wall_ms().max(max_wall.saturating_add(1)));
+        let ev = CatalogEvent::new(ts, op)?;
+        state.apply_events(std::slice::from_ref(&ev))?;
+        let out_snap = CanonicalCatalogSnapshot::new(state.clone(), None)?;
+        out_snap.write_to_file(catalog_path)?;
+        return Ok((state, ev));
+    }
+    bail!(
+        "target '{}' is neither a Mudroom checkout directory nor a canonical .mudroom.cat.json file",
+        catalog_path.display()
+    );
+}
+
+fn load_state_from_writable_target(catalog_path: &Path) -> Result<CatalogState> {
+    if catalog_path.is_dir()
+        && catalog_path
+            .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
+            .is_file()
+    {
+        let checkout = CatalogCheckout::open(catalog_path, None)?;
+        return Ok(checkout.load_canonical_state()?.0);
+    }
+    if catalog_path.is_file() {
+        let snap = CanonicalCatalogSnapshot::read_from_file(catalog_path)?;
+        return Ok(snap.state);
+    }
+    bail!(
+        "target '{}' is neither a Mudroom checkout directory nor a canonical .mudroom.cat.json file",
+        catalog_path.display()
+    );
+}
+
+fn slugify_collection_id(name: &str) -> Result<CollectionId> {
+    let mut slug = String::from("smart-");
+    let mut prev_dash = true;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    let final_id = if trimmed == "smart" || trimmed.is_empty() {
+        format!("smart-{:08x}", now_wall_ms() as u32)
+    } else {
+        trimmed.to_owned()
+    };
+    CollectionId::parse(&final_id).map_err(Into::into)
+}
+
+fn hit_best_paths(h: &mudroom_catalog::CatalogSearchHit) -> &[String] {
+    if !h.present_locations.is_empty() {
+        &h.present_locations
+    } else {
+        &h.locations
+    }
+}
+
+fn format_pg_param(v: &PgParam) -> String {
+    match v {
+        PgParam::Text(s) => format!("{:?}", redact_uri_credentials(s)),
+        PgParam::I16(i) => i.to_string(),
+        PgParam::I64(i) => i.to_string(),
+        PgParam::F64(f) => f.to_string(),
+        PgParam::F32(f) => f.to_string(),
+        PgParam::TextArray(arr) => {
+            let clean: Vec<String> = arr.iter().map(|s| redact_uri_credentials(s)).collect();
+            format!("{clean:?}")
+        }
+    }
+}
+
+fn sqlite_explain(
+    parsed_ast: Option<mudroom_core::QueryExpr>,
+    query: &CatalogPredicateQuery,
+) -> Result<SearchExplain> {
+    let (sql, params) = explain_sqlite_predicate_sql(query)?;
+    Ok(SearchExplain {
+        parsed_ast,
+        predicate: query.predicate.clone(),
+        sql,
+        params: params
+            .into_iter()
+            .map(|p| redact_uri_credentials(&p))
+            .collect(),
+    })
+}
+
+fn print_explain_text(ex: &SearchExplain) {
+    println!("  explain_ast: {:?}", ex.parsed_ast);
+    println!("  explain_predicate: {:?}", ex.predicate);
+    println!("  explain_sql: {}", ex.sql);
+    println!("  explain_params: {:?}", ex.params);
+}
+
 fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
     let started = Instant::now();
     let actor = ActorId::parse(&a.actor)?;
-    let query = CatalogSearchQuery {
-        text: a.query.clone(),
-        min_rating: a.min_rating,
-        flag: a.flag,
-        color_label: a.color_label.clone(),
-        tag: a.tag.clone(),
-        collection: a.collection.clone(),
-        limit: a.limit,
+    let (parsed_ast, query) = build_cli_predicate_query(&a)?;
+
+    let saved_smart_collection = if let Some(ref smart_name) = a.save_smart {
+        let name = smart_name.trim();
+        if name.is_empty() {
+            bail!("--save-smart collection name cannot be empty");
+        }
+        let Some(ref cat_path) = a.catalog else {
+            bail!(
+                "--save-smart requires a writable --catalog checkout or canonical .mudroom.cat.json"
+            );
+        };
+        let pred = query.predicate.clone().ok_or_else(|| {
+            anyhow!("--save-smart requires a non-empty query or facet filter predicate")
+        })?;
+        let existing_cols = load_state_from_writable_target(cat_path)?.active_collections();
+        let (col_id, parent_id, sort_order) = if let Some(c) = existing_cols
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            if !matches!(c.kind, mudroom_catalog::CollectionKind::Smart { .. }) {
+                bail!(
+                    "cannot overwrite non-smart collection '{}' ({}) with --save-smart",
+                    c.name,
+                    c.id
+                );
+            }
+            (c.id.clone(), c.parent_id.clone(), c.sort_order)
+        } else {
+            let candidate = slugify_collection_id(name)?;
+            if let Some(clash) = existing_cols.iter().find(|c| c.id == candidate)
+                && !matches!(clash.kind, mudroom_catalog::CollectionKind::Smart { .. })
+            {
+                bail!(
+                    "generated smart collection id '{}' collides with existing non-smart collection '{}'",
+                    candidate,
+                    clash.name
+                );
+            }
+            (candidate, None, 0)
+        };
+        apply_op_to_writable_catalog(
+            cat_path,
+            &actor,
+            CatalogOp::UpsertCollection {
+                id: col_id.clone(),
+                name: name.to_owned(),
+                parent_id,
+                role: CollectionRole::SmartAlbum,
+                sort_order,
+                smart_query: Some(pred),
+            },
+        )?;
+        Some(col_id.as_str().to_owned())
+    } else {
+        None
     };
 
-    let (backend, catalog_id, hits) = if let Some(ref cat_path) = a.catalog {
+    let (backend, catalog_id, hits, explain) = if let Some(ref cat_path) = a.catalog {
         if cat_path.is_dir()
             && cat_path
                 .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
@@ -873,8 +1352,13 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
                 checkout.open_or_rebuild_cache()?
             };
             let cid = store.catalog_id()?;
-            let hits = store.search_with_query(&query)?;
-            ("sqlite_fts5".to_owned(), cid, hits)
+            let hits = store.search_with_predicate(&query)?;
+            let ex = if a.explain {
+                Some(sqlite_explain(parsed_ast, &query)?)
+            } else {
+                None
+            };
+            ("sqlite_fts5".to_owned(), cid, hits, ex)
         } else {
             let cat_id = a
                 .catalog_id
@@ -910,15 +1394,25 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
                 }
             };
             let cid = store.catalog_id()?;
-            let hits = store.search_with_query(&query)?;
-            ("sqlite_fts5".to_owned(), cid, hits)
+            let hits = store.search_with_predicate(&query)?;
+            let ex = if a.explain {
+                Some(sqlite_explain(parsed_ast, &query)?)
+            } else {
+                None
+            };
+            ("sqlite_fts5".to_owned(), cid, hits, ex)
         }
     } else if let Some(ref db_path) = a.cache_db {
         if db_path.is_file() && !a.rebuild {
             let store = SqliteCatalogStore::open(db_path)?;
             let cid = store.catalog_id()?;
-            let hits = store.search_with_query(&query)?;
-            ("sqlite_fts5".to_owned(), cid, hits)
+            let hits = store.search_with_predicate(&query)?;
+            let ex = if a.explain {
+                Some(sqlite_explain(parsed_ast, &query)?)
+            } else {
+                None
+            };
+            ("sqlite_fts5".to_owned(), cid, hits, ex)
         } else if let Some(ref hub_uri) = a.hub {
             let cfg = load_cfg(&a.cfg)?.config;
             let cat_id = a.catalog_id.clone().unwrap_or_else(|| "mudroom".to_owned());
@@ -929,8 +1423,13 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
             let store = SqliteCatalogStore::open(db_path)?;
             store.rebuild_from_state_and_events(&state, &events)?;
             let cid = store.catalog_id()?;
-            let hits = store.search_with_query(&query)?;
-            ("sqlite_fts5".to_owned(), cid, hits)
+            let hits = store.search_with_predicate(&query)?;
+            let ex = if a.explain {
+                Some(sqlite_explain(parsed_ast, &query)?)
+            } else {
+                None
+            };
+            ("sqlite_fts5".to_owned(), cid, hits, ex)
         } else if db_path.is_file() && a.rebuild {
             bail!(
                 "cannot rebuild cache database '{}' without --catalog or --hub",
@@ -948,13 +1447,33 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
         let (remote, _) =
             open_remote_hub(hub_uri, &cat_id, a.pg_password_env.as_deref(), &cfg, true)?;
         let cid = remote.catalog_id()?;
-        let hits = remote.search_with_query(&query)?;
+        let hits = remote.search_with_predicate(&query)?;
         let backend_name = if is_postgres_uri(hub_uri) {
             "postgres"
         } else {
             "transport"
         };
-        (backend_name.to_owned(), cid, hits)
+        let ex = if a.explain {
+            if is_postgres_uri(hub_uri) {
+                let (sql, params) = build_postgres_predicate_sql(&cid, &query)?;
+                Some(SearchExplain {
+                    parsed_ast,
+                    predicate: query.predicate.clone(),
+                    sql,
+                    params: params.iter().map(format_pg_param).collect(),
+                })
+            } else {
+                Some(SearchExplain {
+                    parsed_ast,
+                    predicate: query.predicate.clone(),
+                    sql: "<in-memory CatalogState predicate evaluation>".to_owned(),
+                    params: Vec::new(),
+                })
+            }
+        } else {
+            None
+        };
+        (backend_name.to_owned(), cid, hits, ex)
     } else {
         bail!("specify --catalog, --cache-db, or --hub to search");
     };
@@ -966,25 +1485,447 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
         query: a.query,
         total: hits.len(),
         elapsed_us,
+        saved_smart_collection,
         hits,
+        explain,
     };
-    emit(json, &rep, || {
-        println!(
-            "search backend={} catalog_id={} hits={} elapsed_us={}",
-            rep.backend, rep.catalog_id, rep.total, rep.elapsed_us
-        );
-        for h in &rep.hits {
+    let emit_json = json || a.format == SearchFormatArg::Json;
+    emit(emit_json, &rep, || match a.format {
+        SearchFormatArg::Paths => {
+            for h in &rep.hits {
+                for p in hit_best_paths(h) {
+                    println!("{p}");
+                }
+            }
+        }
+        SearchFormatArg::Compact => {
             println!(
-                "  {} rating={} flag={} title={:?} files={:?} tags={:?}",
-                h.asset_id.short_hex_8(),
-                h.rating,
-                h.flag,
-                h.title,
-                h.filenames,
-                h.tags.iter().map(|t| t.as_str()).collect::<Vec<_>>()
+                "search backend={} catalog_id={} hits={} elapsed_us={}{}",
+                rep.backend,
+                rep.catalog_id,
+                rep.total,
+                rep.elapsed_us,
+                rep.saved_smart_collection
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(" saved_smart={s}")),
             );
+            if let Some(ref ex) = rep.explain {
+                print_explain_text(ex);
+            }
+            for h in &rep.hits {
+                println!(
+                    "  {} rating={} flag={} title={:?} files={:?} tags={:?}",
+                    h.asset_id.short_hex_8(),
+                    h.rating,
+                    h.flag,
+                    h.title,
+                    h.filenames,
+                    h.tags.iter().map(|t| t.as_str()).collect::<Vec<_>>()
+                );
+            }
+        }
+        SearchFormatArg::Table | SearchFormatArg::Json => {
+            println!(
+                "search backend={} catalog_id={} hits={} elapsed_us={}{}",
+                rep.backend,
+                rep.catalog_id,
+                rep.total,
+                rep.elapsed_us,
+                rep.saved_smart_collection
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(" saved_smart={s}")),
+            );
+            if let Some(ref ex) = rep.explain {
+                print_explain_text(ex);
+            }
+            if !rep.hits.is_empty() {
+                println!(
+                    "{:<10} {:<6} {:<6} {:<20} {:<16} {:<24} PATH",
+                    "ID", "RATING", "FLAG", "CAPTURED", "CAMERA", "TITLE"
+                );
+                for h in &rep.hits {
+                    let cam = [h.camera_make.as_deref(), h.camera_model.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let cap = h.capture_time.as_deref().unwrap_or("-");
+                    let title = h.title.as_deref().unwrap_or("-");
+                    let path = hit_best_paths(h)
+                        .first()
+                        .map(String::as_str)
+                        .or_else(|| h.filenames.first().map(String::as_str))
+                        .unwrap_or("-");
+                    println!(
+                        "{:<10} {:<6} {:<6} {:<20} {:<16} {:<24} {}",
+                        h.asset_id.short_hex_8(),
+                        h.rating.as_i8(),
+                        h.flag.as_str(),
+                        cap.chars().take(20).collect::<String>(),
+                        cam.chars().take(16).collect::<String>(),
+                        title.chars().take(24).collect::<String>(),
+                        path,
+                    );
+                }
+            }
         }
     })
+}
+
+#[derive(Serialize)]
+struct TagRowReport {
+    asset_id: String,
+    key: String,
+    kind: String,
+    value: TagValue,
+    source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confidence: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct TagListReport {
+    catalog_id: String,
+    total: usize,
+    tags: Vec<TagRowReport>,
+}
+
+#[derive(Serialize)]
+struct TagEditReport {
+    catalog_id: String,
+    asset_id: String,
+    key: String,
+    action: String,
+}
+
+fn resolve_asset_by_prefix(state: &CatalogState, spec: &str) -> Result<AssetId> {
+    let needle = spec.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        bail!("--asset cannot be empty");
+    }
+    if needle.len() == 64
+        && let Ok(id) = AssetId::from_hex(&needle)
+    {
+        if state.get_asset(id).is_some() {
+            return Ok(id);
+        }
+        bail!("asset {id} not found in catalog");
+    }
+    let matches: Vec<AssetId> = state
+        .active_assets()
+        .into_iter()
+        .map(|a| a.id)
+        .filter(|id| id.to_hex().starts_with(&needle))
+        .collect();
+    match matches.len() {
+        0 => bail!("no active asset matches prefix '{spec}'"),
+        1 => Ok(matches[0]),
+        n => bail!("asset prefix '{spec}' is ambiguous across {n} assets; pass a longer prefix"),
+    }
+}
+
+fn parse_typed_tag_value(raw: &str, kind: TagKind, unit: Option<String>) -> Result<TagValue> {
+    let val = match kind {
+        TagKind::Keyword => TagValue::Keyword {
+            value: raw.to_owned(),
+        },
+        TagKind::Number => {
+            let n: f64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid finite number '{raw}'"))?;
+            TagValue::Number { value: n, unit }
+        }
+        TagKind::Timestamp => {
+            let ms = parse_timestamp_utc_ms(raw).ok_or_else(|| {
+                anyhow!("invalid timestamp '{raw}' (expected ISO-8601/RFC-3339/YYYY-MM-DD)")
+            })?;
+            TagValue::Timestamp {
+                utc_ms: ms,
+                offset_minutes: None,
+            }
+        }
+        TagKind::Geo => {
+            let Some((lat_s, lon_s)) = raw.split_once(',') else {
+                bail!("invalid geo coordinates '{raw}'; expected `<lat>,<lon>`");
+            };
+            let lat: f64 = lat_s
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid latitude '{lat_s}'"))?;
+            let lon: f64 = lon_s
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid longitude '{lon_s}'"))?;
+            TagValue::Geo {
+                lat,
+                lon,
+                altitude_m: None,
+            }
+        }
+    };
+    val.validate()?;
+    Ok(val)
+}
+
+fn parse_reject_reason(raw: Option<&str>) -> Option<RejectReason> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "dismissed" | "dismissed_auto_tag" => Some(RejectReason::DismissedAutoTag),
+        "not-a-face" | "not_a_face" => Some(RejectReason::NotAFace),
+        "ignored-cluster" | "ignored_cluster" => Some(RejectReason::IgnoredCluster),
+        _ => Some(RejectReason::Custom(s.to_owned())),
+    }
+}
+
+fn resolve_tag_key(asset: &mudroom_catalog::Asset, raw: &str) -> Result<TagKey> {
+    let trimmed = raw.trim();
+    if let Some(existing) = asset
+        .metadata
+        .typed_tags
+        .keys()
+        .chain(asset.metadata.rejected_tags.keys())
+        .find(|k| k.canonical_key() == trimmed)
+    {
+        return Ok(existing.clone());
+    }
+    TagKey::parse_user(trimmed).map_err(Into::into)
+}
+
+fn cmd_tag(a: TagArgs, json: bool) -> Result<()> {
+    let actor = ActorId::parse(&a.actor)?;
+    match a.cmd {
+        TagCmd::List(l) => {
+            let state = load_state_from_writable_target(&a.catalog)?;
+            let target_id = l
+                .asset
+                .as_deref()
+                .map(|s| resolve_asset_by_prefix(&state, s))
+                .transpose()?;
+            let ns_filter = l
+                .namespace
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            let mut rows = Vec::new();
+            for asset in state.active_assets() {
+                if target_id.is_some_and(|want| want != asset.id) {
+                    continue;
+                }
+                let aid_hex = asset.id.to_hex();
+                for pt in project_asset_typed_tags(&asset) {
+                    if ns_filter
+                        .as_deref()
+                        .is_some_and(|ns| pt.key.namespace() != ns)
+                    {
+                        continue;
+                    }
+                    if let Some(src_want) = l.source {
+                        let ok = match src_want {
+                            TagSourceFilterArg::Human => pt.source == ProjectedTagSource::Human,
+                            TagSourceFilterArg::Auto => pt.source == ProjectedTagSource::Auto,
+                            TagSourceFilterArg::Rejected => {
+                                pt.source == ProjectedTagSource::Rejected
+                            }
+                            TagSourceFilterArg::Canonical => {
+                                pt.source == ProjectedTagSource::Canonical
+                            }
+                        };
+                        if !ok {
+                            continue;
+                        }
+                    }
+                    rows.push(TagRowReport {
+                        asset_id: aid_hex.clone(),
+                        key: pt.key.canonical_key(),
+                        kind: pt.value.kind().as_str().to_owned(),
+                        value: pt.value,
+                        source: pt.source.as_str().to_owned(),
+                        confidence: pt.confidence,
+                    });
+                }
+            }
+            let rep = TagListReport {
+                catalog_id: state.catalog_id,
+                total: rows.len(),
+                tags: rows,
+            };
+            emit(json, &rep, || {
+                println!("tags catalog_id={} total={}", rep.catalog_id, rep.total);
+                for t in &rep.tags {
+                    println!(
+                        "  {} {} ({}) source={} conf={:?} val={:?}",
+                        &t.asset_id[..8.min(t.asset_id.len())],
+                        t.key,
+                        t.kind,
+                        t.source,
+                        t.confidence,
+                        t.value
+                    );
+                }
+            })
+        }
+        TagCmd::Set(s) => {
+            let state = load_state_from_writable_target(&a.catalog)?;
+            let aid = resolve_asset_by_prefix(&state, &s.asset)?;
+            let key = TagKey::parse_user(&s.key)?;
+            let value = parse_typed_tag_value(&s.value, s.kind.into(), s.unit)?;
+            let (after, _) = apply_op_to_writable_catalog(
+                &a.catalog,
+                &actor,
+                CatalogOp::SetTypedTag {
+                    asset_id: aid,
+                    key: key.clone(),
+                    value: Some(value),
+                    provenance: TagProvenance::Human {
+                        actor_id: actor.clone(),
+                    },
+                },
+            )?;
+            let rep = TagEditReport {
+                catalog_id: after.catalog_id,
+                asset_id: aid.to_hex(),
+                key: key.canonical_key(),
+                action: "set_human".to_owned(),
+            };
+            emit(json, &rep, || {
+                println!("tag {} {} -> {}", rep.action, aid.short_hex_8(), rep.key);
+            })
+        }
+        TagCmd::Auto(au) => {
+            let state = load_state_from_writable_target(&a.catalog)?;
+            let aid = resolve_asset_by_prefix(&state, &au.asset)?;
+            let key = TagKey::parse_user(&au.key)?;
+            let value = parse_typed_tag_value(&au.value, au.kind.into(), au.unit)?;
+            let prov = TagProvenance::Auto {
+                model: au.model,
+                model_version: au.model_version,
+                confidence: au.confidence,
+            };
+            prov.validate()?;
+            let (after, _) = apply_op_to_writable_catalog(
+                &a.catalog,
+                &actor,
+                CatalogOp::SetTypedTag {
+                    asset_id: aid,
+                    key: key.clone(),
+                    value: Some(value),
+                    provenance: prov,
+                },
+            )?;
+            let rep = TagEditReport {
+                catalog_id: after.catalog_id,
+                asset_id: aid.to_hex(),
+                key: key.canonical_key(),
+                action: "set_auto".to_owned(),
+            };
+            emit(json, &rep, || {
+                println!("tag {} {} -> {}", rep.action, aid.short_hex_8(), rep.key);
+            })
+        }
+        TagCmd::Confirm(c) => {
+            let state = load_state_from_writable_target(&a.catalog)?;
+            let aid = resolve_asset_by_prefix(&state, &c.asset)?;
+            let asset = state
+                .get_asset(aid)
+                .ok_or_else(|| anyhow!("asset {aid} not found in catalog"))?;
+            let key = resolve_tag_key(&asset, &c.key)?;
+            let val = match c.value.as_deref() {
+                Some(raw) => parse_typed_tag_value(raw, c.kind.into(), c.unit)?,
+                None => asset
+                    .metadata
+                    .typed_tags
+                    .get(&key)
+                    .map(|e| e.value.clone())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "asset {} has no active typed tag '{}' to confirm (pass --value to set explicitly)",
+                            aid.short_hex_8(),
+                            key.canonical_key()
+                        )
+                    })?,
+            };
+            let (after, _) = apply_op_to_writable_catalog(
+                &a.catalog,
+                &actor,
+                CatalogOp::EditTypedTagProvenance {
+                    asset_id: aid,
+                    key: key.clone(),
+                    action: TypedTagProvenanceAction::Confirm {
+                        actor_id: actor.clone(),
+                        value: val,
+                    },
+                },
+            )?;
+            let rep = TagEditReport {
+                catalog_id: after.catalog_id,
+                asset_id: aid.to_hex(),
+                key: key.canonical_key(),
+                action: "confirm".to_owned(),
+            };
+            emit(json, &rep, || {
+                println!("tag {} {} -> {}", rep.action, aid.short_hex_8(), rep.key);
+            })
+        }
+        TagCmd::Reject(r) => {
+            let state = load_state_from_writable_target(&a.catalog)?;
+            let aid = resolve_asset_by_prefix(&state, &r.asset)?;
+            let asset = state
+                .get_asset(aid)
+                .ok_or_else(|| anyhow!("asset {aid} not found in catalog"))?;
+            let key = resolve_tag_key(&asset, &r.key)?;
+            let reason = parse_reject_reason(r.reason.as_deref());
+            let (after, _) = apply_op_to_writable_catalog(
+                &a.catalog,
+                &actor,
+                CatalogOp::EditTypedTagProvenance {
+                    asset_id: aid,
+                    key: key.clone(),
+                    action: TypedTagProvenanceAction::Reject {
+                        actor_id: actor.clone(),
+                        reason,
+                    },
+                },
+            )?;
+            let rep = TagEditReport {
+                catalog_id: after.catalog_id,
+                asset_id: aid.to_hex(),
+                key: key.canonical_key(),
+                action: "reject".to_owned(),
+            };
+            emit(json, &rep, || {
+                println!("tag {} {} -> {}", rep.action, aid.short_hex_8(), rep.key);
+            })
+        }
+        TagCmd::Remove(rm) => {
+            let state = load_state_from_writable_target(&a.catalog)?;
+            let aid = resolve_asset_by_prefix(&state, &rm.asset)?;
+            let asset = state
+                .get_asset(aid)
+                .ok_or_else(|| anyhow!("asset {aid} not found in catalog"))?;
+            let key = resolve_tag_key(&asset, &rm.key)?;
+            let (after, _) = apply_op_to_writable_catalog(
+                &a.catalog,
+                &actor,
+                CatalogOp::EditTypedTagProvenance {
+                    asset_id: aid,
+                    key: key.clone(),
+                    action: TypedTagProvenanceAction::Remove,
+                },
+            )?;
+            let rep = TagEditReport {
+                catalog_id: after.catalog_id,
+                asset_id: aid.to_hex(),
+                key: key.canonical_key(),
+                action: "remove".to_owned(),
+            };
+            emit(json, &rep, || {
+                println!("tag {} {} -> {}", rep.action, aid.short_hex_8(), rep.key);
+            })
+        }
+    }
 }
 
 fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {

@@ -1,13 +1,13 @@
 ---
 title: Unified Typed-Tag Model & Search Query DSL
-status: review
+status: active
 summary: Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks.
 updated: 2026-12-30
 ---
 
 # Unified Typed-Tag Model & Search Query DSL
 
-- **Status:** `review` — Architecture and query contract ready for owner sign-off prior to implementation.
+- **Status:** `active` — Approved for Wave 1 implementation (`mudroom-core::search_dsl`, typed-tag CRDT provenance, SQLite/Postgres pushdown, and `mudroom catalog search` / `tag` CLI).
 - **Companion specs:** [`architecture.md`](architecture.md) (catalog & `.xmp` truth), [`people-search.md`](people-search.md) (face regions, provenance, and background passes).
 - **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs` (`TagPath`, `AssetMetadata`, `SmartPredicate`), `crates/mudroom-catalog/src/crdt.rs` (`AssetCrdt`, `CatalogOp`), `crates/mudroom-catalog/src/store.rs` (`CatalogSearchQuery`, `CatalogStore`, `SQLite FTS5`), `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`), and `crates/mudroom-ui-core/src/catalog.rs`.
 
@@ -34,8 +34,11 @@ This yields three concrete properties:
 ### 2.1 `TagKey` & Namespaces
 
 Every typed assertion is addressed by a normalized `TagKey` (`namespace`,
-`name`), preserving clean interoperability with Mudroom's existing hierarchical
-pipe-delimited `TagPath` (`A|B|C` in `crates/mudroom-catalog/src/model.rs`):
+`name`), canonicalized as `<namespace>|<name>` (for example `exif|iso`,
+`kw|Place|Japan`, `person|Alice`) and accepting `<namespace>.<name>`
+shorthand at user boundaries (`exif.iso`, `semantic.scene`, `person.alice`),
+preserving clean interoperability with Mudroom's hierarchical pipe-delimited
+`TagPath` (`A|B|C` in `crates/mudroom-catalog/src/model.rs`):
 
 | Namespace | Examples | Source / Backing |
 | :--- | :--- | :--- |
@@ -99,13 +102,17 @@ evaluator over `Asset` either stays in `mudroom-core` or requires splitting
 | Free text | `kyoto`, `"blue hour"` | `FTS5` / tokenized match across filename, title, caption, tags, camera, lens, locations |
 | Tag / keyword | `tag:Place\|Japan`, `tag:Japan\|*`, `#street` | Exact `TagPath` or `TagSubtree` when suffixed with `\|*` (or prefix shorthand) |
 | Person sugar | `person:Alice`, `person:"Alice Kim"`, `person:*` | `person\|Alice` match (any named person for `person:*`); `person:Alice@human` restricts to `Human` provenance |
-| Equality / inequality | `rating:>=4`, `iso:<800`, `aperture:<=2.0`, `flag:!=reject`, `unnamed_faces:>0` | Typed `Number` / `Timestamp` / `Keyword` comparison (`<`, `<=`, `=`, `!=`, `>=`, `>`) |
+| Equality / inequality | `rating:>=4`, `iso:<800`, `aperture:<=2.0`, `flag:!=reject`, `flag:any`, `flag:unflagged` | Typed `Number` / `Timestamp` / `Keyword` comparison (`:`, `=`, `!=`, `>=`, `>`, `<=`, `<`) |
 | Inclusive range | `focal_mm:35..85`, `rating:3..5`, `captured:2026-06-01..2026-06-30` | Desugars to `(key >= a AND key <= b)`; half-open `a..<b` supported for numbers/dates |
-| Geo proximity | `near:37.7749,-122.4194:10km`, `near:Kyoto:25km` | Haversine / bounding-box prefilter + exact distance check |
-| Semantic search | `similar:"golden hour portrait"`, `similar:asset:<blake3>` | Dispatches to `VectorIndex` (`semantic` / `face` embedding KNN) as a ranked KNN clause alongside the boolean `SmartPredicate` filter |
-| Provenance filter | `source:human`, `source:auto`, `confidence:<0.75` | Filters assertions by provenance/confidence (powers auto-tag review queues) |
-| Presence / missing | `has:gps`, `has:regions`, `missing:location`, `endpoint:s3://` | Structural attribute checks (`HasPresentLocation`, `EndpointPrefix`, `HasField`) |
+| Geo proximity | `near:37.7749,-122.4194:10km`, `near:37.7749,-122.4194:5mi` | Haversine / bounding-box prefilter + exact distance check (requires explicit `lat,lon`; place-name geocoding queued for Wave 2) |
+| Semantic search | `similar:"golden hour portrait"`, `similar:asset:<blake3>` | Reserved Wave 3 `VectorIndex` KNN clause (currently fails fast with an explicit Wave 3 unsupported diagnostic) |
+| Provenance filter | `source:human`, `source:auto`, `source:rejected`, `confidence:>=0.75` | Filters assertions by provenance/confidence (powers auto-tag review queues) |
+| Presence / missing | `has:gps`, `has:location`, `has:title`, `has:camera`, `missing:gps`, `endpoint:s3://` | Structural attribute checks (`HasPresentLocation`, `EndpointPrefix`, `HasField`) |
 | Boolean logic | `A B`, `A OR B`, `-C`, `NOT C`, `(A OR B) -C` | `And`, `Or`, `Not` (`AND` binds tighter than `OR`; whitespace = implicit `AND`) |
+
+CLI surfaces (`crates/mudroom-cli/src/catalog.rs`):
+- `mudroom catalog search` accepts the unified DSL query plus facet overrides, `--explain` (printing parsed AST, `SmartPredicate`, SQL, and redacted bound parameters), `--save-smart <name>` (refusing to overwrite non-smart collections), `--sort`, and `--format`.
+- `mudroom catalog tag` exposes `list` (`--source human|auto|rejected|canonical`), `set`, `auto`, `confirm` (`--value` optional; promotes an active tag when omitted), `reject`, and `remove`.
 
 ### 3.2 Canonical Shorthand Aliases
 
@@ -127,23 +134,20 @@ Common photography keys map cleanly without requiring full namespace prefixes:
 
 ### 4.1 Extending `SmartPredicate`
 
-`crates/mudroom-catalog/src/model.rs` currently defines `SmartPredicate` with 12
-variants (`And`, `Or`, `Not`, `RatingGte`, `RatingEq`, `FlagIs`, `ColorLabelIs`,
-`HasTag`, `TagSubtree`, `CameraContains`, `EndpointPrefix`,
-`HasPresentLocation`). Typed-tag search extends `SmartPredicate` cleanly while
-preserving all existing JSON wire compatibility:
+`crates/mudroom-catalog/src/model.rs` defines `SmartPredicate` (preserving
+backward compatibility with all existing JSON variants while adding typed-tag
+variants directly to the enum):
 
 ```rust
 // Additive SmartPredicate variants (all existing variants remain unchanged)
 pub enum NumberOp { Lt, Lte, Eq, Neq, Gte, Gt }
 
-pub enum SmartPredicateExtension {
+pub enum SmartPredicate {
+    // ... existing variants: And, Or, Not, RatingGte, RatingEq, FlagIs,
+    //     ColorLabelIs, HasTag, TagSubtree, CameraContains, EndpointPrefix,
+    //     HasPresentLocation
     NumberCmp { key: TagKey, op: NumberOp, value: f64 },
-    TimestampCmp {
-        key: TagKey,
-        op: NumberOp,
-        utc_ms: i64,
-    },
+    TimestampCmp { key: TagKey, op: NumberOp, utc_ms: i64 },
     TimestampRange {
         key: TagKey,
         start_utc_ms: Option<i64>,
@@ -152,36 +156,38 @@ pub enum SmartPredicateExtension {
     },
     GeoRadius { lat: f64, lon: f64, radius_meters: f64 },
     PersonMatch { query: String, provenance: Option<ProvenanceKind> },
-    AutoTagFilter {
+    ProvenanceFilter {
         namespace: Option<String>,
         source: Option<ProvenanceKind>,
         min_confidence: Option<f32>,
         max_confidence: Option<f32>,
     },
-    RegionCountCmp { kind: RegionKind, unassigned_only: bool, op: NumberOp, value: u32 },
+    TypedKeywordMatch { key: TagKey, pattern: String, mode: KeywordMatchMode },
+    CopiesCmp { op: NumberOp, count: u32 },
     TextQuery(String),
     HasField(AssetFieldKind),
+    CollectionIs(CollectionId),
+    FilenameContains(String),
 }
 ```
 
-Every boolean clause in `ParsedQuery` compiles deterministically to a
-`SmartPredicate` AST with the existing max-depth guard (`<= 32`), while any
-optional `similar:` clause compiles separately as a `VectorKnnClause` ranked on
-top of the boolean filter:
+Every boolean clause in `ParsedQuery` compiles deterministically via
+`compile_parsed_query` into a `SmartPredicate` AST with the max-depth guard
+(`<= 32`):
 
 1. **Zero-cost smart albums:** `CollectionKind::Smart` stores the compiled `SmartPredicate` directly.
-2. **Exact evaluator parity:** `SmartPredicate::matches_in(&Asset, &CatalogState)` (resolving `PersonRecord.display_name` and `MergePersons` `alias_of` redirects via `CatalogState`, or matching pre-projected `person|<name>` tags directly on `Asset::metadata.tags`) evaluates identically to SQLite/Postgres pushdown queries. (`wasm32` clients either evaluate the pure `mudroom-core` `ParsedQuery`/`SmartPredicate` subset over `CatalogAssetRow` view-models or delegate `CatalogState` queries to the native backend.)
+2. **Exact evaluator parity:** `SmartPredicate::matches_in(&Asset, &CatalogState)` evaluates identically to SQLite/Postgres pushdown queries (`SmartPredicate::matches(&Asset)` delegates to `matches_in` with an empty state). (`wasm32` clients stay on `mudroom-core::search_dsl` or delegate `CatalogState` queries to the native backend.)
 
 ### 4.2 Index Pushdown (`SQLite` + `Postgres`)
 
-1. **SQLite Cache (`crates/mudroom-catalog/src/store.rs`):**
-   - Add a rebuildable `typed_tags` table (`asset_id`, `key`, `kind`, `text_val`, `num_val`, `ts_ms`, `lat`, `lon`, `source`, `confidence`) with covering indexes `(key, num_val)`, `(key, ts_ms)`, `(key, text_val)`, and `(source, confidence)`.
-   - Keep `catalog_fts` (`FTS5`, `unicode61`) for free-text clauses; combine `catalog_fts` `asset_id` sets (joining on `asset_id`, since `catalog_fts` stores `asset_id UNINDEXED`) with `typed_tags` SQL predicates via `INTERSECT` / `UNION` / `EXCEPT` for `And` / `Or` / `Not`.
-   - Store normalized `asset_regions` (`region_id`, `asset_id`, `kind`, `x`, `y`, `w`, `h`, `person_id`, `cluster_id`, `source`, `confidence`) so `person:` and `unnamed_faces:>0` execute in indexed sub-millisecond SQL.
+1. **SQLite Cache (`crates/mudroom-catalog/src/store.rs`, cache schema `v2` with automatic `v1 -> v2` migration):**
+   - Materializes `typed_tags` (`asset_id`, `tag_key`, `namespace`, `kind`, `text_val`, `num_val`, `ts_ms`, `lat`, `lon`, `source`, `confidence`) with covering indexes `(tag_key, num_val)`, `(tag_key, ts_ms)`, `(tag_key, text_val)`, `(namespace, source, confidence)`, and `(lat, lon)`.
+   - Keeps `catalog_fts` (`FTS5`, `unicode61`) for free-text clauses (combining `catalog_fts` `asset_id` sets with `typed_tags` / `assets` SQL predicates).
+   - `asset_regions` (`region_id`, `asset_id`, `kind`, `x`, `y`, `w`, `h`, `person_id`, `cluster_id`, `source`, `confidence`) is queued with `people-search.md` (Wave 2).
 2. **Postgres Hub (`crates/mudroom-catalog/src/postgres_store.rs`):**
-   - Mirror `typed_tags` and `asset_regions` in `POSTGRES_SCHEMA_STATEMENTS` with `B-tree` / `GIN` indexes, plus an optional vector side-table (`asset_embeddings`) using `pgvector` when available or bounded pure-Rust cosine scan over cached embeddings for smaller catalogs.
+   - Mirrors `typed_tags` in `POSTGRES_SCHEMA_STATEMENTS` with `B-tree` indexes and typed bound parameters (`PgParam`). (`asset_regions` and optional `asset_embeddings` / `pgvector` side-tables are queued for Waves 2–3.)
 3. **Cache Rebuildability Invariant:**
-   - Deleting `cache.sqlite` or rebuilding a Postgres projection from `CanonicalCatalogSnapshot` + `events/*.ndjson` + `.xmp` sidecars MUST reproduce 100% of `Keyword`, `Number`, `Timestamp`, `Geo`, and `Region` search state. Only `Vector` caches and `pipeline_passes` execution logs are regenerated lazily by background workers.
+   - Deleting `cache.sqlite` or rebuilding a Postgres projection from `CanonicalCatalogSnapshot` + `events/*.ndjson` + `.xmp` sidecars MUST reproduce 100% of `Keyword`, `Number`, `Timestamp`, and `Geo` search state.
 
 ---
 

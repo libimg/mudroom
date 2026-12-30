@@ -12,12 +12,15 @@ use std::{
 };
 
 use mudroom_catalog::{
-    ActorId, CATALOG_CACHE_DB_NAME, CatalogCheckout, CatalogError, CatalogEvent, CatalogOp,
-    CatalogSearchQuery, CatalogState, CatalogStore, CheckoutInitOptions, CheckoutMode,
-    CollectionId, CollectionRole, ColorLabel, Flag, HlcClock, LocationBinding,
-    PostgresCatalogStore, PostgresHubConfig, PostgresTlsMode, Rating, SqliteCatalogStore, TagPath,
-    TransportCatalogStore, Variant, VariantId, VariantRef, append_actor_event_ndjson,
-    postgres_schema_sql, redact_uri_credentials, search_catalog_state, sync, sync_with_events,
+    ActorId, AssetKey, CATALOG_CACHE_DB_NAME, CatalogCheckout, CatalogError, CatalogEvent,
+    CatalogOp, CatalogPredicateQuery, CatalogSearchQuery, CatalogState, CatalogStore,
+    CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, Flag, GpsCoords,
+    HlcClock, LocationBinding, PostgresCatalogStore, PostgresHubConfig, PostgresTlsMode, Rating,
+    RejectReason, SearchSort, SmartPredicate, SqliteCatalogStore, TagKey, TagPath, TagProvenance,
+    TagValue, TransportCatalogStore, Variant, VariantId, VariantRef, XmpSidecar,
+    append_actor_event_ndjson, build_postgres_predicate_sql, build_sqlite_predicate_sql,
+    postgres_schema_sql, redact_uri_credentials, search_catalog_state,
+    search_catalog_state_with_predicate, sync, sync_with_events,
 };
 use mudroom_core::{AssetId, EndpointUri, RelPath};
 use tempfile::TempDir;
@@ -942,8 +945,874 @@ fn postgres_live_integration_if_configured() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].asset_id, aid1);
 
+    let pred_hits = pg
+        .search_with_predicate(&CatalogPredicateQuery {
+            predicate: SmartPredicate::parse_dsl("rating:>=4").unwrap(),
+            sort: SearchSort::Id,
+            desc: false,
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(pred_hits.len(), 1);
+    assert_eq!(pred_hits[0].asset_id, aid1);
+
     let local = SqliteCatalogStore::open_in_memory().unwrap();
     let rep = sync(&local, &pg).unwrap();
     assert!(rep.converged);
     assert_eq!(rep.pulled_events, events.len());
+}
+
+#[test]
+fn typed_tags_crdt_tombstones_and_xmp_roundtrip() {
+    let aid = asset_id(b"typed-tag-tombstone-xmp-asset");
+    let mut c_auto = HlcClock::new(actor("ml-worker"), 1_700_000_000_000);
+    let mut c_human = HlcClock::new(actor("editor"), 1_700_000_000_000);
+
+    let k_scene = TagKey::parse_user("semantic.scene").unwrap();
+    let k_iso = TagKey::parse_user("exif.iso").unwrap();
+    let k_person = TagKey::parse_user("person.alice").unwrap();
+
+    let ev_auto_scene = CatalogEvent::new(
+        c_auto.tick(1_700_000_000_010),
+        CatalogOp::SetTypedTag {
+            asset_id: aid,
+            key: k_scene.clone(),
+            value: Some(TagValue::Keyword {
+                value: "beach".to_owned(),
+            }),
+            provenance: TagProvenance::Auto {
+                model: "siglip2".to_owned(),
+                model_version: "v1".to_owned(),
+                confidence: 0.72,
+            },
+        },
+    )
+    .unwrap();
+    let ev_auto_iso = CatalogEvent::new(
+        c_auto.tick(1_700_000_000_011),
+        CatalogOp::SetTypedTag {
+            asset_id: aid,
+            key: k_iso.clone(),
+            value: Some(TagValue::Number {
+                value: 400.0,
+                unit: None,
+            }),
+            provenance: TagProvenance::Auto {
+                model: "exif-pass".to_owned(),
+                model_version: "v1".to_owned(),
+                confidence: 1.0,
+            },
+        },
+    )
+    .unwrap();
+
+    // Human rejects semantic.scene at a later HLC timestamp
+    let ev_reject_scene = CatalogEvent::new(
+        c_human.tick(1_700_000_000_050),
+        CatalogOp::SetTypedTag {
+            asset_id: aid,
+            key: k_scene.clone(),
+            value: None,
+            provenance: TagProvenance::Rejected {
+                actor_id: actor("editor"),
+                reason: Some(RejectReason::DismissedAutoTag),
+            },
+        },
+    )
+    .unwrap();
+
+    // Older auto re-emission MUST NOT resurrect a rejected tag
+    let ev_stale_auto = CatalogEvent::new(
+        c_auto.tick(1_700_000_000_020),
+        CatalogOp::SetTypedTag {
+            asset_id: aid,
+            key: k_scene.clone(),
+            value: Some(TagValue::Keyword {
+                value: "ocean".to_owned(),
+            }),
+            provenance: TagProvenance::Auto {
+                model: "siglip2".to_owned(),
+                model_version: "v2".to_owned(),
+                confidence: 0.91,
+            },
+        },
+    )
+    .unwrap();
+
+    let ev_asset = CatalogEvent::new(
+        c_human.tick(1_700_000_000_001),
+        CatalogOp::UpsertAsset {
+            asset_id: aid,
+            byte_len: Some(10_000_000),
+            format: Some("RAF".to_owned()),
+            pair_key: None,
+        },
+    )
+    .unwrap();
+    let ev_person = CatalogEvent::new(
+        c_human.tick(1_700_000_000_060),
+        CatalogOp::SetTypedTag {
+            asset_id: aid,
+            key: k_person.clone(),
+            value: Some(TagValue::Keyword {
+                value: "Alice Kim".to_owned(),
+            }),
+            provenance: TagProvenance::Human {
+                actor_id: actor("editor"),
+            },
+        },
+    )
+    .unwrap();
+
+    // Apply in two different orders and verify CRDT convergence
+    let mut s1 = CatalogState::new("typed-crdt").unwrap();
+    s1.apply_events(&[
+        ev_asset.clone(),
+        ev_auto_scene.clone(),
+        ev_auto_iso.clone(),
+        ev_reject_scene.clone(),
+        ev_stale_auto.clone(),
+        ev_person.clone(),
+    ])
+    .unwrap();
+
+    let mut s2 = CatalogState::new("typed-crdt").unwrap();
+    s2.apply_events(&[
+        ev_asset.clone(),
+        ev_person.clone(),
+        ev_reject_scene.clone(),
+        ev_stale_auto.clone(),
+        ev_auto_iso.clone(),
+        ev_auto_scene.clone(),
+    ])
+    .unwrap();
+
+    assert_eq!(s1.active_assets(), s2.active_assets());
+    let a = s1.get_asset(aid).unwrap();
+    assert!(!a.metadata.typed_tags.contains_key(&k_scene));
+    assert!(a.metadata.rejected_tags.contains_key(&k_scene));
+    assert_eq!(
+        a.metadata.typed_tags.get(&k_iso).unwrap().value,
+        TagValue::Number {
+            value: 400.0,
+            unit: None
+        }
+    );
+    assert_eq!(
+        a.metadata.typed_tags.get(&k_person).unwrap().value,
+        TagValue::Keyword {
+            value: "Alice Kim".to_owned()
+        }
+    );
+
+    // XMP sidecar round-trip preserves typed_tags + rejected_tags losslessly
+    let sidecar = XmpSidecar {
+        asset_id: Some(aid),
+        metadata: a.metadata.clone(),
+        ..Default::default()
+    };
+    let xml = sidecar.to_xml_string().unwrap();
+    assert!(xml.contains("mudroom:TypedTag"));
+    assert!(xml.contains("mudroom:RejectedTag"));
+    let reparsed = XmpSidecar::parse(&xml).unwrap();
+    assert_eq!(reparsed.metadata.typed_tags, a.metadata.typed_tags);
+    assert_eq!(reparsed.metadata.rejected_tags, a.metadata.rejected_tags);
+
+    // Explicit human SetTypedTag overrides earlier rejection and removes tombstone
+    let ev_human_override = CatalogEvent::new(
+        c_human.tick(1_700_000_000_100),
+        CatalogOp::SetTypedTag {
+            asset_id: aid,
+            key: k_scene.clone(),
+            value: Some(TagValue::Keyword {
+                value: "coastal_cliff".to_owned(),
+            }),
+            provenance: TagProvenance::Human {
+                actor_id: actor("editor"),
+            },
+        },
+    )
+    .unwrap();
+    s1.apply_events(&[ev_human_override]).unwrap();
+    let a_after = s1.get_asset(aid).unwrap();
+    assert!(a_after.metadata.typed_tags.contains_key(&k_scene));
+    assert!(!a_after.metadata.rejected_tags.contains_key(&k_scene));
+}
+
+#[test]
+fn search_dsl_three_backend_parity_geo_time_provenance_person_and_fts_safety() {
+    let mut clock = HlcClock::new(actor("seed"), 1_700_000_000_000);
+    let a_kyoto = asset_id(b"parity-kyoto-sunset");
+    let a_tokyo = asset_id(b"parity-tokyo-portrait");
+    let a_draft = asset_id(b"parity-draft-rejected");
+
+    let ep_nas = EndpointUri::parse("file:///nas/shoots").unwrap();
+    let ep_s3 = EndpointUri::parse("s3://studio-archive/raw").unwrap();
+    let col_id = CollectionId::parse("col-best-2026").unwrap();
+
+    let events = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: a_kyoto,
+                byte_len: Some(40_000_000),
+                format: Some("RAF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_002),
+            CatalogOp::SetTitle {
+                asset_id: a_kyoto,
+                title: Some("Arashiyama Sunset".to_owned()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_003),
+            CatalogOp::SetRating {
+                asset_id: a_kyoto,
+                rating: Rating::new(5).unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_004),
+            CatalogOp::SetFlag {
+                asset_id: a_kyoto,
+                flag: Flag::Pick,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_005),
+            CatalogOp::SetColorLabel {
+                asset_id: a_kyoto,
+                label: Some(ColorLabel::parse("Green").unwrap()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_006),
+            CatalogOp::SetCaptureInfo {
+                asset_id: a_kyoto,
+                capture_time: Some("2026-06-15T18:30:00Z".to_owned()),
+                camera_make: Some("Fujifilm".to_owned()),
+                camera_model: Some("X-T5".to_owned()),
+                lens: Some("XF 35mm f/1.4".to_owned()),
+                orientation: None,
+                gps: Some(GpsCoords {
+                    latitude: 35.0116,
+                    longitude: 135.7681,
+                    altitude_m: Some(52.0),
+                }),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_009),
+            CatalogOp::AddTag {
+                asset_id: a_kyoto,
+                tag: TagPath::parse("Trip|Japan|Kyoto").unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_010),
+            CatalogOp::UpsertLocation {
+                asset_id: a_kyoto,
+                binding: LocationBinding {
+                    endpoint_uri: ep_nas.clone(),
+                    rel_path: RelPath::parse("kyoto/DSCF0001.RAF").unwrap(),
+                    present: true,
+                    byte_len: Some(40_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_011),
+            CatalogOp::UpsertLocation {
+                asset_id: a_kyoto,
+                binding: LocationBinding {
+                    endpoint_uri: ep_s3.clone(),
+                    rel_path: RelPath::parse("kyoto/DSCF0001.RAF").unwrap(),
+                    present: true,
+                    byte_len: Some(40_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_012),
+            CatalogOp::SetTypedTag {
+                asset_id: a_kyoto,
+                key: TagKey::parse_user("exif.iso").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 100.0,
+                    unit: None,
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "exif".to_owned(),
+                    model_version: "1".to_owned(),
+                    confidence: 1.0,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_013),
+            CatalogOp::SetTypedTag {
+                asset_id: a_kyoto,
+                key: TagKey::parse_user("exif.aperture").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 2.8,
+                    unit: None,
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "exif".to_owned(),
+                    model_version: "1".to_owned(),
+                    confidence: 1.0,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_014),
+            CatalogOp::SetTypedTag {
+                asset_id: a_kyoto,
+                key: TagKey::parse_user("semantic.scene").unwrap(),
+                value: Some(TagValue::Keyword {
+                    value: "sunset".to_owned(),
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "siglip2".to_owned(),
+                    model_version: "1".to_owned(),
+                    confidence: 0.92,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_015),
+            CatalogOp::SetTypedTag {
+                asset_id: a_kyoto,
+                key: TagKey::parse_user("person.alice").unwrap(),
+                value: Some(TagValue::Keyword {
+                    value: "Alice Kim".to_owned(),
+                }),
+                provenance: TagProvenance::Human {
+                    actor_id: actor("seed"),
+                },
+            },
+        )
+        .unwrap(),
+        // Asset 2: Tokyo street portrait, rating 3, none, GPS Tokyo, ISO 3200, f/1.4, unnamed_faces=2, 1 offline location
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_020),
+            CatalogOp::UpsertAsset {
+                asset_id: a_tokyo,
+                byte_len: Some(32_000_000),
+                format: Some("NEF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_021),
+            CatalogOp::SetRating {
+                asset_id: a_tokyo,
+                rating: Rating::new(3).unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_022),
+            CatalogOp::SetCaptureInfo {
+                asset_id: a_tokyo,
+                capture_time: Some("2025-11-10T09:15:00Z".to_owned()),
+                camera_make: Some("Nikon".to_owned()),
+                camera_model: Some("Z9".to_owned()),
+                lens: Some("NIKKOR Z 85mm f/1.2".to_owned()),
+                orientation: None,
+                gps: Some(GpsCoords {
+                    latitude: 35.6762,
+                    longitude: 139.6503,
+                    altitude_m: None,
+                }),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_025),
+            CatalogOp::AddTag {
+                asset_id: a_tokyo,
+                tag: TagPath::parse("Trip|Japan|Tokyo").unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_026),
+            CatalogOp::UpsertLocation {
+                asset_id: a_tokyo,
+                binding: LocationBinding {
+                    endpoint_uri: ep_nas,
+                    rel_path: RelPath::parse("tokyo/DSC_0099.NEF").unwrap(),
+                    present: false,
+                    byte_len: Some(32_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_027),
+            CatalogOp::SetTypedTag {
+                asset_id: a_tokyo,
+                key: TagKey::parse_user("exif.iso").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 3200.0,
+                    unit: None,
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "exif".to_owned(),
+                    model_version: "1".to_owned(),
+                    confidence: 1.0,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_028),
+            CatalogOp::SetTypedTag {
+                asset_id: a_tokyo,
+                key: TagKey::parse_user("exif.aperture").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 1.4,
+                    unit: None,
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "exif".to_owned(),
+                    model_version: "1".to_owned(),
+                    confidence: 1.0,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_029),
+            CatalogOp::SetTypedTag {
+                asset_id: a_tokyo,
+                key: TagKey::parse_user("pass.unnamed_faces").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 2.0,
+                    unit: None,
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "face".to_owned(),
+                    model_version: "1".to_owned(),
+                    confidence: 0.61,
+                },
+            },
+        )
+        .unwrap(),
+        // Asset 3: Rejected draft without GPS or title, with rejected semantic tag
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_030),
+            CatalogOp::UpsertAsset {
+                asset_id: a_draft,
+                byte_len: Some(5_000_000),
+                format: Some("JPG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_031),
+            CatalogOp::SetFlag {
+                asset_id: a_draft,
+                flag: Flag::Reject,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_032),
+            CatalogOp::SetTypedTag {
+                asset_id: a_draft,
+                key: TagKey::parse_user("semantic.blur").unwrap(),
+                value: None,
+                provenance: TagProvenance::Rejected {
+                    actor_id: actor("seed"),
+                    reason: Some(RejectReason::DismissedAutoTag),
+                },
+            },
+        )
+        .unwrap(),
+        // Static collection containing a_kyoto
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_040),
+            CatalogOp::UpsertCollection {
+                id: col_id.clone(),
+                name: "Best 2026".to_owned(),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: 1,
+                smart_query: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_041),
+            CatalogOp::AddCollectionItem {
+                collection_id: col_id,
+                item: VariantRef {
+                    asset_id: a_kyoto,
+                    variant_id: VariantId::parse("master").unwrap(),
+                },
+                order_key: 0.0,
+            },
+        )
+        .unwrap(),
+    ];
+
+    let mut state = CatalogState::new("search-parity").unwrap();
+    state.apply_events(&events).unwrap();
+
+    let sqlite = SqliteCatalogStore::open_in_memory().unwrap();
+    sqlite
+        .rebuild_from_state_and_events(&state, &events)
+        .unwrap();
+
+    let cases: &[(&str, &[AssetId])] = &[
+        ("rating:>=4 flag:pick", &[a_kyoto]),
+        ("rating:3..5", &[a_kyoto, a_tokyo]),
+        ("iso:<800 f:<=2.8", &[a_kyoto]),
+        ("iso:>=1600", &[a_tokyo]),
+        ("captured:2026-06-01..2026-06-30", &[a_kyoto]),
+        ("captured:2025", &[a_tokyo]),
+        ("near:35.0116,135.7681:15km", &[a_kyoto]),
+        ("near:35.6762,139.6503:15km", &[a_tokyo]),
+        ("near:35.0116,135.7681:500km", &[a_kyoto, a_tokyo]),
+        ("person:\"Alice Kim\"", &[a_kyoto]),
+        ("person:alice@human", &[a_kyoto]),
+        ("person:*", &[a_kyoto]),
+        ("person:unassigned", &[a_tokyo]),
+        ("semantic.scene:sunset@auto confidence:>=0.9", &[a_kyoto]),
+        ("confidence:<0.7", &[a_tokyo]),
+        ("@rejected", &[a_draft]),
+        ("has:gps missing:title", &[a_tokyo]),
+        ("has:title has:gps", &[a_kyoto]),
+        ("copies:>=2 online:true", &[a_kyoto]),
+        ("online:false", &[a_tokyo, a_draft]),
+        ("col:\"Best 2026\"", &[a_kyoto]),
+        ("tag:Trip|Japan|*", &[a_kyoto, a_tokyo]),
+        ("(sunset OR nikon) -flag:reject", &[a_kyoto, a_tokyo]),
+        ("loc:s3://", &[a_kyoto]),
+        ("camera:fuji lens:35mm", &[a_kyoto]),
+        ("\"Arashiyama Sunset\"", &[a_kyoto]),
+        ("'; DROP TABLE assets; --", &[]),
+        ("   ", &[a_kyoto, a_tokyo, a_draft]),
+    ];
+
+    for &(dsl, expected_ids) in cases {
+        let pred = SmartPredicate::parse_dsl(dsl)
+            .unwrap_or_else(|e| panic!("unexpected parse error for `{dsl}`: {e}"));
+        let q = CatalogPredicateQuery {
+            predicate: pred,
+            sort: SearchSort::Id,
+            desc: false,
+            limit: 50,
+            offset: 0,
+        };
+        let sqlite_hits = sqlite.search_with_predicate(&q).unwrap();
+        let state_hits = search_catalog_state_with_predicate(&state, &q).unwrap();
+        assert_eq!(
+            sqlite_hits, state_hits,
+            "SQLite vs CatalogState mismatch for DSL `{dsl}`"
+        );
+        let got_ids: std::collections::BTreeSet<AssetKey> =
+            sqlite_hits.iter().map(|h| AssetKey(h.asset_id)).collect();
+        let want_ids: std::collections::BTreeSet<AssetKey> =
+            expected_ids.iter().copied().map(AssetKey).collect();
+        assert_eq!(got_ids, want_ids, "unexpected hits for DSL `{dsl}`");
+
+        let (pg_sql, pg_params) = build_postgres_predicate_sql("search-parity", &q).unwrap();
+        assert!(pg_sql.contains("SELECT assets.asset_id"));
+        assert!(!pg_params.is_empty());
+        if dsl.contains("DROP TABLE") {
+            assert!(!pg_sql.contains("DROP TABLE"));
+        }
+
+        let (_sq_sql, _sq_params) = build_sqlite_predicate_sql(&q).unwrap();
+    }
+
+    assert!(SmartPredicate::parse_dsl("NEAR * AND \"unbalanced").is_err());
+    for raw_text in ["NEAR * AND \"unbalanced", "!!!"] {
+        let q = CatalogPredicateQuery {
+            predicate: Some(SmartPredicate::TextQuery(raw_text.to_owned())),
+            sort: SearchSort::Id,
+            desc: false,
+            limit: 50,
+            offset: 0,
+        };
+        let sq = sqlite.search_with_predicate(&q).unwrap();
+        let st = search_catalog_state_with_predicate(&state, &q).unwrap();
+        assert_eq!(sq, st);
+        assert!(sq.is_empty());
+    }
+
+    for (sort, desc) in [
+        (SearchSort::Captured, false),
+        (SearchSort::Captured, true),
+        (SearchSort::Rating, false),
+        (SearchSort::Rating, true),
+        (SearchSort::Id, true),
+    ] {
+        let q = CatalogPredicateQuery {
+            predicate: None,
+            sort,
+            desc,
+            limit: 2,
+            offset: 1,
+        };
+        let sq = sqlite.search_with_predicate(&q).unwrap();
+        let st = search_catalog_state_with_predicate(&state, &q).unwrap();
+        assert_eq!(sq, st, "sort parity mismatch for {sort:?} desc={desc}");
+        assert_eq!(sq.len(), 2);
+    }
+    let cap_desc = sqlite
+        .search_with_predicate(&CatalogPredicateQuery {
+            predicate: None,
+            sort: SearchSort::Captured,
+            desc: true,
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        cap_desc.iter().map(|h| h.asset_id).collect::<Vec<_>>(),
+        vec![a_kyoto, a_tokyo, a_draft]
+    );
+}
+
+#[test]
+fn r1_regression_sqlite_v1_migration_pg_i16_canonical_tags_and_xmp() {
+    use mudroom_catalog::{
+        PgParam, TagKey, TagProvenance, TagValue, XmpSidecar, build_postgres_predicate_sql,
+    };
+
+    // 1. Postgres SMALLINT binding for rating:>=4 & rating:3
+    let q_rate = CatalogPredicateQuery {
+        predicate: SmartPredicate::parse_dsl("rating:>=4 rating:3").unwrap(),
+        sort: SearchSort::Id,
+        desc: false,
+        limit: 10,
+        offset: 0,
+    };
+    let (_sql, params) = build_postgres_predicate_sql("r1-pg", &q_rate).unwrap();
+    assert!(
+        params.contains(&PgParam::I16(4)) && params.contains(&PgParam::I16(3)),
+        "expected PgParam::I16 bindings for rating, got {params:?}"
+    );
+
+    // 2. Canonical fallback & flag:any / flag:unflagged / has:location / kw.Foo / unsupported wave errors
+    let mut state = CatalogState::new("r1-edge").unwrap();
+    let aid = asset_id(b"r1-canonical-asset");
+    let mut clk = HlcClock::new(actor("ed"), 1_700_000_000_000);
+    let ops = vec![
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: aid,
+                byte_len: Some(25_000_000),
+                format: Some("RAF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_002),
+            CatalogOp::SetFlag {
+                asset_id: aid,
+                flag: Flag::Pick,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_003),
+            CatalogOp::SetCaptureInfo {
+                asset_id: aid,
+                camera_make: Some("Fujifilm".to_owned()),
+                camera_model: Some("X-T5".to_owned()),
+                lens: None,
+                capture_time: Some("2026-06-15T18:30:00Z".to_owned()),
+                gps: None,
+                orientation: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_004),
+            CatalogOp::AddTag {
+                asset_id: aid,
+                tag: TagPath::parse("Place|Japan").unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_005),
+            CatalogOp::SetTypedTag {
+                asset_id: aid,
+                key: TagKey::parse_user("exif.iso").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 400.0,
+                    unit: None,
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "exif-pass".to_owned(),
+                    model_version: "v1".to_owned(),
+                    confidence: 1.0,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_006),
+            CatalogOp::SetTypedTag {
+                asset_id: aid,
+                key: TagKey::parse_user("custom.MyScore").unwrap(),
+                value: Some(TagValue::Number {
+                    value: -1.5,
+                    unit: Some("ev".to_owned()),
+                }),
+                provenance: TagProvenance::Auto {
+                    model: "scorer".to_owned(),
+                    model_version: "v2".to_owned(),
+                    confidence: 0.91,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    state.apply_events(&ops).unwrap();
+    let asset = state.get_asset(aid).unwrap();
+
+    // Canonical captured & typed iso match via matches_in
+    assert!(
+        SmartPredicate::parse_dsl("iso:<800 captured:2026-06-01..2026-06-30")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    // flag:any matches Pick, flag:unflagged does not
+    assert!(
+        SmartPredicate::parse_dsl("flag:any")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    assert!(
+        !SmartPredicate::parse_dsl("flag:unflagged")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    // has:location false, missing:location true
+    assert!(
+        !SmartPredicate::parse_dsl("has:location")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    assert!(
+        SmartPredicate::parse_dsl("missing:location")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    // tag:Place|Japan and kw.Place|Japan:Place|Japan match canonical tag Place|Japan
+    assert!(
+        SmartPredicate::parse_dsl("tag:Place|Japan")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    assert!(
+        SmartPredicate::parse_dsl("kw.Place|Japan:Place|Japan")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    // custom.MyScore matches negative EV value
+    assert!(
+        SmartPredicate::parse_dsl("custom.MyScore:-1.5")
+            .unwrap()
+            .unwrap()
+            .matches_in(&asset, &state)
+    );
+    // Wave 2/3 reserved operators return explicit actionable errors; unnamed_faces compiles to pass|unnamed_faces
+    assert!(SmartPredicate::parse_dsl("similar:\"sunset\"").is_err());
+    assert!(SmartPredicate::parse_dsl("near:Kyoto:10km").is_err());
+    assert!(SmartPredicate::parse_dsl("unnamed_faces:>0").is_ok());
+
+    // 3. XMP round-trip preserves exact TagKey (custom|MyScore) + negative value + Auto provenance
+    let sidecar = XmpSidecar {
+        asset_id: Some(aid),
+        metadata: asset.metadata.clone(),
+        ..Default::default()
+    };
+    let xmp_xml = sidecar.to_xml_string().unwrap();
+    let parsed_xmp = XmpSidecar::parse(&xmp_xml).unwrap();
+    let rt_entry = parsed_xmp
+        .metadata
+        .typed_tags
+        .get(&TagKey::parse_user("custom.MyScore").unwrap())
+        .expect("custom|MyScore preserved across XMP");
+    assert_eq!(
+        rt_entry.value,
+        TagValue::Number {
+            value: -1.5,
+            unit: Some("ev".to_owned()),
+        }
+    );
+
+    // 4. SQLite v1 -> v2 in-place migration & stale cache recovery
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy.sqlite");
+    let store = SqliteCatalogStore::open(&db_path).unwrap();
+    store.rebuild_from_state(&state).unwrap();
+    drop(store);
+
+    // Simulate a v1 cache DB (empty typed_tags + schema_version='1')
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute("DELETE FROM typed_tags", []).unwrap();
+        raw.execute(
+            "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('schema_version', '1')",
+            [],
+        )
+        .unwrap();
+    }
+    let migrated = SqliteCatalogStore::open(&db_path).unwrap();
+    let iso_hits = migrated
+        .search_with_predicate(&CatalogPredicateQuery {
+            predicate: SmartPredicate::parse_dsl("iso:<800 custom.MyScore:-1.5").unwrap(),
+            sort: SearchSort::Id,
+            desc: false,
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(iso_hits.len(), 1);
+    assert_eq!(iso_hits[0].asset_id, aid);
 }

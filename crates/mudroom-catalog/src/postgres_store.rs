@@ -20,7 +20,10 @@ use percent_encoding::percent_decode_str;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio_postgres::{Client, IsolationLevel, NoTls, types::Json};
+use tokio_postgres::{
+    Client, IsolationLevel, NoTls,
+    types::{Json, ToSql},
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use url::Url;
 
@@ -31,11 +34,16 @@ use crate::{
         encode_events_ndjson,
     },
     error::{CatalogError, Result},
-    model::{ActorId, AssetKey, CollectionId, CollectionKind, ColorLabel, Rating, TagPath},
+    model::{
+        ActorId, AssetFieldKind, AssetKey, CollectionId, CollectionKind, ColorLabel,
+        KeywordMatchMode, NumberOp, ProvenanceKind, Rating, SmartPredicate, TagPath, TagValue,
+        project_asset_typed_tags,
+    },
     store::{
-        CATALOG_EVENTS_DIR, CATALOG_SNAPSHOT_NAME, CatalogSearchHit, CatalogSearchQuery,
-        CatalogStore, is_event_newer_than, op_kind_name, redact_uri_credentials,
-        search_catalog_state, tokenize_search_text,
+        CATALOG_EVENTS_DIR, CATALOG_SNAPSHOT_NAME, CatalogPredicateQuery, CatalogSearchHit,
+        CatalogSearchQuery, CatalogStore, SearchSort, is_event_newer_than, op_kind_name,
+        redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate,
+        tokenize_search_text,
     },
 };
 
@@ -151,6 +159,25 @@ pub const POSTGRES_SCHEMA_STATEMENTS: &[&str] = &[
         PRIMARY KEY (catalog_id, asset_id, tag_path)
     )",
     "CREATE INDEX IF NOT EXISTS idx_tags_segments_gin ON tags USING GIN (segments)",
+    "CREATE TABLE IF NOT EXISTS typed_tags (
+        catalog_id TEXT NOT NULL,
+        asset_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        text_val TEXT,
+        num_val DOUBLE PRECISION,
+        ts_ms BIGINT,
+        lat DOUBLE PRECISION,
+        lon DOUBLE PRECISION,
+        source TEXT NOT NULL,
+        confidence REAL,
+        PRIMARY KEY (catalog_id, asset_id, key)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_typed_tags_key_num ON typed_tags (catalog_id, key, num_val)",
+    "CREATE INDEX IF NOT EXISTS idx_typed_tags_key_ts ON typed_tags (catalog_id, key, ts_ms)",
+    "CREATE INDEX IF NOT EXISTS idx_typed_tags_key_text ON typed_tags (catalog_id, key, text_val)",
+    "CREATE INDEX IF NOT EXISTS idx_typed_tags_source_conf ON typed_tags (catalog_id, source, confidence)",
     "CREATE TABLE IF NOT EXISTS variants (
         catalog_id TEXT NOT NULL,
         asset_id TEXT NOT NULL,
@@ -744,6 +771,7 @@ async fn write_state_pg_tx(
         "collection_items",
         "collections",
         "variants",
+        "typed_tags",
         "tags",
         "locations",
         "assets",
@@ -896,6 +924,37 @@ async fn write_state_pg_tx(
                 )
                 .await
                 .map_err(|e| map_pg("insert Postgres tag", e))?;
+            }
+
+            for pt in &project_asset_typed_tags(&asset) {
+                let key_str = pt.key.canonical_key();
+                let kind_str = pt.value.kind().as_str();
+                let (text_val, num_val, ts_ms, lat, lon) = match &pt.value {
+                    TagValue::Keyword { value } => (Some(value.clone()), None, None, None, None),
+                    TagValue::Number { value, .. } => (None, Some(*value), None, None, None),
+                    TagValue::Timestamp { utc_ms, .. } => (None, None, Some(*utc_ms), None, None),
+                    TagValue::Geo { lat, lon, .. } => (None, None, None, Some(*lat), Some(*lon)),
+                };
+                tx.execute(
+                    "INSERT INTO typed_tags (catalog_id, asset_id, key, namespace, kind, text_val, num_val, ts_ms, lat, lon, source, confidence)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                    &[
+                        &cid,
+                        &aid_hex,
+                        &key_str,
+                        &pt.key.namespace(),
+                        &kind_str,
+                        &text_val,
+                        &num_val,
+                        &ts_ms,
+                        &lat,
+                        &lon,
+                        &pt.source.as_str(),
+                        &pt.confidence,
+                    ],
+                )
+                .await
+                .map_err(|e| map_pg("insert Postgres typed_tag", e))?;
             }
 
             for var in asset.variants.values() {
@@ -1177,6 +1236,555 @@ impl CatalogStore for PostgresCatalogStore {
             .map_err(|_| CatalogError::Storage("Postgres search timed out".into()))?
         })
     }
+
+    fn search_with_predicate(
+        &self,
+        query: &CatalogPredicateQuery,
+    ) -> Result<Vec<CatalogSearchHit>> {
+        let cfg = self.config.clone();
+        let query_owned = query.clone();
+        block_on_pg(async move {
+            let client = connect_pg_client(&cfg).await?;
+            tokio::time::timeout(DEFAULT_OP_TIMEOUT, async {
+                search_pg_predicate_client(&client, &cfg, &query_owned).await
+            })
+            .await
+            .map_err(|_| CatalogError::Storage("Postgres predicate search timed out".into()))?
+        })
+    }
+}
+
+/// Typed bound parameter for [`build_postgres_predicate_sql`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PgParam {
+    /// `TEXT`
+    Text(String),
+    /// `SMALLINT`
+    I16(i16),
+    /// `BIGINT`
+    I64(i64),
+    /// `DOUBLE PRECISION`
+    F64(f64),
+    /// `REAL`
+    F32(f32),
+    /// `TEXT[]`
+    TextArray(Vec<String>),
+}
+
+impl PgParam {
+    fn as_tosql(&self) -> &(dyn ToSql + Sync) {
+        match self {
+            Self::Text(s) => s,
+            Self::I16(v) => v,
+            Self::I64(v) => v,
+            Self::F64(v) => v,
+            Self::F32(v) => v,
+            Self::TextArray(v) => v,
+        }
+    }
+}
+
+struct PgSqlBuilder {
+    params: Vec<PgParam>,
+}
+
+impl PgSqlBuilder {
+    fn new(catalog_id: &str) -> Self {
+        Self {
+            params: vec![PgParam::Text(catalog_id.to_owned())],
+        }
+    }
+
+    fn push(&mut self, param: PgParam) -> String {
+        self.params.push(param);
+        format!("${}", self.params.len())
+    }
+
+    fn prov_clause(&mut self, prov: Option<ProvenanceKind>, alias: &str) -> String {
+        match prov {
+            None => format!("{alias}.source != 'rejected'"),
+            Some(p) => {
+                let ph = self.push(PgParam::Text(p.as_str().to_owned()));
+                format!("{alias}.source = {ph}")
+            }
+        }
+    }
+
+    fn num_cmp(&mut self, op: NumberOp, col: &str, val: f64) -> String {
+        let ph = self.push(PgParam::F64(val));
+        match op {
+            NumberOp::Lt => format!("{col} < {ph}"),
+            NumberOp::Lte => format!("{col} <= {ph}"),
+            NumberOp::Eq => format!("ABS({col} - {ph}) <= 1e-9"),
+            NumberOp::Neq => format!("ABS({col} - {ph}) > 1e-9"),
+            NumberOp::Gte => format!("{col} >= {ph}"),
+            NumberOp::Gt => format!("{col} > {ph}"),
+        }
+    }
+
+    fn int_cmp(&mut self, op: NumberOp, col: &str, val: i64) -> String {
+        let ph = self.push(PgParam::I64(val));
+        let sym = match op {
+            NumberOp::Lt => "<",
+            NumberOp::Lte => "<=",
+            NumberOp::Eq => "=",
+            NumberOp::Neq => "!=",
+            NumberOp::Gte => ">=",
+            NumberOp::Gt => ">",
+        };
+        format!("{col} {sym} {ph}")
+    }
+
+    fn compile_pred(&mut self, pred: &SmartPredicate) -> Result<String> {
+        match pred {
+            SmartPredicate::And(items) => {
+                if items.is_empty() {
+                    return Ok("TRUE".to_owned());
+                }
+                let mut parts = Vec::with_capacity(items.len());
+                for it in items {
+                    parts.push(self.compile_pred(it)?);
+                }
+                Ok(format!("({})", parts.join(" AND ")))
+            }
+            SmartPredicate::Or(items) => {
+                if items.is_empty() {
+                    return Ok("FALSE".to_owned());
+                }
+                let mut parts = Vec::with_capacity(items.len());
+                for it in items {
+                    parts.push(self.compile_pred(it)?);
+                }
+                Ok(format!("({})", parts.join(" OR ")))
+            }
+            SmartPredicate::Not(inner) => {
+                let sub = self.compile_pred(inner)?;
+                Ok(format!("(NOT ({sub}))"))
+            }
+            SmartPredicate::RatingGte(r) => {
+                let ph = self.push(PgParam::I16(i16::from(r.as_i8())));
+                Ok(format!("assets.rating >= {ph}"))
+            }
+            SmartPredicate::RatingEq(r) => {
+                let ph = self.push(PgParam::I16(i16::from(r.as_i8())));
+                Ok(format!("assets.rating = {ph}"))
+            }
+            SmartPredicate::FlagIs(f) => {
+                let ph = self.push(PgParam::Text(f.as_str().to_owned()));
+                Ok(format!("assets.flag = {ph}"))
+            }
+            SmartPredicate::ColorLabelIs(c) => {
+                let ph = self.push(PgParam::Text(c.canonical_key()));
+                Ok(format!(
+                    "(assets.color_label IS NOT NULL AND LOWER(assets.color_label) = LOWER({ph}))"
+                ))
+            }
+            SmartPredicate::HasTag(tp) => {
+                let ph = self.push(PgParam::Text(tp.as_str().to_owned()));
+                Ok(format!(
+                    "(EXISTS (SELECT 1 FROM tags t WHERE t.catalog_id = assets.catalog_id AND t.asset_id = assets.asset_id AND LOWER(t.tag_path) = LOWER({ph})) OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.namespace = 'kw' AND tt.source != 'rejected' AND LOWER(tt.text_val) = LOWER({ph})))"
+                ))
+            }
+            SmartPredicate::TagSubtree(root) => {
+                let ph = self.push(PgParam::Text(root.as_str().to_owned()));
+                Ok(format!(
+                    "(EXISTS (SELECT 1 FROM tags t WHERE t.catalog_id = assets.catalog_id AND t.asset_id = assets.asset_id AND (LOWER(t.tag_path) = LOWER({ph}) OR starts_with(LOWER(t.tag_path), LOWER({ph}) || '|'))) OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.namespace = 'kw' AND tt.source != 'rejected' AND (LOWER(tt.text_val) = LOWER({ph}) OR starts_with(LOWER(tt.text_val), LOWER({ph}) || '|'))))"
+                ))
+            }
+            SmartPredicate::CameraContains(q) => {
+                let ph = self.push(PgParam::Text(q.clone()));
+                Ok(format!(
+                    "(strpos(LOWER(coalesce(assets.camera_make, '')), LOWER({ph})) > 0 OR strpos(LOWER(coalesce(assets.camera_model, '')), LOWER({ph})) > 0)"
+                ))
+            }
+            SmartPredicate::LensContains(q) => {
+                let ph = self.push(PgParam::Text(q.clone()));
+                Ok(format!(
+                    "(assets.lens IS NOT NULL AND strpos(LOWER(assets.lens), LOWER({ph})) > 0)"
+                ))
+            }
+            SmartPredicate::EndpointPrefix(prefix) => {
+                let ph = self.push(PgParam::Text(prefix.clone()));
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id AND starts_with(l.endpoint_uri, {ph}))"
+                ))
+            }
+            SmartPredicate::LocationContains(needle) => {
+                let ph = self.push(PgParam::Text(needle.clone()));
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id AND strpos(LOWER(rtrim(l.endpoint_uri, '/') || '/' || l.rel_path), LOWER({ph})) > 0)"
+                ))
+            }
+            SmartPredicate::HasPresentLocation(want) => {
+                if *want {
+                    Ok("EXISTS (SELECT 1 FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id AND l.present = TRUE)".to_owned())
+                } else {
+                    Ok("NOT EXISTS (SELECT 1 FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id AND l.present = TRUE)".to_owned())
+                }
+            }
+            SmartPredicate::CopiesCmp { op, count } => {
+                let lhs = "(SELECT COUNT(*) FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id)";
+                Ok(self.int_cmp(*op, lhs, i64::from(*count)))
+            }
+            SmartPredicate::TextQuery(raw) => match tokenize_search_text(raw) {
+                None => Ok("TRUE".to_owned()),
+                Some(toks) if toks.is_empty() => Ok("FALSE".to_owned()),
+                Some(toks) => {
+                    let ph = self.push(PgParam::TextArray(toks));
+                    Ok(format!(
+                        "NOT EXISTS (
+                            SELECT 1 FROM unnest({ph}::TEXT[]) AS tok
+                            WHERE strpos(
+                                LOWER(concat_ws(
+                                    ' ',
+                                    assets.asset_id,
+                                    assets.filenames::text,
+                                    coalesce(assets.title, ''),
+                                    coalesce(assets.description, ''),
+                                    translate(assets.tags_list::text, '|', ' '),
+                                    coalesce((SELECT string_agg(translate(tt.text_val, '|', ' '), ' ')
+                                              FROM typed_tags tt
+                                              WHERE tt.catalog_id = assets.catalog_id
+                                                AND tt.asset_id = assets.asset_id
+                                                AND tt.kind = 'keyword'
+                                                AND tt.source != 'rejected'
+                                                AND tt.namespace IN ('kw', 'person', 'geo', 'semantic')), ''),
+                                    assets.collections_list::text,
+                                    assets.locations_list::text,
+                                    coalesce(assets.camera_make, ''),
+                                    coalesce(assets.camera_model, ''),
+                                    coalesce(assets.lens, '')
+                                )),
+                                tok
+                            ) = 0
+                        )"
+                    ))
+                }
+            },
+            SmartPredicate::NumberCmp {
+                key,
+                op,
+                value,
+                provenance,
+            } => {
+                let k_ph = self.push(PgParam::Text(key.canonical_key()));
+                let prov_sql = self.prov_clause(*provenance, "tt");
+                let cmp_sql = self.num_cmp(*op, "tt.num_val", *value);
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.key = {k_ph} AND tt.kind = 'number' AND {prov_sql} AND {cmp_sql})"
+                ))
+            }
+            SmartPredicate::TimestampCmp {
+                key,
+                op,
+                utc_ms,
+                provenance,
+            } => {
+                let k_ph = self.push(PgParam::Text(key.canonical_key()));
+                let prov_sql = self.prov_clause(*provenance, "tt");
+                let cmp_sql = self.int_cmp(*op, "tt.ts_ms", *utc_ms);
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.key = {k_ph} AND tt.kind = 'timestamp' AND {prov_sql} AND {cmp_sql})"
+                ))
+            }
+            SmartPredicate::TimestampRange {
+                key,
+                start_utc_ms,
+                end_utc_ms,
+                end_inclusive,
+                provenance,
+            } => {
+                let k_ph = self.push(PgParam::Text(key.canonical_key()));
+                let prov_sql = self.prov_clause(*provenance, "tt");
+                let mut bounds = Vec::new();
+                if let Some(s) = start_utc_ms {
+                    let ph = self.push(PgParam::I64(*s));
+                    bounds.push(format!("tt.ts_ms >= {ph}"));
+                }
+                if let Some(e) = end_utc_ms {
+                    let ph = self.push(PgParam::I64(*e));
+                    let sym = if *end_inclusive { "<=" } else { "<" };
+                    bounds.push(format!("tt.ts_ms {sym} {ph}"));
+                }
+                let bound_sql = if bounds.is_empty() {
+                    "TRUE".to_owned()
+                } else {
+                    bounds.join(" AND ")
+                };
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.key = {k_ph} AND tt.kind = 'timestamp' AND {prov_sql} AND {bound_sql})"
+                ))
+            }
+            SmartPredicate::KeywordMatch {
+                key,
+                mode,
+                value,
+                provenance,
+            } => {
+                let key_col_sql = if key.name() == "*" {
+                    let ns_ph = self.push(PgParam::Text(key.namespace().to_owned()));
+                    format!("tt.namespace = {ns_ph}")
+                } else {
+                    let k_ph = self.push(PgParam::Text(key.canonical_key()));
+                    format!("tt.key = {k_ph}")
+                };
+                let prov_sql = self.prov_clause(*provenance, "tt");
+                let v_ph = self.push(PgParam::Text(value.clone()));
+                let val_sql = match mode {
+                    KeywordMatchMode::Exact => format!("LOWER(tt.text_val) = LOWER({v_ph})"),
+                    KeywordMatchMode::Subtree => format!(
+                        "(LOWER(tt.text_val) = LOWER({v_ph}) OR starts_with(LOWER(tt.text_val), LOWER({v_ph}) || '|'))"
+                    ),
+                    KeywordMatchMode::Contains => {
+                        format!("strpos(LOWER(tt.text_val), LOWER({v_ph})) > 0")
+                    }
+                };
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND {key_col_sql} AND tt.kind = 'keyword' AND {prov_sql} AND {val_sql})"
+                ))
+            }
+            SmartPredicate::GeoRadius {
+                lat,
+                lon,
+                radius_meters,
+            } => {
+                let lat_ph = self.push(PgParam::F64(*lat));
+                let lon_ph = self.push(PgParam::F64(*lon));
+                let rad_ph = self.push(PgParam::F64(*radius_meters));
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.kind = 'geo' AND tt.source != 'rejected' AND (2.0 * 6371000.0 * asin(least(1.0, sqrt(power(sin(radians(tt.lat - {lat_ph}) / 2.0), 2) + cos(radians({lat_ph})) * cos(radians(tt.lat)) * power(sin(radians(tt.lon - {lon_ph}) / 2.0), 2))))) <= {rad_ph})"
+                ))
+            }
+            SmartPredicate::PersonMatch { query, provenance } => {
+                let q = query.trim();
+                if q.eq_ignore_ascii_case("unassigned") {
+                    let p1 = self.prov_clause(*provenance, "tt");
+                    let p2 = self.prov_clause(*provenance, "tt2");
+                    return Ok(format!(
+                        "(EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.key = 'pass|unnamed_faces' AND tt.kind = 'number' AND {p1} AND tt.num_val > 0.0) OR EXISTS (SELECT 1 FROM typed_tags tt2 WHERE tt2.catalog_id = assets.catalog_id AND tt2.asset_id = assets.asset_id AND tt2.namespace = 'person' AND {p2} AND starts_with(LOWER(substr(tt2.key, 8)), 'cluster:')))"
+                    ));
+                }
+                let prov_sql = self.prov_clause(*provenance, "tt");
+                if q == "*" {
+                    return Ok(format!(
+                        "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.namespace = 'person' AND {prov_sql} AND NOT starts_with(LOWER(substr(tt.key, 8)), 'cluster:'))"
+                    ));
+                }
+                let q_ph = self.push(PgParam::Text(q.to_owned()));
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.namespace = 'person' AND {prov_sql} AND (LOWER(substr(tt.key, 8)) = LOWER({q_ph}) OR (tt.text_val IS NOT NULL AND LOWER(tt.text_val) = LOWER({q_ph}))))"
+                ))
+            }
+            SmartPredicate::ProvenanceFilter {
+                namespace,
+                source,
+                min_confidence,
+                max_confidence,
+                min_inclusive,
+                max_inclusive,
+            } => {
+                let mut conds = vec![
+                    "tt.catalog_id = assets.catalog_id".to_owned(),
+                    "tt.asset_id = assets.asset_id".to_owned(),
+                ];
+                if let Some(ns) = namespace {
+                    let ph = self.push(PgParam::Text(ns.clone()));
+                    conds.push(format!("tt.namespace = {ph}"));
+                }
+                if let Some(src) = source {
+                    let ph = self.push(PgParam::Text(src.as_str().to_owned()));
+                    conds.push(format!("tt.source = {ph}"));
+                } else if min_confidence.is_none() && max_confidence.is_none() {
+                    conds.push("tt.source != 'rejected'".to_owned());
+                }
+                if let Some(min_c) = min_confidence {
+                    let ph = self.push(PgParam::F32(*min_c));
+                    let sym = if *min_inclusive { ">=" } else { ">" };
+                    conds.push(format!(
+                        "tt.confidence IS NOT NULL AND tt.confidence {sym} {ph}"
+                    ));
+                }
+                if let Some(max_c) = max_confidence {
+                    let ph = self.push(PgParam::F32(*max_c));
+                    let sym = if *max_inclusive { "<=" } else { "<" };
+                    conds.push(format!(
+                        "tt.confidence IS NOT NULL AND tt.confidence {sym} {ph}"
+                    ));
+                }
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE {})",
+                    conds.join(" AND ")
+                ))
+            }
+            SmartPredicate::CollectionMatch(needle) => {
+                let ph = self.push(PgParam::Text(needle.trim().to_owned()));
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM collection_items ci JOIN collections c ON c.catalog_id = ci.catalog_id AND c.collection_id = ci.collection_id WHERE ci.catalog_id = assets.catalog_id AND ci.asset_id = assets.asset_id AND c.active = TRUE AND (LOWER(c.name) = LOWER({ph}) OR c.collection_id = {ph}))"
+                ))
+            }
+            SmartPredicate::HasField(field) => Ok(match field {
+                AssetFieldKind::Gps => {
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.kind = 'geo' AND tt.source != 'rejected')".to_owned()
+                }
+                AssetFieldKind::Regions => {
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.source != 'rejected' AND (tt.namespace IN ('region', 'person') OR (tt.key = 'pass|face_count' AND tt.num_val > 0.0)))".to_owned()
+                }
+                AssetFieldKind::Title => {
+                    "(assets.title IS NOT NULL AND btrim(assets.title) != '')".to_owned()
+                }
+                AssetFieldKind::Description => {
+                    "(assets.description IS NOT NULL AND btrim(assets.description) != '')".to_owned()
+                }
+                AssetFieldKind::Tags => {
+                    "(EXISTS (SELECT 1 FROM tags t WHERE t.catalog_id = assets.catalog_id AND t.asset_id = assets.asset_id) OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.source IN ('human', 'auto')))".to_owned()
+                }
+                AssetFieldKind::CaptureTime => {
+                    "(assets.capture_time IS NOT NULL OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.key = 'time|captured' AND tt.source != 'rejected'))".to_owned()
+                }
+                AssetFieldKind::Camera => {
+                    "(assets.camera_make IS NOT NULL OR assets.camera_model IS NOT NULL)".to_owned()
+                }
+                AssetFieldKind::Lens => "assets.lens IS NOT NULL".to_owned(),
+                AssetFieldKind::ColorLabel => "assets.color_label IS NOT NULL".to_owned(),
+                AssetFieldKind::Location => {
+                    "EXISTS (SELECT 1 FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id)".to_owned()
+                }
+                AssetFieldKind::PresentLocation => {
+                    "EXISTS (SELECT 1 FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id AND l.present = TRUE)".to_owned()
+                }
+                AssetFieldKind::Named(k) => {
+                    let ph = self.push(PgParam::Text(k.canonical_key()));
+                    format!(
+                        "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.catalog_id = assets.catalog_id AND tt.asset_id = assets.asset_id AND tt.key = {ph} AND tt.source != 'rejected')"
+                    )
+                }
+            }),
+        }
+    }
+}
+
+/// Builds the parameterized PostgreSQL query and bound parameters for [`CatalogPredicateQuery`].
+pub fn build_postgres_predicate_sql(
+    catalog_id: &str,
+    query: &CatalogPredicateQuery,
+) -> Result<(String, Vec<PgParam>)> {
+    if let Some(ref pred) = query.predicate {
+        pred.validate()?;
+    }
+    let mut builder = PgSqlBuilder::new(catalog_id);
+    let pred_sql = match &query.predicate {
+        Some(pred) => builder.compile_pred(pred)?,
+        None => "TRUE".to_owned(),
+    };
+    let cap_join = if query.sort == SearchSort::Captured {
+        " LEFT JOIN typed_tags tc ON tc.catalog_id = assets.catalog_id AND tc.asset_id = assets.asset_id AND tc.key = 'time|captured' AND tc.kind = 'timestamp' AND tc.source != 'rejected'"
+    } else {
+        ""
+    };
+    let order_sql = match (query.sort, query.desc) {
+        (SearchSort::Relevance | SearchSort::Id, false) => "assets.asset_id ASC",
+        (SearchSort::Relevance | SearchSort::Id, true) => "assets.asset_id DESC",
+        (SearchSort::Rating, false) => "assets.rating ASC, assets.asset_id ASC",
+        (SearchSort::Rating, true) => "assets.rating DESC, assets.asset_id ASC",
+        (SearchSort::Captured, false) => "tc.ts_ms ASC NULLS LAST, assets.asset_id ASC",
+        (SearchSort::Captured, true) => "tc.ts_ms DESC NULLS LAST, assets.asset_id ASC",
+    };
+    let limit_i64 = i64::try_from(query.effective_limit()).unwrap_or(200);
+    let offset_i64 = i64::try_from(query.offset).unwrap_or(i64::MAX);
+    let limit_ph = builder.push(PgParam::I64(limit_i64));
+    let offset_ph = builder.push(PgParam::I64(offset_i64));
+
+    let sql = format!(
+        "SELECT assets.asset_id, assets.filenames, assets.title, assets.description, assets.rating, assets.flag, assets.color_label, assets.tags_list, assets.collections_list, assets.locations_list, assets.camera_make, assets.camera_model, assets.lens, assets.capture_time, \
+         COALESCE((SELECT jsonb_agg(rtrim(l.endpoint_uri, '/') || '/' || l.rel_path ORDER BY l.endpoint_uri ASC, l.rel_path ASC) FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id AND l.present = TRUE), '[]'::jsonb) AS present_locations \
+         FROM assets{cap_join} \
+         WHERE assets.catalog_id = $1 AND assets.active = TRUE AND ({pred_sql}) \
+         ORDER BY {order_sql} \
+         LIMIT {limit_ph} OFFSET {offset_ph}"
+    );
+    Ok((sql, builder.params))
+}
+
+async fn search_pg_predicate_client(
+    client: &Client,
+    cfg: &PostgresHubConfig,
+    query: &CatalogPredicateQuery,
+) -> Result<Vec<CatalogSearchHit>> {
+    let (sql, params) = build_postgres_predicate_sql(&cfg.catalog_id, query)?;
+    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(PgParam::as_tosql).collect();
+    let rows = client.query(&sql, &refs).await.map_err(|e| {
+        CatalogError::Storage(format!(
+            "query Postgres predicate search: {}",
+            cfg.scrub(&format_pg_error(&e))
+        ))
+    })?;
+    decode_pg_hit_rows(rows, cfg)
+}
+
+fn decode_pg_hit_rows(
+    rows: Vec<tokio_postgres::Row>,
+    cfg: &PostgresHubConfig,
+) -> Result<Vec<CatalogSearchHit>> {
+    let mut hits = Vec::with_capacity(rows.len());
+    for row in rows {
+        let map_col = |col: &str, e: tokio_postgres::Error| {
+            CatalogError::Storage(format!(
+                "read Postgres column {col}: {}",
+                cfg.scrub(&format_pg_error(&e))
+            ))
+        };
+        let aid_hex: String = row.try_get(0).map_err(|e| map_col("asset_id", e))?;
+        let filenames: Json<Vec<String>> = row.try_get(1).map_err(|e| map_col("filenames", e))?;
+        let title: Option<String> = row.try_get(2).map_err(|e| map_col("title", e))?;
+        let description: Option<String> = row.try_get(3).map_err(|e| map_col("description", e))?;
+        let rating_i16: i16 = row.try_get(4).map_err(|e| map_col("rating", e))?;
+        let flag_raw: String = row.try_get(5).map_err(|e| map_col("flag", e))?;
+        let color_raw: Option<String> = row.try_get(6).map_err(|e| map_col("color_label", e))?;
+        let raw_tags: Json<Vec<String>> = row.try_get(7).map_err(|e| map_col("tags_list", e))?;
+        let collections: Json<Vec<String>> =
+            row.try_get(8).map_err(|e| map_col("collections_list", e))?;
+        let locations: Json<Vec<String>> =
+            row.try_get(9).map_err(|e| map_col("locations_list", e))?;
+        let camera_make: Option<String> = row.try_get(10).map_err(|e| map_col("camera_make", e))?;
+        let camera_model: Option<String> =
+            row.try_get(11).map_err(|e| map_col("camera_model", e))?;
+        let lens: Option<String> = row.try_get(12).map_err(|e| map_col("lens", e))?;
+        let capture_time: Option<String> =
+            row.try_get(13).map_err(|e| map_col("capture_time", e))?;
+        let present_locations: Json<Vec<String>> = row
+            .try_get(14)
+            .map_err(|e| map_col("present_locations", e))?;
+
+        let rating_i8 = i8::try_from(rating_i16).map_err(|_| {
+            CatalogError::Storage(format!("out-of-range Postgres rating {rating_i16}"))
+        })?;
+
+        let tags = raw_tags
+            .0
+            .into_iter()
+            .map(|t| TagPath::parse(&t))
+            .collect::<Result<Vec<_>>>()?;
+
+        hits.push(CatalogSearchHit {
+            asset_id: AssetId::from_hex(&aid_hex)?,
+            filenames: filenames.0,
+            title,
+            description,
+            rating: Rating::new(rating_i8)?,
+            flag: flag_raw.parse()?,
+            color_label: color_raw.as_deref().map(ColorLabel::parse).transpose()?,
+            tags,
+            collections: collections.0,
+            locations: locations.0,
+            camera_make,
+            camera_model,
+            lens,
+            capture_time,
+            present_locations: present_locations.0,
+            score: 0.0,
+        });
+    }
+    Ok(hits)
 }
 
 async fn search_pg_client(
@@ -1204,7 +1812,8 @@ async fn search_pg_client(
 
     let rows = client
         .query(
-            "SELECT asset_id, filenames, title, description, rating, flag, color_label, tags_list, collections_list, locations_list, camera_make, camera_model, lens
+            "SELECT asset_id, filenames, title, description, rating, flag, color_label, tags_list, collections_list, locations_list, camera_make, camera_model, lens, capture_time,
+                    COALESCE((SELECT jsonb_agg(rtrim(l.endpoint_uri, '/') || '/' || l.rel_path ORDER BY l.endpoint_uri ASC, l.rel_path ASC) FROM locations l WHERE l.catalog_id = assets.catalog_id AND l.asset_id = assets.asset_id AND l.present = TRUE), '[]'::jsonb) AS present_locations
              FROM assets
              WHERE catalog_id = $1
                AND active = TRUE
@@ -1235,6 +1844,13 @@ async fn search_pg_client(
                             coalesce(title, ''),
                             coalesce(description, ''),
                             translate(tags_list::text, '|', ' '),
+                            coalesce((SELECT string_agg(translate(tt.text_val, '|', ' '), ' ')
+                                      FROM typed_tags tt
+                                      WHERE tt.catalog_id = assets.catalog_id
+                                        AND tt.asset_id = assets.asset_id
+                                        AND tt.kind = 'keyword'
+                                        AND tt.source != 'rejected'
+                                        AND tt.namespace IN ('kw', 'person', 'geo', 'semantic')), ''),
                             collections_list::text,
                             locations_list::text,
                             coalesce(camera_make, ''),
@@ -1265,60 +1881,7 @@ async fn search_pg_client(
             ))
         })?;
 
-    let mut hits = Vec::with_capacity(rows.len());
-    for row in rows {
-        let map_col = |col: &str, e: tokio_postgres::Error| {
-            CatalogError::Storage(format!(
-                "read Postgres column {col}: {}",
-                cfg.scrub(&format_pg_error(&e))
-            ))
-        };
-        let aid_hex: String = row.try_get(0).map_err(|e| map_col("asset_id", e))?;
-        let filenames: Json<Vec<String>> = row.try_get(1).map_err(|e| map_col("filenames", e))?;
-        let title: Option<String> = row.try_get(2).map_err(|e| map_col("title", e))?;
-        let description: Option<String> = row.try_get(3).map_err(|e| map_col("description", e))?;
-        let rating_i16: i16 = row.try_get(4).map_err(|e| map_col("rating", e))?;
-        let flag_raw: String = row.try_get(5).map_err(|e| map_col("flag", e))?;
-        let color_raw: Option<String> = row.try_get(6).map_err(|e| map_col("color_label", e))?;
-        let raw_tags: Json<Vec<String>> = row.try_get(7).map_err(|e| map_col("tags_list", e))?;
-        let collections: Json<Vec<String>> =
-            row.try_get(8).map_err(|e| map_col("collections_list", e))?;
-        let locations: Json<Vec<String>> =
-            row.try_get(9).map_err(|e| map_col("locations_list", e))?;
-        let camera_make: Option<String> = row.try_get(10).map_err(|e| map_col("camera_make", e))?;
-        let camera_model: Option<String> =
-            row.try_get(11).map_err(|e| map_col("camera_model", e))?;
-        let lens: Option<String> = row.try_get(12).map_err(|e| map_col("lens", e))?;
-
-        let rating_i8 = i8::try_from(rating_i16).map_err(|_| {
-            CatalogError::Storage(format!("out-of-range Postgres rating {rating_i16}"))
-        })?;
-
-        let tags = raw_tags
-            .0
-            .into_iter()
-            .map(|t| TagPath::parse(&t))
-            .collect::<Result<Vec<_>>>()?;
-
-        hits.push(CatalogSearchHit {
-            asset_id: AssetId::from_hex(&aid_hex)?,
-            filenames: filenames.0,
-            title,
-            description,
-            rating: Rating::new(rating_i8)?,
-            flag: flag_raw.parse()?,
-            color_label: color_raw.as_deref().map(ColorLabel::parse).transpose()?,
-            tags,
-            collections: collections.0,
-            locations: locations.0,
-            camera_make,
-            camera_model,
-            lens,
-            score: 0.0,
-        });
-    }
-
-    Ok(hits)
+    decode_pg_hit_rows(rows, cfg)
 }
 
 /// Remote `.mudroom/catalog/` hub backed by any `mudroom-transport` endpoint (`file://`, `smb://`,
@@ -1559,6 +2122,14 @@ impl CatalogStore for TransportCatalogStore {
     fn search_with_query(&self, query: &CatalogSearchQuery) -> Result<Vec<CatalogSearchHit>> {
         let state = self.load_state()?;
         search_catalog_state(&state, query)
+    }
+
+    fn search_with_predicate(
+        &self,
+        query: &CatalogPredicateQuery,
+    ) -> Result<Vec<CatalogSearchHit>> {
+        let state = self.load_state()?;
+        search_catalog_state_with_predicate(&state, query)
     }
 }
 

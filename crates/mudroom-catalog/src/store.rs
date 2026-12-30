@@ -6,11 +6,15 @@ use std::{
     time::Duration,
 };
 
-use mudroom_core::AssetId;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
+use mudroom_core::{AssetId, parse_timestamp_utc_ms};
+use rusqlite::{
+    Connection, OptionalExtension, TransactionBehavior, functions::FunctionFlags, params,
+    types::Value,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use crate::model::tokenize_search_text;
 use crate::{
     crdt::{
         AssetCrdt, CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp,
@@ -18,10 +22,14 @@ use crate::{
         write_actor_shard,
     },
     error::{CatalogError, Result, read_limited_string, write_atomic},
-    model::{ActorId, AssetKey, CollectionId, CollectionKind, ColorLabel, Flag, Rating, TagPath},
+    model::{
+        ActorId, Asset, AssetFieldKind, AssetKey, CollectionId, CollectionKind, ColorLabel, Flag,
+        KeywordMatchMode, NumberOp, ProvenanceKind, Rating, SmartPredicate, TagPath, TagValue,
+        build_asset_search_haystack, haversine_meters, project_asset_typed_tags,
+    },
 };
 
-const STORE_SCHEMA_VERSION: &str = "1";
+const STORE_SCHEMA_VERSION: &str = "2";
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 10_000;
 
@@ -86,6 +94,24 @@ CREATE TABLE IF NOT EXISTS tags (
     PRIMARY KEY (asset_id, tag_path)
 );
 CREATE INDEX IF NOT EXISTS idx_tags_tag_path ON tags (tag_path);
+CREATE TABLE IF NOT EXISTS typed_tags (
+    asset_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text_val TEXT,
+    num_val REAL,
+    ts_ms INTEGER,
+    lat REAL,
+    lon REAL,
+    source TEXT NOT NULL,
+    confidence REAL,
+    PRIMARY KEY (asset_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_typed_tags_key_num ON typed_tags (key, num_val);
+CREATE INDEX IF NOT EXISTS idx_typed_tags_key_ts ON typed_tags (key, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_typed_tags_key_text ON typed_tags (key, text_val);
+CREATE INDEX IF NOT EXISTS idx_typed_tags_source_conf ON typed_tags (source, confidence);
 CREATE TABLE IF NOT EXISTS variants (
     asset_id TEXT NOT NULL,
     variant_id TEXT NOT NULL,
@@ -230,8 +256,80 @@ pub struct CatalogSearchHit {
     /// Lens model (`aux:Lens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens: Option<String>,
+    /// Capture timestamp (`exif:DateTimeOriginal` / ISO-8601) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_time: Option<String>,
+    /// Present physical replica location strings (`endpoint/rel_path` where `present == true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub present_locations: Vec<String>,
     /// Relevance score (lower `bm25` or normalized rank; deterministic tie-break on `asset_id`).
     pub score: f64,
+}
+
+/// Sort order for [`CatalogPredicateQuery`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSort {
+    /// Relevance rank (`FTS5 bm25` when text query is present, else `asset_id`).
+    #[default]
+    Relevance,
+    /// Star rating (`-1..=5`).
+    Rating,
+    /// Capture timestamp (`NULLS LAST`).
+    Captured,
+    /// Content-addressed `blake3` asset ID hex.
+    Id,
+}
+
+impl SearchSort {
+    /// Canonical lowercase label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Relevance => "relevance",
+            Self::Rating => "rating",
+            Self::Captured => "captured",
+            Self::Id => "id",
+        }
+    }
+}
+
+/// Composable typed-tag / Query DSL search specification with sorting and pagination.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogPredicateQuery {
+    /// Optional compiled [`SmartPredicate`] (`None` matches all active assets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<SmartPredicate>,
+    /// Sort key.
+    #[serde(default)]
+    pub sort: SearchSort,
+    /// Sort descending when `true` (keeping `NULL` capture timestamps last).
+    #[serde(default)]
+    pub desc: bool,
+    /// Zero-based pagination offset.
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum hits to return (`1..=10000`, default `200`).
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+impl Default for CatalogPredicateQuery {
+    fn default() -> Self {
+        Self {
+            predicate: None,
+            sort: SearchSort::Relevance,
+            desc: false,
+            offset: 0,
+            limit: DEFAULT_SEARCH_LIMIT,
+        }
+    }
+}
+
+impl CatalogPredicateQuery {
+    /// Clamps `limit` to `1..=10000`.
+    pub fn effective_limit(&self) -> usize {
+        self.limit.clamp(1, MAX_SEARCH_LIMIT)
+    }
 }
 
 /// Abstract canonical CRDT catalog store & query engine (SQLite cache, Postgres hub, or Transport hub).
@@ -260,6 +358,15 @@ pub trait CatalogStore: Send + Sync {
 
     /// Searches indexed catalog metadata using full [`CatalogSearchQuery`] facets.
     fn search_with_query(&self, query: &CatalogSearchQuery) -> Result<Vec<CatalogSearchHit>>;
+
+    /// Searches indexed catalog metadata using a compiled [`CatalogPredicateQuery`].
+    fn search_with_predicate(
+        &self,
+        query: &CatalogPredicateQuery,
+    ) -> Result<Vec<CatalogSearchHit>> {
+        let state = self.load_state()?;
+        search_catalog_state_with_predicate(&state, query)
+    }
 }
 
 /// Disposable local SQLite (`WAL + FTS5`) query cache and materialized catalog store.
@@ -283,7 +390,7 @@ impl SqliteCatalogStore {
         Self::init(Connection::open_in_memory()?, false)
     }
 
-    fn init(conn: Connection, wal: bool) -> Result<Self> {
+    fn init(mut conn: Connection, wal: bool) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         if wal {
             let mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
@@ -294,6 +401,18 @@ impl SqliteCatalogStore {
             }
         }
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        conn.create_scalar_function(
+            "mudroom_haversine_m",
+            4,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let lat1: f64 = ctx.get(0)?;
+                let lon1: f64 = ctx.get(1)?;
+                let lat2: f64 = ctx.get(2)?;
+                let lon2: f64 = ctx.get(3)?;
+                Ok(haversine_meters(lat1, lon1, lat2, lon2))
+            },
+        )?;
         conn.execute_batch(SQLITE_SCHEMA)?;
         let cur: Option<String> = conn
             .query_row(
@@ -308,6 +427,25 @@ impl SqliteCatalogStore {
                     "INSERT INTO catalog_meta (key, value) VALUES ('schema_version', ?1)",
                     [STORE_SCHEMA_VERSION],
                 )?;
+            }
+            Some("1") => {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let has_cat_id: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM catalog_meta WHERE key = 'catalog_id'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if has_cat_id.is_some() {
+                    let state = load_state_tx(&tx)?;
+                    write_state_to_tx(&tx, &state)?;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('schema_version', ?1)",
+                    [STORE_SCHEMA_VERSION],
+                )?;
+                tx.commit()?;
             }
             Some(STORE_SCHEMA_VERSION) => {}
             Some(other) => {
@@ -363,6 +501,12 @@ impl SqliteCatalogStore {
         write_state_to_tx(&tx, state)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Returns the compiled SQLite query plan string for [`CatalogPredicateQuery`] (`--explain`).
+    pub fn explain_predicate_sql(&self, query: &CatalogPredicateQuery) -> Result<String> {
+        let (sql, _) = build_sqlite_predicate_sql(query)?;
+        Ok(sql)
     }
 }
 
@@ -449,6 +593,17 @@ impl CatalogStore for SqliteCatalogStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         search_sqlite(&guard, query)
     }
+
+    fn search_with_predicate(
+        &self,
+        query: &CatalogPredicateQuery,
+    ) -> Result<Vec<CatalogSearchHit>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        search_sqlite_predicate(&guard, query)
+    }
 }
 
 pub(crate) fn is_event_newer_than(
@@ -485,6 +640,8 @@ pub(crate) fn op_kind_name(op: &CatalogOp) -> &'static str {
         CatalogOp::RemoveCollection { .. } => "remove_collection",
         CatalogOp::AddCollectionItem { .. } => "add_collection_item",
         CatalogOp::RemoveCollectionItem { .. } => "remove_collection_item",
+        CatalogOp::SetTypedTag { .. } => "set_typed_tag",
+        CatalogOp::EditTypedTagProvenance { .. } => "edit_typed_tag_provenance",
     }
 }
 
@@ -600,6 +757,7 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
     conn.execute("DELETE FROM collection_items", [])?;
     conn.execute("DELETE FROM collections", [])?;
     conn.execute("DELETE FROM variants", [])?;
+    conn.execute("DELETE FROM typed_tags", [])?;
     conn.execute("DELETE FROM tags", [])?;
     conn.execute("DELETE FROM locations", [])?;
     conn.execute("DELETE FROM assets", [])?;
@@ -679,6 +837,9 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
             "INSERT INTO locations (asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let mut tag_stmt = conn.prepare("INSERT INTO tags (asset_id, tag_path) VALUES (?1, ?2)")?;
+        let mut typed_tag_stmt = conn.prepare(
+            "INSERT INTO typed_tags (asset_id, key, namespace, kind, text_val, num_val, ts_ms, lat, lon, source, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
         let mut var_stmt = conn.prepare(
             "INSERT INTO variants (asset_id, variant_id, name, is_master, look_profile_id, variant_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
@@ -725,6 +886,45 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
                 for tag in &tag_vec {
                     tag_stmt.execute(params![aid_hex, tag])?;
                 }
+                let projected = project_asset_typed_tags(&asset);
+                let mut fts_extra_tags = Vec::new();
+                for pt in &projected {
+                    let key_str = pt.key.canonical_key();
+                    let kind_str = pt.value.kind().as_str();
+                    let (text_val, num_val, ts_ms, lat, lon) = match &pt.value {
+                        TagValue::Keyword { value } => {
+                            if pt.source.is_active()
+                                && matches!(
+                                    pt.key.namespace(),
+                                    "kw" | "person" | "geo" | "semantic"
+                                )
+                            {
+                                fts_extra_tags.push(value.replace('|', " "));
+                            }
+                            (Some(value.as_str()), None, None, None, None)
+                        }
+                        TagValue::Number { value, .. } => (None, Some(*value), None, None, None),
+                        TagValue::Timestamp { utc_ms, .. } => {
+                            (None, None, Some(*utc_ms), None, None)
+                        }
+                        TagValue::Geo { lat, lon, .. } => {
+                            (None, None, None, Some(*lat), Some(*lon))
+                        }
+                    };
+                    typed_tag_stmt.execute(params![
+                        aid_hex,
+                        key_str,
+                        pt.key.namespace(),
+                        kind_str,
+                        text_val,
+                        num_val,
+                        ts_ms,
+                        lat,
+                        lon,
+                        pt.source.as_str(),
+                        pt.confidence.map(f64::from),
+                    ])?;
+                }
                 for var in asset.variants.values() {
                     let v_json = serde_json::to_string(var)?;
                     var_stmt.execute(params![
@@ -766,11 +966,10 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
                 ])?;
 
                 let fts_filenames = filename_vec.join(" ");
-                let fts_tags = tag_vec
-                    .iter()
-                    .map(|t| t.replace('|', " "))
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let mut fts_tag_parts: Vec<String> =
+                    tag_vec.iter().map(|t| t.replace('|', " ")).collect();
+                fts_tag_parts.extend(fts_extra_tags);
+                let fts_tags = fts_tag_parts.join(" ");
                 let fts_cols = col_vec.join(" ");
                 let fts_locs = locs.join(" ");
                 let fts_cam = [
@@ -897,7 +1096,7 @@ fn search_sqlite(conn: &Connection, query: &CatalogSearchQuery) -> Result<Vec<Ca
 
     let sql = if match_expr.is_some() {
         format!(
-            "SELECT a.asset_id, a.filenames_json, a.title, a.description, a.rating, a.flag, a.color_label, a.tags_json, a.collections_json, a.locations_json, a.camera_make, a.camera_model, a.lens, bm25(catalog_fts) AS rank \
+            "SELECT a.asset_id, a.filenames_json, a.title, a.description, a.rating, a.flag, a.color_label, a.tags_json, a.collections_json, a.locations_json, a.camera_make, a.camera_model, a.lens, a.capture_time, bm25(catalog_fts) AS rank \
              FROM catalog_fts \
              JOIN assets a ON a.asset_id = catalog_fts.asset_id \
              WHERE {} \
@@ -907,7 +1106,7 @@ fn search_sqlite(conn: &Connection, query: &CatalogSearchQuery) -> Result<Vec<Ca
         )
     } else {
         format!(
-            "SELECT a.asset_id, a.filenames_json, a.title, a.description, a.rating, a.flag, a.color_label, a.tags_json, a.collections_json, a.locations_json, a.camera_make, a.camera_model, a.lens, 0.0 AS rank \
+            "SELECT a.asset_id, a.filenames_json, a.title, a.description, a.rating, a.flag, a.color_label, a.tags_json, a.collections_json, a.locations_json, a.camera_make, a.camera_model, a.lens, a.capture_time, 0.0 AS rank \
              FROM assets a \
              WHERE {} \
              ORDER BY a.asset_id ASC \
@@ -916,7 +1115,27 @@ fn search_sqlite(conn: &Connection, query: &CatalogSearchQuery) -> Result<Vec<Ca
         )
     };
 
-    let mut stmt = conn.prepare(&sql)?;
+    read_sqlite_hits(conn, &sql, bind_params)
+}
+
+fn load_present_locations_sqlite(conn: &Connection, asset_hex: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT RTRIM(endpoint_uri, '/') || '/' || rel_path FROM locations WHERE asset_id = ?1 AND present = 1 ORDER BY endpoint_uri ASC, rel_path ASC",
+    )?;
+    let rows = stmt.query_map([asset_hex], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn read_sqlite_hits(
+    conn: &Connection,
+    sql: &str,
+    bind_params: Vec<Value>,
+) -> Result<Vec<CatalogSearchHit>> {
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(bind_params), |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -932,7 +1151,8 @@ fn search_sqlite(conn: &Connection, query: &CatalogSearchQuery) -> Result<Vec<Ca
             r.get::<_, Option<String>>(10)?,
             r.get::<_, Option<String>>(11)?,
             r.get::<_, Option<String>>(12)?,
-            r.get::<_, f64>(13)?,
+            r.get::<_, Option<String>>(13)?,
+            r.get::<_, f64>(14)?,
         ))
     })?;
 
@@ -952,6 +1172,7 @@ fn search_sqlite(conn: &Connection, query: &CatalogSearchQuery) -> Result<Vec<Ca
             camera_make,
             camera_model,
             lens,
+            capture_time,
             score,
         ) = row?;
         let asset_id = AssetId::from_hex(&aid_hex)?;
@@ -963,6 +1184,7 @@ fn search_sqlite(conn: &Connection, query: &CatalogSearchQuery) -> Result<Vec<Ca
             .collect::<Result<Vec<_>>>()?;
         let collections: Vec<String> = serde_json::from_str(&collections_json)?;
         let locations: Vec<String> = serde_json::from_str(&locations_json)?;
+        let present_locations = load_present_locations_sqlite(conn, &aid_hex)?;
         let rating_i8 = i8::try_from(rating_i64).map_err(|_| {
             CatalogError::Storage(format!("out-of-range rating {rating_i64} in catalog cache"))
         })?;
@@ -984,27 +1206,450 @@ fn search_sqlite(conn: &Connection, query: &CatalogSearchQuery) -> Result<Vec<Ca
             camera_make,
             camera_model,
             lens,
+            capture_time,
+            present_locations,
             score,
         });
     }
     Ok(hits)
 }
 
-/// Splits search input on non-alphanumeric separators (matching SQLite FTS5 `unicode61`).
-///
-/// Returns `None` when input is whitespace-only, `Some(Vec::new())` when non-empty input
-/// contains no alphanumeric tokens, or `Some(tokens)` otherwise.
-pub fn tokenize_search_text(raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+fn sqlite_prov_clause(
+    prov: Option<ProvenanceKind>,
+    alias: &str,
+    params: &mut Vec<Value>,
+) -> String {
+    match prov {
+        None => format!("{alias}.source != 'rejected'"),
+        Some(p) => {
+            params.push(Value::Text(p.as_str().to_owned()));
+            format!("{alias}.source = ?")
+        }
     }
-    let tokens: Vec<String> = trimmed
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
+}
+
+fn sqlite_num_cmp_sql(op: NumberOp, col: &str, val: f64, params: &mut Vec<Value>) -> String {
+    params.push(Value::Real(val));
+    match op {
+        NumberOp::Lt => format!("{col} < ?"),
+        NumberOp::Lte => format!("{col} <= ?"),
+        NumberOp::Eq => format!("ABS({col} - ?) <= 1e-9"),
+        NumberOp::Neq => format!("ABS({col} - ?) > 1e-9"),
+        NumberOp::Gte => format!("{col} >= ?"),
+        NumberOp::Gt => format!("{col} > ?"),
+    }
+}
+
+fn sqlite_int_cmp_sql(op: NumberOp, col: &str, val: i64, params: &mut Vec<Value>) -> String {
+    params.push(Value::Integer(val));
+    let sym = match op {
+        NumberOp::Lt => "<",
+        NumberOp::Lte => "<=",
+        NumberOp::Eq => "=",
+        NumberOp::Neq => "!=",
+        NumberOp::Gte => ">=",
+        NumberOp::Gt => ">",
+    };
+    format!("{col} {sym} ?")
+}
+
+fn compile_sqlite_pred(pred: &SmartPredicate, params: &mut Vec<Value>) -> Result<String> {
+    match pred {
+        SmartPredicate::And(items) => {
+            if items.is_empty() {
+                return Ok("1 = 1".to_owned());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for it in items {
+                parts.push(compile_sqlite_pred(it, params)?);
+            }
+            Ok(format!("({})", parts.join(" AND ")))
+        }
+        SmartPredicate::Or(items) => {
+            if items.is_empty() {
+                return Ok("0 = 1".to_owned());
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for it in items {
+                parts.push(compile_sqlite_pred(it, params)?);
+            }
+            Ok(format!("({})", parts.join(" OR ")))
+        }
+        SmartPredicate::Not(inner) => {
+            let sub = compile_sqlite_pred(inner, params)?;
+            Ok(format!("(NOT ({sub}))"))
+        }
+        SmartPredicate::RatingGte(r) => {
+            params.push(Value::Integer(i64::from(r.as_i8())));
+            Ok("a.rating >= ?".to_owned())
+        }
+        SmartPredicate::RatingEq(r) => {
+            params.push(Value::Integer(i64::from(r.as_i8())));
+            Ok("a.rating = ?".to_owned())
+        }
+        SmartPredicate::FlagIs(f) => {
+            params.push(Value::Text(f.as_str().to_owned()));
+            Ok("a.flag = ?".to_owned())
+        }
+        SmartPredicate::ColorLabelIs(c) => {
+            params.push(Value::Text(c.canonical_key()));
+            Ok("(a.color_label IS NOT NULL AND LOWER(a.color_label) = LOWER(?))".to_owned())
+        }
+        SmartPredicate::HasTag(tp) => {
+            params.push(Value::Text(tp.as_str().to_owned()));
+            params.push(Value::Text(tp.as_str().to_owned()));
+            Ok("(EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.asset_id AND t.tag_path = ?) OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.namespace = 'kw' AND tt.source != 'rejected' AND LOWER(tt.text_val) = LOWER(?)))".to_owned())
+        }
+        SmartPredicate::TagSubtree(root) => {
+            let s = root.as_str().to_owned();
+            for _ in 0..8 {
+                params.push(Value::Text(s.clone()));
+            }
+            Ok("(EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.asset_id AND (LOWER(t.tag_path) = LOWER(?) OR (LENGTH(t.tag_path) > LENGTH(?) AND SUBSTR(LOWER(t.tag_path), 1, LENGTH(?) + 1) = LOWER(?) || '|'))) OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.namespace = 'kw' AND tt.source != 'rejected' AND (LOWER(tt.text_val) = LOWER(?) OR (LENGTH(tt.text_val) > LENGTH(?) AND SUBSTR(LOWER(tt.text_val), 1, LENGTH(?) + 1) = LOWER(?) || '|'))))".to_owned())
+        }
+        SmartPredicate::CameraContains(q) => {
+            params.push(Value::Text(q.clone()));
+            params.push(Value::Text(q.clone()));
+            Ok("(INSTR(LOWER(COALESCE(a.camera_make, '')), LOWER(?)) > 0 OR INSTR(LOWER(COALESCE(a.camera_model, '')), LOWER(?)) > 0)".to_owned())
+        }
+        SmartPredicate::LensContains(q) => {
+            params.push(Value::Text(q.clone()));
+            Ok("(a.lens IS NOT NULL AND INSTR(LOWER(a.lens), LOWER(?)) > 0)".to_owned())
+        }
+        SmartPredicate::EndpointPrefix(prefix) => {
+            params.push(Value::Text(prefix.clone()));
+            Ok("EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND INSTR(l.endpoint_uri, ?) = 1)".to_owned())
+        }
+        SmartPredicate::LocationContains(needle) => {
+            params.push(Value::Text(needle.clone()));
+            Ok("EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND INSTR(LOWER(RTRIM(l.endpoint_uri, '/') || '/' || l.rel_path), LOWER(?)) > 0)".to_owned())
+        }
+        SmartPredicate::HasPresentLocation(want) => {
+            if *want {
+                Ok("EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1)".to_owned())
+            } else {
+                Ok("NOT EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1)".to_owned())
+            }
+        }
+        SmartPredicate::CopiesCmp { op, count } => {
+            let lhs = "(SELECT COUNT(*) FROM locations l WHERE l.asset_id = a.asset_id)";
+            Ok(sqlite_int_cmp_sql(*op, lhs, i64::from(*count), params))
+        }
+        SmartPredicate::TextQuery(raw) => match build_fts5_match_expr(raw) {
+            None => Ok("1 = 1".to_owned()),
+            Some(None) => Ok("0 = 1".to_owned()),
+            Some(Some(expr)) => {
+                params.push(Value::Text(expr));
+                Ok("a.asset_id IN (SELECT asset_id FROM catalog_fts WHERE catalog_fts MATCH ?)".to_owned())
+            }
+        },
+        SmartPredicate::NumberCmp {
+            key,
+            op,
+            value,
+            provenance,
+        } => {
+            params.push(Value::Text(key.canonical_key()));
+            let prov_sql = sqlite_prov_clause(*provenance, "tt", params);
+            let cmp_sql = sqlite_num_cmp_sql(*op, "tt.num_val", *value, params);
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.key = ? AND tt.kind = 'number' AND {prov_sql} AND {cmp_sql})"
+            ))
+        }
+        SmartPredicate::TimestampCmp {
+            key,
+            op,
+            utc_ms,
+            provenance,
+        } => {
+            params.push(Value::Text(key.canonical_key()));
+            let prov_sql = sqlite_prov_clause(*provenance, "tt", params);
+            let cmp_sql = sqlite_int_cmp_sql(*op, "tt.ts_ms", *utc_ms, params);
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.key = ? AND tt.kind = 'timestamp' AND {prov_sql} AND {cmp_sql})"
+            ))
+        }
+        SmartPredicate::TimestampRange {
+            key,
+            start_utc_ms,
+            end_utc_ms,
+            end_inclusive,
+            provenance,
+        } => {
+            params.push(Value::Text(key.canonical_key()));
+            let prov_sql = sqlite_prov_clause(*provenance, "tt", params);
+            let mut bounds = Vec::new();
+            if let Some(s) = start_utc_ms {
+                params.push(Value::Integer(*s));
+                bounds.push("tt.ts_ms >= ?");
+            }
+            if let Some(e) = end_utc_ms {
+                params.push(Value::Integer(*e));
+                bounds.push(if *end_inclusive {
+                    "tt.ts_ms <= ?"
+                } else {
+                    "tt.ts_ms < ?"
+                });
+            }
+            let bound_sql = if bounds.is_empty() {
+                "1 = 1".to_owned()
+            } else {
+                bounds.join(" AND ")
+            };
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.key = ? AND tt.kind = 'timestamp' AND {prov_sql} AND {bound_sql})"
+            ))
+        }
+        SmartPredicate::KeywordMatch {
+            key,
+            mode,
+            value,
+            provenance,
+        } => {
+            let key_col_sql = if key.name() == "*" {
+                params.push(Value::Text(key.namespace().to_owned()));
+                "tt.namespace = ?"
+            } else {
+                params.push(Value::Text(key.canonical_key()));
+                "tt.key = ?"
+            };
+            let prov_sql = sqlite_prov_clause(*provenance, "tt", params);
+            let val_sql = match mode {
+                KeywordMatchMode::Exact => {
+                    params.push(Value::Text(value.clone()));
+                    "LOWER(tt.text_val) = LOWER(?)"
+                }
+                KeywordMatchMode::Subtree => {
+                    params.push(Value::Text(value.clone()));
+                    params.push(Value::Text(value.clone()));
+                    params.push(Value::Text(value.clone()));
+                    params.push(Value::Text(value.clone()));
+                    "(LOWER(tt.text_val) = LOWER(?) OR (LENGTH(tt.text_val) > LENGTH(?) AND SUBSTR(LOWER(tt.text_val), 1, LENGTH(?) + 1) = LOWER(?) || '|'))"
+                }
+                KeywordMatchMode::Contains => {
+                    params.push(Value::Text(value.clone()));
+                    "INSTR(LOWER(tt.text_val), LOWER(?)) > 0"
+                }
+            };
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND {key_col_sql} AND tt.kind = 'keyword' AND {prov_sql} AND {val_sql})"
+            ))
+        }
+        SmartPredicate::GeoRadius {
+            lat,
+            lon,
+            radius_meters,
+        } => {
+            params.push(Value::Real(*lat));
+            params.push(Value::Real(*lon));
+            params.push(Value::Real(*radius_meters));
+            Ok("EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.kind = 'geo' AND tt.source != 'rejected' AND mudroom_haversine_m(?, ?, tt.lat, tt.lon) <= ?)".to_owned())
+        }
+        SmartPredicate::PersonMatch { query, provenance } => {
+            let q = query.trim();
+            if q.eq_ignore_ascii_case("unassigned") {
+                let p1 = sqlite_prov_clause(*provenance, "tt", params);
+                let p2 = sqlite_prov_clause(*provenance, "tt2", params);
+                return Ok(format!(
+                    "(EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.key = 'pass|unnamed_faces' AND tt.kind = 'number' AND {p1} AND tt.num_val > 0.0) OR EXISTS (SELECT 1 FROM typed_tags tt2 WHERE tt2.asset_id = a.asset_id AND tt2.namespace = 'person' AND {p2} AND INSTR(LOWER(SUBSTR(tt2.key, 8)), 'cluster:') = 1))"
+                ));
+            }
+            let prov_sql = sqlite_prov_clause(*provenance, "tt", params);
+            if q == "*" {
+                return Ok(format!(
+                    "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.namespace = 'person' AND {prov_sql} AND INSTR(LOWER(SUBSTR(tt.key, 8)), 'cluster:') != 1)"
+                ));
+            }
+            params.push(Value::Text(q.to_owned()));
+            params.push(Value::Text(q.to_owned()));
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.namespace = 'person' AND {prov_sql} AND (LOWER(SUBSTR(tt.key, 8)) = LOWER(?) OR (tt.text_val IS NOT NULL AND LOWER(tt.text_val) = LOWER(?))))"
+            ))
+        }
+        SmartPredicate::ProvenanceFilter {
+            namespace,
+            source,
+            min_confidence,
+            max_confidence,
+            min_inclusive,
+            max_inclusive,
+        } => {
+            let mut conds = vec!["tt.asset_id = a.asset_id".to_owned()];
+            if let Some(ns) = namespace {
+                params.push(Value::Text(ns.clone()));
+                conds.push("tt.namespace = ?".to_owned());
+            }
+            if let Some(src) = source {
+                params.push(Value::Text(src.as_str().to_owned()));
+                conds.push("tt.source = ?".to_owned());
+            } else if min_confidence.is_none() && max_confidence.is_none() {
+                conds.push("tt.source != 'rejected'".to_owned());
+            }
+            if let Some(min_c) = min_confidence {
+                params.push(Value::Real(f64::from(*min_c)));
+                conds.push(if *min_inclusive {
+                    "tt.confidence IS NOT NULL AND tt.confidence >= ?".to_owned()
+                } else {
+                    "tt.confidence IS NOT NULL AND tt.confidence > ?".to_owned()
+                });
+            }
+            if let Some(max_c) = max_confidence {
+                params.push(Value::Real(f64::from(*max_c)));
+                conds.push(if *max_inclusive {
+                    "tt.confidence IS NOT NULL AND tt.confidence <= ?".to_owned()
+                } else {
+                    "tt.confidence IS NOT NULL AND tt.confidence < ?".to_owned()
+                });
+            }
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE {})",
+                conds.join(" AND ")
+            ))
+        }
+        SmartPredicate::CollectionMatch(needle) => {
+            let q = needle.trim().to_owned();
+            params.push(Value::Text(q.clone()));
+            params.push(Value::Text(q));
+            Ok("EXISTS (SELECT 1 FROM collection_items ci JOIN collections c ON c.collection_id = ci.collection_id WHERE ci.asset_id = a.asset_id AND c.active = 1 AND (LOWER(c.name) = LOWER(?) OR c.collection_id = ?))".to_owned())
+        }
+        SmartPredicate::HasField(field) => Ok(match field {
+            AssetFieldKind::Gps => {
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.kind = 'geo' AND tt.source != 'rejected')".to_owned()
+            }
+            AssetFieldKind::Regions => {
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.source != 'rejected' AND (tt.namespace IN ('region', 'person') OR (tt.key = 'pass|face_count' AND tt.num_val > 0.0)))".to_owned()
+            }
+            AssetFieldKind::Title => "(a.title IS NOT NULL AND TRIM(a.title) != '')".to_owned(),
+            AssetFieldKind::Description => {
+                "(a.description IS NOT NULL AND TRIM(a.description) != '')".to_owned()
+            }
+            AssetFieldKind::Tags => {
+                "(EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.asset_id) OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.source IN ('human', 'auto')))".to_owned()
+            }
+            AssetFieldKind::CaptureTime => {
+                "(a.capture_time IS NOT NULL OR EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.key = 'time|captured' AND tt.source != 'rejected'))".to_owned()
+            }
+            AssetFieldKind::Camera => {
+                "(a.camera_make IS NOT NULL OR a.camera_model IS NOT NULL)".to_owned()
+            }
+            AssetFieldKind::Lens => "a.lens IS NOT NULL".to_owned(),
+            AssetFieldKind::ColorLabel => "a.color_label IS NOT NULL".to_owned(),
+            AssetFieldKind::Location => {
+                "EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id)".to_owned()
+            }
+            AssetFieldKind::PresentLocation => {
+                "EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1)".to_owned()
+            }
+            AssetFieldKind::Named(k) => {
+                params.push(Value::Text(k.canonical_key()));
+                "EXISTS (SELECT 1 FROM typed_tags tt WHERE tt.asset_id = a.asset_id AND tt.key = ? AND tt.source != 'rejected')".to_owned()
+            }
+        }),
+    }
+}
+
+fn collect_positive_fts_expr(pred: &SmartPredicate) -> Option<String> {
+    match pred {
+        SmartPredicate::TextQuery(raw) => match build_fts5_match_expr(raw) {
+            Some(Some(expr)) => Some(expr),
+            _ => None,
+        },
+        SmartPredicate::And(items) => {
+            let parts: Vec<String> = items.iter().filter_map(collect_positive_fts_expr).collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Builds the SQLite query string and bound values for [`CatalogPredicateQuery`].
+pub fn build_sqlite_predicate_sql(query: &CatalogPredicateQuery) -> Result<(String, Vec<Value>)> {
+    if let Some(ref pred) = query.predicate {
+        pred.validate()?;
+    }
+    let mut params: Vec<Value> = Vec::new();
+    let fts_join = if query.sort == SearchSort::Relevance
+        && let Some(ref pred) = query.predicate
+        && let Some(fts_expr) = collect_positive_fts_expr(pred)
+    {
+        params.push(Value::Text(fts_expr));
+        Some(
+            "LEFT JOIN (SELECT asset_id, bm25(catalog_fts) AS rank FROM catalog_fts WHERE catalog_fts MATCH ?) fts ON fts.asset_id = a.asset_id",
+        )
+    } else {
+        None
+    };
+
+    let pred_sql = match &query.predicate {
+        Some(pred) => compile_sqlite_pred(pred, &mut params)?,
+        None => "1 = 1".to_owned(),
+    };
+
+    let cap_join = if query.sort == SearchSort::Captured {
+        " LEFT JOIN typed_tags tc ON tc.asset_id = a.asset_id AND tc.key = 'time|captured' AND tc.kind = 'timestamp' AND tc.source != 'rejected'"
+    } else {
+        ""
+    };
+    let fts_join_sql = fts_join.map_or_else(String::new, |j| format!(" {j}"));
+    let rank_col = if fts_join.is_some() {
+        "COALESCE(fts.rank, 0.0)"
+    } else {
+        "0.0"
+    };
+    let order_sql = match (query.sort, query.desc) {
+        (SearchSort::Relevance, false) => "rank ASC, a.asset_id ASC",
+        (SearchSort::Relevance, true) => "rank DESC, a.asset_id DESC",
+        (SearchSort::Rating, false) => "a.rating ASC, a.asset_id ASC",
+        (SearchSort::Rating, true) => "a.rating DESC, a.asset_id ASC",
+        (SearchSort::Captured, false) => "(tc.ts_ms IS NULL) ASC, tc.ts_ms ASC, a.asset_id ASC",
+        (SearchSort::Captured, true) => "(tc.ts_ms IS NULL) ASC, tc.ts_ms DESC, a.asset_id ASC",
+        (SearchSort::Id, false) => "a.asset_id ASC",
+        (SearchSort::Id, true) => "a.asset_id DESC",
+    };
+
+    let limit = i64::try_from(query.effective_limit()).unwrap_or(200);
+    let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
+    params.push(Value::Integer(limit));
+    params.push(Value::Integer(offset));
+
+    let sql = format!(
+        "SELECT a.asset_id, a.filenames_json, a.title, a.description, a.rating, a.flag, a.color_label, a.tags_json, a.collections_json, a.locations_json, a.camera_make, a.camera_model, a.lens, a.capture_time, {rank_col} AS rank \
+         FROM assets a{fts_join_sql}{cap_join} \
+         WHERE a.active = 1 AND ({pred_sql}) \
+         ORDER BY {order_sql} \
+         LIMIT ? OFFSET ?"
+    );
+    Ok((sql, params))
+}
+
+/// Builds the SQLite query string and human-readable parameter strings for `--explain`.
+pub fn explain_sqlite_predicate_sql(
+    query: &CatalogPredicateQuery,
+) -> Result<(String, Vec<String>)> {
+    let (sql, params) = build_sqlite_predicate_sql(query)?;
+    let formatted = params
+        .iter()
+        .map(|v| match v {
+            Value::Null => "NULL".to_owned(),
+            Value::Integer(i) => i.to_string(),
+            Value::Real(f) => f.to_string(),
+            Value::Text(s) => format!("{s:?}"),
+            Value::Blob(b) => format!("<blob {} bytes>", b.len()),
+        })
         .collect();
-    Some(tokens)
+    Ok((sql, formatted))
+}
+
+fn search_sqlite_predicate(
+    conn: &Connection,
+    query: &CatalogPredicateQuery,
+) -> Result<Vec<CatalogSearchHit>> {
+    let (sql, params) = build_sqlite_predicate_sql(query)?;
+    read_sqlite_hits(conn, &sql, params)
 }
 
 /// Evaluates [`CatalogSearchQuery`] directly against an in-memory [`CatalogState`] (used by Transport hubs & parity verification).
@@ -1082,70 +1727,175 @@ pub fn search_catalog_state(
             }
         }
 
-        let mut filenames_set = BTreeSet::new();
-        let mut locations = Vec::new();
-        for loc in &asset.locations {
-            let rel = loc.rel_path.as_str();
-            if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
-                filenames_set.insert(fname.to_owned());
-            }
-            filenames_set.insert(rel.to_owned());
-            locations.push(format!(
-                "{}/{}",
-                loc.endpoint_uri.as_str().trim_end_matches('/'),
-                rel
-            ));
-        }
-        let filenames: Vec<String> = filenames_set.into_iter().collect();
-
+        let rows = project_asset_typed_tags(&asset);
         if !tokens.is_empty() {
-            let haystack = [
-                asset.id.to_hex(),
-                filenames.join(" "),
-                asset.metadata.title.clone().unwrap_or_default(),
-                asset.metadata.description.clone().unwrap_or_default(),
-                asset
-                    .metadata
-                    .tags
-                    .iter()
-                    .map(|t| t.as_str().replace('|', " "))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                cols.join(" "),
-                locations.join(" "),
-                asset.metadata.camera_make.clone().unwrap_or_default(),
-                asset.metadata.camera_model.clone().unwrap_or_default(),
-                asset.metadata.lens.clone().unwrap_or_default(),
-            ]
-            .join(" ")
-            .to_lowercase();
-
+            let haystack = build_asset_search_haystack(&asset, &rows, &cols);
             if !tokens.iter().all(|tok| haystack.contains(tok)) {
                 continue;
             }
         }
 
-        hits.push(CatalogSearchHit {
-            asset_id: asset.id,
-            filenames,
-            title: asset.metadata.title.clone(),
-            description: asset.metadata.description.clone(),
-            rating: asset.metadata.rating,
-            flag: asset.metadata.flag,
-            color_label: asset.metadata.color_label.clone(),
-            tags: asset.metadata.tags.iter().cloned().collect(),
-            collections: cols,
-            locations,
-            camera_make: asset.metadata.camera_make.clone(),
-            camera_model: asset.metadata.camera_model.clone(),
-            lens: asset.metadata.lens.clone(),
-            score: 0.0,
-        });
+        hits.push(build_state_hit(&asset, cols));
         if hits.len() >= query.effective_limit() {
             break;
         }
     }
 
+    Ok(hits)
+}
+
+fn build_state_hit(asset: &Asset, collections: Vec<String>) -> CatalogSearchHit {
+    let mut filenames_set = BTreeSet::new();
+    let mut locations = Vec::new();
+    let mut present_locations = Vec::new();
+    for loc in &asset.locations {
+        let rel = loc.rel_path.as_str();
+        if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
+            filenames_set.insert(fname.to_owned());
+        }
+        filenames_set.insert(rel.to_owned());
+        let full = format!(
+            "{}/{}",
+            loc.endpoint_uri.as_str().trim_end_matches('/'),
+            rel
+        );
+        if loc.present {
+            present_locations.push(full.clone());
+        }
+        locations.push(full);
+    }
+    present_locations.sort();
+    let filenames: Vec<String> = filenames_set.into_iter().collect();
+
+    CatalogSearchHit {
+        asset_id: asset.id,
+        filenames,
+        title: asset.metadata.title.clone(),
+        description: asset.metadata.description.clone(),
+        rating: asset.metadata.rating,
+        flag: asset.metadata.flag,
+        color_label: asset.metadata.color_label.clone(),
+        tags: asset.metadata.tags.iter().cloned().collect(),
+        collections,
+        locations,
+        camera_make: asset.metadata.camera_make.clone(),
+        camera_model: asset.metadata.camera_model.clone(),
+        lens: asset.metadata.lens.clone(),
+        capture_time: asset.metadata.capture_time.clone(),
+        present_locations,
+        score: 0.0,
+    }
+}
+
+fn asset_capture_ts_ms(asset: &Asset, rows: &[crate::model::ProjectedTypedTag]) -> Option<i64> {
+    rows.iter()
+        .find(|r| r.source.is_active() && r.key.canonical_key() == "time|captured")
+        .and_then(|r| match r.value {
+            TagValue::Timestamp { utc_ms, .. } => Some(utc_ms),
+            _ => None,
+        })
+        .or_else(|| {
+            asset
+                .metadata
+                .capture_time
+                .as_deref()
+                .and_then(parse_timestamp_utc_ms)
+        })
+}
+
+/// Evaluates [`CatalogPredicateQuery`] directly against an in-memory [`CatalogState`]
+/// with identical filtering, sorting, and pagination to SQLite & Postgres.
+pub fn search_catalog_state_with_predicate(
+    state: &CatalogState,
+    query: &CatalogPredicateQuery,
+) -> Result<Vec<CatalogSearchHit>> {
+    if let Some(ref pred) = query.predicate {
+        pred.validate()?;
+    }
+
+    let mut asset_col_names: BTreeMap<AssetKey, Vec<String>> = BTreeMap::new();
+    let mut asset_col_ids: BTreeMap<AssetKey, Vec<CollectionId>> = BTreeMap::new();
+    for col in state.active_collections() {
+        if let CollectionKind::Static { items } = col.kind {
+            for item in items {
+                let k = AssetKey(item.asset_id);
+                let names = asset_col_names.entry(k).or_default();
+                if !names.contains(&col.name) {
+                    names.push(col.name.clone());
+                }
+                let ids = asset_col_ids.entry(k).or_default();
+                if !ids.contains(&col.id) {
+                    ids.push(col.id.clone());
+                }
+            }
+        }
+    }
+
+    struct MatchedRow {
+        asset: Asset,
+        aid_hex: String,
+        cap_ts: Option<i64>,
+        cols: Vec<String>,
+    }
+
+    let mut matched = Vec::new();
+    for asset in state.active_assets() {
+        let rows = project_asset_typed_tags(&asset);
+        let k = AssetKey(asset.id);
+        let cols = asset_col_names.get(&k).cloned().unwrap_or_default();
+        let col_ids = asset_col_ids.get(&k).cloned().unwrap_or_default();
+        if let Some(ref pred) = query.predicate
+            && !pred.matches_with_ctx(&asset, &rows, &cols, &col_ids)
+        {
+            continue;
+        }
+        let cap_ts = asset_capture_ts_ms(&asset, &rows);
+        let aid_hex = asset.id.to_hex();
+        matched.push(MatchedRow {
+            asset,
+            aid_hex,
+            cap_ts,
+            cols,
+        });
+    }
+
+    matched.sort_by(|a, b| match (query.sort, query.desc) {
+        (SearchSort::Relevance | SearchSort::Id, false) => a.aid_hex.cmp(&b.aid_hex),
+        (SearchSort::Relevance | SearchSort::Id, true) => b.aid_hex.cmp(&a.aid_hex),
+        (SearchSort::Rating, false) => a
+            .asset
+            .metadata
+            .rating
+            .as_i8()
+            .cmp(&b.asset.metadata.rating.as_i8())
+            .then_with(|| a.aid_hex.cmp(&b.aid_hex)),
+        (SearchSort::Rating, true) => b
+            .asset
+            .metadata
+            .rating
+            .as_i8()
+            .cmp(&a.asset.metadata.rating.as_i8())
+            .then_with(|| a.aid_hex.cmp(&b.aid_hex)),
+        (SearchSort::Captured, false) => match (a.cap_ts, b.cap_ts) {
+            (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.aid_hex.cmp(&b.aid_hex)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.aid_hex.cmp(&b.aid_hex),
+        },
+        (SearchSort::Captured, true) => match (a.cap_ts, b.cap_ts) {
+            (Some(ta), Some(tb)) => tb.cmp(&ta).then_with(|| a.aid_hex.cmp(&b.aid_hex)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.aid_hex.cmp(&b.aid_hex),
+        },
+    });
+
+    let hits = matched
+        .into_iter()
+        .skip(query.offset)
+        .take(query.effective_limit())
+        .map(|m| build_state_hit(&m.asset, m.cols))
+        .collect();
     Ok(hits)
 }
 
@@ -1542,10 +2292,12 @@ impl CatalogCheckout {
         Ok((state, events))
     }
 
-    /// Opens the local SQLite `WAL + FTS5` cache, transparently rebuilding it if deleted.
+    /// Opens the local SQLite `WAL + FTS5` cache, transparently rebuilding it if deleted or stale.
     pub fn open_or_rebuild_cache(&self) -> Result<SqliteCatalogStore> {
-        if self.cache_db_path.is_file() {
-            return SqliteCatalogStore::open(&self.cache_db_path);
+        if self.cache_db_path.is_file()
+            && let Ok(store) = SqliteCatalogStore::open(&self.cache_db_path)
+        {
+            return Ok(store);
         }
         self.rebuild_cache()
     }
@@ -1553,7 +2305,18 @@ impl CatalogCheckout {
     /// Forces a full rebuild of the disposable SQLite `WAL + FTS5` cache from `snapshot` + `events/*.ndjson`.
     pub fn rebuild_cache(&self) -> Result<SqliteCatalogStore> {
         let (state, events) = self.load_canonical_state()?;
-        let store = SqliteCatalogStore::open(&self.cache_db_path)?;
+        let store = match SqliteCatalogStore::open(&self.cache_db_path) {
+            Ok(s) => s,
+            Err(_) => {
+                for suffix in ["", "-wal", "-shm"] {
+                    let p = PathBuf::from(format!("{}{suffix}", self.cache_db_path.display()));
+                    if p.exists() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+                SqliteCatalogStore::open(&self.cache_db_path)?
+            }
+        };
         store.rebuild_from_state_and_events(&state, &events)?;
         Ok(store)
     }

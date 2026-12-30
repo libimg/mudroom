@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
-//! Pure zero-I/O domain types, path-transform rules, and `.mudroom.toml` config.
+//! Pure zero-I/O domain types, path-transform rules, search query DSL, and `.mudroom.toml` config.
 pub mod domain;
 pub mod schema;
+pub mod search_dsl;
 pub mod transform;
 pub use domain::*;
 pub use schema::*;
+pub use search_dsl::*;
 pub use transform::*;

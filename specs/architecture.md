@@ -277,44 +277,24 @@ lossy intermediate round-trips).
     byte sizes, `blake3`/SHA-256, color space) for static-site generators or
     gallery uploaders.
 
-## 3. Catalog Architecture: `.xmp` Truth + Rebuildable SQLite Cache
+## 3. Catalog Architecture: CRDT Truth, Disposable SQLite Cache, & `.xmp` Interchange
 
-- **Source of truth — standard `.xmp` sidecars:**
-  - Every rating, pick/reject flag, color label, hierarchical keyword, caption,
-    copyright, GPS tag, crop, and parametric edit recipe is persisted to a
-    standard `.xmp` sidecar (`xmp:`, `dc:`, `photoshop:`, `Iptc4xmpCore:`,
-    `lr:`, plus a versioned `mudroom:` namespace for `LookProfile` refs,
-    `EditDelta`, `blake3` ID, and agent proposals).
-  - Sidecar writes are **atomic** (temp file + `fsync` + rename) and preserve
-    all unknown/foreign XML namespaces, attributes, and RDF subtrees verbatim.
-  - Collection/album membership and virtual copies are also mirrored in a
-    portable, human-readable catalog manifest (`.mudroom/collections.json` or
-    per-collection files) alongside sidecars so **deleting the SQLite database
-    loses zero user metadata**.
+- **Truth: CRDT + Snapshot (`CanonicalCatalogSnapshot` + `events/*.ndjson`):**
+  - Every rating, pick/reject flag, color label, hierarchical keyword, typed tag (`Keyword`, `Number`, `Timestamp`, `Geo`) with split `Auto`/`Human`/`Rejected` provenance, caption, copyright, GPS tag, crop, edit recipe, location binding, and static/smart collection lives in the HLC/CRDT state (`snapshot.mudroom.cat.json` + actor-sharded `events/<actor_id>.ndjson`).
+  - Concurrent offline/online edits across devices merge associatively, commutatively, and idempotently via HLC timestamps (`Human` and `Rejected` registers always beat `Auto` regardless of replay order).
   - Raw camera originals are **never mutated in place**.
 - **Content-addressed identity (`blake3`):**
-  - Every asset is keyed by the `blake3` digest of its original file bytes
-    (with a fast `(size, mtime_ns, inode)` stat guard to skip re-hashing
-    unchanged files).
-  - Renamed, moved, or duplicated files across drives/NAS auto-relink cleanly
-    without ever becoming permanently "missing".
-  - `RAW + JPEG` pairs and burst/HDR stacks link by `(capture_time, stem,
-    camera_serial)` while retaining distinct per-file `blake3` IDs.
-- **Instant rebuildable index — SQLite (`WAL` + `FTS5`):**
-  - `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA
-    foreign_keys = ON;` for concurrent readers (UI, cull prefetcher, agent) and
-    a single batched writer.
-  - `FTS5` virtual table indexing filenames, titles, captions, keywords,
-    locations, camera/lens, and agent-proposed tags for sub-millisecond search.
-  - Stores cached telemetry, preview-cache keys, `sidecar_mtime` +
-    `sidecar_blake3` for 3-way conflict detection when an external app edits an
-    `.xmp` file, and adapter sync cursors.
-  - Full cold rebuild scans originals + `.xmp` sidecars + collection manifests
-    in parallel and reproduces the identical logical catalog state.
-- **Conflict policy:** When both Mudroom and an external app modify a sidecar
-  since the last recorded `sidecar_blake3`, merge disjoint fields
-  automatically and surface true same-field conflicts explicitly (never
-  silently clobber either side).
+  - Every asset is keyed by the `blake3` digest of its original file bytes (with a fast `(size, mtime_ns, inode)` stat guard to skip re-hashing unchanged files).
+  - Renamed, moved, or duplicated files across drives/NAS auto-relink cleanly without ever becoming permanently "missing".
+  - `RAW + JPEG` pairs and burst/HDR stacks link by `(capture_time, stem, camera_serial)` while retaining distinct per-file `blake3` IDs.
+- **Disposable Cache: SQLite `WAL + FTS5` (and `PostgresCatalogStore` hub):**
+  - `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;` for concurrent readers (UI, CLI, cull prefetcher, agent) and a single batched writer.
+  - `catalog_fts` (`FTS5`, `unicode61`) indexes filenames, asset IDs, titles, captions, keywords, collections, locations, and camera/lens alongside covering `typed_tags` indexes for sub-millisecond inequality, range, boolean, and provenance queries.
+  - Deleting `cache.sqlite` loses zero canonical metadata: a cold rebuild from `snapshot.mudroom.cat.json` + `events/*.ndjson` reproduces the exact logical catalog and search state.
+- **`.xmp`: Interchange / Mirror:**
+  - Standard `.xmp` sidecars (`xmp:`, `dc:`, `photoshop:`, `Iptc4xmpCore:`, `lr:`, `crs:`, `mudroom:`) serve as the portable interchange/mirror format across external apps (`Lightroom`, `Capture One`, `darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos`).
+  - Sidecar writes are **atomic** (temp file + `fsync` + rename) and preserve all unknown/foreign XML namespaces, attributes, and RDF subtrees verbatim.
+  - **Conflict policy:** When both Mudroom and an external app modify a sidecar since the last recorded `sidecar_blake3`, merge disjoint fields automatically and surface true same-field conflicts explicitly (never silently clobber either side).
 
 ## 4. Pure-Image `libimg` Primitives Contract
 

@@ -36,6 +36,7 @@ paths = [
   "crates/mudroom-core/src/domain.rs",
   "crates/mudroom-core/src/transform.rs",
   "crates/mudroom-core/src/schema.rs",
+  "crates/mudroom-core/src/search_dsl.rs",
 ]
 owner_ref = "crates/mudroom-core"
 notes = "Strictly zero std::fs/std::env/std::net/std::io; verified on native + wasm32-unknown-unknown."
@@ -88,6 +89,22 @@ owner_ref = "crates/mudroom-core"
 l1_unit = ["crates/mudroom-core/tests/core.rs", "crates/mudroom-core/tests/box_onedrive.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "core.search_dsl"
+title = "Zero-I/O Mudroom Search Query DSL tokenizer, parser, and AST"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-core/src/search_dsl.rs"]
+owner_ref = "crates/mudroom-core"
+notes = "Parses boolean expressions, namespaces, ranges, geo radius, and provenance qualifiers; runs identically on native + wasm32."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-core/src/search_dsl.rs", "crates/mudroom-catalog/tests/store_and_sync_tests.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 # --- Transport core & engine ---
 

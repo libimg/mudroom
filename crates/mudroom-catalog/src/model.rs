@@ -4,10 +4,13 @@ use std::{
     str::FromStr,
 };
 
-use mudroom_core::{AssetId, EndpointUri, RelPath};
+use mudroom_core::{AssetId, CmpOp, EndpointUri, ProvenanceQual, RelPath, parse_timestamp_utc_ms};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CatalogError, Result};
+use crate::{
+    crdt::CatalogState,
+    error::{CatalogError, Result},
+};
 
 fn check_clean_text(field: &str, s: &str, max_bytes: usize) -> Result<()> {
     if s.is_empty() {
@@ -983,13 +986,471 @@ pub struct AssetMetadata {
     /// Hierarchical semantic tags (`A|B|C`).
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<TagPath>,
+    /// Typed metadata assertions keyed by normalized [`TagKey`] (active `Human` or un-suppressed `Auto`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub typed_tags: BTreeMap<TagKey, TypedTagEntry>,
+    /// Explicit `Rejected` tombstones suppressing future `Auto` emissions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejected_tags: BTreeMap<TagKey, TagProvenance>,
 }
 
 impl AssetMetadata {
-    /// Validates nested coordinates.
+    /// Validates nested coordinates, typed tags, and rejected tombstones.
     pub fn validate(&self) -> Result<()> {
         if let Some(gps) = &self.gps {
             gps.validate()?;
+        }
+        for (k, entry) in &self.typed_tags {
+            if &entry.key != k {
+                return Err(CatalogError::invalid_field(
+                    "typed_tags",
+                    format!("key mismatch: map key '{k}' vs entry '{}'", entry.key),
+                ));
+            }
+            entry.validate()?;
+        }
+        for prov in self.rejected_tags.values() {
+            prov.validate()?;
+            if !matches!(prov, TagProvenance::Rejected { .. }) {
+                return Err(CatalogError::invalid_field(
+                    "rejected_tags",
+                    "entry must have Rejected provenance",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Normalized typed-tag identifier `(namespace, name)` serialized as `"<namespace>|<name>"`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TagKey {
+    namespace: String,
+    name: String,
+}
+
+impl TagKey {
+    /// Known canonical namespaces for shorthand parsing.
+    const KNOWN_NAMESPACES: &[&str] = &[
+        "kw", "person", "exif", "cull", "geo", "time", "region", "semantic", "pass", "sys",
+    ];
+
+    /// Constructs and validates a [`TagKey`] from explicit `namespace` and `name`.
+    pub fn new(namespace: &str, name: &str) -> Result<Self> {
+        let ns = namespace.trim().to_ascii_lowercase();
+        if ns.is_empty()
+            || ns.len() > 64
+            || !ns
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(CatalogError::invalid_field(
+                "tag_key.namespace",
+                format!("must be 1..=64 ASCII [a-z0-9_-], got '{namespace}'"),
+            ));
+        }
+        let nm = name.trim();
+        check_clean_text("tag_key.name", nm, 512)?;
+        if nm.contains('|') {
+            let mut segs = Vec::new();
+            for seg in nm.split('|') {
+                let s = seg.trim();
+                if s.is_empty() {
+                    return Err(CatalogError::invalid_field(
+                        "tag_key.name",
+                        format!("empty hierarchy segment in '{nm}'"),
+                    ));
+                }
+                segs.push(s);
+            }
+            return Ok(Self {
+                namespace: ns,
+                name: segs.join("|"),
+            });
+        }
+        Ok(Self {
+            namespace: ns,
+            name: nm.to_owned(),
+        })
+    }
+
+    /// Parses a user-facing key (`exif.iso`, `exif|iso`, `custom.score`, or `Place|Japan` -> `kw|Place|Japan`).
+    pub fn parse_user(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        check_clean_text("tag_key", trimmed, 576)?;
+        if let Some((ns, rest)) = trimmed.split_once('|') {
+            let ns_lc = ns.trim().to_ascii_lowercase();
+            if Self::KNOWN_NAMESPACES.contains(&ns_lc.as_str()) {
+                return Self::new(&ns_lc, rest);
+            }
+        }
+        if let Some((ns, rest)) = trimmed.split_once('.') {
+            let ns_lc = ns.trim().to_ascii_lowercase();
+            if !ns_lc.is_empty()
+                && !rest.trim().is_empty()
+                && ns_lc
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Self::new(&ns_lc, rest);
+            }
+        }
+        Self::new("kw", trimmed)
+    }
+
+    /// Parses the serialized `"<namespace>|<name>"` wire format.
+    pub fn parse_wire(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if let Some((ns, rest)) = trimmed.split_once('|') {
+            return Self::new(ns, rest);
+        }
+        Self::parse_user(trimmed)
+    }
+
+    /// Normalized lowercase namespace (`kw`, `person`, `exif`, `cull`, `geo`, `time`, `pass`, `semantic`, ...).
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Normalized name within the namespace.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Canonical `"<namespace>|<name>"` key string.
+    pub fn canonical_key(&self) -> String {
+        format!("{}|{}", self.namespace, self.name)
+    }
+}
+
+impl fmt::Display for TagKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}|{}", self.namespace, self.name)
+    }
+}
+
+impl FromStr for TagKey {
+    type Err = CatalogError;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_wire(s)
+    }
+}
+
+impl TryFrom<String> for TagKey {
+    type Error = CatalogError;
+    fn try_from(s: String) -> Result<Self> {
+        Self::parse_wire(&s)
+    }
+}
+
+impl From<TagKey> for String {
+    fn from(k: TagKey) -> Self {
+        k.canonical_key()
+    }
+}
+
+/// Discriminator for [`TagValue`] storage and query pushdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagKind {
+    /// Hierarchical or flat keyword string (`A|B|C`).
+    Keyword,
+    /// Finite floating-point or integer measurement.
+    Number,
+    /// UTC epoch milliseconds + optional original timezone offset.
+    Timestamp,
+    /// WGS-84 `(lat, lon)` coordinate.
+    Geo,
+}
+
+impl TagKind {
+    /// Canonical lowercase representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keyword => "keyword",
+            Self::Number => "number",
+            Self::Timestamp => "timestamp",
+            Self::Geo => "geo",
+        }
+    }
+}
+
+impl fmt::Display for TagKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TagKind {
+    type Err = CatalogError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "keyword" | "kw" | "text" => Ok(Self::Keyword),
+            "number" | "num" | "float" | "int" => Ok(Self::Number),
+            "timestamp" | "ts" | "time" | "date" => Ok(Self::Timestamp),
+            "geo" | "gps" | "coords" => Ok(Self::Geo),
+            _ => Err(CatalogError::invalid_field(
+                "tag_kind",
+                format!("expected keyword|number|timestamp|geo, got '{s}'"),
+            )),
+        }
+    }
+}
+
+/// Typed tag assertion payload rejecting non-finite numbers and out-of-bounds coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TagValue {
+    /// Hierarchical or flat keyword string.
+    Keyword {
+        /// Keyword value.
+        value: String,
+    },
+    /// Finite numeric value with optional display unit (`mm`, `ev`, `s`, `iso`, `px`).
+    Number {
+        /// Finite numeric value.
+        value: f64,
+        /// Optional unit label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    /// UTC epoch milliseconds + optional original timezone offset in minutes.
+    Timestamp {
+        /// UTC epoch milliseconds.
+        utc_ms: i64,
+        /// Optional original timezone offset in minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_minutes: Option<i16>,
+    },
+    /// WGS-84 geographic coordinates.
+    Geo {
+        /// Latitude in `-90.0..=90.0`.
+        lat: f64,
+        /// Longitude in `-180.0..=180.0`.
+        lon: f64,
+        /// Optional altitude in meters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        altitude_m: Option<f64>,
+    },
+}
+
+impl TagValue {
+    /// Returns the [`TagKind`] discriminator for this value.
+    pub const fn kind(&self) -> TagKind {
+        match self {
+            Self::Keyword { .. } => TagKind::Keyword,
+            Self::Number { .. } => TagKind::Number,
+            Self::Timestamp { .. } => TagKind::Timestamp,
+            Self::Geo { .. } => TagKind::Geo,
+        }
+    }
+
+    /// Validates finiteness, string cleanliness, and geographic/timezone bounds.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Keyword { value } => check_clean_text("tag_value.keyword", value, 512),
+            Self::Number { value, unit } => {
+                check_finite("tag_value.number", *value)?;
+                if let Some(u) = unit {
+                    check_clean_text("tag_value.unit", u, 32)?;
+                }
+                Ok(())
+            }
+            Self::Timestamp { offset_minutes, .. } => {
+                if let Some(off) = offset_minutes
+                    && !(-1440..=1440).contains(off)
+                {
+                    return Err(CatalogError::invalid_field(
+                        "tag_value.offset_minutes",
+                        format!("must be in -1440..=1440, got {off}"),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Geo {
+                lat,
+                lon,
+                altitude_m,
+            } => {
+                check_finite("tag_value.geo.lat", *lat)?;
+                check_finite("tag_value.geo.lon", *lon)?;
+                if !(-90.0..=90.0).contains(lat) {
+                    return Err(CatalogError::invalid_field(
+                        "tag_value.geo.lat",
+                        "must be in -90.0..=90.0",
+                    ));
+                }
+                if !(-180.0..=180.0).contains(lon) {
+                    return Err(CatalogError::invalid_field(
+                        "tag_value.geo.lon",
+                        "must be in -180.0..=180.0",
+                    ));
+                }
+                if let Some(alt) = altitude_m {
+                    check_finite("tag_value.geo.altitude_m", *alt)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// High-level provenance category for query filtering (`human`, `auto`, `rejected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceKind {
+    /// Human-authored or human-confirmed assertion.
+    Human,
+    /// Machine/pipeline auto-generated assertion.
+    Auto,
+    /// Explicit user dismissal tombstone.
+    Rejected,
+}
+
+impl ProvenanceKind {
+    /// Canonical lowercase representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Auto => "auto",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+impl From<ProvenanceQual> for ProvenanceKind {
+    fn from(q: ProvenanceQual) -> Self {
+        match q {
+            ProvenanceQual::Human => Self::Human,
+            ProvenanceQual::Auto => Self::Auto,
+            ProvenanceQual::Rejected => Self::Rejected,
+        }
+    }
+}
+
+/// Reason a machine-proposed tag or region was dismissed by a user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    /// User dismissed a proposed auto-tag.
+    DismissedAutoTag,
+    /// False positive box (statue, poster, reflection).
+    NotAFace,
+    /// Specific misattribution suppressed for a region.
+    WrongPerson(String),
+    /// Background stranger/crowd explicitly hidden.
+    IgnoredCluster,
+    /// Free-form rejection note.
+    Custom(String),
+}
+
+impl RejectReason {
+    /// Validates nested text fields.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::WrongPerson(s) | Self::Custom(s) => check_clean_text("reject_reason", s, 128),
+            Self::DismissedAutoTag | Self::NotAFace | Self::IgnoredCluster => Ok(()),
+        }
+    }
+}
+
+/// Explicit provenance metadata on a typed tag assertion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "provenance", rename_all = "snake_case")]
+pub enum TagProvenance {
+    /// Created, confirmed, or edited by a human actor.
+    Human {
+        /// Acting user/device identifier.
+        actor_id: ActorId,
+    },
+    /// Emitted by an automated pipeline pass (`confidence in 0.0..=1.0`).
+    Auto {
+        /// Model name (e.g. `"siglip2"`).
+        model: String,
+        /// Model version string (e.g. `"v1"`).
+        model_version: String,
+        /// Confidence score in `0.0..=1.0`.
+        confidence: f32,
+    },
+    /// Explicit user dismissal tombstone preventing future `Auto` re-emission.
+    Rejected {
+        /// Acting user/device identifier.
+        actor_id: ActorId,
+        /// Optional rejection reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<RejectReason>,
+    },
+}
+
+impl TagProvenance {
+    /// Returns the [`ProvenanceKind`] category.
+    pub const fn kind(&self) -> ProvenanceKind {
+        match self {
+            Self::Human { .. } => ProvenanceKind::Human,
+            Self::Auto { .. } => ProvenanceKind::Auto,
+            Self::Rejected { .. } => ProvenanceKind::Rejected,
+        }
+    }
+
+    /// Returns confidence if `Auto`.
+    pub const fn confidence(&self) -> Option<f32> {
+        match self {
+            Self::Auto { confidence, .. } => Some(*confidence),
+            _ => None,
+        }
+    }
+
+    /// Validates strings and finite `0.0..=1.0` confidence bounds.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Human { .. } => Ok(()),
+            Self::Auto {
+                model,
+                model_version,
+                confidence,
+            } => {
+                check_clean_text("provenance.model", model, 128)?;
+                check_clean_text("provenance.model_version", model_version, 128)?;
+                if !confidence.is_finite() || !(0.0..=1.0).contains(confidence) {
+                    return Err(CatalogError::invalid_field(
+                        "provenance.confidence",
+                        format!("must be finite in 0.0..=1.0, got {confidence}"),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Rejected { reason, .. } => {
+                if let Some(r) = reason {
+                    r.validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Resolved active typed tag entry stored on [`AssetMetadata::typed_tags`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypedTagEntry {
+    /// Normalized `(namespace, name)` key.
+    pub key: TagKey,
+    /// Typed value.
+    pub value: TagValue,
+    /// Active provenance (`Human` or `Auto`).
+    pub provenance: TagProvenance,
+}
+
+impl TypedTagEntry {
+    /// Validates key, value, and provenance (must not be `Rejected`).
+    pub fn validate(&self) -> Result<()> {
+        self.value.validate()?;
+        self.provenance.validate()?;
+        if matches!(self.provenance, TagProvenance::Rejected { .. }) {
+            return Err(CatalogError::invalid_field(
+                "typed_tag_entry.provenance",
+                "active typed_tags entry must be Human or Auto",
+            ));
         }
         Ok(())
     }
@@ -1038,8 +1499,389 @@ pub enum CollectionRole {
     Group,
 }
 
-/// Composable query predicate for smart collections.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Comparison operator for [`SmartPredicate`] numeric and timestamp filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberOp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Lte,
+    /// `=`
+    Eq,
+    /// `!=`
+    Neq,
+    /// `>=`
+    Gte,
+    /// `>`
+    Gt,
+}
+
+impl NumberOp {
+    /// Evaluates `lhs <op> rhs` for finite `f64` values.
+    pub fn matches_f64(self, lhs: f64, rhs: f64) -> bool {
+        match self {
+            Self::Lt => lhs < rhs,
+            Self::Lte => lhs <= rhs,
+            Self::Eq => (lhs - rhs).abs() <= 1e-9,
+            Self::Neq => (lhs - rhs).abs() > 1e-9,
+            Self::Gte => lhs >= rhs,
+            Self::Gt => lhs > rhs,
+        }
+    }
+
+    /// Evaluates `lhs <op> rhs` for `i64` timestamps or counts.
+    pub const fn matches_i64(self, lhs: i64, rhs: i64) -> bool {
+        match self {
+            Self::Lt => lhs < rhs,
+            Self::Lte => lhs <= rhs,
+            Self::Eq => lhs == rhs,
+            Self::Neq => lhs != rhs,
+            Self::Gte => lhs >= rhs,
+            Self::Gt => lhs > rhs,
+        }
+    }
+
+    /// Evaluates `lhs <op> rhs` for `u32` counts.
+    pub const fn matches_u32(self, lhs: u32, rhs: u32) -> bool {
+        match self {
+            Self::Lt => lhs < rhs,
+            Self::Lte => lhs <= rhs,
+            Self::Eq => lhs == rhs,
+            Self::Neq => lhs != rhs,
+            Self::Gte => lhs >= rhs,
+            Self::Gt => lhs > rhs,
+        }
+    }
+}
+
+impl From<CmpOp> for NumberOp {
+    fn from(op: CmpOp) -> Self {
+        match op {
+            CmpOp::Lt => Self::Lt,
+            CmpOp::Lte => Self::Lte,
+            CmpOp::Eq => Self::Eq,
+            CmpOp::Neq => Self::Neq,
+            CmpOp::Gte => Self::Gte,
+            CmpOp::Gt => Self::Gt,
+        }
+    }
+}
+
+/// String matching mode for [`SmartPredicate::KeywordMatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeywordMatchMode {
+    /// Case-insensitive exact match.
+    Exact,
+    /// Hierarchical subtree match (`value` or `value|*`).
+    Subtree,
+    /// Case-insensitive substring match.
+    Contains,
+}
+
+/// Structural asset field check for [`SmartPredicate::HasField`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "field", content = "key", rename_all = "snake_case")]
+pub enum AssetFieldKind {
+    /// GPS coordinates (`asset.metadata.gps` or `geo|coords`).
+    Gps,
+    /// Face/object regions (`region|*` or `pass|face_count > 0`).
+    Regions,
+    /// Asset title (`dc:title`).
+    Title,
+    /// Asset caption/description (`dc:description`).
+    Description,
+    /// Any active keyword or typed tag.
+    Tags,
+    /// Capture timestamp.
+    CaptureTime,
+    /// Camera make or model.
+    Camera,
+    /// Lens model.
+    Lens,
+    /// Color label.
+    ColorLabel,
+    /// At least one physical replica binding.
+    Location,
+    /// At least one present/online physical replica binding.
+    PresentLocation,
+    /// Arbitrary typed tag key.
+    Named(TagKey),
+}
+
+/// Source classification for materialized `typed_tags` rows across all 3 query backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProjectedTagSource {
+    /// Derived from canonical `AssetMetadata` fields (rating, flag, capture_time, gps, camera, lens, iptc).
+    Canonical,
+    /// Human-authored or human-confirmed assertion (`tags` or `Human` `typed_tags`).
+    Human,
+    /// Machine/pipeline auto-generated assertion (`Auto` `typed_tags`).
+    Auto,
+    /// User-dismissed tombstone (`rejected_tags`).
+    Rejected,
+}
+
+impl ProjectedTagSource {
+    /// Canonical SQLite/Postgres `source` string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Canonical => "canonical",
+            Self::Human => "human",
+            Self::Auto => "auto",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    /// Returns `true` if this row is active (not `Rejected`).
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Rejected)
+    }
+
+    /// Checks whether this row matches an optional user [`ProvenanceKind`] filter.
+    pub const fn matches_filter(self, filter: Option<ProvenanceKind>) -> bool {
+        match filter {
+            None => self.is_active(),
+            Some(ProvenanceKind::Human) => matches!(self, Self::Human),
+            Some(ProvenanceKind::Auto) => matches!(self, Self::Auto),
+            Some(ProvenanceKind::Rejected) => matches!(self, Self::Rejected),
+        }
+    }
+}
+
+/// Single materialized `typed_tags` projection row shared identically across `CatalogState`, SQLite, and Postgres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedTypedTag {
+    /// Normalized `(namespace, name)` key.
+    pub key: TagKey,
+    /// Typed value (`Keyword` empty string placeholder for `Rejected`).
+    pub value: TagValue,
+    /// Source classification (`canonical`, `human`, `auto`, `rejected`).
+    pub source: ProjectedTagSource,
+    /// Confidence in `0.0..=1.0` when `source == Auto`.
+    pub confidence: Option<f32>,
+}
+
+/// Projects canonical [`AssetMetadata`] fields, hierarchical `tags`, explicit `typed_tags`, and
+/// `rejected_tags` into a deduplicated list of [`ProjectedTypedTag`] rows.
+pub fn project_asset_typed_tags(asset: &Asset) -> Vec<ProjectedTypedTag> {
+    let mut map: BTreeMap<TagKey, ProjectedTypedTag> = BTreeMap::new();
+    let mut put = |key: TagKey, value: TagValue, source: ProjectedTagSource, conf: Option<f32>| {
+        map.insert(
+            key.clone(),
+            ProjectedTypedTag {
+                key,
+                value,
+                source,
+                confidence: conf,
+            },
+        );
+    };
+
+    if let Ok(k) = TagKey::new("cull", "rating") {
+        put(
+            k,
+            TagValue::Number {
+                value: f64::from(asset.metadata.rating.as_i8()),
+                unit: None,
+            },
+            ProjectedTagSource::Canonical,
+            None,
+        );
+    }
+    if let Ok(k) = TagKey::new("cull", "flag") {
+        put(
+            k,
+            TagValue::Keyword {
+                value: asset.metadata.flag.as_str().to_owned(),
+            },
+            ProjectedTagSource::Canonical,
+            None,
+        );
+    }
+    if let Some(ref lbl) = asset.metadata.color_label
+        && let Ok(k) = TagKey::new("cull", "label")
+    {
+        put(
+            k,
+            TagValue::Keyword {
+                value: lbl.canonical_key(),
+            },
+            ProjectedTagSource::Canonical,
+            None,
+        );
+    }
+    let cam_joined = [
+        asset.metadata.camera_make.as_deref(),
+        asset.metadata.camera_model.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    if !cam_joined.is_empty()
+        && let Ok(k) = TagKey::new("exif", "camera")
+    {
+        put(
+            k,
+            TagValue::Keyword { value: cam_joined },
+            ProjectedTagSource::Canonical,
+            None,
+        );
+    }
+    if let Some(ref lens) = asset.metadata.lens
+        && let Ok(k) = TagKey::new("exif", "lens")
+    {
+        put(
+            k,
+            TagValue::Keyword {
+                value: lens.clone(),
+            },
+            ProjectedTagSource::Canonical,
+            None,
+        );
+    }
+    if let Some(ref ct) = asset.metadata.capture_time
+        && let Some(utc_ms) = parse_timestamp_utc_ms(ct)
+        && let Ok(k) = TagKey::new("time", "captured")
+    {
+        put(
+            k,
+            TagValue::Timestamp {
+                utc_ms,
+                offset_minutes: None,
+            },
+            ProjectedTagSource::Canonical,
+            None,
+        );
+    }
+    if let Some(gps) = asset.metadata.gps
+        && let Ok(k) = TagKey::new("geo", "coords")
+    {
+        put(
+            k,
+            TagValue::Geo {
+                lat: gps.latitude,
+                lon: gps.longitude,
+                altitude_m: gps.altitude_m,
+            },
+            ProjectedTagSource::Canonical,
+            None,
+        );
+    }
+    for (name, val_opt) in [
+        ("city", asset.metadata.iptc.city.as_deref()),
+        ("state", asset.metadata.iptc.state.as_deref()),
+        ("country", asset.metadata.iptc.country.as_deref()),
+        ("country_code", asset.metadata.iptc.country_code.as_deref()),
+    ] {
+        if let Some(val) = val_opt
+            && !val.trim().is_empty()
+            && let Ok(k) = TagKey::new("geo", name)
+        {
+            put(
+                k,
+                TagValue::Keyword {
+                    value: val.trim().to_owned(),
+                },
+                ProjectedTagSource::Canonical,
+                None,
+            );
+        }
+    }
+
+    for tag in &asset.metadata.tags {
+        if let Ok(k) = TagKey::new("kw", tag.as_str()) {
+            put(
+                k,
+                TagValue::Keyword {
+                    value: tag.as_str().to_owned(),
+                },
+                ProjectedTagSource::Human,
+                None,
+            );
+        }
+    }
+
+    for (key, entry) in &asset.metadata.typed_tags {
+        let src = match entry.provenance {
+            TagProvenance::Human { .. } => ProjectedTagSource::Human,
+            TagProvenance::Auto { .. } => ProjectedTagSource::Auto,
+            TagProvenance::Rejected { .. } => ProjectedTagSource::Rejected,
+        };
+        if src == ProjectedTagSource::Auto
+            && map
+                .get(key)
+                .is_some_and(|cur| cur.source == ProjectedTagSource::Human)
+        {
+            continue;
+        }
+        map.insert(
+            key.clone(),
+            ProjectedTypedTag {
+                key: key.clone(),
+                value: entry.value.clone(),
+                source: src,
+                confidence: entry.provenance.confidence(),
+            },
+        );
+    }
+
+    for key in asset.metadata.rejected_tags.keys() {
+        if map
+            .get(key)
+            .is_some_and(|cur| cur.source == ProjectedTagSource::Human)
+        {
+            continue;
+        }
+        map.insert(
+            key.clone(),
+            ProjectedTypedTag {
+                key: key.clone(),
+                value: TagValue::Keyword {
+                    value: key.name().to_owned(),
+                },
+                source: ProjectedTagSource::Rejected,
+                confidence: None,
+            },
+        );
+    }
+
+    map.into_values().collect()
+}
+
+/// Computes the great-circle WGS-84 Haversine distance in meters between two `(lat, lon)` points.
+pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_RADIUS_M: f64 = 6_371_000.0;
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let lat1_r = lat1.to_radians();
+    let lat2_r = lat2.to_radians();
+    let a = (d_lat * 0.5).sin().powi(2) + lat1_r.cos() * lat2_r.cos() * (d_lon * 0.5).sin().powi(2);
+    let c = 2.0 * a.sqrt().clamp(0.0, 1.0).asin();
+    EARTH_RADIUS_M * c
+}
+
+/// Splits search input on non-alphanumeric separators (matching SQLite FTS5 `unicode61`).
+///
+/// Returns `None` when input is whitespace-only, `Some(Vec::new())` when non-empty input
+/// contains no alphanumeric tokens, or `Some(tokens)` otherwise.
+pub fn tokenize_search_text(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    Some(tokens)
+}
+
+/// Composable query predicate for smart collections and unified catalog search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "arg", rename_all = "snake_case")]
 pub enum SmartPredicate {
     /// Logical conjunction (`all`).
@@ -1066,15 +1908,158 @@ pub enum SmartPredicate {
     EndpointPrefix(String),
     /// Matches assets having (`true`) or lacking (`false`) any present physical location.
     HasPresentLocation(bool),
+    /// Tokenized free-text match across indexed fields (`FTS5` / tokenized parity).
+    TextQuery(String),
+    /// Numeric comparison on a typed tag (`exif|iso`, `cull|rating`, `pass|unnamed_faces`, ...).
+    NumberCmp {
+        /// Target tag key.
+        key: TagKey,
+        /// Comparison operator.
+        op: NumberOp,
+        /// Finite threshold value.
+        value: f64,
+        /// Optional provenance filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<ProvenanceKind>,
+    },
+    /// Timestamp comparison on a typed tag (`time|captured`, ...).
+    TimestampCmp {
+        /// Target tag key.
+        key: TagKey,
+        /// Comparison operator.
+        op: NumberOp,
+        /// UTC epoch milliseconds.
+        utc_ms: i64,
+        /// Optional provenance filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<ProvenanceKind>,
+    },
+    /// Timestamp range on a typed tag (`[start_utc_ms, end_utc_ms]` or `[start, end)`).
+    TimestampRange {
+        /// Target tag key.
+        key: TagKey,
+        /// Inclusive start UTC epoch milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_utc_ms: Option<i64>,
+        /// End UTC epoch milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_utc_ms: Option<i64>,
+        /// Whether `end_utc_ms` is inclusive.
+        end_inclusive: bool,
+        /// Optional provenance filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<ProvenanceKind>,
+    },
+    /// Keyword comparison on a typed tag (`geo|country`, `kw|...`, `semantic|...`).
+    KeywordMatch {
+        /// Target tag key.
+        key: TagKey,
+        /// Match mode (`Exact`, `Subtree`, `Contains`).
+        mode: KeywordMatchMode,
+        /// Comparison value.
+        value: String,
+        /// Optional provenance filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<ProvenanceKind>,
+    },
+    /// Haversine geographic proximity radius filter.
+    GeoRadius {
+        /// Center latitude (`-90..=90`).
+        lat: f64,
+        /// Center longitude (`-180..=180`).
+        lon: f64,
+        /// Radius in meters (`> 0`).
+        radius_meters: f64,
+    },
+    /// Person match across `person|*` typed tags (`*`, `unassigned`, or name/ID).
+    PersonMatch {
+        /// Query string (`*`, `unassigned`, or name/ID).
+        query: String,
+        /// Optional provenance filter (`Human`, `Auto`, `Rejected`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<ProvenanceKind>,
+    },
+    /// Provenance & confidence filter (`source:human`, `source:auto`, `confidence:<0.75`).
+    ProvenanceFilter {
+        /// Optional namespace restriction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        /// Optional provenance kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<ProvenanceKind>,
+        /// Optional lower confidence bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_confidence: Option<f32>,
+        /// Optional upper confidence bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_confidence: Option<f32>,
+        /// Whether `min_confidence` is inclusive.
+        #[serde(default = "default_true")]
+        min_inclusive: bool,
+        /// Whether `max_confidence` is inclusive.
+        #[serde(default = "default_true")]
+        max_inclusive: bool,
+    },
+    /// Matches assets belonging to the named static collection (by name or ID).
+    CollectionMatch(String),
+    /// Case-insensitive substring match against `endpoint_uri/rel_path`.
+    LocationContains(String),
+    /// Case-insensitive substring match against `lens`.
+    LensContains(String),
+    /// Physical replica location count comparison (`copies:>=2`).
+    CopiesCmp {
+        /// Comparison operator.
+        op: NumberOp,
+        /// Target location count.
+        count: u32,
+    },
+    /// Structural field presence check (`has:gps`, `has:tags`, ...).
+    HasField(AssetFieldKind),
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl SmartPredicate {
-    /// Evaluates this predicate against a resolved [`Asset`].
+    /// Evaluates this predicate against a resolved [`Asset`] (without catalog collection lookups).
     pub fn matches(&self, asset: &Asset) -> bool {
+        let rows = project_asset_typed_tags(asset);
+        self.matches_with_ctx(asset, &rows, &[], &[])
+    }
+
+    /// Evaluates this predicate against a resolved [`Asset`] within a full [`CatalogState`],
+    /// resolving collection memberships and projected typed tags identically to SQLite/Postgres.
+    pub fn matches_in(&self, asset: &Asset, state: &CatalogState) -> bool {
+        let rows = project_asset_typed_tags(asset);
+        let mut col_names = Vec::new();
+        let mut col_ids = Vec::new();
+        for col in state.active_collections() {
+            if let CollectionKind::Static { items } = &col.kind
+                && items.iter().any(|it| it.asset_id == asset.id)
+            {
+                col_names.push(col.name);
+                col_ids.push(col.id);
+            }
+        }
+        self.matches_with_ctx(asset, &rows, &col_names, &col_ids)
+    }
+
+    pub(crate) fn matches_with_ctx(
+        &self,
+        asset: &Asset,
+        rows: &[ProjectedTypedTag],
+        col_names: &[String],
+        col_ids: &[CollectionId],
+    ) -> bool {
         match self {
-            Self::And(preds) => preds.iter().all(|p| p.matches(asset)),
-            Self::Or(preds) => preds.iter().any(|p| p.matches(asset)),
-            Self::Not(pred) => !pred.matches(asset),
+            Self::And(preds) => preds
+                .iter()
+                .all(|p| p.matches_with_ctx(asset, rows, col_names, col_ids)),
+            Self::Or(preds) => preds
+                .iter()
+                .any(|p| p.matches_with_ctx(asset, rows, col_names, col_ids)),
+            Self::Not(pred) => !pred.matches_with_ctx(asset, rows, col_names, col_ids),
             Self::RatingGte(min) => asset.metadata.rating.as_i8() >= min.as_i8(),
             Self::RatingEq(exact) => asset.metadata.rating == *exact,
             Self::FlagIs(flag) => asset.metadata.flag == *flag,
@@ -1083,8 +2068,34 @@ impl SmartPredicate {
                 .color_label
                 .as_ref()
                 .is_some_and(|l| l.canonical_key() == label.canonical_key()),
-            Self::HasTag(tag) => asset.metadata.tags.contains(tag),
-            Self::TagSubtree(root) => asset.metadata.tags.iter().any(|t| t.is_in_subtree(root)),
+            Self::HasTag(tag) => {
+                let target = tag.as_str();
+                asset.metadata.tags.contains(tag)
+                    || rows.iter().any(|r| {
+                        r.source.is_active()
+                            && r.key.namespace() == "kw"
+                            && match &r.value {
+                                TagValue::Keyword { value } => value.eq_ignore_ascii_case(target),
+                                _ => false,
+                            }
+                    })
+            }
+            Self::TagSubtree(root) => {
+                let needle = root.as_str().to_ascii_lowercase();
+                let prefix = format!("{needle}|");
+                asset.metadata.tags.iter().any(|t| t.is_in_subtree(root))
+                    || rows.iter().any(|r| {
+                        r.source.is_active()
+                            && r.key.namespace() == "kw"
+                            && match &r.value {
+                                TagValue::Keyword { value } => {
+                                    let low = value.to_ascii_lowercase();
+                                    low == needle || low.starts_with(&prefix)
+                                }
+                                _ => false,
+                            }
+                    })
+            }
             Self::CameraContains(needle) => {
                 let q = needle.to_ascii_lowercase();
                 [
@@ -1102,10 +2113,250 @@ impl SmartPredicate {
             Self::HasPresentLocation(want) => {
                 asset.locations.iter().any(|loc| loc.present) == *want
             }
+            Self::TextQuery(raw) => match tokenize_search_text(raw) {
+                None => true,
+                Some(tokens) if tokens.is_empty() => false,
+                Some(tokens) => {
+                    let haystack = build_asset_search_haystack(asset, rows, col_names);
+                    tokens.iter().all(|tok| haystack.contains(tok))
+                }
+            },
+            Self::NumberCmp {
+                key,
+                op,
+                value,
+                provenance,
+            } => rows.iter().any(|r| {
+                r.key == *key
+                    && r.source.matches_filter(*provenance)
+                    && matches!(r.value, TagValue::Number { value: v, .. } if op.matches_f64(v, *value))
+            }),
+            Self::TimestampCmp {
+                key,
+                op,
+                utc_ms,
+                provenance,
+            } => rows.iter().any(|r| {
+                r.key == *key
+                    && r.source.matches_filter(*provenance)
+                    && matches!(r.value, TagValue::Timestamp { utc_ms: v, .. } if op.matches_i64(v, *utc_ms))
+            }),
+            Self::TimestampRange {
+                key,
+                start_utc_ms,
+                end_utc_ms,
+                end_inclusive,
+                provenance,
+            } => rows.iter().any(|r| {
+                r.key == *key
+                    && r.source.matches_filter(*provenance)
+                    && match r.value {
+                        TagValue::Timestamp { utc_ms, .. } => {
+                            let lo_ok = start_utc_ms.is_none_or(|s| utc_ms >= s);
+                            let hi_ok = end_utc_ms.is_none_or(|e| {
+                                if *end_inclusive {
+                                    utc_ms <= e
+                                } else {
+                                    utc_ms < e
+                                }
+                            });
+                            lo_ok && hi_ok
+                        }
+                        _ => false,
+                    }
+            }),
+            Self::KeywordMatch {
+                key,
+                mode,
+                value,
+                provenance,
+            } => {
+                let needle = value.to_ascii_lowercase();
+                let prefix = format!("{needle}|");
+                rows.iter().any(|r| {
+                    let key_ok = if key.name() == "*" {
+                        r.key.namespace() == key.namespace()
+                    } else {
+                        r.key == *key
+                    };
+                    key_ok
+                        && r.source.matches_filter(*provenance)
+                        && match &r.value {
+                            TagValue::Keyword { value: v } => {
+                                let low = v.to_ascii_lowercase();
+                                match mode {
+                                    KeywordMatchMode::Exact => low == needle,
+                                    KeywordMatchMode::Subtree => {
+                                        low == needle || low.starts_with(&prefix)
+                                    }
+                                    KeywordMatchMode::Contains => low.contains(&needle),
+                                }
+                            }
+                            _ => false,
+                        }
+                })
+            }
+            Self::GeoRadius {
+                lat,
+                lon,
+                radius_meters,
+            } => rows.iter().any(|r| {
+                r.source.is_active()
+                    && matches!(
+                        r.value,
+                        TagValue::Geo { lat: glat, lon: glon, .. }
+                            if haversine_meters(*lat, *lon, glat, glon) <= *radius_meters
+                    )
+            }),
+            Self::PersonMatch { query, provenance } => {
+                let is_cluster_key = |name: &str| {
+                    name.len() >= 8 && name[..8].eq_ignore_ascii_case("cluster:")
+                };
+                let q = query.trim().to_ascii_lowercase();
+                if q == "unassigned" {
+                    return rows.iter().any(|r| {
+                        r.source.matches_filter(*provenance)
+                            && ((r.key.namespace() == "pass"
+                                && r.key.name() == "unnamed_faces"
+                                && matches!(r.value, TagValue::Number { value, .. } if value > 0.0))
+                                || (r.key.namespace() == "person" && is_cluster_key(r.key.name())))
+                    });
+                }
+                rows.iter().any(|r| {
+                    if r.key.namespace() != "person" || !r.source.matches_filter(*provenance) {
+                        return false;
+                    }
+                    if q == "*" {
+                        return !is_cluster_key(r.key.name());
+                    }
+                    let key_match = r.key.name().eq_ignore_ascii_case(&q);
+                    let val_match = match &r.value {
+                        TagValue::Keyword { value } => value.eq_ignore_ascii_case(&q),
+                        _ => false,
+                    };
+                    key_match || val_match
+                })
+            }
+            Self::ProvenanceFilter {
+                namespace,
+                source,
+                min_confidence,
+                max_confidence,
+                min_inclusive,
+                max_inclusive,
+            } => rows.iter().any(|r| {
+                if let Some(ns) = namespace
+                    && r.key.namespace() != ns
+                {
+                    return false;
+                }
+                if !r.source.matches_filter(*source) {
+                    return false;
+                }
+                if min_confidence.is_some() || max_confidence.is_some() {
+                    let Some(conf) = r.confidence else {
+                        return false;
+                    };
+                    if let Some(min_c) = min_confidence {
+                        let ok = if *min_inclusive {
+                            conf >= *min_c
+                        } else {
+                            conf > *min_c
+                        };
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    if let Some(max_c) = max_confidence {
+                        let ok = if *max_inclusive {
+                            conf <= *max_c
+                        } else {
+                            conf < *max_c
+                        };
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }),
+            Self::CollectionMatch(needle) => {
+                let q = needle.trim();
+                col_names.iter().any(|c| c.eq_ignore_ascii_case(q))
+                    || col_ids.iter().any(|id| id.as_str() == q)
+            }
+            Self::LocationContains(needle) => {
+                let q = needle.to_ascii_lowercase();
+                asset.locations.iter().any(|loc| {
+                    let full = format!(
+                        "{}/{}",
+                        loc.endpoint_uri.as_str().trim_end_matches('/'),
+                        loc.rel_path.as_str()
+                    );
+                    full.to_ascii_lowercase().contains(&q)
+                })
+            }
+            Self::LensContains(needle) => {
+                let q = needle.to_ascii_lowercase();
+                asset
+                    .metadata
+                    .lens
+                    .as_deref()
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
+            }
+            Self::CopiesCmp { op, count } => {
+                let actual = u32::try_from(asset.locations.len()).unwrap_or(u32::MAX);
+                op.matches_u32(actual, *count)
+            }
+            Self::HasField(field) => match field {
+                AssetFieldKind::Gps => rows
+                    .iter()
+                    .any(|r| r.source.is_active() && matches!(r.value, TagValue::Geo { .. })),
+                AssetFieldKind::Regions => rows.iter().any(|r| {
+                    r.source.is_active()
+                        && (r.key.namespace() == "region"
+                            || r.key.namespace() == "person"
+                            || (r.key.namespace() == "pass"
+                                && r.key.name() == "face_count"
+                                && matches!(r.value, TagValue::Number { value, .. } if value > 0.0)))
+                }),
+                AssetFieldKind::Title => asset
+                    .metadata
+                    .title
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                AssetFieldKind::Description => asset
+                    .metadata
+                    .description
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                AssetFieldKind::Tags => {
+                    !asset.metadata.tags.is_empty()
+                        || !asset.metadata.typed_tags.is_empty()
+                }
+                AssetFieldKind::CaptureTime => {
+                    asset.metadata.capture_time.is_some()
+                        || rows.iter().any(|r| {
+                            r.source.is_active()
+                                && r.key.namespace() == "time"
+                                && r.key.name() == "captured"
+                        })
+                }
+                AssetFieldKind::Camera => {
+                    asset.metadata.camera_make.is_some() || asset.metadata.camera_model.is_some()
+                }
+                AssetFieldKind::Lens => asset.metadata.lens.is_some(),
+                AssetFieldKind::ColorLabel => asset.metadata.color_label.is_some(),
+                AssetFieldKind::Location => !asset.locations.is_empty(),
+                AssetFieldKind::PresentLocation => asset.locations.iter().any(|l| l.present),
+                AssetFieldKind::Named(k) => {
+                    rows.iter().any(|r| r.source.is_active() && r.key == *k)
+                }
+            },
         }
     }
 
-    /// Validates nested predicate depth and string fields.
+    /// Validates nested predicate depth and string/numeric bounds.
     pub fn validate(&self) -> Result<()> {
         self.validate_depth(0)
     }
@@ -1124,17 +2375,560 @@ impl SmartPredicate {
                 }
             }
             Self::Not(inner) => inner.validate_depth(depth + 1)?,
-            Self::CameraContains(s) | Self::EndpointPrefix(s) => {
+            Self::CameraContains(s)
+            | Self::EndpointPrefix(s)
+            | Self::CollectionMatch(s)
+            | Self::LocationContains(s)
+            | Self::LensContains(s) => {
                 check_clean_text("smart_query.pattern", s, 256)?;
+            }
+            Self::TextQuery(s) => {
+                if s.len() > 512 || s.chars().any(char::is_control) {
+                    return Err(CatalogError::invalid_field(
+                        "smart_query.text",
+                        "must be <= 512 bytes without control characters",
+                    ));
+                }
+            }
+            Self::NumberCmp { value, .. } => check_finite("smart_query.number", *value)?,
+            Self::KeywordMatch { value, .. } | Self::PersonMatch { query: value, .. } => {
+                check_clean_text("smart_query.value", value, 512)?;
+            }
+            Self::GeoRadius {
+                lat,
+                lon,
+                radius_meters,
+            } => {
+                check_finite("smart_query.geo.lat", *lat)?;
+                check_finite("smart_query.geo.lon", *lon)?;
+                check_finite("smart_query.geo.radius_meters", *radius_meters)?;
+                if !(-90.0..=90.0).contains(lat) || !(-180.0..=180.0).contains(lon) {
+                    return Err(CatalogError::invalid_field(
+                        "smart_query.geo",
+                        "coordinates out of WGS-84 range",
+                    ));
+                }
+                if *radius_meters <= 0.0 {
+                    return Err(CatalogError::invalid_field(
+                        "smart_query.geo.radius_meters",
+                        "must be positive",
+                    ));
+                }
+            }
+            Self::ProvenanceFilter {
+                min_confidence,
+                max_confidence,
+                ..
+            } => {
+                for c in [min_confidence, max_confidence].into_iter().flatten() {
+                    if !c.is_finite() || !(0.0..=1.0).contains(c) {
+                        return Err(CatalogError::invalid_field(
+                            "smart_query.confidence",
+                            "must be finite in 0.0..=1.0",
+                        ));
+                    }
+                }
             }
             _ => {}
         }
         Ok(())
     }
+
+    /// Parses a Mudroom Search DSL query string into a [`SmartPredicate`].
+    pub fn parse_dsl(input: &str) -> Result<Option<Self>> {
+        let parsed = mudroom_core::parse_query(input)
+            .map_err(|e| CatalogError::invalid_field("search_query", e.format_with_input(input)))?;
+        Self::from_parsed_query(&parsed)
+    }
+
+    /// Compiles a parsed [`mudroom_core::ParsedQuery`] AST into an executable [`SmartPredicate`].
+    pub fn from_parsed_query(parsed: &mudroom_core::ParsedQuery) -> Result<Option<Self>> {
+        match parsed.root.as_ref() {
+            None => Ok(None),
+            Some(expr) => {
+                let pred = Self::from_query_expr(expr)?;
+                pred.validate()?;
+                Ok(Some(pred))
+            }
+        }
+    }
+
+    /// Compiles a [`mudroom_core::QueryExpr`] node into a [`SmartPredicate`].
+    pub fn from_query_expr(expr: &mudroom_core::QueryExpr) -> Result<Self> {
+        use mudroom_core::QueryExpr;
+        match expr {
+            QueryExpr::And(items) => Ok(Self::And(
+                items
+                    .iter()
+                    .map(Self::from_query_expr)
+                    .collect::<Result<Vec<_>>>()?,
+            )),
+            QueryExpr::Or(items) => Ok(Self::Or(
+                items
+                    .iter()
+                    .map(Self::from_query_expr)
+                    .collect::<Result<Vec<_>>>()?,
+            )),
+            QueryExpr::Not(inner) => Ok(Self::Not(Box::new(Self::from_query_expr(inner)?))),
+            QueryExpr::Term(term) => Self::from_query_term(term),
+        }
+    }
+
+    /// Compiles a leaf [`mudroom_core::QueryTerm`] into a [`SmartPredicate`].
+    pub fn from_query_term(term: &mudroom_core::QueryTerm) -> Result<Self> {
+        use mudroom_core::{CmpOp, FieldPresence, ProvenanceQual, QueryTerm};
+        let map_op = |op: CmpOp| -> NumberOp {
+            match op {
+                CmpOp::Lt => NumberOp::Lt,
+                CmpOp::Lte => NumberOp::Lte,
+                CmpOp::Eq => NumberOp::Eq,
+                CmpOp::Neq => NumberOp::Neq,
+                CmpOp::Gte => NumberOp::Gte,
+                CmpOp::Gt => NumberOp::Gt,
+            }
+        };
+        let map_prov = |p: ProvenanceQual| -> ProvenanceKind {
+            match p {
+                ProvenanceQual::Human => ProvenanceKind::Human,
+                ProvenanceQual::Auto => ProvenanceKind::Auto,
+                ProvenanceQual::Rejected => ProvenanceKind::Rejected,
+            }
+        };
+        let rating_cmp_pred =
+            |op: CmpOp, value: i8, prov: Option<ProvenanceQual>| -> Result<Self> {
+                let r = Rating::new(value)?;
+                if prov.is_none() {
+                    match op {
+                        CmpOp::Eq => return Ok(Self::RatingEq(r)),
+                        CmpOp::Gte => return Ok(Self::RatingGte(r)),
+                        _ => {}
+                    }
+                }
+                Ok(Self::NumberCmp {
+                    key: TagKey::new("cull", "rating")?,
+                    op: map_op(op),
+                    value: f64::from(r.as_i8()),
+                    provenance: prov.map(map_prov),
+                })
+            };
+
+        match term {
+            QueryTerm::Text { text, .. } => Ok(Self::TextQuery(text.clone())),
+            QueryTerm::Tag {
+                path,
+                subtree,
+                provenance,
+            } => {
+                let tp = TagPath::parse(path)?;
+                if let Some(p) = provenance {
+                    Ok(Self::KeywordMatch {
+                        key: TagKey::new("kw", "*")?,
+                        mode: if *subtree {
+                            KeywordMatchMode::Subtree
+                        } else {
+                            KeywordMatchMode::Exact
+                        },
+                        value: tp.as_str().to_owned(),
+                        provenance: Some(map_prov(*p)),
+                    })
+                } else if *subtree {
+                    Ok(Self::TagSubtree(tp))
+                } else {
+                    Ok(Self::HasTag(tp))
+                }
+            }
+            QueryTerm::Person { query, provenance } => Ok(Self::PersonMatch {
+                query: query.clone(),
+                provenance: provenance.map(map_prov),
+            }),
+            QueryTerm::RatingCmp {
+                op,
+                value,
+                provenance,
+            } => rating_cmp_pred(*op, *value, *provenance),
+            QueryTerm::RatingRange {
+                min,
+                max,
+                end_inclusive,
+                provenance,
+            } => {
+                let lo = rating_cmp_pred(CmpOp::Gte, *min, *provenance)?;
+                let hi_op = if *end_inclusive {
+                    CmpOp::Lte
+                } else {
+                    CmpOp::Lt
+                };
+                let hi = rating_cmp_pred(hi_op, *max, *provenance)?;
+                Ok(Self::And(vec![lo, hi]))
+            }
+            QueryTerm::FlagCmp {
+                op,
+                value,
+                provenance,
+            } => {
+                let base = if value == "any" {
+                    if let Some(p) = provenance {
+                        Self::Or(vec![
+                            Self::KeywordMatch {
+                                key: TagKey::new("cull", "flag")?,
+                                mode: KeywordMatchMode::Exact,
+                                value: "pick".to_owned(),
+                                provenance: Some(map_prov(*p)),
+                            },
+                            Self::KeywordMatch {
+                                key: TagKey::new("cull", "flag")?,
+                                mode: KeywordMatchMode::Exact,
+                                value: "reject".to_owned(),
+                                provenance: Some(map_prov(*p)),
+                            },
+                        ])
+                    } else {
+                        Self::Not(Box::new(Self::FlagIs(Flag::None)))
+                    }
+                } else {
+                    let f = Flag::from_str(value)?;
+                    if let Some(p) = provenance {
+                        Self::KeywordMatch {
+                            key: TagKey::new("cull", "flag")?,
+                            mode: KeywordMatchMode::Exact,
+                            value: f.as_str().to_owned(),
+                            provenance: Some(map_prov(*p)),
+                        }
+                    } else {
+                        Self::FlagIs(f)
+                    }
+                };
+                Ok(if *op == CmpOp::Neq {
+                    Self::Not(Box::new(base))
+                } else {
+                    base
+                })
+            }
+            QueryTerm::ColorCmp {
+                op,
+                value,
+                provenance,
+            } => {
+                let lbl = ColorLabel::parse(value)?;
+                let base = if let Some(p) = provenance {
+                    Self::KeywordMatch {
+                        key: TagKey::new("cull", "label")?,
+                        mode: KeywordMatchMode::Exact,
+                        value: lbl.canonical_key(),
+                        provenance: Some(map_prov(*p)),
+                    }
+                } else {
+                    Self::ColorLabelIs(lbl)
+                };
+                Ok(if *op == CmpOp::Neq {
+                    Self::Not(Box::new(base))
+                } else {
+                    base
+                })
+            }
+            QueryTerm::Camera { text, provenance } => {
+                if let Some(p) = provenance {
+                    Ok(Self::KeywordMatch {
+                        key: TagKey::new("exif", "camera")?,
+                        mode: KeywordMatchMode::Contains,
+                        value: text.clone(),
+                        provenance: Some(map_prov(*p)),
+                    })
+                } else {
+                    Ok(Self::CameraContains(text.clone()))
+                }
+            }
+            QueryTerm::Lens { text, provenance } => {
+                if let Some(p) = provenance {
+                    Ok(Self::KeywordMatch {
+                        key: TagKey::new("exif", "lens")?,
+                        mode: KeywordMatchMode::Contains,
+                        value: text.clone(),
+                        provenance: Some(map_prov(*p)),
+                    })
+                } else {
+                    Ok(Self::LensContains(text.clone()))
+                }
+            }
+            QueryTerm::Collection { name } => Ok(Self::CollectionMatch(name.clone())),
+            QueryTerm::Location { pattern } => {
+                if pattern.contains("://") {
+                    Ok(Self::EndpointPrefix(pattern.clone()))
+                } else {
+                    Ok(Self::LocationContains(pattern.clone()))
+                }
+            }
+            QueryTerm::CopiesCmp { op, count } => Ok(Self::CopiesCmp {
+                op: map_op(*op),
+                count: *count,
+            }),
+            QueryTerm::CopiesRange {
+                min,
+                max,
+                end_inclusive,
+            } => Ok(Self::And(vec![
+                Self::CopiesCmp {
+                    op: NumberOp::Gte,
+                    count: *min,
+                },
+                Self::CopiesCmp {
+                    op: if *end_inclusive {
+                        NumberOp::Lte
+                    } else {
+                        NumberOp::Lt
+                    },
+                    count: *max,
+                },
+            ])),
+            QueryTerm::Online(want) => Ok(Self::HasPresentLocation(*want)),
+            QueryTerm::Near {
+                lat,
+                lon,
+                radius_meters,
+            } => Ok(Self::GeoRadius {
+                lat: *lat,
+                lon: *lon,
+                radius_meters: *radius_meters,
+            }),
+            QueryTerm::Source { namespace, kind } => Ok(Self::ProvenanceFilter {
+                namespace: namespace.clone(),
+                source: Some(map_prov(*kind)),
+                min_confidence: None,
+                max_confidence: None,
+                min_inclusive: true,
+                max_inclusive: true,
+            }),
+            QueryTerm::ConfidenceCmp { op, value } => match op {
+                CmpOp::Lt => Ok(Self::ProvenanceFilter {
+                    namespace: None,
+                    source: None,
+                    min_confidence: None,
+                    max_confidence: Some(*value),
+                    min_inclusive: true,
+                    max_inclusive: false,
+                }),
+                CmpOp::Lte => Ok(Self::ProvenanceFilter {
+                    namespace: None,
+                    source: None,
+                    min_confidence: None,
+                    max_confidence: Some(*value),
+                    min_inclusive: true,
+                    max_inclusive: true,
+                }),
+                CmpOp::Gt => Ok(Self::ProvenanceFilter {
+                    namespace: None,
+                    source: None,
+                    min_confidence: Some(*value),
+                    max_confidence: None,
+                    min_inclusive: false,
+                    max_inclusive: true,
+                }),
+                CmpOp::Gte => Ok(Self::ProvenanceFilter {
+                    namespace: None,
+                    source: None,
+                    min_confidence: Some(*value),
+                    max_confidence: None,
+                    min_inclusive: true,
+                    max_inclusive: true,
+                }),
+                CmpOp::Eq => Ok(Self::ProvenanceFilter {
+                    namespace: None,
+                    source: None,
+                    min_confidence: Some(*value),
+                    max_confidence: Some(*value),
+                    min_inclusive: true,
+                    max_inclusive: true,
+                }),
+                CmpOp::Neq => Ok(Self::Not(Box::new(Self::ProvenanceFilter {
+                    namespace: None,
+                    source: None,
+                    min_confidence: Some(*value),
+                    max_confidence: Some(*value),
+                    min_inclusive: true,
+                    max_inclusive: true,
+                }))),
+            },
+            QueryTerm::ConfidenceRange {
+                min,
+                max,
+                end_inclusive,
+            } => Ok(Self::ProvenanceFilter {
+                namespace: None,
+                source: None,
+                min_confidence: Some(*min),
+                max_confidence: Some(*max),
+                min_inclusive: true,
+                max_inclusive: *end_inclusive,
+            }),
+            QueryTerm::HasField { field, present } => {
+                let kind = match field {
+                    FieldPresence::Gps => AssetFieldKind::Gps,
+                    FieldPresence::Regions => AssetFieldKind::Regions,
+                    FieldPresence::Title => AssetFieldKind::Title,
+                    FieldPresence::Description => AssetFieldKind::Description,
+                    FieldPresence::Tags => AssetFieldKind::Tags,
+                    FieldPresence::CaptureTime => AssetFieldKind::CaptureTime,
+                    FieldPresence::Camera => AssetFieldKind::Camera,
+                    FieldPresence::Lens => AssetFieldKind::Lens,
+                    FieldPresence::ColorLabel => AssetFieldKind::ColorLabel,
+                    FieldPresence::Location => AssetFieldKind::Location,
+                    FieldPresence::PresentLocation => AssetFieldKind::PresentLocation,
+                    FieldPresence::Named(k) => AssetFieldKind::Named(TagKey::parse_user(k)?),
+                };
+                let base = Self::HasField(kind);
+                Ok(if *present {
+                    base
+                } else {
+                    Self::Not(Box::new(base))
+                })
+            }
+            QueryTerm::TypedNumberCmp {
+                namespace,
+                name,
+                op,
+                value,
+                provenance,
+            } => Ok(Self::NumberCmp {
+                key: TagKey::new(namespace, name)?,
+                op: map_op(*op),
+                value: *value,
+                provenance: provenance.map(map_prov),
+            }),
+            QueryTerm::TypedNumberRange {
+                namespace,
+                name,
+                min,
+                max,
+                end_inclusive,
+                provenance,
+            } => {
+                let key = TagKey::new(namespace, name)?;
+                let prov = provenance.map(map_prov);
+                Ok(Self::And(vec![
+                    Self::NumberCmp {
+                        key: key.clone(),
+                        op: NumberOp::Gte,
+                        value: *min,
+                        provenance: prov,
+                    },
+                    Self::NumberCmp {
+                        key,
+                        op: if *end_inclusive {
+                            NumberOp::Lte
+                        } else {
+                            NumberOp::Lt
+                        },
+                        value: *max,
+                        provenance: prov,
+                    },
+                ]))
+            }
+            QueryTerm::TypedTimestampCmp {
+                namespace,
+                name,
+                op,
+                utc_ms,
+                provenance,
+            } => Ok(Self::TimestampCmp {
+                key: TagKey::new(namespace, name)?,
+                op: map_op(*op),
+                utc_ms: *utc_ms,
+                provenance: provenance.map(map_prov),
+            }),
+            QueryTerm::TypedTimestampRange {
+                namespace,
+                name,
+                start_utc_ms,
+                end_utc_ms,
+                end_inclusive,
+                provenance,
+            } => Ok(Self::TimestampRange {
+                key: TagKey::new(namespace, name)?,
+                start_utc_ms: *start_utc_ms,
+                end_utc_ms: *end_utc_ms,
+                end_inclusive: *end_inclusive,
+                provenance: provenance.map(map_prov),
+            }),
+            QueryTerm::TypedKeyword {
+                namespace,
+                name,
+                op,
+                value,
+                subtree,
+                provenance,
+            } => {
+                let base = Self::KeywordMatch {
+                    key: TagKey::new(namespace, name)?,
+                    mode: if *subtree {
+                        KeywordMatchMode::Subtree
+                    } else {
+                        KeywordMatchMode::Exact
+                    },
+                    value: value.clone(),
+                    provenance: provenance.map(map_prov),
+                };
+                Ok(if *op == CmpOp::Neq {
+                    Self::Not(Box::new(base))
+                } else {
+                    base
+                })
+            }
+        }
+    }
+}
+
+pub(crate) fn build_asset_search_haystack(
+    asset: &Asset,
+    rows: &[ProjectedTypedTag],
+    col_names: &[String],
+) -> String {
+    let mut filenames_set = BTreeSet::new();
+    let mut locations = Vec::new();
+    for loc in &asset.locations {
+        let rel = loc.rel_path.as_str();
+        if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
+            filenames_set.insert(fname.to_owned());
+        }
+        filenames_set.insert(rel.to_owned());
+        locations.push(format!(
+            "{}/{}",
+            loc.endpoint_uri.as_str().trim_end_matches('/'),
+            rel
+        ));
+    }
+    let filenames: Vec<String> = filenames_set.into_iter().collect();
+    let mut tag_terms: Vec<String> = asset
+        .metadata
+        .tags
+        .iter()
+        .map(|t| t.as_str().replace('|', " "))
+        .collect();
+    for r in rows {
+        if r.source.is_active()
+            && matches!(r.key.namespace(), "kw" | "person" | "geo" | "semantic")
+            && let TagValue::Keyword { value } = &r.value
+        {
+            tag_terms.push(value.replace('|', " "));
+        }
+    }
+    [
+        asset.id.to_hex(),
+        filenames.join(" "),
+        asset.metadata.title.clone().unwrap_or_default(),
+        asset.metadata.description.clone().unwrap_or_default(),
+        tag_terms.join(" "),
+        col_names.join(" "),
+        locations.join(" "),
+        asset.metadata.camera_make.clone().unwrap_or_default(),
+        asset.metadata.camera_model.clone().unwrap_or_default(),
+        asset.metadata.lens.clone().unwrap_or_default(),
+    ]
+    .join(" ")
+    .to_lowercase()
 }
 
 /// Collection payload kind (`Static`, `Smart`, or `Container`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CollectionKind {
     /// Ordered list of explicit `(asset_id, variant_id)` items.
@@ -1152,7 +2946,7 @@ pub enum CollectionKind {
 }
 
 /// Hierarchical collection node resolved from [`crate::crdt::CatalogState`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Collection {
     /// Stable collection identifier.
     pub id: CollectionId,
