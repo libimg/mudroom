@@ -260,7 +260,7 @@ class VerifierDoctorTests(unittest.TestCase):
             alpha.write_text(
                 "---\n"
                 "title: Sample Alpha\n"
-                "status: draft\n"
+                "status: review\n"
                 "summary: Alpha canonical summary.\n"
                 "updated: 2026-12-30\n"
                 "---\n\n# Alpha\n",
@@ -270,7 +270,7 @@ class VerifierDoctorTests(unittest.TestCase):
             beta.write_text(
                 "---\n"
                 "title: Sample Beta\n"
-                "status: review\n"
+                "status: draft\n"
                 "summary: Beta canonical summary.\n"
                 "updated: 2026-12-30\n"
                 "---\n\n# Beta\n",
@@ -279,17 +279,17 @@ class VerifierDoctorTests(unittest.TestCase):
             rm = troot / "specs" / "README.md"
             rm_text = rm.read_text(encoding="utf-8")
             rm_text = rm_text.replace(
-                "### `review`\n\n| Spec | Summary | Updated |\n|---|---|---|",
-                "### `review`\n\n| Spec | Summary | Updated |\n|---|---|---|\n"
+                "### `draft`\n",
+                "### `draft`\n\n| Spec | Summary | Updated |\n|---|---|---|\n"
                 "| [`sample-alpha.md`](sample-alpha.md) | Alpha canonical summary. | 2026-12-30 |\n"
                 "| [`sample-beta.md`](sample-beta.md) | Stale summary text. | 2025-01-01 |\n"
-                "| [`ghost-spec.md`](ghost-spec.md) | Does not exist on disk. | 2026-12-30 |",
+                "| [`ghost-spec.md`](ghost-spec.md) | Does not exist on disk. | 2026-12-30 |\n",
             )
             rm.write_text(rm_text, encoding="utf-8")
             res = run_doctor(troot)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("specs-index-sync", res.stderr)
-            self.assertIn("`sample-alpha.md` indexed under `review` but frontmatter status is `draft`", res.stderr)
+            self.assertIn("`sample-alpha.md` indexed under `draft` but frontmatter status is `review`", res.stderr)
             self.assertIn("`sample-beta.md` summary mismatch vs frontmatter", res.stderr)
             self.assertIn("`sample-beta.md` updated mismatch", res.stderr)
             self.assertIn("indexed spec `specs/ghost-spec.md` does not exist on disk", res.stderr)
