@@ -799,6 +799,14 @@ pub enum CatalogFormat {
     Lightroom,
     /// Capture One / Phase One (`.cocatalogdb`, `.cosessiondb`, `.cos`, `.eip`, `<stem>.xmp`).
     CaptureOne,
+    /// darktable (`library.db` + `data.db` or `<file>.<ext>.xmp` + `_NN` duplicates).
+    Darktable,
+    /// digiKam (`digikam4.db` or `<file>.<ext>.xmp` / `<stem>.xmp`).
+    DigiKam,
+    /// Camera Bits Photo Mechanic (`<stem>.xmp` with IPTC stationery & `photoshop:Urgency`).
+    PhotoMechanic,
+    /// Apple Photos (`.photoslibrary` read-only or export manifest + `.xmp`/`.aae` bundle).
+    ApplePhotos,
     /// Standard `.xmp` sidecar directory or single `.xmp` file.
     Xmp,
 }
@@ -810,6 +818,10 @@ impl CatalogFormat {
             Self::Canonical => "canonical",
             Self::Lightroom => "lightroom",
             Self::CaptureOne => "capture_one",
+            Self::Darktable => "darktable",
+            Self::DigiKam => "digikam",
+            Self::PhotoMechanic => "photo_mechanic",
+            Self::ApplePhotos => "apple_photos",
             Self::Xmp => "xmp",
         }
     }
@@ -821,8 +833,20 @@ impl CatalogFormat {
             .and_then(|n| n.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
+        if lower_name == crate::apple_photos::APPLE_PHOTOS_MANIFEST_NAME {
+            return Ok(Self::ApplePhotos);
+        }
         if lower_name.ends_with(".mudroom.cat.json") || lower_name.ends_with(".json") {
             return Ok(Self::Canonical);
+        }
+        if lower_name == "library.db" {
+            return Ok(Self::Darktable);
+        }
+        if lower_name == "digikam4.db" {
+            return Ok(Self::DigiKam);
+        }
+        if lower_name == "photos.sqlite" {
+            return Ok(Self::ApplePhotos);
         }
         let ext = path
             .extension()
@@ -832,6 +856,7 @@ impl CatalogFormat {
         match ext.as_str() {
             "lrcat" => Ok(Self::Lightroom),
             "cocatalogdb" | "cosessiondb" | "cos" | "eip" => Ok(Self::CaptureOne),
+            "photoslibrary" => Ok(Self::ApplePhotos),
             "xmp" => Ok(Self::Xmp),
             _ if path.is_dir() => {
                 if let Ok(rd) = fs::read_dir(path) {
@@ -847,7 +872,21 @@ impl CatalogFormat {
                         if name.ends_with(".cocatalogdb") || name.ends_with(".cosessiondb") {
                             return Ok(Self::CaptureOne);
                         }
+                        if name == "library.db" {
+                            return Ok(Self::Darktable);
+                        }
+                        if name == "digikam4.db" {
+                            return Ok(Self::DigiKam);
+                        }
+                        if name == crate::apple_photos::APPLE_PHOTOS_MANIFEST_NAME {
+                            return Ok(Self::ApplePhotos);
+                        }
                     }
+                }
+                if path.join("database").join("Photos.sqlite").is_file()
+                    || path.join("Photos.sqlite").is_file()
+                {
+                    return Ok(Self::ApplePhotos);
                 }
                 if path.join("CaptureOne").is_dir() {
                     return Ok(Self::CaptureOne);
@@ -874,11 +913,17 @@ impl std::str::FromStr for CatalogFormat {
             "capture_one" | "capture-one" | "captureone" | "c1" | "eip" | "cos" => {
                 Ok(Self::CaptureOne)
             }
+            "darktable" | "dt" => Ok(Self::Darktable),
+            "digikam" | "digi_kam" | "digi-kam" | "dk" => Ok(Self::DigiKam),
+            "photo_mechanic" | "photo-mechanic" | "photomechanic" | "pm" => Ok(Self::PhotoMechanic),
+            "apple_photos" | "apple-photos" | "applephotos" | "photos" | "photoslibrary" => {
+                Ok(Self::ApplePhotos)
+            }
             "xmp" | "sidecar" => Ok(Self::Xmp),
             other => Err(CatalogError::invalid_field(
                 "format",
                 format!(
-                    "unknown catalog format '{other}' (expected canonical, lightroom, capture-one, or xmp)"
+                    "unknown catalog format '{other}' (expected canonical, lightroom, capture-one, darktable, digikam, photo-mechanic, apple-photos, or xmp)"
                 ),
             )),
         }
@@ -917,6 +962,12 @@ pub fn import_with_format(
         CatalogFormat::Canonical => CanonicalJsonAdapter.import(&source, opts),
         CatalogFormat::Lightroom => crate::lightroom::LightroomAdapter.import(&source, opts),
         CatalogFormat::CaptureOne => crate::capture_one::CaptureOneAdapter.import(&source, opts),
+        CatalogFormat::Darktable => crate::darktable::DarktableAdapter.import(&source, opts),
+        CatalogFormat::DigiKam => crate::digikam::DigiKamAdapter.import(&source, opts),
+        CatalogFormat::PhotoMechanic => {
+            crate::photo_mechanic::PhotoMechanicAdapter.import(&source, opts)
+        }
+        CatalogFormat::ApplePhotos => crate::apple_photos::ApplePhotosAdapter.import(&source, opts),
         CatalogFormat::Xmp => XmpSidecarAdapter.import(&source, opts),
     }
 }
@@ -936,6 +987,16 @@ pub fn export_with_format(
         }
         CatalogFormat::CaptureOne => {
             crate::capture_one::CaptureOneAdapter.export(catalog, &target, opts)
+        }
+        CatalogFormat::Darktable => {
+            crate::darktable::DarktableAdapter.export(catalog, &target, opts)
+        }
+        CatalogFormat::DigiKam => crate::digikam::DigiKamAdapter.export(catalog, &target, opts),
+        CatalogFormat::PhotoMechanic => {
+            crate::photo_mechanic::PhotoMechanicAdapter.export(catalog, &target, opts)
+        }
+        CatalogFormat::ApplePhotos => {
+            crate::apple_photos::ApplePhotosAdapter.export(catalog, &target, opts)
         }
         CatalogFormat::Xmp => XmpSidecarAdapter.export(catalog, &target, opts),
     }
@@ -957,12 +1018,25 @@ pub fn convert_catalog(
         };
         let is_foreign_db_export = matches!(
             dst_fmt,
-            CatalogFormat::Lightroom | CatalogFormat::CaptureOne | CatalogFormat::Canonical
+            CatalogFormat::Lightroom
+                | CatalogFormat::CaptureOne
+                | CatalogFormat::Darktable
+                | CatalogFormat::DigiKam
+                | CatalogFormat::ApplePhotos
+                | CatalogFormat::Canonical
         ) && dst_path.extension().and_then(|e| e.to_str()).is_some_and(
             |e| {
                 matches!(
                     e.to_ascii_lowercase().as_str(),
-                    "lrcat" | "cocatalogdb" | "cosessiondb" | "cos" | "json"
+                    "lrcat"
+                        | "cocatalogdb"
+                        | "cosessiondb"
+                        | "cos"
+                        | "db"
+                        | "sqlite"
+                        | "sqlite3"
+                        | "photoslibrary"
+                        | "json"
                 )
             },
         );

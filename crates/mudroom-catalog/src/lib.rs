@@ -3,12 +3,16 @@
 //! and bidirectional adapter/fidelity contract for Mudroom.
 
 pub mod adapter;
+pub mod apple_photos;
 pub mod capture_one;
 mod common;
 pub mod crdt;
+pub mod darktable;
+pub mod digikam;
 pub mod error;
 pub mod lightroom;
 pub mod model;
+pub mod photo_mechanic;
 pub mod xmp;
 
 pub use adapter::{
@@ -19,6 +23,10 @@ pub use adapter::{
     PickRejectPolicy, SidecarConflictPolicy, StarConversionReport, VirtualCopyPolicy,
     XmpSidecarAdapter, convert_catalog, export_with_format, import_with_format,
 };
+pub use apple_photos::{
+    APPLE_PHOTOS_MANIFEST_NAME, ApplePhotosAdapter, ApplePhotosManifest, ApplePhotosManifestAlbum,
+    ApplePhotosManifestAsset,
+};
 pub use capture_one::{
     CaptureOneAdapter, capture_one_code_from_color, capture_one_color_from_code,
 };
@@ -27,6 +35,13 @@ pub use crdt::{
     HlcClock, HlcTimestamp, LwwRegister, append_actor_event_ndjson, decode_events_ndjson,
     decode_events_ndjson_with_limit, encode_events_ndjson, read_actor_shards, write_actor_shard,
 };
+pub use darktable::{
+    DarktableAdapter, NS_DARKTABLE, darktable_code_from_color, darktable_color_from_code,
+};
+pub use digikam::{
+    DigiKamAdapter, NS_DIGIKAM, NS_MWG_RS, digikam_code_from_color, digikam_code_from_flag,
+    digikam_color_from_code, digikam_pick_from_code,
+};
 pub use error::{CatalogError, Result};
 pub use lightroom::{LightroomAdapter, NS_CRS};
 pub use model::{
@@ -34,6 +49,10 @@ pub use model::{
     CollectionRole, ColorLabel, CropRect, CurvePoint, EditDelta, Flag, GpsCoords, IptcCore,
     LocationBinding, LocationKey, Orientation, PairKey, PairKind, Rating, SmartPredicate, TagPath,
     Variant, VariantId, VariantRef,
+};
+pub use photo_mechanic::{
+    NS_PHOTOMECHANIC, PhotoMechanicAdapter, photo_mechanic_color_from_urgency,
+    photo_mechanic_urgency_from_color,
 };
 pub use xmp::{
     DEFAULT_MAX_XMP_BYTES, ForeignAttribute, SidecarConflict, SidecarNaming, SidecarResolution,

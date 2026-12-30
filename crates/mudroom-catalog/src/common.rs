@@ -7,6 +7,7 @@ use std::{
 };
 
 use mudroom_core::{AssetId, EndpointUri, RelPath};
+use roxmltree::{Document, ParsingOptions};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempDir};
@@ -19,14 +20,19 @@ use crate::{
     },
     crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock},
     error::{CatalogError, Result, read_limited_string, write_atomic},
-    model::{Asset, ColorLabel, Flag, LocationBinding, PairKey, Rating, Variant, VariantId},
+    model::{
+        Asset, ColorLabel, Flag, IptcCore, LocationBinding, PairKey, Rating, Variant, VariantId,
+    },
     xmp::{
-        DEFAULT_MAX_XMP_BYTES, ForeignAttribute, SidecarNaming, XmpSidecar,
-        resolve_sidecars_for_asset, sidecar_rel_path,
+        DEFAULT_MAX_XMP_BYTES, ForeignAttribute, NS_RDF, SidecarNaming, XmpSidecar,
+        escape_xml_attr, resolve_sidecars_for_asset, sidecar_rel_path,
     },
 };
 
 pub(crate) const PASSTHROUGH_XMP_FOREIGN_KEY: &str = "xmp_foreign";
+pub(crate) const NS_PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
+pub(crate) const NS_IPTC_CORE: &str = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+pub(crate) const NS_XMP_RIGHTS: &str = "http://ns.adobe.com/xap/1.0/rights/";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct XmpForeignEnvelope {
@@ -114,9 +120,20 @@ pub(crate) fn make_event(clock: &mut HlcClock, now_ms: i64, op: CatalogOp) -> Re
     CatalogEvent::new(clock.tick(now_ms), op)
 }
 
+pub(crate) fn non_empty_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub(crate) fn dir_endpoint_uri(path: &Path) -> Result<EndpointUri> {
-    let abs = std::path::absolute(path)
-        .map_err(|e| CatalogError::Io(format!("resolve path '{}': {e}", path.display())))?;
+    let target = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    let abs = std::path::absolute(target)
+        .map_err(|e| CatalogError::Io(format!("resolve path '{}': {e}", target.display())))?;
     let url = Url::from_file_path(&abs)
         .map_err(|()| CatalogError::InvalidPath(format!("non-URI path '{}'", abs.display())))?;
     EndpointUri::parse(url.as_str()).map_err(Into::into)
@@ -414,20 +431,34 @@ pub(crate) fn normalize_color_label_for_policy(
     }
     let label = ColorLabel::parse(trimmed)?;
     let key = label.canonical_key();
-    if target_five_color && matches!(key.as_str(), "orange" | "pink") {
+    if target_five_color
+        && matches!(
+            key.as_str(),
+            "orange" | "pink" | "magenta" | "gray" | "grey" | "black" | "white"
+        )
+    {
         match policy {
             ColorLabelPolicy::StrictFiveColor => {
-                let mapped = if key == "orange" { "Yellow" } else { "Purple" };
+                let mapped = match key.as_str() {
+                    "orange" => Some("Yellow"),
+                    "pink" | "magenta" => Some("Purple"),
+                    _ => None,
+                };
                 report.push_diagnostic(FieldDiagnostic {
                     tier: FidelityTier::Approximate,
                     field: field.to_owned(),
                     asset_id,
                     path: None,
-                    message: format!(
-                        "ColorLabelPolicy::StrictFiveColor mapped 7-color '{trimmed}' -> '{mapped}'"
-                    ),
+                    message: match mapped {
+                        Some(m) => format!(
+                            "ColorLabelPolicy::StrictFiveColor mapped '{trimmed}' -> '{m}'"
+                        ),
+                        None => format!(
+                            "ColorLabelPolicy::StrictFiveColor dropped non-5-color label '{trimmed}'"
+                        ),
+                    },
                 });
-                return Ok(Some(ColorLabel::parse(mapped)?));
+                return mapped.map(ColorLabel::parse).transpose();
             }
             ColorLabelPolicy::CanonicalVocabulary => {
                 report.push_diagnostic(FieldDiagnostic {
@@ -436,7 +467,7 @@ pub(crate) fn normalize_color_label_for_policy(
                     asset_id,
                     path: None,
                     message: format!(
-                        "7-color label '{trimmed}' preserved in xmp:Label under CanonicalVocabulary; 5-color Lightroom sets may treat it as custom"
+                        "non-5-color label '{trimmed}' preserved in xmp:Label under CanonicalVocabulary; 5-color targets may treat it as custom or unmapped"
                     ),
                 });
             }
@@ -616,6 +647,10 @@ pub(crate) fn export_assets_to_xmp_dir(
             });
         }
 
+        if asset.metadata.iptc != IptcCore::default() {
+            apply_iptc_to_sidecar(&asset.metadata.iptc, &mut sidecar);
+        }
+
         extra_decorator(asset, &mut sidecar, report)?;
 
         let xml = sidecar.to_xml_string()?;
@@ -653,6 +688,14 @@ pub(crate) fn upsert_foreign_attr(
             value: val,
         });
     }
+}
+
+pub(crate) fn remove_foreign_attr(
+    attrs: &mut Vec<ForeignAttribute>,
+    namespace: &str,
+    local_name: &str,
+) {
+    attrs.retain(|a| !(a.namespace.as_deref() == Some(namespace) && a.local_name == local_name));
 }
 
 pub(crate) struct ImportedAssetInfo {
@@ -756,6 +799,10 @@ pub(crate) fn apply_sidecar_to_state(
             asset_id,
             tag: tag.clone(),
         })?;
+    }
+
+    if let Some(iptc) = extract_iptc_from_sidecar(sidecar) {
+        apply(CatalogOp::SetIptc { asset_id, iptc })?;
     }
 
     if let Some(binding) = location {
@@ -886,7 +933,7 @@ pub(crate) fn probe_xmp_paired_media(
     xmp_rel: &RelPath,
     sidecar: &XmpSidecar,
 ) -> Result<PairedMediaProbe> {
-    let parent_dir = xmp_file.parent().unwrap_or_else(|| Path::new("."));
+    let parent_dir = non_empty_parent(xmp_file);
     let stem_name = xmp_file
         .file_stem()
         .and_then(|s| s.to_str())
@@ -980,4 +1027,279 @@ pub(crate) fn probe_xmp_paired_media(
         present: false,
         format: None,
     })
+}
+
+pub(crate) fn existing_or_master_variant(state: &CatalogState, asset_id: AssetId) -> Variant {
+    state
+        .get_asset(asset_id)
+        .and_then(|resolved| {
+            resolved
+                .variants
+                .values()
+                .find(|v| v.is_master)
+                .or_else(|| resolved.variants.values().next())
+                .cloned()
+        })
+        .unwrap_or_else(Variant::master)
+}
+
+pub(crate) fn wrap_foreign_child_xml(
+    child_xml: &str,
+    namespaces: &BTreeMap<String, String>,
+) -> String {
+    let mut open = String::from("<mudroom_wrap");
+    for (pfx, uri) in namespaces {
+        if !pfx.is_empty() && pfx != "xml" && pfx != "xmlns" {
+            open.push_str(" xmlns:");
+            open.push_str(pfx);
+            open.push_str("=\"");
+            open.push_str(&escape_xml_attr(uri));
+            open.push('"');
+        }
+    }
+    if !namespaces.contains_key("rdf") {
+        open.push_str(" xmlns:rdf=\"");
+        open.push_str(NS_RDF);
+        open.push('"');
+    }
+    open.push('>');
+    open.push_str(child_xml);
+    open.push_str("</mudroom_wrap>");
+    open
+}
+
+pub(crate) fn foreign_child_matches(
+    child_xml: &str,
+    namespaces: &BTreeMap<String, String>,
+    target_ns: &str,
+    target_local: &str,
+) -> bool {
+    let wrapped = wrap_foreign_child_xml(child_xml, namespaces);
+    let Ok(doc) = Document::parse_with_options(
+        &wrapped,
+        ParsingOptions {
+            allow_dtd: false,
+            ..ParsingOptions::default()
+        },
+    ) else {
+        return false;
+    };
+    doc.root_element()
+        .first_element_child()
+        .is_some_and(|el| el.has_tag_name((target_ns, target_local)))
+}
+
+pub(crate) fn find_foreign_child_xml<'a>(
+    sidecar: &'a XmpSidecar,
+    target_ns: &str,
+    target_local: &str,
+) -> Option<&'a str> {
+    sidecar
+        .foreign_children
+        .iter()
+        .find(|c| foreign_child_matches(c, &sidecar.namespaces, target_ns, target_local))
+        .map(String::as_str)
+}
+
+pub(crate) fn remove_foreign_children(
+    sidecar: &mut XmpSidecar,
+    target_ns: &str,
+    target_local: &str,
+) {
+    let ns_snapshot = sidecar.namespaces.clone();
+    sidecar
+        .foreign_children
+        .retain(|c| !foreign_child_matches(c, &ns_snapshot, target_ns, target_local));
+}
+
+pub(crate) fn extract_foreign_child_rdf_list(
+    sidecar: &XmpSidecar,
+    target_ns: &str,
+    target_local: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for child_xml in &sidecar.foreign_children {
+        if !foreign_child_matches(child_xml, &sidecar.namespaces, target_ns, target_local) {
+            continue;
+        }
+        let wrapped = wrap_foreign_child_xml(child_xml, &sidecar.namespaces);
+        let Ok(doc) = Document::parse_with_options(
+            &wrapped,
+            ParsingOptions {
+                allow_dtd: false,
+                ..ParsingOptions::default()
+            },
+        ) else {
+            continue;
+        };
+        let Some(el) = doc.root_element().first_element_child() else {
+            continue;
+        };
+        if let Some(container) = el.children().find(|n| {
+            n.is_element()
+                && n.tag_name().namespace() == Some(NS_RDF)
+                && matches!(n.tag_name().name(), "Seq" | "Bag" | "Alt")
+        }) {
+            for li in container
+                .children()
+                .filter(|n| n.is_element() && n.has_tag_name((NS_RDF, "li")))
+            {
+                let txt: String = li
+                    .children()
+                    .filter(|c| c.is_text())
+                    .filter_map(|c| c.text())
+                    .collect();
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        } else {
+            let txt: String = el
+                .children()
+                .filter(|c| c.is_text())
+                .filter_map(|c| c.text())
+                .collect();
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_foreign_child_text(
+    sidecar: &XmpSidecar,
+    target_ns: &str,
+    target_local: &str,
+) -> Option<String> {
+    let child_xml = find_foreign_child_xml(sidecar, target_ns, target_local)?;
+    let wrapped = wrap_foreign_child_xml(child_xml, &sidecar.namespaces);
+    let doc = Document::parse_with_options(
+        &wrapped,
+        ParsingOptions {
+            allow_dtd: false,
+            ..ParsingOptions::default()
+        },
+    )
+    .ok()?;
+    let el = doc.root_element().first_element_child()?;
+    let txt: String = el
+        .children()
+        .filter(|c| c.is_text())
+        .filter_map(|c| c.text())
+        .collect();
+    let trimmed = txt.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub(crate) fn foreign_scalar_value(sidecar: &XmpSidecar, ns: &str, local: &str) -> Option<String> {
+    sidecar
+        .foreign_attribute(ns, local)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_foreign_child_text(sidecar, ns, local))
+}
+
+pub(crate) fn extract_iptc_from_sidecar(sidecar: &XmpSidecar) -> Option<IptcCore> {
+    let rights_marked = foreign_scalar_value(sidecar, NS_XMP_RIGHTS, "Marked").and_then(|v| {
+        if v.eq_ignore_ascii_case("true") || v == "1" {
+            Some(true)
+        } else if v.eq_ignore_ascii_case("false") || v == "0" {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    let iptc = IptcCore {
+        city: foreign_scalar_value(sidecar, NS_PHOTOSHOP, "City"),
+        state: foreign_scalar_value(sidecar, NS_PHOTOSHOP, "State"),
+        country: foreign_scalar_value(sidecar, NS_PHOTOSHOP, "Country"),
+        country_code: foreign_scalar_value(sidecar, NS_IPTC_CORE, "CountryCode"),
+        credit: foreign_scalar_value(sidecar, NS_PHOTOSHOP, "Credit"),
+        source: foreign_scalar_value(sidecar, NS_PHOTOSHOP, "Source"),
+        headline: foreign_scalar_value(sidecar, NS_PHOTOSHOP, "Headline"),
+        instructions: foreign_scalar_value(sidecar, NS_PHOTOSHOP, "Instructions"),
+        rights_marked,
+    };
+    (iptc != IptcCore::default()).then_some(iptc)
+}
+
+pub(crate) fn apply_iptc_to_sidecar(iptc: &IptcCore, sidecar: &mut XmpSidecar) {
+    let mut set_ps = |local: &str, val: Option<&str>| {
+        if let Some(v) = val
+            && !v.trim().is_empty()
+        {
+            sidecar
+                .namespaces
+                .entry("photoshop".to_owned())
+                .or_insert_with(|| NS_PHOTOSHOP.to_owned());
+            remove_foreign_children(sidecar, NS_PHOTOSHOP, local);
+            upsert_foreign_attr(
+                &mut sidecar.foreign_attrs,
+                "photoshop",
+                NS_PHOTOSHOP,
+                local,
+                v.trim(),
+            );
+        }
+    };
+    set_ps("City", iptc.city.as_deref());
+    set_ps("State", iptc.state.as_deref());
+    set_ps("Country", iptc.country.as_deref());
+    set_ps("Credit", iptc.credit.as_deref());
+    set_ps("Source", iptc.source.as_deref());
+    set_ps("Headline", iptc.headline.as_deref());
+    set_ps("Instructions", iptc.instructions.as_deref());
+
+    if let Some(cc) = iptc.country_code.as_deref()
+        && !cc.trim().is_empty()
+    {
+        sidecar
+            .namespaces
+            .entry("Iptc4xmpCore".to_owned())
+            .or_insert_with(|| NS_IPTC_CORE.to_owned());
+        remove_foreign_children(sidecar, NS_IPTC_CORE, "CountryCode");
+        upsert_foreign_attr(
+            &mut sidecar.foreign_attrs,
+            "Iptc4xmpCore",
+            NS_IPTC_CORE,
+            "CountryCode",
+            cc.trim(),
+        );
+    }
+
+    if let Some(marked) = iptc.rights_marked {
+        sidecar
+            .namespaces
+            .entry("xmpRights".to_owned())
+            .or_insert_with(|| NS_XMP_RIGHTS.to_owned());
+        remove_foreign_children(sidecar, NS_XMP_RIGHTS, "Marked");
+        upsert_foreign_attr(
+            &mut sidecar.foreign_attrs,
+            "xmpRights",
+            NS_XMP_RIGHTS,
+            "Marked",
+            if marked { "True" } else { "False" },
+        );
+    }
+}
+
+pub(crate) fn collect_xmp_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut xmp_paths = Vec::new();
+    for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+        let entry = entry.map_err(|e| CatalogError::Io(e.to_string()))?;
+        if entry.file_type().is_file()
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
+        {
+            xmp_paths.push(entry.path().to_path_buf());
+        }
+    }
+    xmp_paths.sort();
+    Ok(xmp_paths)
 }

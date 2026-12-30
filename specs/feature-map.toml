@@ -695,6 +695,66 @@ l1_unit = ["crates/mudroom-catalog/tests/adapters_and_roundtrip_tests.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
+[[feature]]
+id = "catalog.darktable"
+title = "Bidirectional darktable (library.db + data.db, <file>.<ext>.xmp, _NN duplicates, multi-color & history passthrough) adapter"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/darktable.rs", "crates/mudroom-catalog/src/common.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/six_ecosystem_adapters_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "catalog.digikam"
+title = "Bidirectional digiKam (digikam4.db, <file>.<ext>.xmp, TagsList, 0..=9 ColorLabel, 0..=3 PickLabel) adapter"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/digikam.rs", "crates/mudroom-catalog/src/common.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/six_ecosystem_adapters_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "catalog.photo_mechanic"
+title = "Bidirectional Photo Mechanic (<stem>.xmp, photoshop:Urgency 0..=8, Tagged, IPTC stationery, Crop*) adapter"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/photo_mechanic.rs", "crates/mudroom-catalog/src/common.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/six_ecosystem_adapters_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "catalog.apple_photos"
+title = "Apple Photos (.photoslibrary read-only + export bundle manifest, .xmp, .aae passthrough) adapter"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/apple_photos.rs", "crates/mudroom-catalog/src/common.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/six_ecosystem_adapters_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
 # --- UI crates (mudroom-ui-core + mudroom-ui) ---
 
 [[feature]]

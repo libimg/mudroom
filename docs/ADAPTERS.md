@@ -1,6 +1,6 @@
 # Mudroom — Bidirectional Catalog & Sidecar Adapters
 
-- **Status:** Wave 1 (`mudroom-catalog` canonical CRDT, lossless `.xmp`, adapter contract) and Wave 2 (Lightroom Classic + Capture One bidirectional adapters, `ConversionPolicy`, `mudroom catalog` CLI) implemented; Wave 3 adapters (`darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos`) specified below.
+- **Status:** Wave 1 (`mudroom-catalog` canonical CRDT, lossless `.xmp`, adapter contract), Wave 2 (Lightroom Classic + Capture One bidirectional adapters, `ConversionPolicy`, `mudroom catalog` CLI), and Wave 3A (`darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos` bidirectional adapters + 6-app cross-format star-topology suite) implemented.
 - **Companion document:** [`SPEC.md`](SPEC.md).
 - **Clean-room note:** All adapters must be implemented strictly from public
   specifications (Adobe XMP Parts 1–3, IPTC Photo Metadata, MWG Guidelines,
@@ -307,3 +307,29 @@ Because no two photo-catalog ecosystems share identical data models, star-topolo
   1. Core global adjustments map to/from Mudroom `EditDelta` and are **always** tagged `FidelityTier::Approximate` in `ConversionReport` — never falsely claimed `Lossless`.
   2. Proprietary/unmapped structures (`.cos` layers/styles/LCC, `crs:` AI masks/local gradients, `darktable:history`, unmatched `.lrcat` smart collections) are preserved verbatim (`FidelityTier::Passthrough`) in `Variant.foreign_passthrough` and `XmpSidecar` foreign XML/subtrees so round-tripping back to the origin app never destroys work.
   3. **Live lock-file & `.eip` safety invariants:** Foreign SQLite catalogs open strictly `SQLITE_OPEN_READ_ONLY` and fail closed if `.lrcat-lock`, `.lrcat.lock`, `.lock`, or dirty `-wal` locks are present unless `--ignore-locks` (snapshot read-only override) is passed. Capture One `.eip` containers are inspected via `libimg-io`'s bounded `inspect_zip_*` span validator before hashing inner RAW bytes (`blake3`), rejecting path traversal, symlinks, overlap bombs, and ratio bombs.
+
+### 7. darktable Multi-Color Labels, `_NN` Duplicate Sidecars, & Verbatim `history`
+- **The mismatch:** darktable supports multiple simultaneous color labels (`darktable:colorlabels` `rdf:Seq` of `0=Red`, `1=Yellow`, `2=Green`, `3=Blue`, `4=Purple`), appends `_NN` before the extension on duplicate virtual-copy sidecars (`IMG_0001_01.CR3.xmp`), stores internal operational tags under `darktable|*`, and encodes module state as binary/hex `darktable:history` + `darktable:iop_order*` blobs.
+- **Default judgment call:**
+  1. **Multi-color collapse:** Preserve all `0..=4` codes in `Variant.foreign_passthrough["darktable_colorlabels"]` and `<darktable:colorlabels>`, map the primary (first) label to `xmp:Label`, and emit an `Approximate` diagnostic whenever `len > 1`.
+  2. **`_NN` duplicate sidecars:** On import, `<stem>_NN.<ext>.xmp` attaches as virtual copy `VariantId("dt-vNN")` on the master asset (`<stem>.<ext>`) whenever `<stem>_NN.<ext>` is not an independent physical file on disk; on export, non-master variants emit `<stem>_NN.<ext>.xmp` when `VirtualCopyPolicy::MultiVariant` is active.
+  3. **`darktable|*` & `darktable:history`:** Strip internal `darktable|*` tags from canonical `AssetMetadata.tags` (preserving them in passthrough for darktable round-trips), and preserve `darktable:history`, `darktable:masks_history`, and `darktable:iop_order*` verbatim (`FidelityTier::Passthrough`), never synthesizing binary `iop` blobs.
+
+### 8. digiKam 4-State `PickLabel` & 10-State `ColorLabel`
+- **The mismatch:** `digiKam:PickLabel` has 4 states (`0 = none`, `1 = rejected`, `2 = pending`, `3 = accepted`) whereas canonical `Flag` has 3 states (`none`, `pick`, `reject`), and `digiKam:ColorLabel` encodes `0..=9` (`0 = None`, `1 = Red`, `2 = Orange`, `3 = Yellow`, `4 = Green`, `5 = Blue`, `6 = Magenta`, `7 = Gray`, `8 = Black`, `9 = White`).
+- **Default judgment call:**
+  1. `PickLabel = 1 -> Flag::Reject`, `3 -> Flag::Pick`, `0 -> Flag::None`, and `2 (pending) -> Flag::None` with an `Approximate` diagnostic while preserving `"2"` losslessly in `Variant.foreign_passthrough["digikam_pick_label"]` and restoring `digiKam:PickLabel="2"` on export back to digiKam.
+  2. `digiKam:TagsList` (`A/B/C`) converts losslessly (`L`) to/from canonical pipe-delimited `TagPath` (`A|B|C`); physical `AlbumRoots`/`Albums` paths bind to `LocationBinding` (and optionally mirror to `Collection` under `FolderCollectionPolicy::MirrorFoldersAsCollections`).
+
+### 9. Photo Mechanic `photoshop:Urgency` (`0..=8`), `Tagged`, & `Crop*`
+- **The mismatch:** Photo Mechanic operates directly on `<stem>.xmp` sidecars with `photomechanic:Tagged` (`True`/`False` boolean), `photoshop:Urgency` / `photomechanic:ColorClass` (`0..=8`), full IPTC stationery, and `photomechanic:Crop*`.
+- **Default judgment call:**
+  1. Explicit `0..=8` urgency table: `0 = None`, `1 = Red`, `2 = Orange`, `3 = Yellow`, `4 = Green`, `5 = Blue`, `6 = Purple`, `7 = Pink`, `8 = Gray` (synced symmetrically with `xmp:Label` subject to `ColorLabelPolicy`).
+  2. `photomechanic:Tagged="True"` maps to `Flag::Pick`; `Flag::Reject` writes `Tagged="False"` + `mudroom:Flag="reject"` with an `Approximate` diagnostic because Photo Mechanic has no native reject boolean.
+  3. `photomechanic:Crop*` maps as `FidelityTier::Approximate` into `EditDelta.crop`, and unmapped `photomechanic:*` attributes (`PMVersion`, `Prefs`, etc.) stay verbatim `Passthrough`.
+
+### 10. Apple Photos Read-Only `.photoslibrary` & Export-Only Bundles
+- **The mismatch:** Apple Photos manages `.photoslibrary/database/Photos.sqlite` privately under `photolibraryd`, has no native 1–5 star ratings or color labels, uses `isFavorite` / `isHidden`, and stores non-destructive edits in opaque `.aae` envelopes.
+- **Default judgment call:**
+  1. **Never mutate `.photoslibrary`:** `Photos.sqlite` opens strictly read-only with lock checks; `ApplePhotosAdapter::export` fails closed on `.photoslibrary` or `.sqlite` targets and exports exclusively to offline bundle directories (`apple_photos_manifest.json` + `.xmp` sidecars + preserved `.aae` files).
+  2. `isFavorite` maps approximately (`A`) to/from `Flag::Pick` (or `rating >= 4` on export) and `isHidden` maps approximately (`A`) to/from `Flag::Reject`, while exact stars and color labels remain preserved in companion `.xmp` sidecars and `.aae` files pass through verbatim (`P`).
