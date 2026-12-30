@@ -8,14 +8,18 @@ use std::time::{Duration, Instant};
 
 use libimg_io::{ByteSource, MemorySource};
 use mudroom_core::{
-    AssetId, CollisionPolicy, DEFAULT_TEMPLATE, EndpointUri, EntryMeta, FastCopyMode,
-    PathTransform, PathTransformConfig, RelPath, TransferError, TransferMethod, TransferMode,
-    TransferStatus, TransportConfig,
+    AssetId, CacheTier, CollisionPolicy, CommittedTransfer, DEFAULT_TEMPLATE, EndpointUri,
+    EntryMeta, FastCopyMode, IngestFilterMode, LocationId, LocationKind, PathTransform,
+    PathTransformConfig, RelPath, ResourcePreset, TransferError, TransferMethod, TransferMode,
+    TransferStatus, TransportConfig, WatcherId, WatcherRunState, WatcherSource, WatcherSpec,
+    WatcherTriggerMode,
 };
 use mudroom_io::{
-    BatchTransferRequest, CancellationToken, FileEndpoint, HttpConfig, HttpEndpoint, ListingResult,
-    OpenedStream, STAGING_PREFIX, SeenStore, SourceEndpoint, TransferRequest, TransportEngine,
-    hash_bytes, hash_file,
+    BatchTransferRequest, CacheFetchOutcome, CacheSourceCandidate, CancellationToken, DestEndpoint,
+    EnqueueWalUpload, FileEndpoint, HttpConfig, HttpEndpoint, ListingResult, MultiSourceInput,
+    MultiSourceTransferRequest, OpenedStream, ReadThroughMediaCache, STAGING_PREFIX, SeenStore,
+    SourceEndpoint, TransferCommitObserver, TransferRequest, TransportEngine, WalUploadQueue,
+    Watcher, WatcherMountTracker, WatcherSourceInput, hash_bytes, hash_file, run_watcher_spec_once,
 };
 use tempfile::TempDir;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -888,4 +892,451 @@ fn wave3_ec4_copy_file_fast_safety_fallback_and_always() {
         .unwrap_err();
     assert!(matches!(err, TransferError::DigestMismatch(_)), "{err:?}");
     assert!(dir_entries(&bad_dst).is_empty());
+}
+
+#[test]
+fn wave2c_mn_ingest_cross_source_blake3_dedup_and_move_safety() {
+    use std::sync::Mutex;
+
+    struct RecordingObserver(Mutex<Vec<CommittedTransfer>>);
+    impl TransferCommitObserver for RecordingObserver {
+        fn on_transfer_committed(&self, commit: &CommittedTransfer) {
+            self.0.lock().unwrap().push(commit.clone());
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let card_a = dir.path().join("card_a");
+    let card_b = dir.path().join("card_b");
+    let dst1 = dir.path().join("nvme");
+    let dst2 = dir.path().join("nas");
+    fs::create_dir_all(&card_a).unwrap();
+    fs::create_dir_all(&card_b).unwrap();
+
+    let bytes_x = b"CANON-CR3-IDENTICAL-PAYLOAD-0001";
+    let bytes_y = b"CANON-CR3-UNIQUE-PAYLOAD-B--0002";
+    // Same byte length as bytes_x, different bytes (proves size bucket never falsely dedups).
+    let bytes_z = b"CANON-CR3-DIFF-HASH-SAME-LN-0003";
+    assert_eq!(bytes_x.len(), bytes_z.len());
+
+    fs::write(card_a.join("IMG_001.DNG"), bytes_x).unwrap();
+    fs::write(card_b.join("BACKUP_001.DNG"), bytes_x).unwrap();
+    fs::write(card_b.join("IMG_002.DNG"), bytes_y).unwrap();
+    fs::write(card_b.join("SAME_LEN.DNG"), bytes_z).unwrap();
+
+    let db = dir.path().join("seen.db");
+    let store = SeenStore::open(&db).unwrap();
+    let obs = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let eng = TransportEngine::new(TransportConfig::default(), Some(store))
+        .unwrap()
+        .with_commit_observer(obs.clone());
+    let tx = Arc::new(PathTransform::compile(PathTransformConfig::default()).unwrap());
+
+    let rep = eng
+        .transfer_multi_source(MultiSourceTransferRequest {
+            sources: vec![
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&card_a).unwrap()),
+                    entries: None,
+                },
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&card_b).unwrap()),
+                    entries: None,
+                },
+            ],
+            destinations: vec![
+                Arc::new(FileEndpoint::from_path(&dst1).unwrap()),
+                Arc::new(FileEndpoint::from_path(&dst2).unwrap()),
+            ],
+            transform: Arc::clone(&tx),
+            mode: TransferMode::Copy,
+            resume: false,
+        })
+        .unwrap();
+
+    assert_eq!(rep.sources_scanned, 2);
+    assert_eq!(rep.files_succeeded, 4);
+    assert_eq!(rep.files_failed, 0);
+    assert_eq!(rep.unique_blobs_transferred, 3);
+    assert_eq!(rep.deduped_duplicates, 1);
+    let expected_written = 2 * (bytes_x.len() + bytes_y.len() + bytes_z.len()) as u64;
+    assert_eq!(rep.total_dest_bytes_written, expected_written);
+
+    // Duplicate filename BACKUP_001.DNG was NOT written to destinations.
+    assert!(dst1.join("IMG_001.DNG").is_file());
+    assert!(dst2.join("IMG_001.DNG").is_file());
+    assert!(!dst1.join("BACKUP_001.DNG").exists());
+    assert!(!dst2.join("BACKUP_001.DNG").exists());
+    assert!(dst1.join("SAME_LEN.DNG").is_file());
+
+    // Observer notified for BOTH primary and deduplicated source so LocationBindings emit for both.
+    let commits = obs.0.lock().unwrap();
+    assert_eq!(commits.len(), 4);
+    assert!(
+        commits
+            .iter()
+            .any(|c| c.source_key.as_str() == "IMG_001.DNG")
+    );
+    assert!(
+        commits
+            .iter()
+            .any(|c| c.source_key.as_str() == "BACKUP_001.DNG")
+    );
+    drop(commits);
+
+    // Move safety: if one destination fails collision=fail, NEITHER primary nor duplicate is deleted.
+    let dst_ok = dir.path().join("mv_ok");
+    let dst_fail = dir.path().join("mv_fail");
+    fs::create_dir_all(&dst_fail).unwrap();
+    fs::write(dst_fail.join("IMG_001.DNG"), b"preexisting-conflict").unwrap();
+    fs::write(dst_fail.join("BACKUP_001.DNG"), b"preexisting-conflict").unwrap();
+    let fail_tx = Arc::new(
+        PathTransform::compile(PathTransformConfig {
+            collision: CollisionPolicy::Fail,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mv_fail = eng
+        .transfer_multi_source(MultiSourceTransferRequest {
+            sources: vec![
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&card_a).unwrap()),
+                    entries: None,
+                },
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&card_b).unwrap()),
+                    entries: None,
+                },
+            ],
+            destinations: vec![
+                Arc::new(FileEndpoint::from_path(&dst_ok).unwrap()),
+                Arc::new(FileEndpoint::from_path(&dst_fail).unwrap()),
+            ],
+            transform: fail_tx,
+            mode: TransferMode::Move,
+            resume: false,
+        })
+        .unwrap();
+    assert!(mv_fail.files_failed >= 1);
+    assert!(card_a.join("IMG_001.DNG").is_file());
+    assert!(card_b.join("BACKUP_001.DNG").is_file());
+
+    // Healthy M -> N Move: transfers once per unique blob, verifies all dests, then removes both sources.
+    let dst_mv1 = dir.path().join("mv1");
+    let dst_mv2 = dir.path().join("mv2");
+    let mv_ok = eng
+        .transfer_multi_source(MultiSourceTransferRequest {
+            sources: vec![
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&card_a).unwrap()),
+                    entries: None,
+                },
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&card_b).unwrap()),
+                    entries: None,
+                },
+            ],
+            destinations: vec![
+                Arc::new(FileEndpoint::from_path(&dst_mv1).unwrap()),
+                Arc::new(FileEndpoint::from_path(&dst_mv2).unwrap()),
+            ],
+            transform: tx,
+            mode: TransferMode::Move,
+            resume: false,
+        })
+        .unwrap();
+    assert_eq!(mv_ok.files_failed, 0);
+    // IMG_002.DNG and SAME_LEN.DNG already moved cleanly in mv_fail; IMG_001.DNG and BACKUP_001.DNG move now.
+    assert_eq!(mv_ok.files_succeeded, 2);
+    assert_eq!(mv_ok.deduped_duplicates, 1);
+    assert!(!card_a.join("IMG_001.DNG").exists());
+    assert!(!card_b.join("BACKUP_001.DNG").exists());
+    assert!(!card_b.join("IMG_002.DNG").exists());
+    assert!(!card_b.join("SAME_LEN.DNG").exists());
+    assert_eq!(fs::read(dst_mv1.join("IMG_001.DNG")).unwrap(), bytes_x);
+    assert_eq!(fs::read(dst_mv2.join("IMG_001.DNG")).unwrap(), bytes_x);
+}
+
+#[test]
+fn wave2c_watcher_spec_on_mount_latch_and_continuous_queued_filter_handoff() {
+    let dir = TempDir::new().unwrap();
+    let card = dir.path().join("cfexpress");
+    let dest = dir.path().join("archive");
+    fs::create_dir_all(card.join("DCIM")).unwrap();
+    fs::write(card.join("DCIM/A.CR3"), b"RAW-A").unwrap();
+    fs::write(card.join("DCIM/skip.tmp"), b"TEMP").unwrap();
+    fs::create_dir_all(card.join("OTHER")).unwrap();
+    fs::write(card.join("OTHER/B.CR3"), b"RAW-B").unwrap();
+
+    let loc_src = LocationId::parse("loc-cfexpress").unwrap();
+    let loc_dst = LocationId::parse("loc-archive").unwrap();
+    let spec = WatcherSpec {
+        id: WatcherId::parse("w-on-mount").unwrap(),
+        name: "CFexpress OnMount".to_owned(),
+        enabled: true,
+        sources: vec![WatcherSource {
+            location_id: loc_src.clone(),
+            subpath: Some(RelPath::parse("DCIM").unwrap()),
+        }],
+        trigger_mode: WatcherTriggerMode::OnMount,
+        filter_mode: IngestFilterMode::QueueHumanFilter,
+        quiescence_ms: 20,
+        poll_interval_ms: 50,
+        emit_initial: true,
+        mode: TransferMode::Copy,
+        dest_location_ids: vec![loc_dst],
+        path_transform: PathTransformConfig {
+            ignore: vec!["*.tmp".to_owned()],
+            ..Default::default()
+        },
+        stamp_ingest_tags: true,
+        resource_preset: ResourcePreset::Balanced,
+    };
+
+    let seen = SeenStore::open_in_memory().unwrap();
+    let eng =
+        Arc::new(TransportEngine::new(TransportConfig::default(), Some(seen.clone())).unwrap());
+    let dest_eps: Vec<Arc<dyn DestEndpoint>> =
+        vec![Arc::new(FileEndpoint::from_path(&dest).unwrap())];
+    let mut tracker = WatcherMountTracker::new();
+
+    // 1. Offline -> WaitingForLocation.
+    let offline_res = run_watcher_spec_once(
+        &spec,
+        &[WatcherSourceInput {
+            location_id: loc_src.clone(),
+            subpath: Some(RelPath::parse("DCIM").unwrap()),
+            online: false,
+            endpoint: None,
+        }],
+        &dest_eps,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(offline_res.run_state, WatcherRunState::WaitingForLocation);
+    assert!(offline_res.queued_for_filter.is_empty());
+
+    // 2. Mount (Offline -> Online) -> AwaitingFilter with only DCIM/A.CR3 (not skip.tmp or OTHER/B.CR3).
+    let src_ep: Arc<dyn SourceEndpoint> = Arc::new(FileEndpoint::from_path(&card).unwrap());
+    let online_input = [WatcherSourceInput {
+        location_id: loc_src.clone(),
+        subpath: Some(RelPath::parse("DCIM").unwrap()),
+        online: true,
+        endpoint: Some(Arc::clone(&src_ep)),
+    }];
+    let mount_res = run_watcher_spec_once(
+        &spec,
+        &online_input,
+        &dest_eps,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(mount_res.run_state, WatcherRunState::AwaitingFilter);
+    assert_eq!(mount_res.queued_for_filter.len(), 1);
+    assert_eq!(mount_res.queued_for_filter[0].entry.key, "DCIM/A.CR3");
+    assert!(!dest.exists(), "QueueHumanFilter must not copy before cull");
+
+    // 3. Still mounted -> latched! No duplicate re-trigger.
+    let latched_res = run_watcher_spec_once(
+        &spec,
+        &online_input,
+        &dest_eps,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(latched_res.run_state, WatcherRunState::Active);
+    assert!(latched_res.queued_for_filter.is_empty());
+
+    // 4. Unmount then remount with new file -> fires for new mount epoch.
+    let _ = run_watcher_spec_once(
+        &spec,
+        &[WatcherSourceInput {
+            location_id: loc_src.clone(),
+            subpath: Some(RelPath::parse("DCIM").unwrap()),
+            online: false,
+            endpoint: None,
+        }],
+        &dest_eps,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    fs::write(card.join("DCIM/C.CR3"), b"RAW-C").unwrap();
+    let remount_res = run_watcher_spec_once(
+        &spec,
+        &online_input,
+        &dest_eps,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(remount_res.run_state, WatcherRunState::AwaitingFilter);
+    assert_eq!(remount_res.queued_for_filter.len(), 2);
+
+    // 5. Continuous background Watcher::start_from_spec with QueueHumanFilter.
+    let cont_dir = dir.path().join("tether");
+    fs::create_dir_all(&cont_dir).unwrap();
+    let cont_ep: Arc<dyn SourceEndpoint> = Arc::new(FileEndpoint::from_path(&cont_dir).unwrap());
+    let cont_spec = WatcherSpec {
+        id: WatcherId::parse("w-cont").unwrap(),
+        name: "Tether Continuous".to_owned(),
+        trigger_mode: WatcherTriggerMode::Continuous,
+        filter_mode: IngestFilterMode::QueueHumanFilter,
+        sources: vec![WatcherSource {
+            location_id: loc_src.clone(),
+            subpath: None,
+        }],
+        ..spec
+    };
+    let handle = Watcher::start_from_spec(
+        &cont_spec,
+        &[WatcherSourceInput {
+            location_id: loc_src,
+            subpath: None,
+            online: true,
+            endpoint: Some(cont_ep),
+        }],
+        dest_eps,
+        eng,
+        seen,
+    )
+    .unwrap();
+    fs::write(cont_dir.join("TETHER_01.CR3"), b"TETHER-BYTES").unwrap();
+    let cand = handle
+        .queued_candidates()
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(cand.entry.key, "TETHER_01.CR3");
+    assert_eq!(cand.watcher_id.as_ref().unwrap().as_str(), "w-cont");
+    handle.stop();
+}
+
+#[test]
+fn wave2c_read_through_cache_lru_eviction_and_wal_upload_durability() {
+    let dir = TempDir::new().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let cache = ReadThroughMediaCache::open(&cache_dir, 250).unwrap();
+
+    let b1 = vec![1u8; 100];
+    let b2 = vec![2u8; 100];
+    let b3 = vec![3u8; 100];
+    let a1 = AssetId(blake3::hash(&b1));
+    let a2 = AssetId(blake3::hash(&b2));
+    let a3 = AssetId(blake3::hash(&b3));
+
+    // Put pinned a1, unpinned a2, unpinned a3 (total 300 > 250 -> LRU unpinned a2 evicted!).
+    cache
+        .put_bytes(a1, CacheTier::FullOriginal, &b1, true)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    cache
+        .put_bytes(a2, CacheTier::FullOriginal, &b2, false)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    cache
+        .put_bytes(a3, CacheTier::FullOriginal, &b3, false)
+        .unwrap();
+
+    assert!(cache.get(a1, CacheTier::FullOriginal).unwrap().is_some());
+    assert!(cache.get(a2, CacheTier::FullOriginal).unwrap().is_none());
+    assert!(cache.get(a3, CacheTier::FullOriginal).unwrap().is_some());
+    let st = cache.status(0).unwrap();
+    assert_eq!(st.used_bytes, 200);
+    assert_eq!(st.pinned_bytes, 100);
+
+    // Read-through fetch_or_get from SourceEndpoint & OfflineMiss behavior.
+    let remote_dir = dir.path().join("nas_share");
+    fs::create_dir_all(&remote_dir).unwrap();
+    let b4 = b"REMOTE-ORIGINAL-RAW-FILE-004";
+    let a4 = AssetId(blake3::hash(b4));
+    fs::write(remote_dir.join("R4.DNG"), b4).unwrap();
+    let remote_ep: Arc<dyn SourceEndpoint> =
+        Arc::new(FileEndpoint::from_path(&remote_dir).unwrap());
+    let cands_offline = [CacheSourceCandidate {
+        location_id: LocationId::parse("loc-nas").unwrap(),
+        location_name: "Home NAS".to_owned(),
+        kind: LocationKind::Nas,
+        endpoint: None,
+        rel_path: RelPath::parse("R4.DNG").unwrap(),
+        online: false,
+    }];
+    let miss = cache
+        .fetch_or_get(a4, CacheTier::FullOriginal, &cands_offline, None)
+        .unwrap();
+    assert!(matches!(miss, CacheFetchOutcome::OfflineMiss { .. }));
+
+    let cands_online = [CacheSourceCandidate {
+        location_id: LocationId::parse("loc-nas").unwrap(),
+        location_name: "Home NAS".to_owned(),
+        kind: LocationKind::Nas,
+        endpoint: Some(remote_ep),
+        rel_path: RelPath::parse("R4.DNG").unwrap(),
+        online: true,
+    }];
+    let fetched = cache
+        .fetch_or_get(a4, CacheTier::FullOriginal, &cands_online, None)
+        .unwrap();
+    assert!(matches!(fetched, CacheFetchOutcome::Fetched { .. }));
+    let hit = cache
+        .fetch_or_get(a4, CacheTier::FullOriginal, &cands_offline, None)
+        .unwrap();
+    assert!(matches!(hit, CacheFetchOutcome::Hit { .. }));
+
+    // WalUploadQueue durability across restart & offline->online flush.
+    let wal_db = dir.path().join("wal_queue.sqlite");
+    let local_src = dir.path().join("local_edit.xmp");
+    let wal_payload = b"<xmp>offline-edit</xmp>";
+    let wal_hash = AssetId(blake3::hash(wal_payload));
+    fs::write(&local_src, wal_payload).unwrap();
+    let dest_root = dir.path().join("offline_cloud_dest");
+    let dest_uri = EndpointUri::parse(&format!("file://{}", dest_root.display())).unwrap();
+
+    {
+        let q = WalUploadQueue::open(&wal_db).unwrap();
+        q.enqueue(EnqueueWalUpload {
+            id: Some("up-1".to_owned()),
+            source_path: local_src.clone(),
+            asset_id: Some(wal_hash),
+            dest_uri: dest_uri.clone(),
+            dest_key: RelPath::parse("2026/local_edit.xmp").unwrap(),
+            collision: CollisionPolicy::Overwrite,
+            expected_bytes: Some(wal_payload.len() as u64),
+            expected_blake3: Some(wal_hash),
+        })
+        .unwrap();
+        let eng = TransportEngine::new(TransportConfig::default(), None).unwrap();
+        let fail_flush = q
+            .flush_with(&eng, |_| {
+                Err(TransferError::Io("destination offline".into(), true))
+            })
+            .unwrap();
+        assert_eq!(fail_flush.failed, 1);
+        assert_eq!(fail_flush.remaining_pending, 1);
+    }
+
+    // Reopen queue (simulating restart) -> entry still queued and flushes once online.
+    let q2 = WalUploadQueue::open(&wal_db).unwrap();
+    let pending = q2.list_pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].attempts, 1);
+    let eng = TransportEngine::new(TransportConfig::default(), None).unwrap();
+    let ok_flush = q2
+        .flush_with(&eng, |uri| Ok(Arc::new(FileEndpoint::from_uri(uri)?)))
+        .unwrap();
+    assert_eq!(ok_flush.succeeded, 1);
+    assert_eq!(ok_flush.failed, 0);
+    assert_eq!(ok_flush.remaining_pending, 0);
+    assert_eq!(
+        fs::read(dest_root.join("2026/local_edit.xmp")).unwrap(),
+        wal_payload
+    );
 }

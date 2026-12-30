@@ -3,6 +3,7 @@
 
 #[cfg(feature = "bench")]
 pub mod bench;
+pub mod cache;
 pub mod cloud;
 pub mod endpoint;
 pub mod engine;
@@ -26,6 +27,10 @@ use mudroom_core::{
 };
 use tempfile::NamedTempFile;
 
+pub use cache::{
+    CacheEntryInfo, CacheFetchOutcome, CachePruneReport, CacheSourceCandidate, EnqueueWalUpload,
+    ReadThroughMediaCache, WalFlushReport, WalUploadQueue,
+};
 pub use cloud::{
     AzureAuth, AzureEndpoint, BoxEndpoint, CloudOptions, DropboxEndpoint, GDriveEndpoint,
     GcsEndpoint, OAuth2Cache, OAuth2Credentials, OneDriveEndpoint, S3Endpoint, SigV4Signer,
@@ -33,8 +38,8 @@ pub use cloud::{
 };
 pub use endpoint::*;
 pub use engine::{
-    BatchTransferRequest, RemotePreviewReport, TransferCommitObserver, TransferRequest,
-    TransportEngine,
+    BatchTransferRequest, MultiSourceInput, MultiSourceTransferRequest, RemotePreviewReport,
+    TransferCommitObserver, TransferRequest, TransportEngine,
 };
 pub use file::FileEndpoint;
 pub use http::{HttpConfig, HttpEndpoint, HttpUploadMode};
@@ -43,7 +48,10 @@ pub use libimg_io::{
     CancellationToken, CopyMethod, CopyReport, RateLimiterStats, SlabPoolStats, SlabPriority,
 };
 pub use nas::{SftpEndpoint, SmbEndpoint};
-pub use watcher::{QuiescenceGate, WatchConfig, Watcher, WatcherHandle};
+pub use watcher::{
+    PersistedWatcherHandle, QuiescenceGate, WatchConfig, Watcher, WatcherHandle,
+    WatcherIngestResult, WatcherMountTracker, WatcherSourceInput, run_watcher_spec_once,
+};
 
 pub const STAGING_PREFIX: &str = ".mudroom-part-";
 pub(crate) const ETAG_CHANGED: &str = "ETag changed";

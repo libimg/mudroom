@@ -1214,19 +1214,21 @@ title = "Persisted LocationRecord CRUD, OS volume UUID rebinding, offline locati
 surface = "sdk"
 category = "service"
 tier = "core_keep"
-status = "planned"
+status = "partial"
 priority = 1
 paths = [
   "specs/io-view.md",
   "crates/mudroom-catalog/src/model.rs",
+  "crates/mudroom-catalog/src/library.rs",
+  "crates/mudroom-cli/src/io.rs",
   "crates/mudroom-ui-core/src/state.rs",
 ]
 owner_ref = "crates/mudroom-catalog"
-notes = "Specified in specs/io-view.md §2-3."
+notes = "Specified in specs/io-view.md §2-3; backend CRUD, probe, scan, offline index & rebind landed in library.rs + cli/io.rs."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/library_tests.rs"]
 l2_ui = "missing"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/src/io.rs"]
 
 [[feature]]
 id = "io.catalog_bridge"
@@ -1234,20 +1236,21 @@ title = "mud io copy/move/watch asset, blake3, LocationBinding, and raw ingest|*
 surface = "sdk"
 category = "workflow"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 0
 paths = [
   "specs/io-view.md",
   "crates/mudroom-io/src/engine.rs",
+  "crates/mudroom-catalog/src/library.rs",
   "crates/mudroom-catalog/src/crdt.rs",
   "crates/mudroom-cli/src/io.rs",
 ]
 owner_ref = "crates/mudroom-io"
 notes = "Specified in specs/io-view.md §5-6."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/library_tests.rs"]
 l2_ui = "na"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/tests/library_cli.rs"]
 
 [[feature]]
 id = "io.multi_repo_and_cache"
@@ -1255,19 +1258,22 @@ title = "Git-model multi-repo RepoRemote sync (origin + mirrors, ahead/behind, a
 surface = "sdk"
 category = "service"
 tier = "core_keep"
-status = "planned"
+status = "partial"
 priority = 1
 paths = [
   "specs/io-view.md",
   "crates/mudroom-catalog/src/store.rs",
+  "crates/mudroom-catalog/src/library.rs",
   "crates/mudroom-io/src/journal.rs",
+  "crates/mudroom-io/src/cache.rs",
+  "crates/mudroom-cli/src/io.rs",
 ]
 owner_ref = "crates/mudroom-catalog"
-notes = "Specified in specs/io-view.md §4."
+notes = "Specified in specs/io-view.md §4; ReadThroughMediaCache, WalUploadQueue, ahead/behind & opportunistic_auto_sync landed in cache.rs + library.rs + cli/io.rs."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-io/tests/wave3.rs", "crates/mudroom-catalog/tests/library_tests.rs"]
 l2_ui = "missing"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/src/io.rs"]
 
 [[feature]]
 id = "io.watchers_and_mn_ingest"
@@ -1275,19 +1281,21 @@ title = "Persisted WatcherSpec CRUD (OnMount/Continuous), queued filter handoff,
 surface = "sdk"
 category = "workflow"
 tier = "core_keep"
-status = "planned"
+status = "partial"
 priority = 1
 paths = [
   "specs/io-view.md",
   "crates/mudroom-io/src/watcher.rs",
   "crates/mudroom-io/src/engine.rs",
+  "crates/mudroom-catalog/src/library.rs",
+  "crates/mudroom-cli/src/io.rs",
 ]
 owner_ref = "crates/mudroom-io"
-notes = "Specified in specs/io-view.md §5-6."
+notes = "Specified in specs/io-view.md §5-6; MultiSourceTransferRequest & persisted WatcherSpec runtime landed in engine.rs + watcher.rs + library.rs + cli/io.rs."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-io/tests/wave3.rs", "crates/mudroom-catalog/tests/library_tests.rs"]
 l2_ui = "missing"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/src/io.rs"]
 
 [[feature]]
 id = "ui.io_panel"

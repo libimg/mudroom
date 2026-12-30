@@ -1578,3 +1578,308 @@ pub struct CommittedTransfer {
     pub destinations: Vec<CommittedTransferDest>,
     pub committed_at_ms: i64,
 }
+
+/// Normalizes an OS volume UUID / volume label into a canonical comparison string.
+pub fn normalize_volume_identity(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lowered.strip_prefix("uuid:") {
+        let rest = rest.trim();
+        return (!rest.is_empty()).then(|| format!("uuid:{rest}"));
+    }
+    Some(lowered)
+}
+
+/// Normalizes a local mount path or endpoint URI prefix (collapsing trailing slashes).
+pub fn normalize_location_uri_prefix(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TransferError::InvalidUri(
+            "location prefix must not be empty".into(),
+        ));
+    }
+    if trimmed.contains("://") {
+        let ep = EndpointUri::parse(trimmed)?;
+        Ok(ep.as_str().trim_end_matches('/').to_owned())
+    } else {
+        let norm = trimmed.replace('\\', "/");
+        let ep = EndpointUri::parse(&format!("file://{norm}"))?;
+        Ok(ep.as_str().trim_end_matches('/').to_owned())
+    }
+}
+
+/// Preview/original residency tier in `ReadThroughMediaCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheTier {
+    EmbeddedPreview,
+    SmartProxy512,
+    SmartProxy2048,
+    FullOriginal,
+}
+
+impl CacheTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmbeddedPreview => "embedded_preview",
+            Self::SmartProxy512 => "smart_proxy_512",
+            Self::SmartProxy2048 => "smart_proxy_2048",
+            Self::FullOriginal => "full_original",
+        }
+    }
+
+    pub const fn ext(self) -> &'static str {
+        match self {
+            Self::EmbeddedPreview => "emb.jpg",
+            Self::SmartProxy512 => "p512.jpg",
+            Self::SmartProxy2048 => "p2048.jpg",
+            Self::FullOriginal => "orig",
+        }
+    }
+}
+serde_from_str!(CacheTier => "cache_tier");
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CacheSlotState {
+    #[default]
+    Absent,
+    Cached {
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        cached_at_ms: i64,
+    },
+    Pinned {
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        cached_at_ms: i64,
+    },
+    Streaming {
+        pct: u8,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheResidency {
+    pub embedded_preview: CacheSlotState,
+    pub smart_proxy_512: CacheSlotState,
+    pub smart_proxy_2048: CacheSlotState,
+    pub full_original: CacheSlotState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadThroughCacheStatus {
+    pub cache_root: String,
+    pub max_bytes: u64,
+    pub used_bytes: u64,
+    pub pinned_bytes: u64,
+    pub entry_count: usize,
+    pub pinned_count: usize,
+    pub pending_uploads: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalUploadStatus {
+    #[default]
+    Pending,
+    InFlight,
+    Completed,
+    Failed,
+}
+
+impl WalUploadStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InFlight => "in_flight",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+serde_from_str!(WalUploadStatus => "wal_upload_status");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalUploadRecord {
+    pub id: String,
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<AssetId>,
+    pub dest_uri: EndpointUri,
+    pub dest_key: RelPath,
+    #[serde(default)]
+    pub collision: CollisionPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_blake3: Option<AssetId>,
+    #[serde(default)]
+    pub status: WalUploadStatus,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncHealth {
+    Synced,
+    Ahead,
+    Behind,
+    Diverged,
+    Offline,
+    AuthNeeded,
+    Error,
+}
+
+impl SyncHealth {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::Ahead => "ahead",
+            Self::Behind => "behind",
+            Self::Diverged => "diverged",
+            Self::Offline => "offline",
+            Self::AuthNeeded => "auth_needed",
+            Self::Error => "error",
+        }
+    }
+}
+serde_from_str!(SyncHealth => "sync_health");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSyncStatus {
+    pub remote_name: String,
+    pub redacted_uri: String,
+    pub role: RepoRole,
+    pub auto_sync: bool,
+    pub ahead_events: usize,
+    pub behind_events: usize,
+    pub health: SyncHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WatcherRunState {
+    Active,
+    Paused,
+    WaitingForLocation,
+    AwaitingFilter,
+    Draining,
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedFilterCandidate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_id: Option<LocationId>,
+    pub source_uri: EndpointUri,
+    pub entry: EntryMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher_id: Option<WatcherId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiSourceFileReport {
+    pub source_uri: EndpointUri,
+    pub source_key: String,
+    pub bytes_read: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<AssetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deduplicated_from: Option<(EndpointUri, String)>,
+    pub source_removed: bool,
+    pub ignored: bool,
+    pub header_probed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<TransferMethod>,
+    pub destinations: Vec<DestTransferOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl MultiSourceFileReport {
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none() && self.destinations.iter().all(|d| d.status.is_done())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiSourceTransferReport {
+    pub sources_scanned: usize,
+    pub unique_blobs_transferred: usize,
+    pub deduped_duplicates: usize,
+    pub files_succeeded: usize,
+    pub files_failed: usize,
+    pub files_ignored: usize,
+    pub total_bytes_read: u64,
+    pub total_dest_bytes_written: u64,
+    pub files: Vec<MultiSourceFileReport>,
+    pub stats: TransportStats,
+}
+
+impl MultiSourceTransferReport {
+    pub fn from_files(
+        sources_scanned: usize,
+        files: Vec<MultiSourceFileReport>,
+        stats: TransportStats,
+    ) -> Self {
+        let mut rep = Self {
+            sources_scanned,
+            stats,
+            ..Default::default()
+        };
+        for f in &files {
+            match (f.ignored, f.is_ok()) {
+                (true, _) => rep.files_ignored += 1,
+                (false, true) => {
+                    rep.files_succeeded += 1;
+                    if f.deduplicated_from.is_some() {
+                        rep.deduped_duplicates += 1;
+                    } else if !f.destinations.is_empty() {
+                        rep.unique_blobs_transferred += 1;
+                    }
+                }
+                (false, false) => rep.files_failed += 1,
+            }
+            rep.total_bytes_read = rep.total_bytes_read.saturating_add(f.bytes_read);
+            for d in &f.destinations {
+                rep.total_dest_bytes_written =
+                    rep.total_dest_bytes_written.saturating_add(d.bytes_written);
+            }
+        }
+        rep.files = files;
+        rep
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiSourcePlannedItem {
+    pub source_uri: EndpointUri,
+    pub source_entry: EntryMeta,
+    pub destinations: Vec<PlannedDest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deduplicated_from: Option<(EndpointUri, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiSourceTransferPlan {
+    pub sources: Vec<EndpointUri>,
+    pub mode: TransferMode,
+    pub items: Vec<MultiSourcePlannedItem>,
+    pub skipped: Vec<PlannedSkip>,
+    pub total_known_bytes: u64,
+}

@@ -1,5 +1,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{collections::HashMap, fs, fs::File, io::Read, path::Path, thread};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    fs::File,
+    io::Read,
+    path::Path,
+    thread,
+};
 use std::{panic::AssertUnwindSafe, panic::catch_unwind, sync::Arc, sync::Mutex};
 
 use libimg_core::{ImgError, ImgResult, ResourceBudget};
@@ -39,6 +46,18 @@ pub struct BatchTransferRequest {
     pub source: Arc<dyn SourceEndpoint>,
     pub destinations: Vec<Arc<dyn DestEndpoint>>,
     pub entries: Option<Vec<EntryMeta>>,
+    pub transform: Arc<PathTransform>,
+    pub mode: TransferMode,
+    pub resume: bool,
+}
+#[derive(Clone)]
+pub struct MultiSourceInput {
+    pub source: Arc<dyn SourceEndpoint>,
+    pub entries: Option<Vec<EntryMeta>>,
+}
+pub struct MultiSourceTransferRequest {
+    pub sources: Vec<MultiSourceInput>,
+    pub destinations: Vec<Arc<dyn DestEndpoint>>,
     pub transform: Arc<PathTransform>,
     pub mode: TransferMode,
     pub resume: bool,
@@ -388,6 +407,396 @@ impl TransportEngine {
         st.rate_waits = r1.waits.saturating_sub(r0.waits);
         st.rate_wait_ns = r1.wait_ns.saturating_sub(r0.wait_ns);
         Ok(rep)
+    }
+
+    pub fn plan_multi_source(
+        &self,
+        sources: &[MultiSourceInput],
+        dests: &[EndpointUri],
+        tx: &PathTransform,
+        mode: TransferMode,
+        resume: bool,
+        probe: bool,
+    ) -> Result<MultiSourceTransferPlan> {
+        if sources.is_empty() {
+            return Err(TransferError::InvalidConfig("need >= 1 source".into()));
+        }
+        let mut src_uris = Vec::with_capacity(sources.len());
+        let mut items = Vec::new();
+        let mut skipped = Vec::new();
+        let mut total_known_bytes = 0u64;
+        let mut seen_hashes: HashMap<AssetId, (EndpointUri, String)> = HashMap::new();
+
+        for inp in sources {
+            let src_uri = inp.source.uri().clone();
+            src_uris.push(src_uri.clone());
+            let entries = match &inp.entries {
+                Some(v) => v.clone(),
+                None => list_entries(&*inp.source)?,
+            };
+            let mut todo = Vec::with_capacity(entries.len());
+            for e in entries {
+                let mut cap = None;
+                if probe
+                    && let Ok(k) = RelPath::parse(&e.key)
+                    && !tx.is_ignored(&k)
+                    && tx.needs_header_probe_for(&k)
+                {
+                    cap = Some(self.probe_reader(&mut inp.source.open_stream(&k)?.reader)?);
+                }
+                todo.push((e, cap));
+            }
+            let plan = tx.plan_batch(src_uri.clone(), dests, mode, &todo)?;
+            skipped.extend(plan.skipped);
+            for it in plan.items {
+                if resume
+                    && !dests.is_empty()
+                    && let Some(st) = &self.store
+                {
+                    let mut done = true;
+                    for d in dests {
+                        let r = st.get_transfer(&src_uri, &it.source_entry.key, d)?;
+                        done &= r.is_some_and(|r| r.is_completed_for(&it.source_entry));
+                    }
+                    if done {
+                        skipped.push(PlannedSkip {
+                            key: it.source_entry.key,
+                            reason: SkipReason::AlreadyCompleted,
+                        });
+                        continue;
+                    }
+                }
+                let dedup_from = if let Some(h) = it.source_entry.blake3 {
+                    if let Some(prev) = seen_hashes.get(&h) {
+                        Some(prev.clone())
+                    } else {
+                        seen_hashes.insert(h, (src_uri.clone(), it.source_entry.key.clone()));
+                        None
+                    }
+                } else {
+                    None
+                };
+                if dedup_from.is_none() {
+                    total_known_bytes =
+                        total_known_bytes.saturating_add(it.source_entry.size_bytes.unwrap_or(0));
+                }
+                items.push(MultiSourcePlannedItem {
+                    source_uri: src_uri.clone(),
+                    source_entry: it.source_entry,
+                    destinations: it.destinations,
+                    deduplicated_from: dedup_from,
+                });
+            }
+        }
+        skipped.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(MultiSourceTransferPlan {
+            sources: src_uris,
+            mode,
+            items,
+            skipped,
+            total_known_bytes,
+        })
+    }
+
+    pub fn transfer_multi_source(
+        &self,
+        req: MultiSourceTransferRequest,
+    ) -> Result<MultiSourceTransferReport> {
+        self.check_cancel("multi_source")?;
+        if req.sources.is_empty() {
+            return Err(TransferError::InvalidConfig("need >= 1 source".into()));
+        }
+        require_dests(&req.destinations)?;
+
+        struct CanonicalTransfer {
+            source_uri: EndpointUri,
+            source_key: String,
+            byte_len: u64,
+            destinations: Vec<DestTransferOutcome>,
+            all_dests_ok: bool,
+        }
+
+        let (s0, r0) = (self.pool.stats(), self.limiter.stats());
+        let mut seq = req.transform.config().seq_start;
+        let mut seen_sizes: HashSet<u64> = HashSet::new();
+        let mut seen_blobs: HashMap<AssetId, CanonicalTransfer> = HashMap::new();
+        let mut out_files = Vec::new();
+        let sources_scanned = req.sources.len();
+
+        for inp in &req.sources {
+            self.check_cancel("multi_source")?;
+            let mut entries = match &inp.entries {
+                Some(v) => v.clone(),
+                None => list_entries(&*inp.source)?,
+            };
+            entries.sort_by(|a, b| a.key.cmp(&b.key));
+
+            for mut entry in entries {
+                self.check_cancel("multi_source")?;
+                let src_uri = inp.source.uri().clone();
+                let Ok(src_key) = RelPath::parse(&entry.key) else {
+                    out_files.push(MultiSourceFileReport {
+                        source_uri: src_uri,
+                        source_key: entry.key,
+                        bytes_read: 0,
+                        blake3: entry.blake3,
+                        deduplicated_from: None,
+                        source_removed: false,
+                        ignored: false,
+                        header_probed: false,
+                        method: None,
+                        destinations: Vec::new(),
+                        error: Some("invalid source key".into()),
+                    });
+                    continue;
+                };
+                if req.transform.is_ignored(&src_key) {
+                    out_files.push(MultiSourceFileReport {
+                        source_uri: src_uri,
+                        source_key: entry.key,
+                        bytes_read: 0,
+                        blake3: entry.blake3,
+                        deduplicated_from: None,
+                        source_removed: false,
+                        ignored: true,
+                        header_probed: false,
+                        method: None,
+                        destinations: Vec::new(),
+                        error: None,
+                    });
+                    continue;
+                }
+
+                let cur_seq = seq;
+                seq = seq.saturating_add(1);
+
+                // Pre-bucket by byte_len: only hash ahead of transfer when we've seen the same
+                // byte_len before (or size is unknown while prior blobs exist), or when entry.blake3
+                // is already populated.
+                let might_dup = entry.blake3.is_some_and(|h| seen_blobs.contains_key(&h))
+                    || entry.size_bytes.is_some_and(|sz| seen_sizes.contains(&sz))
+                    || (entry.size_bytes.is_none() && !seen_blobs.is_empty());
+
+                let prehashed = if might_dup {
+                    match hash_source_entry(&*inp.source, &src_key, &entry) {
+                        Ok((digest, len)) => {
+                            entry.blake3 = Some(digest);
+                            entry.size_bytes = entry.size_bytes.or(Some(len));
+                            Some((digest, len))
+                        }
+                        Err(err) => {
+                            out_files.push(MultiSourceFileReport {
+                                source_uri: src_uri,
+                                source_key: entry.key,
+                                bytes_read: 0,
+                                blake3: entry.blake3,
+                                deduplicated_from: None,
+                                source_removed: false,
+                                ignored: false,
+                                header_probed: false,
+                                method: None,
+                                destinations: Vec::new(),
+                                error: Some(err.to_string()),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((digest, byte_len)) = prehashed
+                    && let Some(canon) = seen_blobs.get(&digest)
+                    && canon.all_dests_ok
+                {
+                    // Cross-source blake3 deduplication hit: never write redundant dest bytes.
+                    let dedup_dests: Vec<DestTransferOutcome> = canon
+                        .destinations
+                        .iter()
+                        .map(|d| DestTransferOutcome {
+                            dest_uri: d.dest_uri.clone(),
+                            dest_key: d.dest_key.clone(),
+                            status: TransferStatus::Skipped,
+                            bytes_written: 0,
+                            retryable: false,
+                            error: None,
+                        })
+                        .collect();
+
+                    let source_removed = if req.mode == TransferMode::Move
+                        && !matches_dest(&src_uri, &src_key, &dedup_dests)
+                    {
+                        let mut dests_verified = !req.destinations.is_empty();
+                        for (dest_ep, d_out) in req.destinations.iter().zip(&canon.destinations) {
+                            let Some(ref dk) = d_out.dest_key else {
+                                dests_verified = false;
+                                break;
+                            };
+                            match dest_ep.stat(dk) {
+                                Ok(Some(meta)) => {
+                                    if let Some(sz) = meta.size_bytes
+                                        && sz != canon.byte_len
+                                    {
+                                        dests_verified = false;
+                                        break;
+                                    }
+                                    if let Some(b3) = meta.blake3
+                                        && b3 != digest
+                                    {
+                                        dests_verified = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    dests_verified = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if dests_verified {
+                            inp.source.remove(&src_key)?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if let Some(st) = &self.store {
+                        let mut recs = Vec::with_capacity(dedup_dests.len());
+                        for d in &dedup_dests {
+                            recs.push(mk_rec(&src_uri, &entry, d, Some(digest), 1));
+                        }
+                        st.upsert_transfers(&recs)?;
+                    }
+
+                    let dedup_rep = FileTransferReport {
+                        source_key: entry.key.clone(),
+                        bytes_read: byte_len,
+                        blake3: Some(digest),
+                        source_removed,
+                        ignored: false,
+                        header_probed: false,
+                        method: None,
+                        destinations: dedup_dests.clone(),
+                        error: None,
+                    };
+                    self.notify_committed(
+                        &TransferRequest {
+                            source: Arc::clone(&inp.source),
+                            destinations: req.destinations.clone(),
+                            entry: entry.clone(),
+                            transform: Arc::clone(&req.transform),
+                            mode: req.mode,
+                            sequence: cur_seq,
+                            resume: req.resume,
+                        },
+                        &src_uri,
+                        &src_key,
+                        &entry,
+                        None,
+                        &dedup_rep,
+                    );
+
+                    out_files.push(MultiSourceFileReport {
+                        source_uri: src_uri,
+                        source_key: entry.key,
+                        bytes_read: byte_len,
+                        blake3: Some(digest),
+                        deduplicated_from: Some((
+                            canon.source_uri.clone(),
+                            canon.source_key.clone(),
+                        )),
+                        source_removed,
+                        ignored: false,
+                        header_probed: false,
+                        method: None,
+                        destinations: dedup_dests,
+                        error: None,
+                    });
+                    continue;
+                }
+
+                let one = TransferRequest {
+                    source: Arc::clone(&inp.source),
+                    destinations: req.destinations.clone(),
+                    entry: entry.clone(),
+                    transform: Arc::clone(&req.transform),
+                    mode: req.mode,
+                    sequence: cur_seq,
+                    resume: req.resume,
+                };
+                match self.run_one(one, SlabPriority::Bulk, None, None) {
+                    Ok(rep) => {
+                        let ok = rep.is_ok();
+                        let sz = entry.size_bytes.unwrap_or(rep.bytes_read);
+                        if ok && !rep.ignored {
+                            seen_sizes.insert(sz);
+                            if let Some(digest) = rep.blake3 {
+                                let all_dests_ok = !rep.destinations.is_empty()
+                                    && rep.destinations.iter().all(|d| d.status.is_done());
+                                seen_blobs
+                                    .entry(digest)
+                                    .or_insert_with(|| CanonicalTransfer {
+                                        source_uri: src_uri.clone(),
+                                        source_key: rep.source_key.clone(),
+                                        byte_len: sz,
+                                        destinations: rep.destinations.clone(),
+                                        all_dests_ok,
+                                    });
+                            }
+                        }
+                        out_files.push(MultiSourceFileReport {
+                            source_uri: src_uri,
+                            source_key: rep.source_key,
+                            bytes_read: rep.bytes_read,
+                            blake3: rep.blake3,
+                            deduplicated_from: None,
+                            source_removed: rep.source_removed,
+                            ignored: rep.ignored,
+                            header_probed: rep.header_probed,
+                            method: rep.method,
+                            destinations: rep.destinations,
+                            error: rep.error,
+                        });
+                    }
+                    Err(e) => {
+                        out_files.push(MultiSourceFileReport {
+                            source_uri: src_uri,
+                            source_key: entry.key,
+                            bytes_read: 0,
+                            blake3: entry.blake3,
+                            deduplicated_from: None,
+                            source_removed: false,
+                            ignored: false,
+                            header_probed: false,
+                            method: None,
+                            destinations: Vec::new(),
+                            error: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        let (s1, r1) = (self.pool.stats(), self.limiter.stats());
+        let stats = TransportStats {
+            slab_reuses: slab_reuses(&s1).saturating_sub(slab_reuses(&s0)),
+            peak_in_use_bytes: (s1.peak_in_use as u64).saturating_mul(s1.slab_bytes as u64),
+            total_allocated_bytes: s1.total_allocated_bytes,
+            bytes_granted: r1.bytes_granted.saturating_sub(r0.bytes_granted),
+            ops_granted: r1.ops_granted.saturating_sub(r0.ops_granted),
+            rate_waits: r1.waits.saturating_sub(r0.waits),
+            rate_wait_ns: r1.wait_ns.saturating_sub(r0.wait_ns),
+            ..Default::default()
+        };
+
+        Ok(MultiSourceTransferReport::from_files(
+            sources_scanned,
+            out_files,
+            stats,
+        ))
     }
     fn save(&self, recs: Vec<TransferRecord>, buf: Option<&RecBuf>) -> Result<()> {
         let Some(st) = &self.store else { return Ok(()) };
@@ -826,6 +1235,26 @@ fn list_entries(src: &dyn SourceEndpoint) -> Result<Vec<EntryMeta>> {
         ListingResult::Entries { entries, .. } => Ok(entries),
         ListingResult::NotModified => Ok(Vec::new()),
     }
+}
+fn hash_source_entry(
+    src: &dyn SourceEndpoint,
+    key: &RelPath,
+    entry: &EntryMeta,
+) -> Result<(AssetId, u64)> {
+    if let Some(local) = src.local_path(key) {
+        return crate::hash_file(&local).map_err(|e| io_err("hash source file", e));
+    }
+    let mut opened = src.open_stream(key)?;
+    let (digest, total) =
+        crate::hash_reader(&mut opened.reader).map_err(|e| io_err("hash source stream", e))?;
+    if let Some(exp) = entry.blake3
+        && exp != digest
+    {
+        return Err(TransferError::DigestMismatch(format!(
+            "{key}: expected {exp}, got {digest}"
+        )));
+    }
+    Ok((digest, total))
 }
 fn merge_meta(req: &EntryMeta, open: EntryMeta) -> EntryMeta {
     EntryMeta {

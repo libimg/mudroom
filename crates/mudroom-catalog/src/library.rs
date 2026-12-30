@@ -12,11 +12,15 @@ use std::{
 use mudroom_core::{
     AssetId, CommittedTransfer, EndpointScheme, EndpointUri, IndexedFileRecord, LocationId,
     LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
-    ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, TransferMode, WatcherId,
-    WatcherSpec, is_postgres_uri, parse_query, redact_uri_credentials, resolve_library_path_pure,
-    strip_uri_credentials, uri_has_inline_password,
+    ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth,
+    TransferError, TransferMode, WatcherId, WatcherSpec, is_postgres_uri,
+    normalize_location_uri_prefix, normalize_volume_identity, parse_query, redact_uri_credentials,
+    resolve_library_path_pure, strip_uri_credentials, uri_has_inline_password,
 };
-use mudroom_io::{HttpConfig, SeenStore, TransferCommitObserver};
+use mudroom_io::{
+    HttpConfig, ListingResult, ReadThroughMediaCache, SeenStore, TransferCommitObserver,
+    WalUploadQueue, open_source_with,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -360,6 +364,22 @@ impl LibraryStore {
 
     pub fn seen_store(&self) -> &SeenStore {
         &self.seen
+    }
+
+    /// Returns a [`WalUploadQueue`] sharing this `Library`'s SQLite WAL connection.
+    pub fn wal_upload_queue(&self) -> Result<WalUploadQueue> {
+        WalUploadQueue::from_shared_connection(Arc::clone(&self.conn))
+            .map_err(|e| CatalogError::Storage(e.to_string()))
+    }
+
+    /// Returns a [`ReadThroughMediaCache`] sharing this `Library`'s SQLite WAL connection.
+    pub fn read_through_cache(
+        &self,
+        cache_root: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<ReadThroughMediaCache> {
+        ReadThroughMediaCache::from_shared_connection(cache_root, max_bytes, Arc::clone(&self.conn))
+            .map_err(|e| CatalogError::Storage(e.to_string()))
     }
 
     pub fn catalog_id(&self) -> Result<String> {
@@ -790,6 +810,10 @@ impl LibraryStore {
         Ok(())
     }
 
+    pub fn upsert_watcher_spec(&self, spec: &WatcherSpec) -> Result<()> {
+        self.upsert_watcher(spec)
+    }
+
     pub fn list_watchers(&self) -> Result<Vec<WatcherSpec>> {
         let guard = self
             .conn
@@ -807,6 +831,35 @@ impl LibraryStore {
         Ok(out)
     }
 
+    pub fn list_watcher_specs(&self) -> Result<Vec<WatcherSpec>> {
+        self.list_watchers()
+    }
+
+    pub fn get_watcher_spec(&self, id: &WatcherId) -> Result<Option<WatcherSpec>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let raw: Option<String> = guard
+            .query_row(
+                "SELECT spec_json FROM watcher_specs WHERE watcher_id = ?1",
+                [id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|j| serde_json::from_str::<WatcherSpec>(&j).map_err(CatalogError::from))
+            .transpose()
+    }
+
+    pub fn set_watcher_enabled(&self, id: &WatcherId, enabled: bool) -> Result<WatcherSpec> {
+        let mut spec = self
+            .get_watcher_spec(id)?
+            .ok_or_else(|| CatalogError::NotFound(format!("watcher '{}'", id.as_str())))?;
+        spec.enabled = enabled;
+        self.upsert_watcher_spec(&spec)?;
+        Ok(spec)
+    }
+
     pub fn remove_watcher(&self, id: &WatcherId) -> Result<bool> {
         let guard = self
             .conn
@@ -817,6 +870,486 @@ impl LibraryStore {
             [id.as_str()],
         )?;
         Ok(n > 0)
+    }
+
+    pub fn delete_watcher_spec(&self, id: &WatcherId) -> Result<bool> {
+        self.remove_watcher(id)
+    }
+
+    /// Probes a registered `LocationRecord` for reachability without wiping cached `location_index`
+    /// entries when the drive/share/remote is `Offline`.
+    pub fn probe_location_presence(
+        &self,
+        id: &LocationId,
+        cfg: &MudroomConfig,
+    ) -> Result<LocationRecord> {
+        let mut loc = self
+            .get_location(id)?
+            .ok_or_else(|| CatalogError::NotFound(format!("location '{}'", id.as_str())))?;
+        let checked_ms = now_unix_ms();
+
+        if loc.redacted_uri.contains("[REDACTED]") && loc.auth_binding.is_none() {
+            loc.reachability = ReachabilityState::AuthNeeded {
+                hint: "credentials redacted; configure auth_binding env var or keychain alias"
+                    .to_owned(),
+            };
+            self.upsert_location(&loc)?;
+            return Ok(loc);
+        }
+
+        let Ok(ep) = EndpointUri::parse(&loc.redacted_uri) else {
+            loc.reachability = ReachabilityState::Offline {
+                last_seen_ms: loc.last_online_ms,
+                reason: "invalid endpoint URI".to_owned(),
+            };
+            self.upsert_location(&loc)?;
+            return Ok(loc);
+        };
+
+        let start = std::time::Instant::now();
+        if ep.scheme() == EndpointScheme::File {
+            let p_str = ep
+                .file_path_str()
+                .map_err(|e| CatalogError::Storage(e.to_string()))?;
+            let path = Path::new(&p_str);
+            if !path.exists() {
+                loc.reachability = ReachabilityState::Offline {
+                    last_seen_ms: loc.last_online_ms,
+                    reason: format!("path not mounted: {p_str}"),
+                };
+                self.upsert_location(&loc)?;
+                return Ok(loc);
+            }
+        }
+
+        let res = open_source_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas)
+            .and_then(|src| src.probe());
+        let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+
+        match res {
+            Ok(()) => {
+                loc.reachability = ReachabilityState::Online {
+                    latency_ms: Some(latency_ms),
+                    free_bytes: None,
+                    checked_at_ms: checked_ms,
+                };
+                loc.last_online_ms = Some(checked_ms);
+            }
+            Err(TransferError::Http(401 | 403, msg)) => {
+                loc.reachability = ReachabilityState::AuthNeeded {
+                    hint: redact_uri_credentials(&msg),
+                };
+            }
+            Err(err) => {
+                loc.reachability = ReachabilityState::Offline {
+                    last_seen_ms: loc.last_online_ms,
+                    reason: redact_uri_credentials(&err.to_string()),
+                };
+            }
+        }
+        self.upsert_location(&loc)?;
+        Ok(loc)
+    }
+
+    /// Scans a `LocationRecord` via `SourceEndpoint::list`, updating `location_index` and
+    /// `location_registry` counts while preserving existing cached entries if the drive is offline.
+    pub fn scan_location_index(
+        &self,
+        id: &LocationId,
+        opts: &ScanLocationOptions,
+        cfg: &MudroomConfig,
+    ) -> Result<ScanLocationReport> {
+        let mut loc = self
+            .get_location(id)?
+            .ok_or_else(|| CatalogError::NotFound(format!("location '{}'", id.as_str())))?;
+        let now_ms = now_unix_ms();
+
+        let Ok(ep) = EndpointUri::parse(&loc.redacted_uri) else {
+            loc.reachability = ReachabilityState::Offline {
+                last_seen_ms: loc.last_online_ms,
+                reason: "invalid endpoint URI".to_owned(),
+            };
+            self.upsert_location(&loc)?;
+            return Ok(ScanLocationReport {
+                location_id: id.clone(),
+                reachability: loc.reachability,
+                scanned_entries: 0,
+                missing_marked: 0,
+                not_modified: false,
+                total_indexed: loc.indexed_file_count,
+            });
+        };
+
+        if ep.scheme() == EndpointScheme::File {
+            let p_str = ep
+                .file_path_str()
+                .map_err(|e| CatalogError::Storage(e.to_string()))?;
+            if !Path::new(&p_str).exists() {
+                loc.reachability = ReachabilityState::Offline {
+                    last_seen_ms: loc.last_online_ms,
+                    reason: format!("path not mounted: {p_str}"),
+                };
+                self.upsert_location(&loc)?;
+                return Ok(ScanLocationReport {
+                    location_id: id.clone(),
+                    reachability: loc.reachability,
+                    scanned_entries: 0,
+                    missing_marked: 0,
+                    not_modified: false,
+                    total_indexed: loc.indexed_file_count,
+                });
+            }
+        }
+
+        let start = std::time::Instant::now();
+        let src = match open_source_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas) {
+            Ok(s) => s,
+            Err(err) => {
+                loc.reachability = ReachabilityState::Offline {
+                    last_seen_ms: loc.last_online_ms,
+                    reason: redact_uri_credentials(&err.to_string()),
+                };
+                self.upsert_location(&loc)?;
+                return Ok(ScanLocationReport {
+                    location_id: id.clone(),
+                    reachability: loc.reachability,
+                    scanned_entries: 0,
+                    missing_marked: 0,
+                    not_modified: false,
+                    total_indexed: loc.indexed_file_count,
+                });
+            }
+        };
+
+        let existing = self.list_indexed_files(id)?;
+        let prev_etag = if opts.use_etag {
+            existing.iter().find_map(|e| e.etag.clone())
+        } else {
+            None
+        };
+        let listing = match src.list(prev_etag.as_deref()) {
+            Ok(l) => l,
+            Err(TransferError::Http(401 | 403, msg)) => {
+                loc.reachability = ReachabilityState::AuthNeeded {
+                    hint: redact_uri_credentials(&msg),
+                };
+                self.upsert_location(&loc)?;
+                return Ok(ScanLocationReport {
+                    location_id: id.clone(),
+                    reachability: loc.reachability,
+                    scanned_entries: 0,
+                    missing_marked: 0,
+                    not_modified: false,
+                    total_indexed: loc.indexed_file_count,
+                });
+            }
+            Err(err) => {
+                loc.reachability = ReachabilityState::Offline {
+                    last_seen_ms: loc.last_online_ms,
+                    reason: redact_uri_credentials(&err.to_string()),
+                };
+                self.upsert_location(&loc)?;
+                return Ok(ScanLocationReport {
+                    location_id: id.clone(),
+                    reachability: loc.reachability,
+                    scanned_entries: 0,
+                    missing_marked: 0,
+                    not_modified: false,
+                    total_indexed: loc.indexed_file_count,
+                });
+            }
+        };
+        let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+        loc.reachability = ReachabilityState::Online {
+            latency_ms: Some(latency_ms),
+            free_bytes: None,
+            checked_at_ms: now_ms,
+        };
+        loc.last_online_ms = Some(now_ms);
+
+        match listing {
+            ListingResult::NotModified => {
+                self.upsert_location(&loc)?;
+                Ok(ScanLocationReport {
+                    location_id: id.clone(),
+                    reachability: loc.reachability,
+                    scanned_entries: 0,
+                    missing_marked: 0,
+                    not_modified: true,
+                    total_indexed: loc.indexed_file_count,
+                })
+            }
+            ListingResult::Entries { entries, etag } => {
+                let mut existing_map: BTreeMap<String, IndexedFileRecord> = existing
+                    .into_iter()
+                    .map(|r| (r.rel_path.as_str().to_owned(), r))
+                    .collect();
+                let mut upserts = Vec::with_capacity(entries.len());
+                let mut seen_keys = BTreeSet::new();
+
+                for entry in entries {
+                    let Ok(rel) = RelPath::parse(&entry.key) else {
+                        continue;
+                    };
+                    seen_keys.insert(rel.as_str().to_owned());
+                    let prev = existing_map.remove(rel.as_str());
+                    let unchanged = prev.as_ref().is_some_and(|p| {
+                        p.byte_len == entry.size_bytes && p.mtime_ns == entry.mtime_ns
+                    });
+                    let mut asset_id = entry.blake3.or_else(|| {
+                        if unchanged {
+                            prev.as_ref().and_then(|p| p.asset_id)
+                        } else {
+                            None
+                        }
+                    });
+                    if asset_id.is_none()
+                        && opts.compute_blake3
+                        && let Some(local) = src.local_path(&rel)
+                        && let Ok((h, _)) = hash_file_blake3(&local)
+                    {
+                        asset_id = Some(h);
+                    }
+                    upserts.push(IndexedFileRecord {
+                        location_id: id.clone(),
+                        rel_path: rel,
+                        byte_len: entry.size_bytes,
+                        mtime_ns: entry.mtime_ns,
+                        etag: etag.clone().or(entry.etag),
+                        asset_id,
+                        sidecar_path: prev.as_ref().and_then(|p| p.sidecar_path.clone()),
+                        sidecar_blake3: prev.as_ref().and_then(|p| p.sidecar_blake3),
+                        presence: LocationPresence::PresentLastScan,
+                        last_seen_ms: now_ms,
+                    });
+                }
+
+                let mut missing_marked = 0usize;
+                for (_, mut old) in existing_map {
+                    if !seen_keys.contains(old.rel_path.as_str()) {
+                        old.presence = if opts.prune_missing {
+                            LocationPresence::Tombstoned
+                        } else {
+                            LocationPresence::MissingOnLastScan
+                        };
+                        upserts.push(old);
+                        missing_marked += 1;
+                    }
+                }
+
+                let scanned_entries = upserts.len().saturating_sub(missing_marked);
+                self.upsert_location(&loc)?;
+                self.upsert_indexed_files(&upserts)?;
+                let refreshed = self.get_location(id)?.unwrap_or(loc);
+                Ok(ScanLocationReport {
+                    location_id: id.clone(),
+                    reachability: refreshed.reachability,
+                    scanned_entries,
+                    missing_marked,
+                    not_modified: false,
+                    total_indexed: refreshed.indexed_file_count,
+                })
+            }
+        }
+    }
+
+    /// Paginated offline path browser over `location_index` (works even when the `Location` is `Offline`).
+    pub fn list_location_index(&self, query: &LocationIndexQuery) -> Result<LocationIndexPage> {
+        let limit = query.limit.clamp(1, 1000);
+        let prefix_norm = query
+            .prefix
+            .as_deref()
+            .map(|p| p.trim().trim_matches('/').to_owned())
+            .filter(|p| !p.is_empty());
+        let search_norm = query
+            .search
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let all = self.list_indexed_files(&query.location_id)?;
+        let filtered: Vec<IndexedFileRecord> = all
+            .into_iter()
+            .filter(|rec| {
+                if !query.include_tombstoned && rec.presence == LocationPresence::Tombstoned {
+                    return false;
+                }
+                if let Some(pres) = query.presence
+                    && rec.presence != pres
+                {
+                    return false;
+                }
+                if let Some(ref pfx) = prefix_norm {
+                    let s = rec.rel_path.as_str();
+                    if s != pfx && !s.starts_with(&format!("{pfx}/")) {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = search_norm {
+                    let path_hit = rec.rel_path.as_str().to_ascii_lowercase().contains(q);
+                    let hash_hit = rec
+                        .asset_id
+                        .is_some_and(|id| id.to_hex().to_ascii_lowercase().contains(q));
+                    if !path_hit && !hash_hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = filtered.len();
+        let entries = filtered
+            .into_iter()
+            .skip(query.offset)
+            .take(limit)
+            .collect();
+        Ok(LocationIndexPage {
+            location_id: query.location_id.clone(),
+            total,
+            offset: query.offset,
+            limit,
+            entries,
+        })
+    }
+
+    /// Rebinds a Location URI prefix and/or OS volume UUID (`volume_identity`) in place,
+    /// preserving the `LocationId`, its cached `location_index` tree, and updating `CatalogState`
+    /// `LocationBinding`s.
+    pub fn rebind_location_prefix(
+        &self,
+        opts: &RebindLocationOptions,
+    ) -> Result<RebindLocationReport> {
+        let from_norm = normalize_location_uri_prefix(&opts.from_prefix)
+            .map_err(|e| CatalogError::invalid_field("from_prefix", e.to_string()))?;
+        let to_norm = normalize_location_uri_prefix(&opts.to_prefix)
+            .map_err(|e| CatalogError::invalid_field("to_prefix", e.to_string()))?;
+        let vol_norm = opts
+            .volume_identity
+            .as_deref()
+            .and_then(normalize_volume_identity);
+
+        let mut working_state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&working_state, &actor_id)?;
+
+        let mut matched_old_uris: Vec<(String, String)> =
+            vec![(from_norm.clone(), to_norm.clone())];
+        let mut locations_rebound = 0usize;
+        for mut loc in self.list_locations()? {
+            let vol_matches = vol_norm.is_some()
+                && loc
+                    .volume_identity
+                    .as_deref()
+                    .and_then(normalize_volume_identity)
+                    == vol_norm;
+            let prefix_new = rebind_uri_prefix(&loc.redacted_uri, &from_norm, &to_norm);
+            if prefix_new.is_none() && !vol_matches {
+                continue;
+            }
+            let old_uri = loc.redacted_uri.clone();
+            let new_uri = prefix_new.unwrap_or_else(|| to_norm.clone());
+            let new_ep = EndpointUri::parse(&new_uri)
+                .map_err(|e| CatalogError::invalid_field("to_prefix", e.to_string()))?;
+            loc.redacted_uri = redact_uri_credentials(new_ep.as_str());
+            loc.kind = LocationKind::from_scheme(new_ep.scheme());
+            if let Some(ref v) = vol_norm {
+                loc.volume_identity = Some(v.clone());
+            } else if let Some(ref cur_v) = loc.volume_identity {
+                loc.volume_identity = normalize_volume_identity(cur_v);
+            }
+            self.upsert_location(&loc)?;
+            locations_rebound += 1;
+            if old_uri != loc.redacted_uri {
+                matched_old_uris.push((old_uri.trim_end_matches('/').to_owned(), loc.redacted_uri));
+            }
+        }
+
+        let mut rebind_events = Vec::new();
+        let mut assets_rebound_set = BTreeSet::new();
+        let mut bindings_rebound = 0usize;
+        for asset in working_state.active_assets() {
+            for binding in &asset.locations {
+                let mut new_ep_rel: Option<(EndpointUri, RelPath)> = None;
+                for (old_p, new_p) in &matched_old_uris {
+                    if let Some(res) = rebind_endpoint_and_rel(
+                        &binding.endpoint_uri,
+                        &binding.rel_path,
+                        old_p,
+                        new_p,
+                    )? {
+                        new_ep_rel = Some(res);
+                        break;
+                    }
+                }
+                let Some((cur_ep, cur_rel)) = new_ep_rel else {
+                    continue;
+                };
+                if opts.verify && cur_ep.scheme() == EndpointScheme::File {
+                    let base = PathBuf::from(cur_ep.file_path_str()?);
+                    let target_file = join_rel_path(&base, &cur_rel);
+                    if !target_file.is_file() {
+                        return Err(CatalogError::NotFound(format!(
+                            "verify failed: rebound target '{}' does not exist",
+                            target_file.display()
+                        )));
+                    }
+                    let (got_id, _) = hash_file_blake3(&target_file)?;
+                    if got_id != asset.id {
+                        return Err(CatalogError::invalid_field(
+                            "verify",
+                            format!(
+                                "blake3 mismatch at '{}' (expected {}, got {})",
+                                target_file.display(),
+                                asset.id.short_hex_8(),
+                                got_id.short_hex_8()
+                            ),
+                        ));
+                    }
+                }
+                let mut new_binding = binding.clone();
+                new_binding.endpoint_uri = cur_ep;
+                new_binding.rel_path = cur_rel;
+                new_binding.present = true;
+
+                let rem_ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::RemoveLocation {
+                        asset_id: asset.id,
+                        key: binding.key(),
+                    },
+                )?;
+                let up_ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::UpsertLocation {
+                        asset_id: asset.id,
+                        binding: new_binding,
+                    },
+                )?;
+                rebind_events.push(rem_ev);
+                rebind_events.push(up_ev);
+                assets_rebound_set.insert(AssetKey(asset.id));
+                bindings_rebound += 1;
+            }
+        }
+        if !rebind_events.is_empty() {
+            for ev in &rebind_events {
+                working_state.apply_event(ev)?;
+            }
+            self.append_events(&rebind_events)?;
+        }
+
+        Ok(RebindLocationReport {
+            locations_rebound,
+            assets_rebound: assets_rebound_set.len(),
+            bindings_rebound,
+            events_emitted: rebind_events.len(),
+            normalized_from: from_norm,
+            normalized_to: to_norm,
+            normalized_volume_identity: vol_norm,
+        })
     }
 
     pub fn upsert_repo_remote(&self, remote: &RepoRemote) -> Result<()> {
@@ -1115,6 +1648,171 @@ impl LibraryStore {
             reports.push(rep);
         }
         Ok(reports)
+    }
+
+    /// Computes Git-model ahead/behind HLC event counts and [`SyncHealth`] for configured
+    /// [`RepoRemote`]s without mutating local or remote state.
+    pub fn repo_sync_status(
+        &self,
+        remote_name: Option<&str>,
+        cfg: &MudroomConfig,
+    ) -> Result<Vec<RepoSyncStatus>> {
+        let remotes = self.list_repo_remotes()?;
+        let selected: Vec<RepoRemoteRecord> = match remote_name {
+            Some(name) => {
+                let want = name.trim();
+                let found = remotes.into_iter().find(|r| r.remote.name == want);
+                match found {
+                    Some(r) => vec![r],
+                    None => {
+                        return Err(CatalogError::NotFound(format!("library remote '{want}'")));
+                    }
+                }
+            }
+            None => remotes,
+        };
+
+        let local_state = self.load_state()?;
+        let is_slice = self.split_parent_library_id()?.is_some();
+        let local_actor = self.actor_id()?;
+        let mut out = Vec::with_capacity(selected.len());
+
+        for rec in selected {
+            let r = &rec.remote;
+            match open_remote_hub(
+                &r.redacted_uri,
+                &r.catalog_id,
+                r.auth_env.as_deref(),
+                cfg,
+                true,
+            ) {
+                Ok((remote_store, _)) => {
+                    let remote_state = match remote_store.load_state() {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let msg = redact_uri_credentials(&err.to_string());
+                            let ahead_events = self
+                                .pull_events_since(&rec.remote_watermarks)?
+                                .into_iter()
+                                .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                                .count();
+                            out.push(RepoSyncStatus {
+                                remote_name: r.name.clone(),
+                                redacted_uri: r.redacted_uri.clone(),
+                                role: r.role,
+                                auto_sync: r.auto_sync,
+                                ahead_events,
+                                behind_events: 0,
+                                health: classify_sync_error(&msg),
+                                last_synced_ms: rec.last_synced_ms,
+                                error: Some(msg),
+                            });
+                            continue;
+                        }
+                    };
+
+                    let ahead_events = self
+                        .pull_events_since(&remote_state.actor_watermarks)?
+                        .into_iter()
+                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                        .count();
+                    let behind_events = remote_store
+                        .pull_events_since(&local_state.actor_watermarks)?
+                        .len();
+                    let health = match (ahead_events, behind_events) {
+                        (0, 0) => SyncHealth::Synced,
+                        (_, 0) => SyncHealth::Ahead,
+                        (0, _) => SyncHealth::Behind,
+                        (_, _) => SyncHealth::Diverged,
+                    };
+                    out.push(RepoSyncStatus {
+                        remote_name: r.name.clone(),
+                        redacted_uri: r.redacted_uri.clone(),
+                        role: r.role,
+                        auto_sync: r.auto_sync,
+                        ahead_events,
+                        behind_events,
+                        health,
+                        last_synced_ms: rec.last_synced_ms,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let msg = redact_uri_credentials(&err.to_string());
+                    let ahead_events = self
+                        .pull_events_since(&rec.remote_watermarks)?
+                        .into_iter()
+                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                        .count();
+                    out.push(RepoSyncStatus {
+                        remote_name: r.name.clone(),
+                        redacted_uri: r.redacted_uri.clone(),
+                        role: r.role,
+                        auto_sync: r.auto_sync,
+                        ahead_events,
+                        behind_events: 0,
+                        health: classify_sync_error(&msg),
+                        last_synced_ms: rec.last_synced_ms,
+                        error: Some(msg),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Opportunistically syncs all reachable `auto_sync = true` remotes in `priority` order,
+    /// cleanly skipping offline/unreachable remotes without failing the batch.
+    pub fn opportunistic_auto_sync(
+        &self,
+        cfg: &MudroomConfig,
+    ) -> Result<Vec<OpportunisticSyncResult>> {
+        let remotes = self.list_repo_remotes()?;
+        let mut results = Vec::new();
+        for rec in remotes {
+            if !rec.remote.auto_sync {
+                continue;
+            }
+            let name = rec.remote.name.clone();
+            if let Ok(ep) = EndpointUri::parse(&rec.remote.redacted_uri)
+                && ep.scheme() == EndpointScheme::File
+                && let Ok(p) = ep.file_path_str()
+                && !Path::new(&p).exists()
+            {
+                results.push(OpportunisticSyncResult {
+                    remote_name: name,
+                    health: SyncHealth::Offline,
+                    report: None,
+                    error: Some(format!("remote path not mounted: {p}")),
+                });
+                continue;
+            }
+            match self.mirror(Some(&name), MirrorDirection::Sync, cfg) {
+                Ok(mut reps) => {
+                    let report = reps.pop();
+                    let health = match &report {
+                        Some(r) if r.converged => SyncHealth::Synced,
+                        _ => SyncHealth::Ahead,
+                    };
+                    results.push(OpportunisticSyncResult {
+                        remote_name: name,
+                        health,
+                        report,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let msg = redact_uri_credentials(&err.to_string());
+                    results.push(OpportunisticSyncResult {
+                        remote_name: name,
+                        health: classify_sync_error(&msg),
+                        report: None,
+                        error: Some(msg),
+                    });
+                }
+            }
+        }
+        Ok(results)
     }
 
     // -------------------------------------------------------------------------
@@ -2133,6 +2831,109 @@ pub struct RepoRemoteRecord {
     pub last_synced_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ScanLocationOptions {
+    pub compute_blake3: bool,
+    pub use_etag: bool,
+    pub prune_missing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanLocationReport {
+    pub location_id: LocationId,
+    pub reachability: ReachabilityState,
+    pub scanned_entries: usize,
+    pub missing_marked: usize,
+    pub not_modified: bool,
+    pub total_indexed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocationIndexQuery {
+    pub location_id: LocationId,
+    pub prefix: Option<String>,
+    pub search: Option<String>,
+    pub presence: Option<LocationPresence>,
+    pub include_tombstoned: bool,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl LocationIndexQuery {
+    pub fn for_location(location_id: LocationId) -> Self {
+        Self {
+            location_id,
+            prefix: None,
+            search: None,
+            presence: None,
+            include_tombstoned: false,
+            offset: 0,
+            limit: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationIndexPage {
+    pub location_id: LocationId,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub entries: Vec<IndexedFileRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RebindLocationOptions {
+    pub from_prefix: String,
+    pub to_prefix: String,
+    pub volume_identity: Option<String>,
+    pub verify: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebindLocationReport {
+    pub locations_rebound: usize,
+    pub assets_rebound: usize,
+    pub bindings_rebound: usize,
+    pub events_emitted: usize,
+    pub normalized_from: String,
+    pub normalized_to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_volume_identity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpportunisticSyncResult {
+    pub remote_name: String,
+    pub health: SyncHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<MirrorSyncReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn classify_sync_error(msg: &str) -> SyncHealth {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("auth")
+        || low.contains("password")
+        || low.contains("401")
+        || low.contains("403")
+    {
+        SyncHealth::AuthNeeded
+    } else if low.contains("not found")
+        || low.contains("no such file")
+        || low.contains("connection")
+        || low.contains("timed out")
+        || low.contains("offline")
+        || low.contains("unreachable")
+        || low.contains("not mounted")
+    {
+        SyncHealth::Offline
+    } else {
+        SyncHealth::Error
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorDirection {
@@ -2389,6 +3190,12 @@ pub fn open_remote_hub(
                 LibraryStore::open(&p)?.catalog
             };
             return Ok((Box::new(store), redacted));
+        }
+        if readonly && !p.exists() {
+            return Err(CatalogError::NotFound(format!(
+                "remote path does not exist: {}",
+                p.display()
+            )));
         }
     }
 

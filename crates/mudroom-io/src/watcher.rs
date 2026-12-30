@@ -8,13 +8,19 @@ use crossbeam_channel::{
     Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError, bounded,
 };
 use mudroom_core::{
-    AssetId, EndpointUri, EntryFingerprint, EntryMeta, RelPath, Result, TransferError, WatchEvent,
-    WatchEventKind,
+    AssetId, EndpointScheme, EndpointUri, EntryFingerprint, EntryMeta, IngestFilterMode,
+    LocationId, MultiSourceTransferReport, PathTransform, QueuedFilterCandidate, RelPath, Result,
+    TransferError, WatchEvent, WatchEventKind, WatcherId, WatcherRunState, WatcherSpec,
+    WatcherTriggerMode,
 };
 use notify::event::RemoveKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use serde::{Deserialize, Serialize};
 
-use crate::{CancellationToken, FileEndpoint, ListingResult, SeenStore, SourceEndpoint, io_err};
+use crate::{
+    CancellationToken, DestEndpoint, FileEndpoint, ListingResult, MultiSourceInput,
+    MultiSourceTransferRequest, SeenStore, SourceEndpoint, TransportEngine, io_err,
+};
 
 #[derive(Debug, Clone)]
 pub struct PendingCandidate {
@@ -446,6 +452,485 @@ fn run_remote(
             saved.clone_from(&cur_etag);
         }
         stop.wait_timeout(cfg.poll_interval);
+    }
+}
+
+/// Resolved runtime source endpoint for executing a persisted [`WatcherSpec`].
+#[derive(Clone)]
+pub struct WatcherSourceInput {
+    pub location_id: LocationId,
+    pub subpath: Option<RelPath>,
+    pub online: bool,
+    pub endpoint: Option<Arc<dyn SourceEndpoint>>,
+}
+
+/// Output of evaluating or running a persisted [`WatcherSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherIngestResult {
+    pub watcher_id: WatcherId,
+    pub run_state: WatcherRunState,
+    pub queued_for_filter: Vec<QueuedFilterCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_report: Option<MultiSourceTransferReport>,
+    pub seen_skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Tracks mount-epoch state for `WatcherTriggerMode::OnMount` so an already-mounted card does
+/// not re-trigger in a loop until it goes `Offline` and mounts again.
+#[derive(Debug, Default, Clone)]
+pub struct WatcherMountTracker {
+    latched_online: HashSet<(WatcherId, LocationId)>,
+}
+
+impl WatcherMountTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_latched(&self, watcher_id: &WatcherId, location_id: &LocationId) -> bool {
+        self.latched_online
+            .contains(&(watcher_id.clone(), location_id.clone()))
+    }
+
+    /// Updates mount state for `(watcher_id, location_id)` and returns `true` only when
+    /// transitioning into `online = true` for this mount epoch.
+    pub fn observe_mount(
+        &mut self,
+        watcher_id: &WatcherId,
+        location_id: &LocationId,
+        online: bool,
+    ) -> bool {
+        let key = (watcher_id.clone(), location_id.clone());
+        if online {
+            self.latched_online.insert(key)
+        } else {
+            self.latched_online.remove(&key);
+            false
+        }
+    }
+}
+
+fn entry_matches_subpath(key: &str, subpath: Option<&RelPath>) -> bool {
+    let Some(sub) = subpath else {
+        return true;
+    };
+    let sub_str = sub.as_str();
+    key == sub_str || key.starts_with(&format!("{sub_str}/"))
+}
+
+/// Executes one evaluation sweep of a persisted [`WatcherSpec`] against its resolved sources
+/// and destinations, returning either queued `I/O -> Cull` filter candidates (`QueueHumanFilter`)
+/// or executing `M -> N` deduplicated ingest (`Immediate`).
+pub fn run_watcher_spec_once(
+    spec: &WatcherSpec,
+    sources: &[WatcherSourceInput],
+    destinations: &[Arc<dyn DestEndpoint>],
+    engine: &TransportEngine,
+    seen: &SeenStore,
+    mut mount_tracker: Option<&mut WatcherMountTracker>,
+) -> Result<WatcherIngestResult> {
+    if !spec.enabled {
+        return Ok(WatcherIngestResult {
+            watcher_id: spec.id.clone(),
+            run_state: WatcherRunState::Paused,
+            queued_for_filter: Vec::new(),
+            transfer_report: None,
+            seen_skipped: 0,
+            errors: Vec::new(),
+        });
+    }
+
+    let tx = Arc::new(PathTransform::compile(spec.path_transform.clone())?);
+    let mut online_sources = Vec::new();
+    let mut triggered_sources = Vec::new();
+    let mut errors = Vec::new();
+
+    for src in sources {
+        let is_online = src.online && src.endpoint.is_some();
+        if spec.trigger_mode == WatcherTriggerMode::OnMount {
+            let transitioned = match mount_tracker.as_deref_mut() {
+                Some(tr) => tr.observe_mount(&spec.id, &src.location_id, is_online),
+                None => is_online,
+            };
+            if is_online {
+                online_sources.push(src);
+                if transitioned {
+                    triggered_sources.push(src);
+                }
+            }
+        } else if is_online {
+            online_sources.push(src);
+            triggered_sources.push(src);
+        }
+    }
+
+    if online_sources.is_empty() {
+        return Ok(WatcherIngestResult {
+            watcher_id: spec.id.clone(),
+            run_state: WatcherRunState::WaitingForLocation,
+            queued_for_filter: Vec::new(),
+            transfer_report: None,
+            seen_skipped: 0,
+            errors,
+        });
+    }
+
+    if triggered_sources.is_empty() {
+        return Ok(WatcherIngestResult {
+            watcher_id: spec.id.clone(),
+            run_state: WatcherRunState::Active,
+            queued_for_filter: Vec::new(),
+            transfer_report: None,
+            seen_skipped: 0,
+            errors,
+        });
+    }
+
+    let mut seen_skipped = 0usize;
+    let mut queued_for_filter = Vec::new();
+    let mut immediate_inputs = Vec::new();
+
+    for src in triggered_sources {
+        let Some(ref ep) = src.endpoint else {
+            continue;
+        };
+        let uri = ep.uri();
+        let entries = match ep.list(None) {
+            Ok(ListingResult::Entries { entries, .. }) => entries,
+            Ok(ListingResult::NotModified) => Vec::new(),
+            Err(e) => {
+                errors.push(format!("{uri}: {e}"));
+                continue;
+            }
+        };
+
+        let existing_seen = seen.list_seen(uri)?;
+        let initial_unseeded = !spec.emit_initial && existing_seen.is_empty();
+        let mut to_transfer = Vec::new();
+
+        for entry in entries {
+            if !entry_matches_subpath(&entry.key, src.subpath.as_ref()) {
+                continue;
+            }
+            if let Ok(rel) = RelPath::parse(&entry.key)
+                && tx.is_ignored(&rel)
+            {
+                continue;
+            }
+            if initial_unseeded {
+                seen.upsert_seen(uri, &entry)?;
+                seen_skipped += 1;
+                continue;
+            }
+            if let Some(prev) = seen.get_seen(uri, &entry.key)?
+                && prev.fingerprint() == entry.fingerprint()
+            {
+                seen_skipped += 1;
+                continue;
+            }
+            match spec.filter_mode {
+                IngestFilterMode::QueueHumanFilter => {
+                    queued_for_filter.push(QueuedFilterCandidate {
+                        location_id: Some(src.location_id.clone()),
+                        source_uri: uri.clone(),
+                        entry,
+                        watcher_id: Some(spec.id.clone()),
+                    });
+                }
+                IngestFilterMode::Immediate => {
+                    to_transfer.push(entry);
+                }
+            }
+        }
+
+        if !to_transfer.is_empty() {
+            immediate_inputs.push(MultiSourceInput {
+                source: Arc::clone(ep),
+                entries: Some(to_transfer),
+            });
+        }
+    }
+
+    match spec.filter_mode {
+        IngestFilterMode::QueueHumanFilter => {
+            let run_state = if !errors.is_empty() && queued_for_filter.is_empty() {
+                WatcherRunState::Error {
+                    message: errors.join("; "),
+                }
+            } else if queued_for_filter.is_empty() {
+                WatcherRunState::Active
+            } else {
+                WatcherRunState::AwaitingFilter
+            };
+            Ok(WatcherIngestResult {
+                watcher_id: spec.id.clone(),
+                run_state,
+                queued_for_filter,
+                transfer_report: None,
+                seen_skipped,
+                errors,
+            })
+        }
+        IngestFilterMode::Immediate => {
+            if immediate_inputs.is_empty() {
+                let run_state = if errors.is_empty() {
+                    WatcherRunState::Active
+                } else {
+                    WatcherRunState::Error {
+                        message: errors.join("; "),
+                    }
+                };
+                return Ok(WatcherIngestResult {
+                    watcher_id: spec.id.clone(),
+                    run_state,
+                    queued_for_filter: Vec::new(),
+                    transfer_report: None,
+                    seen_skipped,
+                    errors,
+                });
+            }
+            let report = engine.transfer_multi_source(MultiSourceTransferRequest {
+                sources: immediate_inputs.clone(),
+                destinations: destinations.to_vec(),
+                transform: tx,
+                mode: spec.mode,
+                resume: true,
+            })?;
+            for f in &report.files {
+                if f.is_ok()
+                    && !f.ignored
+                    && let Some(inp) = immediate_inputs
+                        .iter()
+                        .find(|i| i.source.uri() == &f.source_uri)
+                    && let Some(entries) = &inp.entries
+                    && let Some(orig) = entries.iter().find(|e| e.key == f.source_key)
+                {
+                    let mut rec = orig.clone();
+                    rec.blake3 = f.blake3.or(rec.blake3);
+                    seen.upsert_seen(&f.source_uri, &rec)?;
+                }
+            }
+            let run_state = if report.files_failed > 0 || !errors.is_empty() {
+                WatcherRunState::Error {
+                    message: format!("{} transfer(s) failed", report.files_failed),
+                }
+            } else {
+                WatcherRunState::Active
+            };
+            Ok(WatcherIngestResult {
+                watcher_id: spec.id.clone(),
+                run_state,
+                queued_for_filter: Vec::new(),
+                transfer_report: Some(report),
+                seen_skipped,
+                errors,
+            })
+        }
+    }
+}
+
+/// Live continuous runtime handle for a persisted [`WatcherSpec`], supporting `QueueHumanFilter`
+/// handoff into `I/O -> Cull` as well as `Immediate` transfers.
+pub struct PersistedWatcherHandle {
+    watcher_id: WatcherId,
+    queued_rx: Receiver<QueuedFilterCandidate>,
+    results_rx: Receiver<WatcherIngestResult>,
+    errors_rx: Receiver<TransferError>,
+    stop: CancellationToken,
+    joins: Vec<JoinHandle<()>>,
+    inner_handles: Vec<WatcherHandle>,
+}
+
+impl PersistedWatcherHandle {
+    pub const fn watcher_id(&self) -> &WatcherId {
+        &self.watcher_id
+    }
+
+    pub const fn queued_candidates(&self) -> &Receiver<QueuedFilterCandidate> {
+        &self.queued_rx
+    }
+
+    pub const fn results(&self) -> &Receiver<WatcherIngestResult> {
+        &self.results_rx
+    }
+
+    pub const fn errors(&self) -> &Receiver<TransferError> {
+        &self.errors_rx
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.cancel();
+        self.inner_handles.clear();
+        for j in self.joins.drain(..) {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for PersistedWatcherHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+impl Watcher {
+    /// Starts a live continuous runtime for a persisted [`WatcherSpec`].
+    pub fn start_from_spec(
+        spec: &WatcherSpec,
+        sources: &[WatcherSourceInput],
+        destinations: Vec<Arc<dyn DestEndpoint>>,
+        engine: Arc<TransportEngine>,
+        seen: SeenStore,
+    ) -> Result<PersistedWatcherHandle> {
+        let tx = Arc::new(PathTransform::compile(spec.path_transform.clone())?);
+        let wcfg = WatchConfig {
+            quiescence: Duration::from_millis(spec.quiescence_ms.max(10)),
+            poll_interval: Duration::from_millis(spec.poll_interval_ms.max(50)),
+            check_interval: Duration::from_millis(25),
+            channel_capacity: 256,
+            emit_initial: spec.emit_initial,
+        };
+        let (queued_tx, queued_rx) = bounded(512);
+        let (results_tx, results_rx) = bounded(128);
+        let (errors_tx, errors_rx) = bounded(64);
+        let stop = CancellationToken::new();
+        let mut joins = Vec::new();
+        let mut inner_handles = Vec::new();
+
+        if spec.enabled {
+            for src in sources {
+                if !src.online {
+                    continue;
+                }
+                let Some(ref ep) = src.endpoint else {
+                    continue;
+                };
+                let handle = if ep.uri().scheme() == EndpointScheme::File {
+                    let fe = Arc::new(FileEndpoint::from_uri(ep.uri())?);
+                    Watcher::start_local(fe, wcfg, seen.clone())?
+                } else {
+                    Watcher::start_remote(Arc::clone(ep), wcfg, seen.clone())?
+                };
+                let ev_rx = handle.events().clone();
+                let err_rx = handle.errors().clone();
+                inner_handles.push(handle);
+
+                let stop_c = stop.clone();
+                let spec_c = spec.clone();
+                let loc_id = src.location_id.clone();
+                let subpath = src.subpath.clone();
+                let ep_c = Arc::clone(ep);
+                let dests_c = destinations.clone();
+                let eng_c = Arc::clone(&engine);
+                let seen_c = seen.clone();
+                let tx_c = Arc::clone(&tx);
+                let qtx = queued_tx.clone();
+                let rtx = results_tx.clone();
+                let etx = errors_tx.clone();
+
+                let j = thread::Builder::new()
+                    .name(format!("mudroom-spec-watch-{}", spec.id))
+                    .spawn(move || {
+                        while !stop_c.is_cancelled() {
+                            while let Ok(e) = err_rx.try_recv() {
+                                let _ = etx.try_send(e);
+                            }
+                            match ev_rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(ev) => {
+                                    if ev.kind == WatchEventKind::Removed {
+                                        let _ = seen_c.remove_seen(&ev.source, &ev.entry.key);
+                                        continue;
+                                    }
+                                    if !entry_matches_subpath(&ev.entry.key, subpath.as_ref()) {
+                                        continue;
+                                    }
+                                    if let Ok(rel) = RelPath::parse(&ev.entry.key)
+                                        && tx_c.is_ignored(&rel)
+                                    {
+                                        continue;
+                                    }
+                                    match spec_c.filter_mode {
+                                        IngestFilterMode::QueueHumanFilter => {
+                                            let cand = QueuedFilterCandidate {
+                                                location_id: Some(loc_id.clone()),
+                                                source_uri: ev.source,
+                                                entry: ev.entry,
+                                                watcher_id: Some(spec_c.id.clone()),
+                                            };
+                                            let _ = qtx.try_send(cand.clone());
+                                            let _ = rtx.try_send(WatcherIngestResult {
+                                                watcher_id: spec_c.id.clone(),
+                                                run_state: WatcherRunState::AwaitingFilter,
+                                                queued_for_filter: vec![cand],
+                                                transfer_report: None,
+                                                seen_skipped: 0,
+                                                errors: Vec::new(),
+                                            });
+                                        }
+                                        IngestFilterMode::Immediate => {
+                                            let res = eng_c.transfer_multi_source(
+                                                MultiSourceTransferRequest {
+                                                    sources: vec![MultiSourceInput {
+                                                        source: Arc::clone(&ep_c),
+                                                        entries: Some(vec![ev.entry.clone()]),
+                                                    }],
+                                                    destinations: dests_c.clone(),
+                                                    transform: Arc::clone(&tx_c),
+                                                    mode: spec_c.mode,
+                                                    resume: true,
+                                                },
+                                            );
+                                            match res {
+                                                Ok(rep) => {
+                                                    if rep.files_failed == 0 {
+                                                        let mut e = ev.entry;
+                                                        e.blake3 = rep
+                                                            .files
+                                                            .first()
+                                                            .and_then(|f| f.blake3)
+                                                            .or(e.blake3);
+                                                        let _ = seen_c.upsert_seen(&ev.source, &e);
+                                                    }
+                                                    let _ = rtx.try_send(WatcherIngestResult {
+                                                        watcher_id: spec_c.id.clone(),
+                                                        run_state: WatcherRunState::Active,
+                                                        queued_for_filter: Vec::new(),
+                                                        transfer_report: Some(rep),
+                                                        seen_skipped: 0,
+                                                        errors: Vec::new(),
+                                                    });
+                                                }
+                                                Err(err) => {
+                                                    let _ = etx.try_send(err);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    })
+                    .map_err(|e| io_err("spawn persisted watcher", e))?;
+                joins.push(j);
+            }
+        }
+
+        Ok(PersistedWatcherHandle {
+            watcher_id: spec.id.clone(),
+            queued_rx,
+            results_rx,
+            errors_rx,
+            stop,
+            joins,
+            inner_handles,
+        })
     }
 }
 

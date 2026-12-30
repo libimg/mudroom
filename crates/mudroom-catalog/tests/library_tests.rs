@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
+use mudroom_catalog::library::{LocationIndexQuery, RebindLocationOptions, ScanLocationOptions};
 use mudroom_catalog::{
     ActorId, CatalogError, CatalogEvent, CatalogOp, CollectionId, CollectionKind, CollectionRole,
     EditConflictPolicy, HlcClock, LibraryInitOptions, LibraryMergeOptions, LibraryMigrateOptions,
@@ -13,9 +14,12 @@ use mudroom_core::{
     AssetId, EndpointUri, IndexedFileRecord, LocationId, LocationKind, LocationPresence,
     LocationRecord, LocationRole, LocationUsageRole, MudroomConfig, PathTransform,
     PathTransformConfig, ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole,
-    TransferMode, WatcherId, WatcherSource, WatcherSpec, resolve_library_path_pure,
+    SyncHealth, TransferMode, WatcherId, WatcherSource, WatcherSpec, resolve_library_path_pure,
 };
-use mudroom_io::{BatchTransferRequest, FileEndpoint, TransportEngine};
+use mudroom_io::{
+    BatchTransferRequest, FileEndpoint, MultiSourceInput, MultiSourceTransferRequest,
+    TransportEngine,
+};
 use tempfile::TempDir;
 
 fn ev(clock: &mut HlcClock, wall_ms: i64, op: CatalogOp) -> CatalogEvent {
@@ -1286,4 +1290,345 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
         dry_run: false,
     });
     assert!(same_err.is_err());
+}
+
+#[test]
+fn wave2c_offline_location_index_browse_probe_and_volume_rebind() {
+    let dir = TempDir::new().unwrap();
+    let cfg = MudroomConfig::default();
+    let lib = LibraryStore::open(dir.path().join("lib.sqlite")).unwrap();
+
+    let vol_old = dir.path().join("Volumes_CARD_A");
+    fs::create_dir_all(vol_old.join("2026")).unwrap();
+    let raw_a = b"CARD-A-RAW-001";
+    let raw_b = b"CARD-A-RAW-002";
+    let aid_a = AssetId(blake3::hash(raw_a));
+    fs::write(vol_old.join("2026/IMG_001.CR3"), raw_a).unwrap();
+    fs::write(vol_old.join("2026/IMG_002.CR3"), raw_b).unwrap();
+    fs::write(vol_old.join("README.txt"), b"notes").unwrap();
+
+    let loc_id = LocationId::parse("loc-card-a").unwrap();
+    let old_uri = format!("file://{}", vol_old.display());
+    lib.upsert_location(&LocationRecord {
+        id: loc_id.clone(),
+        name: "CFexpress Card A".to_owned(),
+        kind: LocationKind::RemovableMedia,
+        redacted_uri: old_uri.clone(),
+        volume_identity: Some("UUID:ABCD-1234".to_owned()),
+        role: LocationUsageRole::SourceOnly,
+        auth_binding: None,
+        reachability: ReachabilityState::Offline {
+            last_seen_ms: None,
+            reason: "initial".to_owned(),
+        },
+        last_online_ms: None,
+        indexed_file_count: 0,
+        indexed_total_bytes: 0,
+    })
+    .unwrap();
+
+    let scan = lib
+        .scan_location_index(
+            &loc_id,
+            &ScanLocationOptions {
+                compute_blake3: true,
+                use_etag: true,
+                prune_missing: false,
+            },
+            &cfg,
+        )
+        .unwrap();
+    assert!(matches!(
+        scan.reachability,
+        ReachabilityState::Online { .. }
+    ));
+    assert_eq!(scan.scanned_entries, 3);
+    assert_eq!(scan.total_indexed, 3);
+
+    // Attach a CatalogState LocationBinding for IMG_001.CR3 so we verify rebind updates Catalog too.
+    let (mut clk, now_ms) = lib.next_clock().unwrap();
+    lib.append_events(&[
+        ev(
+            &mut clk,
+            now_ms,
+            CatalogOp::UpsertAsset {
+                asset_id: aid_a,
+                byte_len: Some(raw_a.len() as u64),
+                format: Some("CR3".to_owned()),
+                pair_key: None,
+            },
+        ),
+        ev(
+            &mut clk,
+            now_ms,
+            CatalogOp::UpsertLocation {
+                asset_id: aid_a,
+                binding: mudroom_catalog::LocationBinding {
+                    endpoint_uri: EndpointUri::parse(&old_uri).unwrap(),
+                    rel_path: RelPath::parse("2026/IMG_001.CR3").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(raw_a.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        ),
+    ])
+    .unwrap();
+
+    // Paginated browse works with prefix & search.
+    let page1 = lib
+        .list_location_index(&LocationIndexQuery {
+            location_id: loc_id.clone(),
+            prefix: Some("2026".to_owned()),
+            search: None,
+            presence: None,
+            include_tombstoned: false,
+            offset: 0,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(page1.total, 2);
+    assert_eq!(page1.entries.len(), 1);
+    assert_eq!(page1.entries[0].rel_path.as_str(), "2026/IMG_001.CR3");
+    assert_eq!(page1.entries[0].asset_id, Some(aid_a));
+
+    // Unmount drive -> probe marks Offline WITHOUT wiping cached location_index entries!
+    let vol_new = dir.path().join("media_user_CARD_A");
+    fs::rename(&vol_old, &vol_new).unwrap();
+    let probed_off = lib.probe_location_presence(&loc_id, &cfg).unwrap();
+    assert!(matches!(
+        probed_off.reachability,
+        ReachabilityState::Offline { .. }
+    ));
+    assert_eq!(probed_off.indexed_file_count, 3);
+    let offline_browse = lib
+        .list_location_index(&LocationIndexQuery::for_location(loc_id.clone()))
+        .unwrap();
+    assert_eq!(offline_browse.total, 3);
+
+    // Rebind via normalized volume UUID & new mount prefix + verify blake3.
+    let new_uri = format!("file://{}", vol_new.display());
+    let rebind = lib
+        .rebind_location_prefix(&RebindLocationOptions {
+            from_prefix: format!("{}/", vol_old.display()),
+            to_prefix: format!("{}/", vol_new.display()),
+            volume_identity: Some("  uuid:abcd-1234  ".to_owned()),
+            verify: true,
+        })
+        .unwrap();
+    assert_eq!(rebind.locations_rebound, 1);
+    assert_eq!(rebind.assets_rebound, 1);
+    assert_eq!(rebind.bindings_rebound, 1);
+    assert_eq!(
+        rebind.normalized_volume_identity.as_deref(),
+        Some("uuid:abcd-1234")
+    );
+
+    let probed_on = lib.probe_location_presence(&loc_id, &cfg).unwrap();
+    assert!(matches!(
+        probed_on.reachability,
+        ReachabilityState::Online { .. }
+    ));
+    assert_eq!(probed_on.redacted_uri, new_uri);
+    assert_eq!(
+        lib.list_location_index(&LocationIndexQuery::for_location(loc_id))
+            .unwrap()
+            .total,
+        3
+    );
+    let rebound_asset = lib.load_state().unwrap().get_asset(aid_a).unwrap();
+    assert_eq!(rebound_asset.locations.len(), 1);
+    assert_eq!(rebound_asset.locations[0].endpoint_uri.as_str(), new_uri);
+}
+
+#[test]
+fn wave2c_repo_remote_ahead_behind_opportunistic_auto_sync_and_mn_reconcile() {
+    let dir = TempDir::new().unwrap();
+    let cfg = MudroomConfig::default();
+
+    let local = LibraryStore::init(
+        dir.path().join("local.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("studio".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("laptop").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    let hub_path = dir.path().join("hub.sqlite");
+    let hub = LibraryStore::init(
+        &hub_path,
+        LibraryInitOptions {
+            catalog_id: Some("studio".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("hub").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+
+    local
+        .upsert_repo_remote(&RepoRemote {
+            name: "origin".to_owned(),
+            catalog_id: "studio".to_owned(),
+            kind: RepoBackendKind::SqliteReplica,
+            redacted_uri: format!("file://{}", hub_path.display()),
+            auth_env: None,
+            role: RepoRole::PrimaryHub,
+            auto_sync: true,
+            priority: 10,
+        })
+        .unwrap();
+    local
+        .upsert_repo_remote(&RepoRemote {
+            name: "offline-nas".to_owned(),
+            catalog_id: "studio".to_owned(),
+            kind: RepoBackendKind::TransportBundle,
+            redacted_uri: format!("file://{}/missing-nas-bundle", dir.path().display()),
+            auth_env: None,
+            role: RepoRole::ReadWriteMirror,
+            auto_sync: true,
+            priority: 20,
+        })
+        .unwrap();
+
+    // Local emits 1 event -> Ahead=1, Behind=0.
+    let aid1 = AssetId(blake3::hash(b"LOCAL-ASSET-1"));
+    let (mut clk_l, now_ms) = local.next_clock().unwrap();
+    local
+        .append_events(&[ev(
+            &mut clk_l,
+            now_ms,
+            CatalogOp::UpsertAsset {
+                asset_id: aid1,
+                byte_len: Some(13),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )])
+        .unwrap();
+
+    let st_ahead = local.repo_sync_status(Some("origin"), &cfg).unwrap();
+    assert_eq!(st_ahead[0].ahead_events, 1);
+    assert_eq!(st_ahead[0].behind_events, 0);
+    assert_eq!(st_ahead[0].health, SyncHealth::Ahead);
+
+    // Hub emits 1 event -> Diverged (Ahead=1, Behind=1).
+    let aid2 = AssetId(blake3::hash(b"HUB-ASSET-2"));
+    let (mut clk_h, _) = hub.next_clock().unwrap();
+    hub.append_events(&[ev(
+        &mut clk_h,
+        now_ms + 5,
+        CatalogOp::UpsertAsset {
+            asset_id: aid2,
+            byte_len: Some(11),
+            format: Some("DNG".to_owned()),
+            pair_key: None,
+        },
+    )])
+    .unwrap();
+
+    let st_div = local.repo_sync_status(None, &cfg).unwrap();
+    assert_eq!(st_div.len(), 2);
+    assert_eq!(st_div[0].remote_name, "origin");
+    assert_eq!(st_div[0].ahead_events, 1);
+    assert_eq!(st_div[0].behind_events, 1);
+    assert_eq!(st_div[0].health, SyncHealth::Diverged);
+    assert_eq!(st_div[1].remote_name, "offline-nas");
+    assert_eq!(st_div[1].health, SyncHealth::Offline);
+
+    // Opportunistic auto-sync converges `origin` and reports `offline-nas` offline without aborting.
+    let sync_res = local.opportunistic_auto_sync(&cfg).unwrap();
+    assert_eq!(sync_res.len(), 2);
+    assert_eq!(sync_res[0].remote_name, "origin");
+    assert_eq!(sync_res[0].health, SyncHealth::Synced);
+    assert_eq!(sync_res[1].remote_name, "offline-nas");
+    assert_eq!(sync_res[1].health, SyncHealth::Offline);
+
+    let st_after = local.repo_sync_status(Some("origin"), &cfg).unwrap();
+    assert_eq!(st_after[0].ahead_events, 0);
+    assert_eq!(st_after[0].behind_events, 0);
+    assert_eq!(st_after[0].health, SyncHealth::Synced);
+    assert!(local.load_state().unwrap().get_asset(aid2).is_some());
+    assert!(hub.load_state().unwrap().get_asset(aid1).is_some());
+
+    // WatcherSpec CRUD + enable/disable + delete.
+    let w_id = WatcherId::parse("w-studio").unwrap();
+    local
+        .upsert_watcher_spec(&WatcherSpec {
+            id: w_id.clone(),
+            name: "Studio Drop".to_owned(),
+            enabled: true,
+            sources: vec![WatcherSource {
+                location_id: LocationId::parse("loc-a").unwrap(),
+                subpath: None,
+            }],
+            trigger_mode: Default::default(),
+            filter_mode: Default::default(),
+            quiescence_ms: 500,
+            poll_interval_ms: 2000,
+            emit_initial: true,
+            mode: TransferMode::Copy,
+            dest_location_ids: vec![LocationId::parse("loc-b").unwrap()],
+            path_transform: PathTransformConfig::default(),
+            stamp_ingest_tags: true,
+            resource_preset: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(local.list_watcher_specs().unwrap().len(), 1);
+    let disabled = local.set_watcher_enabled(&w_id, false).unwrap();
+    assert!(!disabled.enabled);
+    assert!(local.delete_watcher_spec(&w_id).unwrap());
+    assert!(local.list_watcher_specs().unwrap().is_empty());
+
+    // M -> N deduped ingest reconciled via LibraryIngestObserver.
+    let s1 = dir.path().join("card1");
+    let s2 = dir.path().join("card2");
+    let d1 = dir.path().join("nvme");
+    let d2 = dir.path().join("backup");
+    fs::create_dir_all(&s1).unwrap();
+    fs::create_dir_all(&s2).unwrap();
+    let dup_bytes = b"SHARED-DUPLICATE-RAW-IMAGE";
+    let dup_aid = AssetId(blake3::hash(dup_bytes));
+    fs::write(s1.join("A.DNG"), dup_bytes).unwrap();
+    fs::write(s2.join("A_COPY.DNG"), dup_bytes).unwrap();
+
+    let obs = local.ingest_bridge_observer(ReconcileIngestOptions {
+        bind_source: true,
+        ..Default::default()
+    });
+    let eng = TransportEngine::new(cfg.transport, Some(local.seen_store().clone()))
+        .unwrap()
+        .with_commit_observer(obs.clone());
+    let tx = Arc::new(PathTransform::compile(PathTransformConfig::default()).unwrap());
+    let mn = eng
+        .transfer_multi_source(MultiSourceTransferRequest {
+            sources: vec![
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&s1).unwrap()),
+                    entries: None,
+                },
+                MultiSourceInput {
+                    source: Arc::new(FileEndpoint::from_path(&s2).unwrap()),
+                    entries: None,
+                },
+            ],
+            destinations: vec![
+                Arc::new(FileEndpoint::from_path(&d1).unwrap()),
+                Arc::new(FileEndpoint::from_path(&d2).unwrap()),
+            ],
+            transform: tx,
+            mode: TransferMode::Copy,
+            resume: false,
+        })
+        .unwrap();
+    assert_eq!(mn.deduped_duplicates, 1);
+    assert!(obs.errors().is_empty());
+    let asset = local.load_state().unwrap().get_asset(dup_aid).unwrap();
+    // Both destination locations + both source locations attached cleanly.
+    assert_eq!(asset.locations.len(), 4);
 }

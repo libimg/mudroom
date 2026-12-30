@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+use mudroom_catalog::library::{LocationIndexQuery, RebindLocationOptions, ScanLocationOptions};
 use mudroom_catalog::{
     LibraryIngestObserver, LibraryStore, ReconcileIngestOptions, resolve_library_path,
 };
@@ -13,14 +14,18 @@ use serde_json::{json, to_string};
 
 use crate::config::{ConfigArgs, load_cfg};
 use crate::style::{Spinner, Theme};
-use crate::{CloudArgs, NasArgs, check_azure_accounts, emit, parse_uri};
+use crate::{CloudArgs, NasArgs, emit, parse_uri};
 
 const IO_EXAMPLES: &str = "\
 Examples:
   mud io plan file:///card file:///archive --template \"{yyyy}/{mm}/{dd}/{stem}.{ext_lower}\"
   mud io copy file:///card file:///nvme file:///backup --db ./mudroom.db
+  mud io copy --from file:///card_a --from file:///card_b --to file:///nvme --to file:///backup
   mud io move file:///drop file:///archive --ignore \"*.tmp\"
   mud io watch file:///drop file:///archive --quiescence-ms 500
+  mud io locations list
+  mud io watcher list
+  mud io cache status
   mud io preview-remote https://example.com/photos/frame.jpg --json
   mud io status --db ./mudroom.db
   mud io bench --quick --iterations 3";
@@ -36,14 +41,21 @@ pub(crate) struct IoArgs {
 pub(crate) enum IoCmd {
     /// Dry-run a transfer and print resolved destination paths.
     Plan(PlanArgs),
-    /// Copy files from one source to one or more destinations.
+    /// Copy files from one or more sources to one or more destinations (`M -> N` deduped).
     #[command(visible_alias = "cp")]
     Copy(Common),
-    /// Copy files and remove source only after all destinations commit.
+    /// Copy files and remove sources only after all destinations commit (`M -> N` deduped).
     #[command(visible_alias = "mv")]
     Move(Common),
     /// Watch a source for stabilized files and transfer them.
     Watch(WatchArgs),
+    /// Manage persisted storage Locations and offline path/file index.
+    Locations(LocationsArgs),
+    /// Manage persisted Watcher rules (`OnMount` / `Continuous`).
+    #[command(visible_alias = "watchers")]
+    Watcher(PersistedWatcherArgs),
+    /// Inspect, prune, or flush the read-through media cache and WAL upload queue.
+    Cache(CacheArgs),
     /// Probe a remote object's header via bounded HTTP Range read.
     PreviewRemote(PreviewArgs),
     /// Inspect an existing SQLite WAL journal (never creates a missing file).
@@ -58,6 +70,9 @@ pub(crate) fn cmd_io(a: IoArgs, j: bool) -> Result<()> {
         IoCmd::Copy(c) => cmd_batch(c, TransferMode::Copy, j),
         IoCmd::Move(c) => cmd_batch(c, TransferMode::Move, j),
         IoCmd::Watch(w) => cmd_watch(w, j),
+        IoCmd::Locations(l) => cmd_locations(l, j),
+        IoCmd::Watcher(w) => cmd_persisted_watcher(w, j),
+        IoCmd::Cache(c) => cmd_cache(c, j),
         IoCmd::PreviewRemote(p) => cmd_preview(p, j),
         IoCmd::Status(s) => cmd_status(s, j),
         IoCmd::Bench(b) => cmd_bench(b, j),
@@ -105,9 +120,15 @@ impl TuneArgs {
 
 #[derive(Args)]
 pub(crate) struct Common {
-    src: String,
-    #[arg(required = true)]
-    dests: Vec<String>,
+    /// Explicit source endpoint(s) (`M -> N` ingest; repeatable).
+    #[arg(long = "from", value_name = "SRC")]
+    from: Vec<String>,
+    /// Explicit destination endpoint(s) (`M -> N` ingest; repeatable).
+    #[arg(long = "to", value_name = "DST")]
+    to: Vec<String>,
+    /// Positional `<SRC> <DST>...` (or `<SRC>...` when `--to` is set; `<DST>...` when `--from` is set).
+    #[arg(value_name = "ENDPOINT")]
+    endpoints: Vec<String>,
     #[command(flatten)]
     cfg: ConfigArgs,
     #[arg(long)]
@@ -224,7 +245,7 @@ pub(crate) struct BenchArgs {
 
 struct Session {
     cfg: MudroomConfig,
-    src: EndpointUri,
+    srcs: Vec<EndpointUri>,
     dests: Vec<EndpointUri>,
     src_http: HttpConfig,
     dst_http: HttpConfig,
@@ -235,6 +256,65 @@ struct Session {
     eng: TransportEngine,
     tx: Arc<PathTransform>,
 }
+
+fn resolve_endpoints(c: &Common) -> Result<(Vec<String>, Vec<String>)> {
+    let (srcs, dests) = match (c.from.is_empty(), c.to.is_empty()) {
+        (false, false) => {
+            if !c.endpoints.is_empty() {
+                bail!(
+                    "unexpected positional endpoint(s) {:?} when both --from and --to are specified",
+                    c.endpoints
+                );
+            }
+            (c.from.clone(), c.to.clone())
+        }
+        (false, true) => (c.from.clone(), c.endpoints.clone()),
+        (true, false) => (c.endpoints.clone(), c.to.clone()),
+        (true, true) => {
+            let Some((first, rest)) = c.endpoints.split_first() else {
+                bail!("need >= 1 source and >= 1 destination");
+            };
+            (vec![first.clone()], rest.to_vec())
+        }
+    };
+    if srcs.is_empty() {
+        bail!("need >= 1 source");
+    }
+    if dests.is_empty() {
+        bail!("need >= 1 destination");
+    }
+    Ok((srcs, dests))
+}
+
+fn check_azure_accounts_multi(
+    az: &AzureConfig,
+    srcs: &[EndpointUri],
+    ds: &[EndpointUri],
+) -> Result<()> {
+    if az.anonymous {
+        return Ok(());
+    }
+    let accts: BTreeSet<_> = srcs
+        .iter()
+        .chain(ds)
+        .filter(|u| u.scheme() == EndpointScheme::Az)
+        .filter_map(|u| u.cloud_location().ok()?.account)
+        .collect();
+    if accts.len() <= 1 {
+        return Ok(());
+    }
+    let has = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+    let rt = az
+        .oauth
+        .refresh_token_env
+        .as_deref()
+        .unwrap_or(mudroom_io::cloud::azure::AZURE_OAUTH_DEFAULTS.refresh_token_env);
+    if !has(&az.token_env) && !has(rt) {
+        bail!("refusing shared Azure SAS/SharedKey credentials across distinct Azure accounts");
+    }
+    Ok(())
+}
+
 impl Session {
     fn open(c: &Common, create_db: bool, attach_library: bool) -> Result<Self> {
         let mut cfg = load_cfg(&c.cfg)?.config;
@@ -249,15 +329,18 @@ impl Session {
         let sc = c.sequential.map(|n| n.clamp(1, 2)).or(c.concurrency);
         cfg.transport.source_concurrency = sc.or(cfg.transport.source_concurrency);
         cfg.validate()?;
-        let src = parse_uri(&c.src)?;
-        let dests: Vec<_> = c
-            .dests
+        let (raw_srcs, raw_dests) = resolve_endpoints(c)?;
+        let srcs: Vec<_> = raw_srcs
+            .iter()
+            .map(|s| parse_uri(s))
+            .collect::<Result<_>>()?;
+        let dests: Vec<_> = raw_dests
             .iter()
             .map(|d| parse_uri(d))
             .collect::<Result<_>>()?;
-        check_azure_accounts(&cfg.cloud.azure, &src, &dests)?;
-        let (src_http, dst_http) = http_cfgs(c, &src, &dests)?;
-        let (src_nas, dst_nas) = nas_cfgs(c, &cfg.nas, &src, &dests)?;
+        check_azure_accounts_multi(&cfg.cloud.azure, &srcs, &dests)?;
+        let (src_http, dst_http) = http_cfgs(c, &srcs, &dests)?;
+        let (src_nas, dst_nas) = nas_cfgs(c, &cfg.nas, &srcs, &dests)?;
 
         let library = if attach_library && !c.no_library {
             let resolved = resolve_library_path(c.library.as_deref(), Some(&cfg));
@@ -289,7 +372,7 @@ impl Session {
         let tx = Arc::new(PathTransform::compile(cfg.transform.clone())?);
         Ok(Self {
             cfg,
-            src,
+            srcs,
             dests,
             src_http,
             dst_http,
@@ -301,13 +384,30 @@ impl Session {
             tx,
         })
     }
+    fn primary_src(&self) -> &EndpointUri {
+        &self.srcs[0]
+    }
     fn open_src(&self) -> Result<Arc<dyn SourceEndpoint>> {
+        self.open_src_uri(self.primary_src())
+    }
+    fn open_src_uri(&self, uri: &EndpointUri) -> Result<Arc<dyn SourceEndpoint>> {
         Ok(open_source_with(
-            &self.src,
+            uri,
             &self.src_http,
             &self.cfg.cloud,
             &self.src_nas,
         )?)
+    }
+    fn open_srcs(&self) -> Result<Vec<MultiSourceInput>> {
+        self.srcs
+            .iter()
+            .map(|u| {
+                Ok(MultiSourceInput {
+                    source: self.open_src_uri(u)?,
+                    entries: None,
+                })
+            })
+            .collect()
     }
     fn open_dests(&self) -> Result<Vec<Arc<dyn DestEndpoint>>> {
         let open = |u: &EndpointUri| {
@@ -322,11 +422,15 @@ impl Session {
     }
 }
 
-fn http_cfgs(c: &Common, s: &EndpointUri, ds: &[EndpointUri]) -> Result<(HttpConfig, HttpConfig)> {
+fn http_cfgs(
+    c: &Common,
+    ss: &[EndpointUri],
+    ds: &[EndpointUri],
+) -> Result<(HttpConfig, HttpConfig)> {
     let d_orig: BTreeSet<_> = ds.iter().filter_map(EndpointUri::http_origin).collect();
     if c.bearer_token_env.is_some() {
         let mut all = d_orig.clone();
-        all.extend(s.http_origin());
+        all.extend(ss.iter().filter_map(EndpointUri::http_origin));
         if all.len() > 1 {
             bail!("refusing --bearer-token-env across distinct HTTP origins");
         }
@@ -345,7 +449,7 @@ fn http_cfgs(c: &Common, s: &EndpointUri, ds: &[EndpointUri]) -> Result<(HttpCon
 fn split_nas_pw(
     (scheme, label, flag): (EndpointScheme, &str, &str),
     (shared, src_ov, dst_ov): (&Option<String>, &Option<String>, &Option<String>),
-    s: &EndpointUri,
+    ss: &[EndpointUri],
     ds: &[EndpointUri],
 ) -> Result<(Option<String>, Option<String>)> {
     let orig = |u: &EndpointUri| u.nas_origin().filter(|o| o.0 == scheme);
@@ -353,7 +457,7 @@ fn split_nas_pw(
     if shared.is_some() {
         let mut all = BTreeSet::new();
         if src_ov.is_none() {
-            all.extend(orig(s));
+            all.extend(ss.iter().filter_map(orig));
         }
         if dst_ov.is_none() {
             all.extend(d_orig.iter().cloned());
@@ -373,7 +477,7 @@ fn split_nas_pw(
 fn nas_cfgs(
     c: &Common,
     base: &NasConfig,
-    s: &EndpointUri,
+    ss: &[EndpointUri],
     ds: &[EndpointUri],
 ) -> Result<(NasConfig, NasConfig)> {
     let (mut src_n, mut dst_n) = (base.clone(), base.clone());
@@ -384,7 +488,7 @@ fn nas_cfgs(
             &c.source_sftp_password_env,
             &c.dest_sftp_password_env,
         ),
-        s,
+        ss,
         ds,
     )?;
     (src_n.smb.password_env, dst_n.smb.password_env) = split_nas_pw(
@@ -394,7 +498,7 @@ fn nas_cfgs(
             &c.source_smb_password_env,
             &c.dest_smb_password_env,
         ),
-        s,
+        ss,
         ds,
     )?;
     src_n.validate()?;
@@ -411,39 +515,68 @@ fn mode_of(mv: bool) -> TransferMode {
 fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {
     let sp = Spinner::start_if(!j, "Planning transfer...");
     let s = Session::open(&a.c, false, false)?;
-    let src = s.open_src()?;
     let (m, res, ph) = (mode_of(a.r#move), !a.c.no_resume, a.probe_headers);
-    let p = s.eng.plan(&*src, &s.dests, &s.tx, m, res, ph)?;
+    if s.srcs.len() == 1 {
+        let src = s.open_src()?;
+        let p = s.eng.plan(&*src, &s.dests, &s.tx, m, res, ph)?;
+        sp.finish_clear();
+        return emit(j, &p, || {
+            let t = Theme::stdout();
+            let g = t.glyphs();
+            let (n, sk, b) = (p.items.len(), p.skipped.len(), p.total_known_bytes);
+            if t.is_human() {
+                println!(
+                    "{} {} skipped={} bytes={}",
+                    t.header("mud io plan", Some(&format!("{n} planned"))),
+                    t.ok(&format!("planned={n}")),
+                    t.dim(&sk.to_string()),
+                    t.accent(&b.to_string()),
+                );
+                for it in &p.items {
+                    let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
+                    let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
+                    println!(
+                        "  {} {} {}",
+                        it.source_entry.key,
+                        t.dim(g.arrow),
+                        t.accent(&ds.join(", "))
+                    );
+                }
+            } else {
+                println!("planned={n} skipped={sk} bytes={b}");
+                for it in &p.items {
+                    let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
+                    let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
+                    println!("  {} -> {}", it.source_entry.key, ds.join(", "));
+                }
+            }
+        });
+    }
+    let srcs = s.open_srcs()?;
+    let p = s
+        .eng
+        .plan_multi_source(&srcs, &s.dests, &s.tx, m, res, ph)?;
     sp.finish_clear();
     emit(j, &p, || {
-        let t = Theme::stdout();
-        let g = t.glyphs();
         let (n, sk, b) = (p.items.len(), p.skipped.len(), p.total_known_bytes);
-        if t.is_human() {
+        println!(
+            "sources={} planned={n} skipped={sk} bytes={b}",
+            p.sources.len()
+        );
+        for it in &p.items {
+            let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
+            let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
+            let dup = it
+                .deduplicated_from
+                .as_ref()
+                .map(|(u, k)| format!(" [dedup={u}/{k}]"))
+                .unwrap_or_default();
             println!(
-                "{} {} skipped={} bytes={}",
-                t.header("mud io plan", Some(&format!("{n} planned"))),
-                t.ok(&format!("planned={n}")),
-                t.dim(&sk.to_string()),
-                t.accent(&b.to_string()),
+                "  {}/{} -> {}{dup}",
+                it.source_uri,
+                it.source_entry.key,
+                ds.join(", ")
             );
-            for it in &p.items {
-                let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
-                let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
-                println!(
-                    "  {} {} {}",
-                    it.source_entry.key,
-                    t.dim(g.arrow),
-                    t.accent(&ds.join(", "))
-                );
-            }
-        } else {
-            println!("planned={n} skipped={sk} bytes={b}");
-            for it in &p.items {
-                let fmt = |d: &PlannedDest| format!("{}/{}", d.endpoint, d.dest_key);
-                let ds: Vec<_> = it.destinations.iter().map(fmt).collect();
-                println!("  {} -> {}", it.source_entry.key, ds.join(", "));
-            }
         }
     })
 }
@@ -454,10 +587,49 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
     };
     let sp = Spinner::start_if(!j, label);
     let s = Session::open(&c, true, true)?;
-    let r = s.eng.transfer_batch(BatchTransferRequest {
-        source: s.open_src()?,
+    if s.srcs.len() == 1 {
+        let r = s.eng.transfer_batch(BatchTransferRequest {
+            source: s.open_src()?,
+            destinations: s.open_dests()?,
+            entries: None,
+            transform: s.tx,
+            mode,
+            resume: !c.no_resume,
+        })?;
+        sp.finish_clear();
+        if let Some(ref obs) = s.ingest_observer {
+            let errs = obs.errors();
+            if !errs.is_empty() {
+                bail!("library ingest reconciliation error: {}", errs.join("; "));
+            }
+        }
+        emit(j, &r, || {
+            let t = Theme::stdout();
+            let (ok, f) = (r.files_succeeded, r.files_failed);
+            let (ig, b) = (r.files_ignored, r.total_bytes_read);
+            if t.is_human() {
+                let (mark, status) = if f == 0 {
+                    (t.ok(t.glyphs().ok), t.ok(&format!("ok={ok}")))
+                } else {
+                    (t.err(t.glyphs().err), t.err(&format!("ok={ok} failed={f}")))
+                };
+                println!(
+                    "{mark} {status} ignored={} bytes={}",
+                    t.dim(&ig.to_string()),
+                    t.accent(&b.to_string()),
+                );
+            } else {
+                println!("ok={ok} failed={f} ignored={ig} bytes={b}");
+            }
+        })?;
+        if r.files_failed > 0 {
+            bail!("{} file(s) failed", r.files_failed);
+        }
+        return Ok(());
+    }
+    let r = s.eng.transfer_multi_source(MultiSourceTransferRequest {
+        sources: s.open_srcs()?,
         destinations: s.open_dests()?,
-        entries: None,
         transform: s.tx,
         mode,
         resume: !c.no_resume,
@@ -470,23 +642,17 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
         }
     }
     emit(j, &r, || {
-        let t = Theme::stdout();
-        let (ok, f) = (r.files_succeeded, r.files_failed);
-        let (ig, b) = (r.files_ignored, r.total_bytes_read);
-        if t.is_human() {
-            let (mark, status) = if f == 0 {
-                (t.ok(t.glyphs().ok), t.ok(&format!("ok={ok}")))
-            } else {
-                (t.err(t.glyphs().err), t.err(&format!("ok={ok} failed={f}")))
-            };
-            println!(
-                "{mark} {status} ignored={} bytes={}",
-                t.dim(&ig.to_string()),
-                t.accent(&b.to_string()),
-            );
-        } else {
-            println!("ok={ok} failed={f} ignored={ig} bytes={b}");
-        }
+        println!(
+            "sources={} ok={} unique={} deduped={} failed={} ignored={} bytes={} dest_bytes={}",
+            r.sources_scanned,
+            r.files_succeeded,
+            r.unique_blobs_transferred,
+            r.deduped_duplicates,
+            r.files_failed,
+            r.files_ignored,
+            r.total_bytes_read,
+            r.total_dest_bytes_written
+        );
     })?;
     if r.files_failed > 0 {
         bail!("{} file(s) failed", r.files_failed);
@@ -495,6 +661,11 @@ fn cmd_batch(c: Common, mode: TransferMode, j: bool) -> Result<()> {
 }
 fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
     let s = Session::open(&a.c, true, true)?;
+    if s.srcs.len() != 1 {
+        bail!(
+            "`mud io watch` accepts exactly 1 source endpoint (use `mud io watcher` for multi-source persisted watchers)"
+        );
+    }
     let ds = s.open_dests()?;
     let ws = s.store.clone().map_or_else(SeenStore::open_in_memory, Ok)?;
     let q = a.quiescence_ms.unwrap_or(s.cfg.watch.quiescence_ms);
@@ -505,8 +676,9 @@ fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
         emit_initial: !a.no_initial,
         ..Default::default()
     };
-    let (src, h): (Arc<dyn SourceEndpoint>, _) = if s.src.scheme() == EndpointScheme::File {
-        let fe = Arc::new(FileEndpoint::from_uri(&s.src)?);
+    let primary_src = s.primary_src().clone();
+    let (src, h): (Arc<dyn SourceEndpoint>, _) = if primary_src.scheme() == EndpointScheme::File {
+        let fe = Arc::new(FileEndpoint::from_uri(&primary_src)?);
         let h = Watcher::start_local(Arc::clone(&fe), wcfg, ws)?;
         (fe, h)
     } else {
@@ -747,6 +919,620 @@ fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
     })
 }
 
+#[derive(Args)]
+pub(crate) struct LocationsArgs {
+    #[arg(long, global = true, value_name = "PATH")]
+    library: Option<PathBuf>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
+    #[command(subcommand)]
+    cmd: LocationsCmd,
+}
+
+#[derive(Subcommand)]
+enum LocationsCmd {
+    /// List all persisted Locations (online and offline).
+    List,
+    /// Register or update a named Location.
+    Add {
+        name: String,
+        uri: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        kind: Option<LocationKind>,
+        #[arg(long)]
+        role: Option<LocationUsageRole>,
+        #[arg(long)]
+        volume_id: Option<String>,
+        #[arg(long)]
+        auth_binding: Option<String>,
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Probe reachability for a Location without wiping cached offline index rows.
+    Probe { id: String },
+    /// Scan a Location's directory tree into `location_index`.
+    Scan {
+        id: String,
+        #[arg(long)]
+        hash: bool,
+        #[arg(long)]
+        no_etag: bool,
+        #[arg(long)]
+        prune_missing: bool,
+    },
+    /// Browse cached `location_index` paths (works even while Offline).
+    Tree {
+        id: String,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Rebind a Location URI prefix and/or OS volume UUID across registry and catalog bindings.
+    Rebind {
+        from_prefix: String,
+        to_prefix: String,
+        #[arg(long)]
+        volume_id: Option<String>,
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Remove a Location registration and its local cached index (never deletes remote media).
+    Remove { id: String },
+}
+
+#[derive(Args)]
+pub(crate) struct PersistedWatcherArgs {
+    #[arg(long, global = true, value_name = "PATH")]
+    library: Option<PathBuf>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
+    #[command(subcommand)]
+    cmd: PersistedWatcherCmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliWatcherTrigger {
+    OnMount,
+    Continuous,
+}
+impl From<CliWatcherTrigger> for WatcherTriggerMode {
+    fn from(v: CliWatcherTrigger) -> Self {
+        match v {
+            CliWatcherTrigger::OnMount => Self::OnMount,
+            CliWatcherTrigger::Continuous => Self::Continuous,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliIngestFilter {
+    QueueHumanFilter,
+    Immediate,
+}
+impl From<CliIngestFilter> for IngestFilterMode {
+    fn from(v: CliIngestFilter) -> Self {
+        match v {
+            CliIngestFilter::QueueHumanFilter => Self::QueueHumanFilter,
+            CliIngestFilter::Immediate => Self::Immediate,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliTransferMode {
+    Copy,
+    Move,
+}
+impl From<CliTransferMode> for TransferMode {
+    fn from(v: CliTransferMode) -> Self {
+        match v {
+            CliTransferMode::Copy => Self::Copy,
+            CliTransferMode::Move => Self::Move,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum PersistedWatcherCmd {
+    /// List persisted Watcher specifications.
+    List,
+    /// Add or update a persisted Watcher specification.
+    Add {
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long = "from", required = true)]
+        sources: Vec<String>,
+        #[arg(long = "to", required = true)]
+        dests: Vec<String>,
+        #[arg(long, value_enum, default_value = "continuous")]
+        trigger: CliWatcherTrigger,
+        #[arg(long, value_enum, default_value = "queue-human-filter")]
+        filter: CliIngestFilter,
+        #[arg(long, value_enum, default_value = "copy")]
+        mode: CliTransferMode,
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(long)]
+        ignore: Vec<String>,
+        #[arg(long, default_value_t = 500)]
+        quiescence_ms: u64,
+        #[arg(long, default_value_t = 2000)]
+        poll_interval_ms: u64,
+        #[arg(long)]
+        no_initial: bool,
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Enable a persisted Watcher specification.
+    Enable { id: String },
+    /// Disable a persisted Watcher specification.
+    Disable { id: String },
+    /// Delete a persisted Watcher specification.
+    Remove { id: String },
+    /// Execute a single sweep of a persisted Watcher specification.
+    RunOnce { id: String },
+}
+
+#[derive(Args)]
+pub(crate) struct CacheArgs {
+    #[arg(long, global = true, value_name = "PATH")]
+    library: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+    #[arg(long, global = true, value_parser = parse_bytes)]
+    max_bytes: Option<u64>,
+    #[command(flatten)]
+    cfg: ConfigArgs,
+    #[command(subcommand)]
+    cmd: CacheCmd,
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    /// Show read-through cache budget/usage and pending WAL upload queue items.
+    Status,
+    /// Evict unpinned LRU cache entries down to budget.
+    Prune {
+        #[arg(long, value_parser = parse_bytes)]
+        target_bytes: Option<u64>,
+    },
+    /// Drain pending offline WAL uploads to reachable destinations.
+    Flush,
+}
+
+fn open_cli_library(library: Option<&PathBuf>, cfg: &MudroomConfig) -> Result<LibraryStore> {
+    let resolved = resolve_library_path(library.map(PathBuf::as_path), Some(cfg));
+    Ok(LibraryStore::open(&resolved)?)
+}
+
+fn default_cache_dir(lib: &LibraryStore) -> PathBuf {
+    if let Some(p) = lib.path().and_then(|p| p.parent()) {
+        return p.join("cache");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim()).join("mudroom").join("cache");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home.trim())
+            .join(".cache")
+            .join("mudroom")
+            .join("cache");
+    }
+    PathBuf::from(".mudroom").join("cache")
+}
+
+fn cmd_locations(a: LocationsArgs, j: bool) -> Result<()> {
+    let cfg = load_cfg(&a.cfg)?.config;
+    let lib = open_cli_library(a.library.as_ref(), &cfg)?;
+    match a.cmd {
+        LocationsCmd::List => {
+            let locs = lib.list_locations()?;
+            emit(j, &locs, || {
+                println!("locations={}", locs.len());
+                for l in &locs {
+                    println!(
+                        "  {} [{}] ({}, {}) {} files={} bytes={}",
+                        l.id,
+                        l.reachability.label(),
+                        l.kind.as_str(),
+                        l.role.as_str(),
+                        l.redacted_uri,
+                        l.indexed_file_count,
+                        l.indexed_total_bytes
+                    );
+                }
+            })
+        }
+        LocationsCmd::Add {
+            name,
+            uri,
+            id,
+            kind,
+            role,
+            volume_id,
+            auth_binding,
+            probe,
+        } => {
+            let ep = parse_uri(&uri)?;
+            let loc_id = match id {
+                Some(raw) => LocationId::parse(&raw)?,
+                None => LocationId::from_uri(&ep),
+            };
+            let now_ms = now_unix_ns() / 1_000_000;
+            let rec = LocationRecord {
+                id: loc_id.clone(),
+                name,
+                kind: kind.unwrap_or_else(|| LocationKind::from_scheme(ep.scheme())),
+                redacted_uri: redact_uri_credentials(ep.as_str()),
+                volume_identity: volume_id.as_deref().and_then(normalize_volume_identity),
+                role: role.unwrap_or_default(),
+                auth_binding,
+                reachability: ReachabilityState::Offline {
+                    last_seen_ms: None,
+                    reason: "registered; not yet probed".to_owned(),
+                },
+                last_online_ms: None,
+                indexed_file_count: 0,
+                indexed_total_bytes: 0,
+            };
+            lib.upsert_location(&rec)?;
+            let final_rec = if probe {
+                lib.probe_location_presence(&loc_id, &cfg)?
+            } else {
+                lib.get_location(&loc_id)?.unwrap_or(rec)
+            };
+            let _ = now_ms;
+            emit(j, &final_rec, || {
+                println!(
+                    "added {} ({}) [{}]",
+                    final_rec.id,
+                    final_rec.redacted_uri,
+                    final_rec.reachability.label()
+                );
+            })
+        }
+        LocationsCmd::Probe { id } => {
+            let loc_id = LocationId::parse(&id)?;
+            let rec = lib.probe_location_presence(&loc_id, &cfg)?;
+            emit(j, &rec, || {
+                println!(
+                    "{} [{}] {} (indexed={})",
+                    rec.id,
+                    rec.reachability.label(),
+                    rec.redacted_uri,
+                    rec.indexed_file_count
+                );
+            })
+        }
+        LocationsCmd::Scan {
+            id,
+            hash,
+            no_etag,
+            prune_missing,
+        } => {
+            let loc_id = LocationId::parse(&id)?;
+            let rep = lib.scan_location_index(
+                &loc_id,
+                &ScanLocationOptions {
+                    compute_blake3: hash,
+                    use_etag: !no_etag,
+                    prune_missing,
+                },
+                &cfg,
+            )?;
+            emit(j, &rep, || {
+                println!(
+                    "{} [{}] scanned={} missing={} total_indexed={}",
+                    rep.location_id,
+                    rep.reachability.label(),
+                    rep.scanned_entries,
+                    rep.missing_marked,
+                    rep.total_indexed
+                );
+            })
+        }
+        LocationsCmd::Tree {
+            id,
+            prefix,
+            search,
+            offset,
+            limit,
+        } => {
+            let loc_id = LocationId::parse(&id)?;
+            let page = lib.list_location_index(&LocationIndexQuery {
+                location_id: loc_id,
+                prefix,
+                search,
+                presence: None,
+                include_tombstoned: false,
+                offset,
+                limit,
+            })?;
+            emit(j, &page, || {
+                println!(
+                    "{} total={} offset={} showing={}",
+                    page.location_id,
+                    page.total,
+                    page.offset,
+                    page.entries.len()
+                );
+                for e in &page.entries {
+                    println!(
+                        "  [{}] {} bytes={:?}",
+                        e.presence.as_str(),
+                        e.rel_path,
+                        e.byte_len
+                    );
+                }
+            })
+        }
+        LocationsCmd::Rebind {
+            from_prefix,
+            to_prefix,
+            volume_id,
+            verify,
+        } => {
+            let rep = lib.rebind_location_prefix(&RebindLocationOptions {
+                from_prefix,
+                to_prefix,
+                volume_identity: volume_id,
+                verify,
+            })?;
+            emit(j, &rep, || {
+                println!(
+                    "rebound locations={} assets={} bindings={} ({} -> {})",
+                    rep.locations_rebound,
+                    rep.assets_rebound,
+                    rep.bindings_rebound,
+                    rep.normalized_from,
+                    rep.normalized_to
+                );
+            })
+        }
+        LocationsCmd::Remove { id } => {
+            let loc_id = LocationId::parse(&id)?;
+            let removed = lib.remove_location(&loc_id)?;
+            let out = json!({ "location_id": loc_id, "removed": removed });
+            emit(j, &out, || {
+                println!("location {loc_id} removed={removed}");
+            })
+        }
+    }
+}
+
+fn cmd_persisted_watcher(a: PersistedWatcherArgs, j: bool) -> Result<()> {
+    let cfg = load_cfg(&a.cfg)?.config;
+    let lib = open_cli_library(a.library.as_ref(), &cfg)?;
+    match a.cmd {
+        PersistedWatcherCmd::List => {
+            let ws = lib.list_watcher_specs()?;
+            emit(j, &ws, || {
+                println!("watchers={}", ws.len());
+                for w in &ws {
+                    println!(
+                        "  {} enabled={} name={:?} sources={} dests={}",
+                        w.id,
+                        w.enabled,
+                        w.name,
+                        w.sources.len(),
+                        w.dest_location_ids.len()
+                    );
+                }
+            })
+        }
+        PersistedWatcherCmd::Add {
+            name,
+            id,
+            sources,
+            dests,
+            trigger,
+            filter,
+            mode,
+            template,
+            ignore,
+            quiescence_ms,
+            poll_interval_ms,
+            no_initial,
+            disabled,
+        } => {
+            let wid = match id {
+                Some(raw) => WatcherId::parse(&raw)?,
+                None => {
+                    let h = hash_bytes(name.as_bytes());
+                    WatcherId::parse(&format!("watch-{}", &h.to_hex()[..12]))?
+                }
+            };
+            let src_specs: Vec<WatcherSource> = sources
+                .iter()
+                .map(|s| {
+                    Ok(WatcherSource {
+                        location_id: LocationId::parse(s)?,
+                        subpath: None,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let dest_ids: Vec<LocationId> = dests
+                .iter()
+                .map(|d| Ok(LocationId::parse(d)?))
+                .collect::<Result<_>>()?;
+            let mut ptx = cfg.transform.clone();
+            if let Some(t) = template {
+                ptx.template = t;
+            }
+            ptx.ignore.extend(ignore);
+            let spec = WatcherSpec {
+                id: wid,
+                name,
+                enabled: !disabled,
+                sources: src_specs,
+                trigger_mode: trigger.into(),
+                filter_mode: filter.into(),
+                quiescence_ms,
+                poll_interval_ms,
+                emit_initial: !no_initial,
+                mode: mode.into(),
+                dest_location_ids: dest_ids,
+                path_transform: ptx,
+                stamp_ingest_tags: true,
+                resource_preset: cfg.transport.preset,
+            };
+            lib.upsert_watcher_spec(&spec)?;
+            emit(j, &spec, || {
+                println!("watcher {} saved (enabled={})", spec.id, spec.enabled);
+            })
+        }
+        PersistedWatcherCmd::Enable { id } => {
+            let wid = WatcherId::parse(&id)?;
+            let spec = lib.set_watcher_enabled(&wid, true)?;
+            emit(j, &spec, || {
+                println!("watcher {} enabled", spec.id);
+            })
+        }
+        PersistedWatcherCmd::Disable { id } => {
+            let wid = WatcherId::parse(&id)?;
+            let spec = lib.set_watcher_enabled(&wid, false)?;
+            emit(j, &spec, || {
+                println!("watcher {} disabled", spec.id);
+            })
+        }
+        PersistedWatcherCmd::Remove { id } => {
+            let wid = WatcherId::parse(&id)?;
+            let removed = lib.delete_watcher_spec(&wid)?;
+            let out = json!({ "watcher_id": wid, "removed": removed });
+            emit(j, &out, || {
+                println!("watcher {wid} removed={removed}");
+            })
+        }
+        PersistedWatcherCmd::RunOnce { id } => {
+            let wid = WatcherId::parse(&id)?;
+            let spec = lib
+                .get_watcher_spec(&wid)?
+                .with_context(|| format!("watcher '{wid}' not found"))?;
+            let mut src_inputs = Vec::with_capacity(spec.sources.len());
+            for ws in &spec.sources {
+                let probed = lib.probe_location_presence(&ws.location_id, &cfg)?;
+                let online = matches!(probed.reachability, ReachabilityState::Online { .. });
+                let ep = if online {
+                    let uri = EndpointUri::parse(&probed.redacted_uri)?;
+                    open_source_with(&uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas).ok()
+                } else {
+                    None
+                };
+                src_inputs.push(WatcherSourceInput {
+                    location_id: ws.location_id.clone(),
+                    subpath: ws.subpath.clone(),
+                    online,
+                    endpoint: ep,
+                });
+            }
+            let mut dest_eps = Vec::with_capacity(spec.dest_location_ids.len());
+            for did in &spec.dest_location_ids {
+                let loc = lib
+                    .get_location(did)?
+                    .with_context(|| format!("destination location '{did}' not found"))?;
+                let uri = EndpointUri::parse(&loc.redacted_uri)?;
+                dest_eps.push(open_dest_with(
+                    &uri,
+                    &HttpConfig::default(),
+                    &cfg.cloud,
+                    &cfg.nas,
+                )?);
+            }
+            let mut eng = TransportEngine::new(
+                spec.resource_preset.config(),
+                Some(lib.seen_store().clone()),
+            )?;
+            let obs = lib.ingest_bridge_observer(ReconcileIngestOptions {
+                stamp_ingest_tags: spec.stamp_ingest_tags,
+                watcher_id: Some(spec.id.as_str().to_owned()),
+                ..Default::default()
+            });
+            eng.set_commit_observer(Some(obs));
+            let res =
+                run_watcher_spec_once(&spec, &src_inputs, &dest_eps, &eng, lib.seen_store(), None)?;
+            emit(j, &res, || {
+                println!(
+                    "watcher={} queued={} skipped={} errors={}",
+                    res.watcher_id,
+                    res.queued_for_filter.len(),
+                    res.seen_skipped,
+                    res.errors.len()
+                );
+            })
+        }
+    }
+}
+
+fn cmd_cache(a: CacheArgs, j: bool) -> Result<()> {
+    let cfg = load_cfg(&a.cfg)?.config;
+    let lib = open_cli_library(a.library.as_ref(), &cfg)?;
+    let cache_dir = a.cache_dir.unwrap_or_else(|| default_cache_dir(&lib));
+    let max_bytes = a
+        .max_bytes
+        .or(cfg.library.read_through_cache_max_bytes)
+        .unwrap_or(4 * 1024 * 1024 * 1024);
+    let cache = lib.read_through_cache(&cache_dir, max_bytes)?;
+    let wal = lib.wal_upload_queue()?;
+    match a.cmd {
+        CacheCmd::Status => {
+            let pending = wal.list_pending()?;
+            let status = cache.status(pending.len())?;
+            let out = json!({ "cache": status, "pending_uploads": pending });
+            emit(j, &out, || {
+                println!(
+                    "cache root={} used={}B/{}B entries={} pinned={}B pending_uploads={}",
+                    status.cache_root,
+                    status.used_bytes,
+                    status.max_bytes,
+                    status.entry_count,
+                    status.pinned_bytes,
+                    status.pending_uploads
+                );
+            })
+        }
+        CacheCmd::Prune { target_bytes } => {
+            let rep = cache.prune(target_bytes.unwrap_or(max_bytes))?;
+            emit(j, &rep, || {
+                println!(
+                    "pruned entries={} freed={}B remaining={}B pinned_retained={}B",
+                    rep.evicted_entries,
+                    rep.freed_bytes,
+                    rep.remaining_bytes,
+                    rep.pinned_bytes_retained
+                );
+            })
+        }
+        CacheCmd::Flush => {
+            let eng = TransportEngine::new(cfg.transport.clone(), Some(lib.seen_store().clone()))?;
+            let rep = wal.flush_with(&eng, |uri| {
+                open_dest_with(uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas)
+            })?;
+            emit(j, &rep, || {
+                println!(
+                    "wal flush attempted={} succeeded={} failed={} remaining={}",
+                    rep.attempted, rep.succeeded, rep.failed, rep.remaining_pending
+                );
+            })?;
+            if rep.failed > 0 {
+                bail!("{} WAL upload(s) failed", rep.failed);
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,5 +1585,282 @@ mod tests {
         assert_eq!(t2.max_mbps, Some(50));
         assert_eq!(t2.max_iops, Some(999));
         assert_eq!(t2.fast_copy, FastCopyMode::Always);
+    }
+
+    #[test]
+    fn wave2c_cli_mn_endpoints_and_subcommands_roundtrip() {
+        use clap::Parser;
+        use std::fs;
+        use tempfile::TempDir;
+
+        #[derive(Parser)]
+        struct TestIoCli {
+            #[command(flatten)]
+            io: IoArgs,
+        }
+
+        let dir = TempDir::new().unwrap();
+        let lib_path = dir.path().join("lib.sqlite");
+        let s1 = dir.path().join("s1");
+        let s2 = dir.path().join("s2");
+        let d1 = dir.path().join("d1");
+        let d2 = dir.path().join("d2");
+        fs::create_dir_all(&s1).unwrap();
+        fs::create_dir_all(&s2).unwrap();
+        let bytes = b"CLI-MN-DEDUP-PAYLOAD";
+        fs::write(s1.join("A.DNG"), bytes).unwrap();
+        fs::write(s2.join("B.DNG"), bytes).unwrap();
+
+        // 1. `copy --from s1 --from s2 --to d1 --to d2 --library ...`
+        let parsed_cp = TestIoCli::try_parse_from([
+            "io",
+            "copy",
+            "--from",
+            s1.to_str().unwrap(),
+            "--from",
+            s2.to_str().unwrap(),
+            "--to",
+            d1.to_str().unwrap(),
+            "--to",
+            d2.to_str().unwrap(),
+            "--library",
+            lib_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        cmd_io(parsed_cp.io, false).unwrap();
+        assert!(d1.join("A.DNG").is_file());
+        assert!(!d1.join("B.DNG").exists(), "deduped B.DNG should not write");
+        assert!(d2.join("A.DNG").is_file());
+
+        // 2. `locations {add, list, scan, tree, probe, rebind, remove}`
+        for args in [
+            vec![
+                "io",
+                "locations",
+                "add",
+                "Card1",
+                s1.to_str().unwrap(),
+                "--id",
+                "loc-s1",
+                "--volume-id",
+                "UUID:7788",
+                "--probe",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "add",
+                "Dest1",
+                d1.to_str().unwrap(),
+                "--id",
+                "loc-d1",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "scan",
+                "loc-s1",
+                "--hash",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "tree",
+                "loc-s1",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "list",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+        ] {
+            let cli = TestIoCli::try_parse_from(args).unwrap();
+            cmd_io(cli.io, false).unwrap();
+        }
+
+        // 3. `watcher {add, list, disable, enable, run-once, remove}`
+        for args in [
+            vec![
+                "io",
+                "watcher",
+                "add",
+                "CardWatch",
+                "--id",
+                "w-cli",
+                "--from",
+                "loc-s1",
+                "--to",
+                "loc-d1",
+                "--trigger",
+                "on-mount",
+                "--filter",
+                "queue-human-filter",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "watcher",
+                "disable",
+                "w-cli",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "watcher",
+                "enable",
+                "w-cli",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "watcher",
+                "run-once",
+                "w-cli",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "watcher",
+                "list",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "watcher",
+                "remove",
+                "w-cli",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+        ] {
+            let cli = TestIoCli::try_parse_from(args).unwrap();
+            cmd_io(cli.io, false).unwrap();
+        }
+
+        // 4. `cache {status, prune, flush}`
+        let cache_dir = dir.path().join("cli_cache");
+        {
+            let lib = LibraryStore::open(&lib_path).unwrap();
+            let cache = lib.read_through_cache(&cache_dir, 128).unwrap();
+            let payload = vec![9u8; 64];
+            cache
+                .put_bytes(
+                    hash_bytes(&payload),
+                    CacheTier::FullOriginal,
+                    &payload,
+                    false,
+                )
+                .unwrap();
+            let wal = lib.wal_upload_queue().unwrap();
+            let wal_src = dir.path().join("wal_item.txt");
+            fs::write(&wal_src, b"wal-flush-cli").unwrap();
+            wal.enqueue(EnqueueWalUpload {
+                id: Some("wal-cli-1".to_owned()),
+                source_path: wal_src,
+                asset_id: None,
+                dest_uri: parse_uri(d2.to_str().unwrap()).unwrap(),
+                dest_key: RelPath::parse("flushed/item.txt").unwrap(),
+                collision: CollisionPolicy::Overwrite,
+                expected_bytes: None,
+                expected_blake3: None,
+            })
+            .unwrap();
+        }
+        for args in [
+            vec![
+                "io",
+                "cache",
+                "status",
+                "--library",
+                lib_path.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "cache",
+                "prune",
+                "--target-bytes",
+                "32",
+                "--library",
+                lib_path.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "cache",
+                "flush",
+                "--library",
+                lib_path.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+            ],
+        ] {
+            let cli = TestIoCli::try_parse_from(args).unwrap();
+            cmd_io(cli.io, false).unwrap();
+        }
+        assert!(d2.join("flushed/item.txt").is_file());
+
+        // 5. `locations rebind` & `locations remove` & `move` M -> N
+        let s1_moved = dir.path().join("s1_moved");
+        fs::rename(&s1, &s1_moved).unwrap();
+        for args in [
+            vec![
+                "io",
+                "locations",
+                "rebind",
+                s1.to_str().unwrap(),
+                s1_moved.to_str().unwrap(),
+                "--volume-id",
+                "UUID:7788",
+                "--verify",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "remove",
+                "loc-s1",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+        ] {
+            let cli = TestIoCli::try_parse_from(args).unwrap();
+            cmd_io(cli.io, false).unwrap();
+        }
+
+        let d3 = dir.path().join("d3");
+        let mv_cli = TestIoCli::try_parse_from([
+            "io",
+            "move",
+            s1_moved.to_str().unwrap(),
+            s2.to_str().unwrap(),
+            "--to",
+            d3.to_str().unwrap(),
+            "--library",
+            lib_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        cmd_io(mv_cli.io, false).unwrap();
+        assert!(!s1_moved.join("A.DNG").exists());
+        assert!(!s2.join("B.DNG").exists());
+        assert!(d3.join("A.DNG").is_file());
     }
 }
