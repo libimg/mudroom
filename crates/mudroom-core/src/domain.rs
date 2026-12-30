@@ -1043,6 +1043,47 @@ pub fn redact_uri_credentials(raw: &str) -> String {
     scrub_uri_fallback(raw)
 }
 
+/// Returns `true` when `raw` carries an embedded password in userinfo or `password`/`pass` query params.
+pub fn uri_has_inline_password(raw: &str) -> bool {
+    if !raw.chars().any(char::is_whitespace)
+        && let Ok(parsed) = Url::parse(raw)
+        && !parsed.cannot_be_a_base()
+    {
+        return parsed.password().is_some()
+            || parsed.query_pairs().any(|(k, _)| {
+                k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("pass")
+            });
+    }
+    false
+}
+
+/// Strips any embedded userinfo password or `password`/`pass` query params cleanly so persisted
+/// remote URIs can be re-parsed without placeholder `[REDACTED]` credentials.
+pub fn strip_uri_credentials(raw: &str) -> String {
+    if !raw.chars().any(char::is_whitespace)
+        && let Ok(mut parsed) = Url::parse(raw)
+        && !parsed.cannot_be_a_base()
+    {
+        let _ = parsed.set_password(None);
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("password") && !k.eq_ignore_ascii_case("pass"))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if pairs.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        return parsed.to_string();
+    }
+    redact_uri_credentials(raw)
+}
+
 fn scrub_uri_fallback(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -1414,7 +1455,11 @@ impl RepoRemote {
                 "repo_remote.redacted_uri must not be empty".into(),
             ));
         }
-        self.redacted_uri = redact_uri_credentials(raw);
+        if is_postgres_uri(raw) {
+            self.redacted_uri = strip_uri_credentials(raw);
+        } else {
+            self.redacted_uri = redact_uri_credentials(raw);
+        }
         if let Some(ref env_name) = self.auth_env {
             let trimmed = env_name.trim();
             crate::schema::validate_env_name(trimmed)?;

@@ -387,6 +387,20 @@ impl PostgresHubConfig {
             )));
         }
 
+        let has_redacted_placeholder = parsed
+            .password()
+            .is_some_and(|pw| pw == "[REDACTED]" || pw == "%5BREDACTED%5D")
+            || parsed.query_pairs().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("pass"))
+                    && v == "[REDACTED]"
+            });
+        if has_redacted_placeholder && pg_password_env.is_none() {
+            return Err(CatalogError::invalid_field(
+                "uri",
+                "Postgres URI contains a redacted password placeholder; strip it and supply --auth-env / --pg-password-env",
+            ));
+        }
+
         let mut tls_mode = PostgresTlsMode::Prefer;
         for (k, v) in parsed.query_pairs() {
             if k.eq_ignore_ascii_case("sslmode") {

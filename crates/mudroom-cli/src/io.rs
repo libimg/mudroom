@@ -261,12 +261,12 @@ impl Session {
 
         let library = if attach_library && !c.no_library {
             let resolved = resolve_library_path(c.library.as_deref(), Some(&cfg));
-            let has_explicit_or_existing = c.library.is_some()
+            let has_explicit_library = c.library.is_some()
                 || std::env::var_os("MUDROOM_LIBRARY").is_some_and(|v| !v.is_empty())
-                || std::env::var_os("XDG_DATA_HOME").is_some_and(|v| !v.is_empty())
-                || cfg.library.library_path.is_some()
-                || resolved.is_file();
-            if has_explicit_or_existing {
+                || cfg.library.library_path.is_some();
+            let auto_create_default =
+                c.db.is_none() && std::env::var_os("XDG_DATA_HOME").is_some_and(|v| !v.is_empty());
+            if has_explicit_library || auto_create_default || resolved.is_file() {
                 Some(LibraryStore::open(&resolved)?)
             } else {
                 None

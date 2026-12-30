@@ -9,8 +9,8 @@ use std::{
 use mudroom_core::{AssetId, parse_timestamp_utc_ms};
 pub use mudroom_core::{is_postgres_uri, redact_uri_credentials};
 use rusqlite::{
-    Connection, OptionalExtension, TransactionBehavior, functions::FunctionFlags, params,
-    types::Value,
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, functions::FunctionFlags,
+    params, types::Value,
 };
 use serde::{Deserialize, Serialize};
 
@@ -399,6 +399,59 @@ impl SqliteCatalogStore {
             fs::create_dir_all(parent)?;
         }
         Self::init(Connection::open(p)?, true)
+    }
+
+    /// Opens an existing SQLite `FTS5` store strictly read-only without creating or writing.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        if !p.is_file() {
+            return Err(CatalogError::NotFound(format!(
+                "SQLite store does not exist at '{}'",
+                p.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            p,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        conn.create_scalar_function(
+            "mudroom_haversine_m",
+            4,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let lat1: f64 = ctx.get(0)?;
+                let lon1: f64 = ctx.get(1)?;
+                let lat2: f64 = ctx.get(2)?;
+                let lon2: f64 = ctx.get(3)?;
+                Ok(haversine_meters(lat1, lon1, lat2, lon2))
+            },
+        )?;
+        let cur: Option<String> = conn
+            .query_row(
+                "SELECT value FROM catalog_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match cur.as_deref() {
+            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") => {}
+            Some(other) => {
+                return Err(CatalogError::Storage(format!(
+                    "unsupported catalog cache schema_version '{other}' (expected {STORE_SCHEMA_VERSION})"
+                )));
+            }
+            None => {
+                return Err(CatalogError::Storage(format!(
+                    "missing catalog_meta schema_version in read-only SQLite store '{}'",
+                    p.display()
+                )));
+            }
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     /// Opens an isolated in-memory SQLite `FTS5` store (useful for tests and ephemeral dry-runs).

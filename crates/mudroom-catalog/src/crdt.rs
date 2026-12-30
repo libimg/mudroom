@@ -521,6 +521,11 @@ pub struct VariantCrdt {
 }
 
 impl VariantCrdt {
+    /// Merges `other` register-wise into `self`.
+    pub fn merge_variant(&mut self, other: &Self) {
+        self.merge(other);
+    }
+
     fn merge(&mut self, other: &Self) {
         merge_opt_reg(&mut self.active, &other.active);
         merge_opt_reg(&mut self.name, &other.name);

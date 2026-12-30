@@ -939,10 +939,11 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
     })
 }
 
-pub(crate) fn build_catalog_redactor(
+pub(crate) fn build_catalog_redactor_with_extra(
     cfg: Option<&MudroomConfig>,
     pg_password_env: Option<&str>,
     manifest_pg_env: Option<&str>,
+    extra_envs: &[String],
 ) -> Redactor {
     let mut extra: Vec<&str> = Vec::new();
     if let Some(s) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
@@ -951,11 +952,25 @@ pub(crate) fn build_catalog_redactor(
     if let Some(s) = manifest_pg_env.map(str::trim).filter(|s| !s.is_empty()) {
         extra.push(s);
     }
+    for s in extra_envs {
+        let t = s.trim();
+        if !t.is_empty() {
+            extra.push(t);
+        }
+    }
     let default_cloud = CloudConfig::default();
     let default_nas = NasConfig::default();
     let cloud = cfg.map_or(&default_cloud, |c| &c.cloud);
     let nas = cfg.map_or(&default_nas, |c| &c.nas);
     Redactor::from_parts(cloud, nas, None, &extra, &|k| std::env::var(k).ok())
+}
+
+pub(crate) fn build_catalog_redactor(
+    cfg: Option<&MudroomConfig>,
+    pg_password_env: Option<&str>,
+    manifest_pg_env: Option<&str>,
+) -> Redactor {
+    build_catalog_redactor_with_extra(cfg, pg_password_env, manifest_pg_env, &[])
 }
 
 fn default_catalog_id(path: &Path) -> String {

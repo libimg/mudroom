@@ -3,10 +3,11 @@ use std::fs;
 use std::sync::Arc;
 
 use mudroom_catalog::{
-    ActorId, CatalogEvent, CatalogOp, CollectionId, CollectionKind, CollectionRole,
+    ActorId, CatalogError, CatalogEvent, CatalogOp, CollectionId, CollectionKind, CollectionRole,
     EditConflictPolicy, HlcClock, LibraryInitOptions, LibraryMergeOptions, LibraryMigrateOptions,
-    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, ReconcileIngestOptions,
-    SplitMode, deterministic_conflict_variant_id, postgres_schema_sql,
+    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, PostgresHubConfig,
+    ReconcileIngestOptions, SplitMode, Variant, VariantId, deterministic_conflict_variant_id,
+    open_remote_hub, postgres_schema_sql,
 };
 use mudroom_core::{
     AssetId, EndpointUri, IndexedFileRecord, LocationId, LocationKind, LocationPresence,
@@ -175,7 +176,11 @@ fn library_io_state_tables_crud_and_secret_scrubbing() {
     let remotes = lib.list_repo_remotes().unwrap();
     assert_eq!(remotes.len(), 1);
     assert!(!remotes[0].remote.redacted_uri.contains("PgPassSecret"));
-    assert!(remotes[0].remote.redacted_uri.contains("[REDACTED]"));
+    assert!(!remotes[0].remote.redacted_uri.contains("[REDACTED]"));
+    assert_eq!(
+        remotes[0].remote.redacted_uri,
+        "postgres://user@db.internal/mudroom"
+    );
 
     let st = lib.status().unwrap();
     assert_eq!(st.locations_registered, 1);
@@ -805,4 +810,480 @@ fn migrate_rebind_prefix_and_mirror_sync_converge_across_sqlite_replicas() {
     let arch_lib = LibraryStore::open_existing(&archive_path).unwrap();
     assert!(arch_lib.split_parent_library_id().unwrap().is_none());
     assert!(arch_lib.load_state().unwrap().get_asset(aid).is_some());
+}
+
+#[test]
+fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_and_sidecars() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. P1 #1: CheckoutSlice `next_clock()` preserves parent HLC floor under clock skew.
+    let parent_path = dir.path().join("skew_parent.sqlite");
+    let slice_path = dir.path().join("skew_slice.sqlite");
+    let parent = LibraryStore::init(
+        &parent_path,
+        LibraryInitOptions {
+            catalog_id: Some("skew".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("studio-skew").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    let aid = AssetId(blake3::hash(b"SKEWED-RAW"));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let skewed_future_ms = now_ms + 120_000;
+    let mut p_clk = HlcClock::new(ActorId::parse("studio-skew").unwrap(), skewed_future_ms);
+    parent
+        .append_events(&[
+            ev(
+                &mut p_clk,
+                skewed_future_ms,
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(10),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            ),
+            ev(
+                &mut p_clk,
+                skewed_future_ms,
+                CatalogOp::SetRating {
+                    asset_id: aid,
+                    rating: mudroom_catalog::Rating::new(5).unwrap(),
+                },
+            ),
+        ])
+        .unwrap();
+
+    parent
+        .split_to(
+            &slice_path,
+            &LibrarySplitOptions {
+                query: None,
+                mode: SplitMode::CheckoutSlice,
+                new_actor_id: Some(ActorId::parse("field-skew").unwrap()),
+                prune_source: false,
+                force: true,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    let slice = LibraryStore::open_existing(&slice_path).unwrap();
+    assert_eq!(
+        slice.split_base_max_wall_ms().unwrap(),
+        Some(skewed_future_ms)
+    );
+    let (mut s_clk, s_wall) = slice.next_clock().unwrap();
+    assert!(s_wall >= skewed_future_ms);
+    slice
+        .append_events(&[ev(
+            &mut s_clk,
+            s_wall,
+            CatalogOp::SetRating {
+                asset_id: aid,
+                rating: mudroom_catalog::Rating::new(2).unwrap(),
+            },
+        )])
+        .unwrap();
+    parent
+        .merge_from(&[&slice], &LibraryMergeOptions::default())
+        .unwrap();
+    assert_eq!(
+        parent
+            .load_state()
+            .unwrap()
+            .get_asset(aid)
+            .unwrap()
+            .metadata
+            .rating,
+        mudroom_catalog::Rating::new(2).unwrap()
+    );
+
+    // 2. P1 #2: Partial-register VariantCrdt merge preserves BOTH sides & collection merge emits events.
+    let m_base_path = dir.path().join("m_base.sqlite");
+    let m_other_path = dir.path().join("m_other.sqlite");
+    let m_replica_path = dir.path().join("m_replica.sqlite");
+    let m_base = LibraryStore::init(
+        &m_base_path,
+        LibraryInitOptions {
+            catalog_id: Some("merge-reg".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("node-base").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    let m_other = LibraryStore::init(
+        &m_other_path,
+        LibraryInitOptions {
+            catalog_id: Some("merge-reg".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("node-other").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    let m_aid = AssetId(blake3::hash(b"PARTIAL-REG-RAW"));
+    let master_vid = VariantId::master();
+    let col_base = CollectionId::parse("col-base-album").unwrap();
+    let col_other = CollectionId::parse("col-other-album").unwrap();
+
+    let mut b_clk = HlcClock::new(ActorId::parse("node-base").unwrap(), 100);
+    let mut base_v = Variant::master();
+    base_v.edit_delta.ev_delta = Some(0.5);
+    m_base
+        .append_events(&[
+            ev(
+                &mut b_clk,
+                100,
+                CatalogOp::UpsertAsset {
+                    asset_id: m_aid,
+                    byte_len: Some(15),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            ),
+            ev(
+                &mut b_clk,
+                100,
+                CatalogOp::UpsertVariant {
+                    asset_id: m_aid,
+                    variant: base_v,
+                },
+            ),
+            ev(
+                &mut b_clk,
+                300,
+                CatalogOp::SetVariantForeignPassthrough {
+                    asset_id: m_aid,
+                    variant_id: master_vid.clone(),
+                    namespace: "crs".to_owned(),
+                    payload: Some("<crs:Tone>x</crs:Tone>".to_owned()),
+                },
+            ),
+            ev(
+                &mut b_clk,
+                300,
+                CatalogOp::UpsertCollection {
+                    id: col_base.clone(),
+                    parent_id: None,
+                    name: "Selects".to_owned(),
+                    role: CollectionRole::Album,
+                    sort_order: 0,
+                    smart_query: None,
+                },
+            ),
+        ])
+        .unwrap();
+
+    let mut o_clk = HlcClock::new(ActorId::parse("node-other").unwrap(), 200);
+    let mut other_v = Variant::master();
+    other_v.edit_delta.ev_delta = Some(1.5);
+    let aid2 = AssetId(blake3::hash(b"PARTIAL-REG-2"));
+    m_other
+        .append_events(&[
+            ev(
+                &mut o_clk,
+                200,
+                CatalogOp::UpsertAsset {
+                    asset_id: m_aid,
+                    byte_len: Some(15),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            ),
+            ev(
+                &mut o_clk,
+                200,
+                CatalogOp::UpsertVariant {
+                    asset_id: m_aid,
+                    variant: other_v,
+                },
+            ),
+            ev(
+                &mut o_clk,
+                200,
+                CatalogOp::UpsertAsset {
+                    asset_id: aid2,
+                    byte_len: Some(20),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            ),
+            ev(
+                &mut o_clk,
+                200,
+                CatalogOp::UpsertCollection {
+                    id: col_other.clone(),
+                    parent_id: None,
+                    name: "Selects".to_owned(),
+                    role: CollectionRole::Album,
+                    sort_order: 0,
+                    smart_query: None,
+                },
+            ),
+            ev(
+                &mut o_clk,
+                200,
+                CatalogOp::AddCollectionItem {
+                    collection_id: col_other,
+                    item: mudroom_catalog::VariantRef::master(aid2),
+                    order_key: 1.0,
+                },
+            ),
+        ])
+        .unwrap();
+
+    let m_rep = m_base
+        .merge_from(
+            &[&m_other],
+            &LibraryMergeOptions {
+                policy: EditConflictPolicy::PreserveAsVirtualCopy,
+                merge_collections_by_name: true,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    // Both partial sides differ from merged master (ev=1.5, crs="x"), so both are preserved.
+    assert_eq!(m_rep.virtual_copies_preserved, 2);
+    let merged_asset = m_base.load_state().unwrap().get_asset(m_aid).unwrap();
+    assert_eq!(
+        merged_asset
+            .variants
+            .get(&master_vid)
+            .unwrap()
+            .edit_delta
+            .ev_delta,
+        Some(1.5)
+    );
+    assert_eq!(
+        merged_asset
+            .variants
+            .get(&master_vid)
+            .unwrap()
+            .foreign_passthrough
+            .get("crs")
+            .map(String::as_str),
+        Some("<crs:Tone>x</crs:Tone>")
+    );
+    assert!(
+        merged_asset
+            .variants
+            .values()
+            .any(|v| !v.is_master && v.edit_delta.ev_delta == Some(0.5))
+    );
+    assert!(merged_asset.variants.values().any(|v| !v.is_master
+        && v.edit_delta.ev_delta == Some(1.5)
+        && v.foreign_passthrough.is_empty()));
+
+    // Idempotent second merge produces 0 new virtual copies.
+    let m_rep2 = m_base
+        .merge_from(
+            &[&m_other],
+            &LibraryMergeOptions {
+                policy: EditConflictPolicy::PreserveAsVirtualCopy,
+                merge_collections_by_name: true,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(m_rep2.virtual_copies_preserved, 0);
+
+    // Collection merge emitted AddCollectionItem into catalog_events so mirror pull preserves it.
+    let m_replica = LibraryStore::init(
+        &m_replica_path,
+        LibraryInitOptions {
+            catalog_id: Some("merge-reg".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("node-rep").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    m_replica
+        .upsert_repo_remote(&RepoRemote {
+            name: "origin".to_owned(),
+            catalog_id: "merge-reg".to_owned(),
+            kind: RepoBackendKind::SqliteReplica,
+            redacted_uri: format!("file://{}", m_base_path.display()),
+            auth_env: None,
+            role: RepoRole::ReadOnlyMirror,
+            auto_sync: false,
+            priority: 10,
+        })
+        .unwrap();
+    m_replica
+        .mirror(
+            Some("origin"),
+            MirrorDirection::Pull,
+            &MudroomConfig::default(),
+        )
+        .unwrap();
+    let rep_col = m_replica
+        .load_state()
+        .unwrap()
+        .get_collection(&col_base)
+        .unwrap();
+    match rep_col.kind {
+        CollectionKind::Static { items } => {
+            assert!(items.iter().any(|r| r.asset_id == aid2));
+        }
+        other => panic!("unexpected collection kind: {other:?}"),
+    }
+
+    // 3. P1 #3: `open_remote_hub(..., readonly=true)` rejects missing SQLite & opens chmod 0444 SQLite;
+    //    RepoRemote strips Postgres password cleanly and PostgresHubConfig rejects `[REDACTED]`.
+    let missing_sqlite = dir.path().join("does_not_exist.sqlite");
+    let err_missing = open_remote_hub(
+        &format!("file://{}", missing_sqlite.display()),
+        "c",
+        None,
+        &MudroomConfig::default(),
+        true,
+    );
+    assert!(matches!(err_missing, Err(CatalogError::NotFound(_))));
+    assert!(!missing_sqlite.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ro_path = dir.path().join("readonly_hub.sqlite");
+        let ro_lib = LibraryStore::init(
+            &ro_path,
+            LibraryInitOptions {
+                catalog_id: Some("ro-cat".to_owned()),
+                library_id: None,
+                actor_id: Some(ActorId::parse("ro-actor").unwrap()),
+                force: true,
+            },
+        )
+        .unwrap();
+        drop(ro_lib);
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&ro_path, perms).unwrap();
+        let (ro_store, _) = open_remote_hub(
+            &format!("file://{}", ro_path.display()),
+            "ro-cat",
+            None,
+            &MudroomConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(ro_store.load_state().unwrap().catalog_id, "ro-cat");
+        let mut perms_rw = fs::metadata(&ro_path).unwrap().permissions();
+        perms_rw.set_mode(0o644);
+        fs::set_permissions(&ro_path, perms_rw).unwrap();
+    }
+
+    let mut pg_remote = RepoRemote {
+        name: "pg-origin".to_owned(),
+        catalog_id: "merge-reg".to_owned(),
+        kind: RepoBackendKind::PostgresHub,
+        redacted_uri: "postgres://alice:SecretPass99@db.internal:5432/mudroom?sslmode=require"
+            .to_owned(),
+        auth_env: Some("MUDROOM_PG_PW".to_owned()),
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    pg_remote.validate().unwrap();
+    assert_eq!(
+        pg_remote.redacted_uri,
+        "postgres://alice@db.internal:5432/mudroom?sslmode=require"
+    );
+    assert!(!pg_remote.redacted_uri.contains("[REDACTED]"));
+    let bad_pg = PostgresHubConfig::parse(
+        "postgres://alice:[REDACTED]@db.internal:5432/mudroom",
+        "merge-reg",
+        None,
+    );
+    assert!(bad_pg.is_err());
+    let inline_no_env = m_base.upsert_repo_remote(&RepoRemote {
+        name: "bad-pg".to_owned(),
+        catalog_id: "merge-reg".to_owned(),
+        kind: RepoBackendKind::PostgresHub,
+        redacted_uri: "postgres://alice:InlinePw@db.internal/mudroom".to_owned(),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: false,
+        priority: 10,
+    });
+    assert!(inline_no_env.is_err());
+
+    // 4. P1 #5: 1->2 transfer attaches sidecar ONLY to destination with sidecar; P2 migrate same-path rejected.
+    let src_s = dir.path().join("src_sc");
+    let dst_s1 = dir.path().join("dst_sc1");
+    let dst_s2 = dir.path().join("dst_sc2");
+    fs::create_dir_all(&src_s).unwrap();
+    fs::create_dir_all(&dst_s1).unwrap();
+    fs::create_dir_all(&dst_s2).unwrap();
+    let img = b"RAW-WITH-SIDECAR-1";
+    let aid_sc = AssetId(blake3::hash(img));
+    fs::write(src_s.join("SC.DNG"), img).unwrap();
+    // Pre-create .xmp ONLY on dst_s1, not dst_s2.
+    fs::write(
+        dst_s1.join("SC.xmp"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let sc_lib = LibraryStore::init(
+        dir.path().join("sc_lib.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("sc".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("sc-actor").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    let obs = sc_lib.ingest_bridge_observer(ReconcileIngestOptions::default());
+    let eng = TransportEngine::new(MudroomConfig::default().transport, None)
+        .unwrap()
+        .with_commit_observer(obs.clone());
+    let tx = Arc::new(PathTransform::compile(PathTransformConfig::default()).unwrap());
+    let src_ep = Arc::new(FileEndpoint::from_path(&src_s).unwrap());
+    let d1_ep = Arc::new(FileEndpoint::from_path(&dst_s1).unwrap());
+    let d2_ep = Arc::new(FileEndpoint::from_path(&dst_s2).unwrap());
+    let batch = eng
+        .transfer_batch(BatchTransferRequest {
+            source: src_ep,
+            destinations: vec![d1_ep, d2_ep],
+            entries: None,
+            transform: tx,
+            mode: TransferMode::Copy,
+            resume: false,
+        })
+        .unwrap();
+    assert_eq!(batch.files_succeeded, 1);
+    assert!(obs.errors().is_empty());
+    let sc_asset = sc_lib.load_state().unwrap().get_asset(aid_sc).unwrap();
+    let d1_uri = format!("file://{}", dst_s1.display());
+    let d2_uri = format!("file://{}", dst_s2.display());
+    let b1 = sc_asset
+        .locations
+        .iter()
+        .find(|l| l.endpoint_uri.as_str() == d1_uri)
+        .unwrap();
+    let b2 = sc_asset
+        .locations
+        .iter()
+        .find(|l| l.endpoint_uri.as_str() == d2_uri)
+        .unwrap();
+    assert!(b1.sidecar_path.is_some());
+    assert!(b2.sidecar_path.is_none());
+
+    // P2: migrate --to same path is rejected.
+    let same_err = sc_lib.migrate(&LibraryMigrateOptions {
+        target: MigrateTarget::Sqlite(dir.path().join("sc_lib.sqlite")),
+        rebind_prefixes: Vec::new(),
+        verify: false,
+        force: true,
+        dry_run: false,
+    });
+    assert!(same_err.is_err());
 }

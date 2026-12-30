@@ -338,4 +338,123 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
         .load_state()
         .unwrap();
     assert!(state_after_watch.get_asset(aid_w).is_some());
+
+    // 8. Multi-source `mud library merge s1 s2 --dry-run` counts both sources & `mirror sync` scrubs stored `auth_env`.
+    let s1 = tmp.path().join("src_merge_1.sqlite");
+    let s2 = tmp.path().join("src_merge_2.sqlite");
+    let lib_s1 = LibraryStore::init(
+        &s1,
+        mudroom_catalog::LibraryInitOptions {
+            catalog_id: Some("mudroom".to_owned()),
+            library_id: None,
+            actor_id: Some(mudroom_catalog::ActorId::parse("merge-s1").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    let lib_s2 = LibraryStore::init(
+        &s2,
+        mudroom_catalog::LibraryInitOptions {
+            catalog_id: Some("mudroom".to_owned()),
+            library_id: None,
+            actor_id: Some(mudroom_catalog::ActorId::parse("merge-s2").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+    let (mut c1, w1) = lib_s1.next_clock().unwrap();
+    lib_s1
+        .append_events(&[mudroom_catalog::CatalogEvent::new(
+            c1.tick(w1),
+            mudroom_catalog::CatalogOp::UpsertAsset {
+                asset_id: AssetId(blake3::hash(b"MULTI-SRC-1")),
+                byte_len: Some(11),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    let (mut c2, w2) = lib_s2.next_clock().unwrap();
+    lib_s2
+        .append_events(&[mudroom_catalog::CatalogEvent::new(
+            c2.tick(w2),
+            mudroom_catalog::CatalogOp::UpsertAsset {
+                asset_id: AssetId(blake3::hash(b"MULTI-SRC-2")),
+                byte_len: Some(12),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+
+    let assets_before = LibraryStore::open_existing(&lib_default)
+        .unwrap()
+        .status()
+        .unwrap()
+        .assets;
+    let multi_dry = Command::new(bin())
+        .args([
+            "library",
+            "merge",
+            "--library",
+            lib_default.to_str().unwrap(),
+            s1.to_str().unwrap(),
+            s2.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multi_dry.stderr)
+    );
+    let md_v: Value = serde_json::from_slice(&multi_dry.stdout).unwrap();
+    assert_eq!(md_v["assets_before"], assets_before);
+    assert_eq!(md_v["assets_after"], assets_before + 2);
+    assert_eq!(md_v["dry_run"], true);
+
+    // P1 #4: `mud library mirror sync` scrubs stored `repo_remotes[*].auth_env` secrets from errors.
+    let add_pg = Command::new(bin())
+        .args([
+            "library",
+            "mirror",
+            "add",
+            "pg_bad",
+            "postgres://alice@127.0.0.1:1/mudroom?sslmode=disable",
+            "--auth-env",
+            "TEST_MUD_LIB_PW",
+            "--library",
+            lib_default.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_pg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_pg.stderr)
+    );
+    let sync_pg_err = Command::new(bin())
+        .env("TEST_MUD_LIB_PW", "SuperSecretMirrorPw99")
+        .args([
+            "library",
+            "mirror",
+            "sync",
+            "pg_bad",
+            "--library",
+            lib_default.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!sync_pg_err.status.success());
+    let pg_stderr = String::from_utf8_lossy(&sync_pg_err.stderr);
+    assert!(
+        !pg_stderr.contains("SuperSecretMirrorPw99"),
+        "stored auth_env secret leaked: {pg_stderr}"
+    );
 }

@@ -14,6 +14,7 @@ use mudroom_core::{
     LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
     ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, TransferMode, WatcherId,
     WatcherSpec, is_postgres_uri, parse_query, redact_uri_credentials, resolve_library_path_pure,
+    strip_uri_credentials, uri_has_inline_password,
 };
 use mudroom_io::{HttpConfig, SeenStore, TransferCommitObserver};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -29,9 +30,9 @@ use crate::{
         match_fingerprint_against_state, probe_media_file,
     },
     model::{
-        ActorId, AssetKey, CollectionId, CollectionKind, CollectionRole, LocationBinding,
-        LocationKey, LocationRole, SmartPredicate, TagKey, TagProvenance, TagValue, Variant,
-        VariantId,
+        ActorId, AssetKey, CollectionId, CollectionKind, CollectionRole, LinkActionKind,
+        LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey, LocationRole,
+        SmartPredicate, TagKey, TagProvenance, TagValue, Variant, VariantId,
     },
     postgres_store::{
         PostgresCatalogStore, PostgresHubConfig, TransportCatalogStore, sync_with_events,
@@ -414,6 +415,20 @@ impl LibraryStore {
             .filter(|s| !s.trim().is_empty()))
     }
 
+    pub fn split_base_max_hlc(&self) -> Result<Option<HlcTimestamp>> {
+        self.get_meta("split_base_max_hlc")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                serde_json::from_str::<HlcTimestamp>(s.trim())
+                    .map_err(|e| CatalogError::Storage(format!("invalid split_base_max_hlc: {e}")))
+            })
+            .transpose()
+    }
+
+    pub fn split_base_max_wall_ms(&self) -> Result<Option<i64>> {
+        Ok(self.split_base_max_hlc()?.map(|t| t.wall_ms))
+    }
+
     pub fn load_state(&self) -> Result<CatalogState> {
         use crate::store::CatalogStore;
         self.catalog.load_state()
@@ -435,7 +450,20 @@ impl LibraryStore {
     pub fn next_clock(&self) -> Result<(HlcClock, i64)> {
         let actor_id = self.actor_id()?;
         let state = self.load_state()?;
-        Ok(next_clock_for_state(&state, &actor_id))
+        self.next_clock_with_state(&state, &actor_id)
+    }
+
+    fn next_clock_with_state(
+        &self,
+        state: &CatalogState,
+        actor_id: &ActorId,
+    ) -> Result<(HlcClock, i64)> {
+        let floor = self.split_base_max_hlc()?;
+        Ok(next_clock_for_state_with_floor(
+            state,
+            actor_id,
+            floor.as_ref(),
+        ))
     }
 
     /// Returns a comprehensive status summary across `Library` metadata, `I/O` tables, `Catalog`, and `Edit` variants.
@@ -705,6 +733,41 @@ impl LibraryStore {
         Ok(out)
     }
 
+    fn remove_indexed_file_keys(&self, keys: &[(LocationId, RelPath)]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut touched_locs = BTreeSet::new();
+        {
+            let mut stmt =
+                tx.prepare("DELETE FROM location_index WHERE location_id = ?1 AND rel_path = ?2")?;
+            for (loc_id, rel) in keys {
+                touched_locs.insert(loc_id.as_str().to_owned());
+                stmt.execute(params![loc_id.as_str(), rel.as_str()])?;
+            }
+        }
+        for loc_id in touched_locs {
+            let (cnt, bytes): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(COALESCE(byte_len, 0)), 0) \
+                 FROM location_index WHERE location_id = ?1 AND presence != 'tombstoned'",
+                [&loc_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            tx.execute(
+                "UPDATE location_registry SET indexed_file_count = ?1, indexed_total_bytes = ?2 \
+                 WHERE location_id = ?3",
+                params![cnt, bytes, loc_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_watcher(&self, spec: &WatcherSpec) -> Result<()> {
         let mut clean = spec.clone();
         clean.validate()?;
@@ -757,6 +820,15 @@ impl LibraryStore {
     }
 
     pub fn upsert_repo_remote(&self, remote: &RepoRemote) -> Result<()> {
+        if is_postgres_uri(&remote.redacted_uri)
+            && uri_has_inline_password(&remote.redacted_uri)
+            && remote.auth_env.is_none()
+        {
+            return Err(CatalogError::invalid_field(
+                "redacted_uri",
+                "Postgres mirror URI contains an inline password; omit the password from the URI and pass --auth-env <ENV_VAR>",
+            ));
+        }
         let mut clean = remote.clone();
         clean.validate()?;
         let guard = self
@@ -785,6 +857,20 @@ impl LibraryStore {
                 i64::from(clean.auto_sync),
                 i64::from(clean.priority),
             ],
+        )?;
+        Ok(())
+    }
+
+    fn upsert_repo_remote_record(&self, rec: &RepoRemoteRecord) -> Result<()> {
+        self.upsert_repo_remote(&rec.remote)?;
+        let wm_json = serde_json::to_string(&rec.remote_watermarks)?;
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute(
+            "UPDATE repo_remotes SET remote_watermarks_json = ?1, last_synced_ms = ?2 WHERE name = ?3",
+            params![wm_json, rec.last_synced_ms, rec.remote.name],
         )?;
         Ok(())
     }
@@ -1039,7 +1125,28 @@ impl LibraryStore {
     pub fn migrate(&self, opts: &LibraryMigrateOptions) -> Result<LibraryMigrateReport> {
         let mut working_state = self.load_state()?;
         let actor_id = self.actor_id()?;
-        let (mut clock, now_ms) = next_clock_for_state(&working_state, &actor_id);
+        let (mut clock, now_ms) = self.next_clock_with_state(&working_state, &actor_id)?;
+
+        if let MigrateTarget::Sqlite(dst_path) = &opts.target
+            && let Some(src_path) = self.path()
+        {
+            let src_canon = fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+            let dst_canon = fs::canonicalize(dst_path).unwrap_or_else(|_| {
+                dst_path
+                    .parent()
+                    .and_then(|p| fs::canonicalize(p).ok())
+                    .map_or_else(
+                        || dst_path.to_path_buf(),
+                        |p| dst_path.file_name().map_or(p.clone(), |f| p.join(f)),
+                    )
+            });
+            if src_canon == dst_canon {
+                return Err(CatalogError::invalid_field(
+                    "target",
+                    "target SQLite path matches the open source library; omit --to / use --in-place",
+                ));
+            }
+        }
 
         let mut rebind_events = Vec::new();
         let mut assets_rebound_set = BTreeSet::new();
@@ -1129,8 +1236,10 @@ impl LibraryStore {
         }
 
         let mut updated_locations = Vec::new();
+        let mut loc_by_id: BTreeMap<LocationId, LocationRecord> = BTreeMap::new();
         let mut registry_rebound = 0usize;
         for mut loc in self.list_locations()? {
+            loc_by_id.insert(loc.id.clone(), loc.clone());
             let mut changed = false;
             for (from, to) in &opts.rebind_prefixes {
                 if let Some(new_uri) = rebind_uri_prefix(&loc.redacted_uri, from, to) {
@@ -1146,6 +1255,76 @@ impl LibraryStore {
             }
             updated_locations.push(loc);
         }
+
+        let mut rebound_indexed = Vec::new();
+        let mut removed_indexed_keys = Vec::new();
+        let mut newly_ensured_locations = Vec::new();
+        if !opts.rebind_prefixes.is_empty() {
+            for idx in self.list_all_indexed_files()? {
+                let Some(old_loc) = loc_by_id.get(&idx.location_id) else {
+                    rebound_indexed.push(idx);
+                    continue;
+                };
+                let Ok(old_ep) = EndpointUri::parse(&old_loc.redacted_uri) else {
+                    rebound_indexed.push(idx);
+                    continue;
+                };
+                let mut cur_ep = old_ep.clone();
+                let mut cur_rel = idx.rel_path.clone();
+                let mut changed = false;
+                for (from, to) in &opts.rebind_prefixes {
+                    if let Some((new_ep, new_rel)) =
+                        rebind_endpoint_and_rel(&cur_ep, &cur_rel, from, to)?
+                    {
+                        cur_ep = new_ep;
+                        cur_rel = new_rel;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    rebound_indexed.push(idx);
+                    continue;
+                }
+                if cur_rel != idx.rel_path {
+                    removed_indexed_keys.push((idx.location_id.clone(), idx.rel_path.clone()));
+                }
+                let target_uri = redact_uri_credentials(cur_ep.as_str());
+                let target_loc_id = if let Some(found) = updated_locations
+                    .iter()
+                    .chain(newly_ensured_locations.iter())
+                    .find(|l| l.redacted_uri == target_uri)
+                {
+                    found.id.clone()
+                } else {
+                    let new_id = LocationId::from_uri(&cur_ep);
+                    let new_rec = LocationRecord {
+                        id: new_id.clone(),
+                        name: infer_location_name(&cur_ep),
+                        kind: LocationKind::from_scheme(cur_ep.scheme()),
+                        redacted_uri: target_uri,
+                        volume_identity: old_loc.volume_identity.clone(),
+                        role: old_loc.role,
+                        auth_binding: old_loc.auth_binding.clone(),
+                        reachability: old_loc.reachability.clone(),
+                        last_online_ms: old_loc.last_online_ms,
+                        indexed_file_count: 0,
+                        indexed_total_bytes: 0,
+                    };
+                    newly_ensured_locations.push(new_rec);
+                    new_id
+                };
+                if target_loc_id != idx.location_id {
+                    removed_indexed_keys.push((idx.location_id.clone(), idx.rel_path.clone()));
+                }
+                let mut new_idx = idx;
+                new_idx.location_id = target_loc_id;
+                new_idx.rel_path = cur_rel;
+                rebound_indexed.push(new_idx);
+            }
+        } else {
+            rebound_indexed = self.list_all_indexed_files()?;
+        }
+        updated_locations.extend(newly_ensured_locations);
 
         let mut all_events = self.pull_events_since(&BTreeMap::new())?;
         all_events.extend(rebind_events.clone());
@@ -1188,10 +1367,12 @@ impl LibraryStore {
                 if !rebind_events.is_empty() {
                     self.append_events(&rebind_events)?;
                 }
-                if registry_rebound > 0 {
+                if registry_rebound > 0 || !removed_indexed_keys.is_empty() {
                     for loc in &updated_locations {
                         self.upsert_location(loc)?;
                     }
+                    self.remove_indexed_file_keys(&removed_indexed_keys)?;
+                    self.upsert_indexed_files(&rebound_indexed)?;
                 }
             }
             MigrateTarget::Sqlite(dst_path) => {
@@ -1215,13 +1396,12 @@ impl LibraryStore {
                 for loc in &updated_locations {
                     target_lib.upsert_location(loc)?;
                 }
-                let indexed = self.list_all_indexed_files()?;
-                target_lib.upsert_indexed_files(&indexed)?;
+                target_lib.upsert_indexed_files(&rebound_indexed)?;
                 for w in self.list_watchers()? {
                     target_lib.upsert_watcher(&w)?;
                 }
                 for rem in self.list_repo_remotes()? {
-                    target_lib.upsert_repo_remote(&rem.remote)?;
+                    target_lib.upsert_repo_remote_record(&rem)?;
                 }
             }
             MigrateTarget::Postgres {
@@ -1262,7 +1442,7 @@ impl LibraryStore {
                         name: "origin".to_owned(),
                         catalog_id: working_state.catalog_id.clone(),
                         kind: RepoBackendKind::PostgresHub,
-                        redacted_uri: redact_uri_credentials(uri),
+                        redacted_uri: strip_uri_credentials(uri),
                         auth_env: pg_password_env.clone(),
                         role: RepoRole::PrimaryHub,
                         auto_sync: true,
@@ -1358,7 +1538,7 @@ impl LibraryStore {
                 name: "origin".to_owned(),
                 catalog_id: state.catalog_id,
                 kind: RepoBackendKind::PostgresHub,
-                redacted_uri: redact_uri_credentials(opts.pg_uri),
+                redacted_uri: strip_uri_credentials(opts.pg_uri),
                 auth_env: opts.pg_password_env.map(str::to_owned),
                 role: RepoRole::PrimaryHub,
                 auto_sync: true,
@@ -1398,7 +1578,7 @@ impl LibraryStore {
         let mut working = self.load_state()?;
         let assets_before = working.active_assets().len();
         let actor_id = self.actor_id()?;
-        let (mut clock, now_ms) = next_clock_for_state(&working, &actor_id);
+        let (mut clock, now_ms) = self.next_clock_with_state(&working, &actor_id)?;
 
         let mut virtual_copies_preserved = 0usize;
         let mut locations_merged = 0usize;
@@ -1423,9 +1603,11 @@ impl LibraryStore {
             )?;
             virtual_copies_preserved += preserved_count;
 
-            if opts.merge_collections_by_name {
-                merge_collections_by_name_into(&mut working, &other_state, &mut clock, now_ms)?;
-            }
+            let col_events = if opts.merge_collections_by_name {
+                merge_collections_by_name_into(&mut working, &other_state, &mut clock, now_ms)?
+            } else {
+                Vec::new()
+            };
 
             // Merge states via CRDT registers without clobbering un-touched parent items.
             working.merge(&other_state);
@@ -1442,7 +1624,7 @@ impl LibraryStore {
                     collected_events.push(ev);
                 }
             }
-            for ev in conflict_evs {
+            for ev in col_events.into_iter().chain(conflict_evs) {
                 if seen_event_ts.insert(ev.ts.clone()) {
                     collected_events.push(ev);
                 }
@@ -1516,24 +1698,41 @@ impl LibraryStore {
         other_path: impl AsRef<Path>,
         opts: &LibraryMergeOptions,
     ) -> Result<LibraryMergeReport> {
-        let p = other_path.as_ref();
-        if is_sqlite_library_file(p)? {
-            let other_lib = Self::open_existing(p)?;
-            return self.merge_from(&[&other_lib], opts);
-        }
+        self.merge_from_paths(&[other_path.as_ref().to_path_buf()], opts)
+    }
 
-        let fmt = CatalogFormat::infer_from_path(p)?;
+    /// Merges multiple `library.sqlite` or external catalog files into `self` in one pass.
+    pub fn merge_from_paths(
+        &self,
+        other_paths: &[PathBuf],
+        opts: &LibraryMergeOptions,
+    ) -> Result<LibraryMergeReport> {
+        if other_paths.is_empty() {
+            return Err(CatalogError::invalid_field(
+                "others",
+                "no source libraries supplied",
+            ));
+        }
         let actor = self.actor_id()?;
         let cat_id = self.catalog_id()?;
-        let import_opts = ImportOptions::new(actor, cat_id);
-        let imported = import_with_format(fmt, p, &import_opts)?;
-
-        let tmp_mem = Self::open_in_memory()?;
-        let seed_events = imported.state.to_seed_events_now(&self.actor_id()?)?;
-        tmp_mem
-            .catalog_store()
-            .rebuild_from_state_and_events(&imported.state, &seed_events)?;
-        self.merge_from(&[&tmp_mem], opts)
+        let mut loaded: Vec<LibraryStore> = Vec::with_capacity(other_paths.len());
+        for p in other_paths {
+            if is_sqlite_library_file(p)? {
+                loaded.push(Self::open_existing(p)?);
+            } else {
+                let fmt = CatalogFormat::infer_from_path(p)?;
+                let import_opts = ImportOptions::new(actor.clone(), cat_id.clone());
+                let imported = import_with_format(fmt, p, &import_opts)?;
+                let tmp_mem = Self::open_in_memory()?;
+                let seed_events = imported.state.to_seed_events_now(&actor)?;
+                tmp_mem
+                    .catalog_store()
+                    .rebuild_from_state_and_events(&imported.state, &seed_events)?;
+                loaded.push(tmp_mem);
+            }
+        }
+        let refs: Vec<&LibraryStore> = loaded.iter().collect();
+        self.merge_from(&refs, opts)
     }
 
     // -------------------------------------------------------------------------
@@ -1684,6 +1883,13 @@ impl LibraryStore {
             }
         }
 
+        // Record parent HLC floor before clearing actor_watermarks so slice edits win
+        // under parent clock skew without marking omitted parent events as seen.
+        let split_base_max_hlc = max_state_hlc(&parent_state)
+            .into_iter()
+            .chain(max_state_hlc(&slice_state))
+            .max();
+
         // CRITICAL: Never advance slice actor_watermarks past omitted parent events.
         slice_state.actor_watermarks.clear();
 
@@ -1735,6 +1941,10 @@ impl LibraryStore {
                 target_lib.set_meta("split_parent_library_id", &parent_lib_id)?;
                 if let Some(ref q) = opts.query {
                     target_lib.set_meta("split_scope_query", q)?;
+                }
+                if let Some(ref floor_hlc) = split_base_max_hlc {
+                    target_lib
+                        .set_meta("split_base_max_hlc", &serde_json::to_string(floor_hlc)?)?;
                 }
                 // Scoped materialized state carries original HLCs; catalog_events starts clean for fresh-ActorId field ops.
                 target_lib
@@ -1811,21 +2021,35 @@ impl LibraryStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = self.load_state()?;
         let actor_id = self.actor_id()?;
+        let floor_hlc = self.split_base_max_hlc()?;
 
-        // Best-effort local probe of first committed file:// destination for EXIF / pHash / sidecar metadata.
-        let probed = commit.destinations.iter().find_map(|d| {
-            if d.status.is_done() && d.dest_uri.scheme() == EndpointScheme::File {
-                let root = PathBuf::from(d.dest_uri.file_path_str().ok()?);
-                let full = join_rel_path(&root, &d.dest_key);
-                probe_media_file(&full, Some(&root)).ok()
-            } else {
-                None
-            }
-        });
+        let done_dests: Vec<_> = commit
+            .destinations
+            .iter()
+            .filter(|d| d.status.is_done())
+            .collect();
+        let dest_probed: Vec<Option<ProbedMediaFile>> = done_dests
+            .iter()
+            .map(|d| {
+                if d.dest_uri.scheme() == EndpointScheme::File {
+                    let root = PathBuf::from(d.dest_uri.file_path_str().ok()?);
+                    let full = join_rel_path(&root, &d.dest_key);
+                    probe_media_file(&full, Some(&root)).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         let mut working = state;
-        let (events, rep) =
-            reconcile_ingest_into_state(&mut working, &actor_id, commit, probed.as_ref(), opts)?;
+        let (events, rep) = reconcile_ingest_into_state_inner(
+            &mut working,
+            &actor_id,
+            commit,
+            &dest_probed,
+            floor_hlc.as_ref(),
+            opts,
+        )?;
         if !events.is_empty() {
             self.append_events(&events)?;
         }
@@ -1836,15 +2060,13 @@ impl LibraryStore {
             commit.committed_at_ms,
         )?;
         let mut idx_updates = Vec::new();
-        for d in &commit.destinations {
-            if !d.status.is_done() {
-                continue;
-            }
+        for (idx, d) in done_dests.iter().enumerate() {
             let dest_loc = self.ensure_location_for_uri(
                 &d.dest_uri,
                 LocationUsageRole::WorkingStore,
                 commit.committed_at_ms,
             )?;
+            let probe_for_dest = dest_probed.get(idx).and_then(|o| o.as_ref());
             idx_updates.push(IndexedFileRecord {
                 location_id: dest_loc.id,
                 rel_path: d.dest_key.clone(),
@@ -1852,8 +2074,8 @@ impl LibraryStore {
                 mtime_ns: commit.mtime_ns,
                 etag: None,
                 asset_id: Some(rep.target_asset_id),
-                sidecar_path: probed.as_ref().and_then(|p| p.sidecar_rel_path.clone()),
-                sidecar_blake3: probed.as_ref().and_then(|p| p.sidecar_blake3),
+                sidecar_path: probe_for_dest.and_then(|p| p.sidecar_rel_path.clone()),
+                sidecar_blake3: probe_for_dest.and_then(|p| p.sidecar_blake3),
                 presence: LocationPresence::PresentLastScan,
                 last_seen_ms: commit.committed_at_ms,
             });
@@ -2126,13 +2348,18 @@ pub fn open_remote_hub(
 ) -> Result<(Box<dyn crate::store::CatalogStore>, String)> {
     let redacted = redact_uri_credentials(uri);
     if is_postgres_uri(uri) {
-        let pg_cfg = PostgresHubConfig::parse(uri, catalog_id, pg_password_env)?;
+        let connect_uri = if pg_password_env.is_some() && uri.contains("[REDACTED]") {
+            strip_uri_credentials(uri)
+        } else {
+            uri.to_owned()
+        };
+        let pg_cfg = PostgresHubConfig::parse(&connect_uri, catalog_id, pg_password_env)?;
         let store = if readonly {
             PostgresCatalogStore::connect_readonly(pg_cfg)?
         } else {
             PostgresCatalogStore::connect(pg_cfg)?
         };
-        return Ok((Box::new(store), redacted));
+        return Ok((Box::new(store), strip_uri_credentials(uri)));
     }
 
     let trimmed = uri.trim();
@@ -2140,7 +2367,7 @@ pub fn open_remote_hub(
         let p = Path::new(trimmed);
         if is_sqlite_library_file(p)? || p.extension().is_some_and(|e| e == "sqlite" || e == "db") {
             let store = if readonly {
-                SqliteCatalogStore::open(p)?
+                SqliteCatalogStore::open_readonly(p)?
             } else {
                 LibraryStore::open(p)?.catalog
             };
@@ -2156,7 +2383,11 @@ pub fn open_remote_hub(
         let p = PathBuf::from(ep.file_path_str()?);
         if is_sqlite_library_file(&p)? || p.extension().is_some_and(|e| e == "sqlite" || e == "db")
         {
-            let store = LibraryStore::open(&p)?.catalog;
+            let store = if readonly {
+                SqliteCatalogStore::open_readonly(&p)?
+            } else {
+                LibraryStore::open(&p)?.catalog
+            };
             return Ok((Box::new(store), redacted));
         }
     }
@@ -2179,8 +2410,32 @@ pub fn reconcile_ingest_into_state(
     probed: Option<&ProbedMediaFile>,
     opts: &ReconcileIngestOptions,
 ) -> Result<(Vec<CatalogEvent>, ReconcileIngestReport)> {
+    let dest_count = commit
+        .destinations
+        .iter()
+        .filter(|d| d.status.is_done())
+        .count();
+    let mut dest_probed = Vec::with_capacity(dest_count);
+    for idx in 0..dest_count {
+        if idx == 0 {
+            dest_probed.push(probed.cloned());
+        } else {
+            dest_probed.push(None);
+        }
+    }
+    reconcile_ingest_into_state_inner(state, actor_id, commit, &dest_probed, None, opts)
+}
+
+fn reconcile_ingest_into_state_inner(
+    state: &mut CatalogState,
+    actor_id: &ActorId,
+    commit: &CommittedTransfer,
+    dest_probed: &[Option<ProbedMediaFile>],
+    floor_hlc: Option<&HlcTimestamp>,
+    opts: &ReconcileIngestOptions,
+) -> Result<(Vec<CatalogEvent>, ReconcileIngestReport)> {
     let mut working = state.clone();
-    let (mut clock, now_ms) = next_clock_for_state(&working, actor_id);
+    let (mut clock, now_ms) = next_clock_for_state_with_floor(&working, actor_id, floor_hlc);
     let mut events = Vec::new();
     let mut emit_op = |st: &mut CatalogState, op: CatalogOp| -> Result<()> {
         let ev = make_event(&mut clock, now_ms, op)?;
@@ -2189,8 +2444,10 @@ pub fn reconcile_ingest_into_state(
         Ok(())
     };
 
+    let probed = dest_probed.iter().find_map(|o| o.as_ref());
     let resolved_exact = working.resolve_alias_id(commit.asset_id);
     let mut target_asset_id = resolved_exact;
+    let mut pending_candidates = Vec::new();
     let action = if working.get_asset(resolved_exact).is_some() {
         IngestActionKind::AttachedExact
     } else if let Some(p) = probed {
@@ -2212,15 +2469,77 @@ pub fn reconcile_ingest_into_state(
                 )?;
                 emit_op(
                     &mut working,
+                    CatalogOp::UpsertAsset {
+                        asset_id: commit.asset_id,
+                        byte_len: Some(commit.byte_len),
+                        format: p.format.clone(),
+                        pair_key: None,
+                    },
+                )?;
+                emit_op(
+                    &mut working,
                     CatalogOp::SetAssetSurrogate {
                         asset_id: commit.asset_id,
                         is_surrogate: false,
                     },
                 )?;
+                if !p.fingerprint.is_empty() {
+                    emit_op(
+                        &mut working,
+                        CatalogOp::SetCaptureFingerprint {
+                            asset_id: commit.asset_id,
+                            fingerprint: p.fingerprint.clone(),
+                        },
+                    )?;
+                }
                 target_asset_id = commit.asset_id;
                 IngestActionKind::PromotedSurrogate
             }
-            _ => {
+            MatchOutcome::AutoMatch { candidate } => {
+                emit_op(
+                    &mut working,
+                    CatalogOp::UpsertAsset {
+                        asset_id: commit.asset_id,
+                        byte_len: Some(commit.byte_len),
+                        format: p.format.clone(),
+                        pair_key: None,
+                    },
+                )?;
+                if !p.fingerprint.is_empty() {
+                    emit_op(
+                        &mut working,
+                        CatalogOp::SetCaptureFingerprint {
+                            asset_id: commit.asset_id,
+                            fingerprint: p.fingerprint.clone(),
+                        },
+                    )?;
+                }
+                pending_candidates.push(candidate);
+                IngestActionKind::SuggestedLink
+            }
+            MatchOutcome::Suggested { candidates } => {
+                emit_op(
+                    &mut working,
+                    CatalogOp::UpsertAsset {
+                        asset_id: commit.asset_id,
+                        byte_len: Some(commit.byte_len),
+                        format: p.format.clone(),
+                        pair_key: None,
+                    },
+                )?;
+                if !p.fingerprint.is_empty() {
+                    emit_op(
+                        &mut working,
+                        CatalogOp::SetCaptureFingerprint {
+                            asset_id: commit.asset_id,
+                            fingerprint: p.fingerprint.clone(),
+                        },
+                    )?;
+                }
+                pending_candidates.extend(candidates);
+                IngestActionKind::SuggestedLink
+            }
+            MatchOutcome::ExactBlake3 { .. } | MatchOutcome::NoMatch => {
                 emit_op(
                     &mut working,
                     CatalogOp::UpsertAsset {
@@ -2278,6 +2597,7 @@ pub fn reconcile_ingest_into_state(
     }
 
     let mut locations_attached = 0usize;
+    let mut primary_binding: Option<LocationBinding> = None;
     for (idx, dest) in commit
         .destinations
         .iter()
@@ -2289,6 +2609,7 @@ pub fn reconcile_ingest_into_state(
         } else {
             opts.backup_role
         };
+        let probe_for_dest = dest_probed.get(idx).and_then(|o| o.as_ref());
         let binding = LocationBinding {
             endpoint_uri: dest.dest_uri.clone(),
             rel_path: dest.dest_key.clone(),
@@ -2296,9 +2617,12 @@ pub fn reconcile_ingest_into_state(
             present: true,
             byte_len: Some(commit.byte_len),
             mtime_ns: commit.mtime_ns,
-            sidecar_path: probed.and_then(|p| p.sidecar_rel_path.clone()),
-            sidecar_blake3: probed.and_then(|p| p.sidecar_blake3),
+            sidecar_path: probe_for_dest.and_then(|p| p.sidecar_rel_path.clone()),
+            sidecar_blake3: probe_for_dest.and_then(|p| p.sidecar_blake3),
         };
+        if primary_binding.is_none() {
+            primary_binding = Some(binding.clone());
+        }
         emit_op(
             &mut working,
             CatalogOp::UpsertLocation {
@@ -2307,6 +2631,43 @@ pub fn reconcile_ingest_into_state(
             },
         )?;
         locations_attached += 1;
+    }
+
+    if !pending_candidates.is_empty()
+        && let Some(incoming_loc) = primary_binding
+        && let Some(p) = probed
+    {
+        for cand in pending_candidates {
+            let action_kind = if cand.is_surrogate {
+                LinkActionKind::PromoteSurrogate
+            } else {
+                LinkActionKind::AttachLocation
+            };
+            let sid = LinkSuggestion::deterministic_id(
+                action_kind,
+                cand.asset_id,
+                commit.asset_id,
+                &incoming_loc,
+            );
+            if working.get_link_suggestion(&sid).is_some() {
+                continue;
+            }
+            let suggestion = LinkSuggestion {
+                id: sid,
+                action: action_kind,
+                target_asset_id: cand.asset_id,
+                incoming_asset_id: commit.asset_id,
+                incoming_location: incoming_loc.clone(),
+                incoming_fingerprint: p.fingerprint.clone(),
+                confidence: cand.confidence,
+                rationale: cand.reasons.join("; ").chars().take(1024).collect(),
+                status: LinkSuggestionStatus::Pending,
+            };
+            emit_op(
+                &mut working,
+                CatalogOp::ProposeLinkSuggestion { suggestion },
+            )?;
+        }
     }
 
     let mut source_retired = false;
@@ -2439,7 +2800,7 @@ pub fn deterministic_conflict_variant_id(
     VariantId::parse(&format!("vc-{}", &hex[..16])).expect("valid deterministic variant id")
 }
 
-fn variant_effective_hlc(vc: &VariantCrdt) -> Option<HlcTimestamp> {
+fn variant_edit_hlc(vc: &VariantCrdt) -> Option<HlcTimestamp> {
     let mut best: Option<HlcTimestamp> = None;
     let mut consider = |ts: Option<&HlcTimestamp>| {
         if let Some(t) = ts
@@ -2450,10 +2811,24 @@ fn variant_effective_hlc(vc: &VariantCrdt) -> Option<HlcTimestamp> {
     };
     consider(vc.edit_delta.as_ref().map(|r| &r.ts));
     consider(vc.look_profile_id.as_ref().map(|r| &r.ts));
-    consider(vc.active.as_ref().map(|r| &r.ts));
-    consider(vc.name.as_ref().map(|r| &r.ts));
     for reg in vc.foreign_passthrough.values() {
         consider(Some(&reg.ts));
+    }
+    best
+}
+
+fn variant_effective_hlc(vc: &VariantCrdt) -> Option<HlcTimestamp> {
+    let mut best = variant_edit_hlc(vc);
+    for ts in [
+        vc.active.as_ref().map(|r| &r.ts),
+        vc.name.as_ref().map(|r| &r.ts),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if best.as_ref().is_none_or(|b| ts > b) {
+            best = Some(ts.clone());
+        }
     }
     best
 }
@@ -2476,6 +2851,7 @@ fn collect_virtual_copy_conflict_events(
     }
     let mut events = Vec::new();
     let mut preserved = 0usize;
+    let mut seen_preserved: BTreeSet<(AssetKey, VariantId)> = BTreeSet::new();
 
     for (raw_other_key, other_ac) in &other.assets {
         let aid = base.resolve_alias_id(other.resolve_alias_id(raw_other_key.as_asset_id()));
@@ -2495,54 +2871,53 @@ fn collect_virtual_copy_conflict_events(
             if !variant_edits_differ(&base_v, &other_v) {
                 continue;
             }
-            let Some(base_ts) = variant_effective_hlc(base_vc) else {
-                continue;
-            };
-            let Some(other_ts) = variant_effective_hlc(other_vc) else {
+
+            let mut merged_vc = base_vc.clone();
+            merged_vc.merge_variant(other_vc);
+            let Some(merged_v) = merged_vc.resolve(vid.clone()) else {
                 continue;
             };
 
-            let (displaced_v, displaced_ts) = match other_ts.cmp(&base_ts) {
-                std::cmp::Ordering::Greater => (base_v, base_ts),
-                std::cmp::Ordering::Less => (other_v, other_ts),
-                std::cmp::Ordering::Equal => {
-                    let a = serde_json::to_string(&base_v.edit_delta).unwrap_or_default();
-                    let b = serde_json::to_string(&other_v.edit_delta).unwrap_or_default();
-                    if b > a {
-                        (base_v, base_ts)
-                    } else {
-                        (other_v, other_ts)
-                    }
+            for (side_vc, side_v) in [(base_vc, base_v), (other_vc, other_v)] {
+                if !variant_edits_differ(&merged_v, &side_v) {
+                    continue;
                 }
-            };
+                let Some(side_ts) =
+                    variant_edit_hlc(side_vc).or_else(|| variant_effective_hlc(side_vc))
+                else {
+                    continue;
+                };
+                let conflict_vid = deterministic_conflict_variant_id(vid, &side_ts);
+                let already_preserved = [&base_ac, &other_ac].iter().any(|ac| {
+                    ac.variants
+                        .get(&conflict_vid)
+                        .and_then(|vc| vc.resolve(conflict_vid.clone()))
+                        .is_some_and(|existing| !variant_edits_differ(&existing, &side_v))
+                });
+                if already_preserved
+                    || !seen_preserved.insert((AssetKey(aid), conflict_vid.clone()))
+                {
+                    continue;
+                }
 
-            let conflict_vid = deterministic_conflict_variant_id(vid, &displaced_ts);
-            let already_preserved = base_ac
-                .variants
-                .get(&conflict_vid)
-                .and_then(|vc| vc.resolve(conflict_vid.clone()))
-                .is_some_and(|existing| !variant_edits_differ(&existing, &displaced_v));
-            if already_preserved {
-                continue;
+                let vc_variant = Variant {
+                    id: conflict_vid,
+                    name: Some(format!("Merged ({})", side_ts.actor_id)),
+                    is_master: false,
+                    look_profile_id: side_v.look_profile_id,
+                    edit_delta: side_v.edit_delta,
+                    foreign_passthrough: side_v.foreign_passthrough,
+                };
+                events.push(make_event(
+                    clock,
+                    now_ms,
+                    CatalogOp::UpsertVariant {
+                        asset_id: aid,
+                        variant: vc_variant,
+                    },
+                )?);
+                preserved += 1;
             }
-
-            let vc_variant = Variant {
-                id: conflict_vid,
-                name: Some(format!("Merged ({})", displaced_ts.actor_id)),
-                is_master: false,
-                look_profile_id: displaced_v.look_profile_id,
-                edit_delta: displaced_v.edit_delta,
-                foreign_passthrough: displaced_v.foreign_passthrough,
-            };
-            events.push(make_event(
-                clock,
-                now_ms,
-                CatalogOp::UpsertVariant {
-                    asset_id: aid,
-                    variant: vc_variant,
-                },
-            )?);
-            preserved += 1;
         }
     }
 
@@ -2554,7 +2929,8 @@ fn merge_collections_by_name_into(
     other: &CatalogState,
     clock: &mut HlcClock,
     now_ms: i64,
-) -> Result<()> {
+) -> Result<Vec<CatalogEvent>> {
+    let mut events = Vec::new();
     let base_cols = base.active_collections();
     for other_col in other.active_collections() {
         let Some(matching_base) = base_cols.iter().find(|bc| {
@@ -2577,13 +2953,40 @@ fn merge_collections_by_name_into(
                     },
                 )?;
                 base.apply_event(&ev)?;
+                events.push(ev);
             }
         }
     }
-    Ok(())
+    Ok(events)
 }
 
-fn next_clock_for_state(state: &CatalogState, actor_id: &ActorId) -> (HlcClock, i64) {
+fn max_state_hlc(state: &CatalogState) -> Option<HlcTimestamp> {
+    let mut best = state.actor_watermarks.values().cloned().max();
+    let mut consider = |ts: Option<&HlcTimestamp>| {
+        if let Some(t) = ts
+            && best.as_ref().is_none_or(|b| t > b)
+        {
+            best = Some(t.clone());
+        }
+    };
+    for ac in state.assets.values() {
+        consider(ac.active.as_ref().map(|r| &r.ts));
+        consider(ac.rating.as_ref().map(|r| &r.ts));
+        consider(ac.flag.as_ref().map(|r| &r.ts));
+        for vc in ac.variants.values() {
+            if let Some(t) = variant_effective_hlc(vc) {
+                consider(Some(&t));
+            }
+        }
+    }
+    best
+}
+
+fn next_clock_for_state_with_floor(
+    state: &CatalogState,
+    actor_id: &ActorId,
+    floor_hlc: Option<&HlcTimestamp>,
+) -> (HlcClock, i64) {
     let now_ms = now_unix_ms();
     let max_wall = state
         .actor_watermarks
@@ -2591,8 +2994,12 @@ fn next_clock_for_state(state: &CatalogState, actor_id: &ActorId) -> (HlcClock, 
         .map(|w| w.wall_ms)
         .max()
         .unwrap_or(now_ms)
-        .max(now_ms);
+        .max(now_ms)
+        .max(floor_hlc.map_or(now_ms, |f| f.wall_ms));
     let mut clock = HlcClock::new(actor_id.clone(), max_wall);
+    if let Some(floor_ts) = floor_hlc {
+        clock.receive(max_wall, floor_ts);
+    }
     if let Some(wm) = state.actor_watermarks.get(actor_id) {
         clock.receive(max_wall, wm);
     }

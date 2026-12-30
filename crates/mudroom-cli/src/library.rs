@@ -9,10 +9,11 @@ use mudroom_catalog::{
 };
 use mudroom_core::{
     RepoBackendKind, RepoRemote, RepoRole, is_postgres_uri, redact_uri_credentials,
+    strip_uri_credentials, uri_has_inline_password,
 };
 use serde::Serialize;
 
-use crate::catalog::build_catalog_redactor;
+use crate::catalog::build_catalog_redactor_with_extra;
 use crate::config::{ConfigArgs, load_cfg};
 use crate::emit;
 use crate::style::Theme;
@@ -272,7 +273,26 @@ pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
         }) => auth_env.as_deref(),
         _ => None,
     };
-    let redactor = build_catalog_redactor(loaded.as_ref(), pg_env, None);
+    let mut extra_envs: Vec<String> = Vec::new();
+    if let Some(ref cfg) = loaded {
+        for r in &cfg.library.repo_remotes {
+            if let Some(ref env_name) = r.auth_env {
+                extra_envs.push(env_name.clone());
+            }
+        }
+    }
+    let resolved_lib_path = resolve_library_path(args.library.as_deref(), loaded.as_ref());
+    if resolved_lib_path.is_file()
+        && let Ok(lib) = LibraryStore::open_existing(&resolved_lib_path)
+        && let Ok(remotes) = lib.list_repo_remotes()
+    {
+        for rem in remotes {
+            if let Some(env_name) = rem.remote.auth_env {
+                extra_envs.push(env_name);
+            }
+        }
+    }
+    let redactor = build_catalog_redactor_with_extra(loaded.as_ref(), pg_env, None, &extra_envs);
     let res = run_library(args, loaded, json);
     res.map_err(|e| {
         anyhow!(
@@ -386,11 +406,7 @@ fn run_library(
                 merge_collections_by_name: m.merge_collections_by_name,
                 dry_run: m.dry_run,
             };
-            let mut last_rep = None;
-            for other in &m.others {
-                last_rep = Some(lib.merge_from_path(other, &opts)?);
-            }
-            let rep = last_rep.context("no source libraries supplied")?;
+            let rep = lib.merge_from_paths(&m.others, &opts)?;
             emit(json, &rep, || {
                 let t = Theme::stdout();
                 println!(
@@ -472,10 +488,7 @@ fn emit_status(json: bool, st: &mudroom_catalog::LibraryStatus, label: &str) -> 
 fn normalize_remote_uri(raw: &str) -> Result<(RepoBackendKind, String)> {
     let trimmed = raw.trim();
     if is_postgres_uri(trimmed) {
-        return Ok((
-            RepoBackendKind::PostgresHub,
-            redact_uri_credentials(trimmed),
-        ));
+        return Ok((RepoBackendKind::PostgresHub, strip_uri_credentials(trimmed)));
     }
     if trimmed.contains("://") {
         let kind = if trimmed.ends_with(".sqlite") || trimmed.ends_with(".db") {
@@ -527,6 +540,11 @@ fn cmd_mirror(
             auto_sync,
             priority,
         } => {
+            if is_postgres_uri(&uri) && uri_has_inline_password(&uri) && auth_env.is_none() {
+                bail!(
+                    "Postgres mirror URI contains an inline password; omit the password from the URI and pass --auth-env <ENV_VAR>"
+                );
+            }
             let (kind, redacted_uri) = normalize_remote_uri(&uri)?;
             let cat_id = match catalog_id {
                 Some(id) => id,
