@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use mudroom_core::*;
-use mudroom_transport::*;
+use mudroom_io::*;
 
 const ROOT_EXAMPLES: &str = "\
 Examples:
@@ -296,7 +296,7 @@ pub(crate) fn check_azure_accounts(
         .oauth
         .refresh_token_env
         .as_deref()
-        .unwrap_or(mudroom_transport::cloud::azure::AZURE_OAUTH_DEFAULTS.refresh_token_env);
+        .unwrap_or(mudroom_io::cloud::azure::AZURE_OAUTH_DEFAULTS.refresh_token_env);
     if !has(&az.token_env) && !has(rt) {
         bail!("refusing shared Azure SAS/SharedKey credentials across distinct Azure accounts");
     }

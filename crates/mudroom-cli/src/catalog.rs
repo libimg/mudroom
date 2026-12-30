@@ -21,7 +21,7 @@ use mudroom_core::{
     AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, parse_query,
     parse_timestamp_utc_ms,
 };
-use mudroom_transport::HttpConfig;
+use mudroom_io::HttpConfig;
 use serde::Serialize;
 
 use crate::style::{Spinner, Theme};
@@ -384,7 +384,7 @@ pub(crate) struct SearchArgs {
     /// Path to disposable SQLite WAL+FTS5 cache file.
     #[arg(long)]
     cache_db: Option<PathBuf>,
-    /// Remote hub URI (postgres://... or mudroom-transport endpoint) to query directly or seed cache.
+    /// Remote hub URI (postgres://... or mudroom-io endpoint) to query directly or seed cache.
     #[arg(long)]
     hub: Option<String>,
     /// Environment variable name holding the Postgres password (avoids secrets in URI/CLI args).
@@ -639,7 +639,7 @@ pub(crate) struct CheckoutArgs {
 pub(crate) struct SyncArgs {
     /// Local checkout directory containing manifest.json.
     path: PathBuf,
-    /// Remote hub URI override (postgres://... or mudroom-transport endpoint).
+    /// Remote hub URI override (postgres://... or mudroom-io endpoint).
     #[arg(long)]
     hub: Option<String>,
     /// Explicit path for the disposable SQLite WAL+FTS5 cache file.

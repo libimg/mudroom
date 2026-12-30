@@ -10,7 +10,7 @@ the single machine-readable inventory of every Mudroom capability across:
 
 - `crates/mudroom-core`: zero-I/O domain URIs, `RelPath` traversal jail,
   `PathTransform`, and `MudroomConfig` presets.
-- `crates/mudroom-transport`: `TransportEngine`, `Watcher`, `SeenStore`,
+- `crates/mudroom-io`: `TransportEngine`, `Watcher`, `SeenStore`,
   `bench`, and all 11 transport backends (`file://`, `http(s)://`, `s3://`,
   `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`,
   `sftp://`, `smb://`).

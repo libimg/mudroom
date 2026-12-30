@@ -22,7 +22,7 @@ use mudroom_core::{
     PathTransform, RelPath, Result as MudroomResult, TransferError, TransferStatus,
     validate_env_name,
 };
-use mudroom_transport::{
+use mudroom_io::{
     BatchTransferRequest, CommitOutcome, DestEndpoint, HttpConfig, ListingResult, OpenedRandom,
     OpenedStream, SeenStore, SourceEndpoint, StagedSink, TransportEngine, open_dest_with,
     open_source_with,
@@ -47,7 +47,7 @@ use crate::doctor::{
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
-/// Pluggable source endpoint opener (defaults to [`mudroom_transport::open_source_with`]).
+/// Pluggable source endpoint opener (defaults to [`mudroom_io::open_source_with`]).
 pub type SourceOpener = Arc<
     dyn Fn(
             &EndpointUri,
@@ -59,7 +59,7 @@ pub type SourceOpener = Arc<
         + Sync,
 >;
 
-/// Pluggable destination endpoint opener (defaults to [`mudroom_transport::open_dest_with`]).
+/// Pluggable destination endpoint opener (defaults to [`mudroom_io::open_dest_with`]).
 pub type DestOpener = Arc<
     dyn Fn(
             &EndpointUri,
@@ -1084,7 +1084,7 @@ fn telemetry_from_stats(
     s0: &SlabPoolStats,
     s1: &SlabPoolStats,
     max_ram: u64,
-    r1: &mudroom_transport::RateLimiterStats,
+    r1: &mudroom_io::RateLimiterStats,
     final_stats: Option<&mudroom_core::TransportStats>,
 ) -> PoolTelemetry {
     let acq0 = s0.acquires_bulk.saturating_add(s0.acquires_priority);

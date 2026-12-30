@@ -12,7 +12,7 @@ use mudroom_core::{
     CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig, RelPath,
     ResourcePreset, TransferMode, TransferPlan,
 };
-use mudroom_transport::{ListingResult, OpenedStream, SourceEndpoint, open_dest_with};
+use mudroom_io::{ListingResult, OpenedStream, SourceEndpoint, open_dest_with};
 use mudroom_ui_core::{
     BackendEvent, DoctorRequest, EndpointHealthStatus, EnvVarPresence, LaneStatus, LayoutMode,
     LocalBackend, MOBILE_BREAKPOINT_PX, PlanRowAction, PreviewBackend, TOUCH_TARGET_MIN_PX,

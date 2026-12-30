@@ -19,7 +19,7 @@
 
 schema_version = 1
 
-# --- Workspace crates (mudroom-core, mudroom-transport, mudroom-cli) ---
+# --- Workspace crates (mudroom-core, mudroom-io, mudroom-cli) ---
 
 [[feature]]
 id = "crate.mudroom-core"
@@ -109,7 +109,7 @@ l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 # --- Transport core & engine ---
 
 [[feature]]
-id = "crate.mudroom-transport"
+id = "crate.mudroom-io"
 title = "Thin transport adapters, engine, watcher, WAL seen store, and bench harness"
 surface = "sdk"
 category = "package"
@@ -117,27 +117,27 @@ tier = "core_keep"
 status = "implemented"
 priority = 0
 paths = [
-  "crates/mudroom-transport",
-  "crates/mudroom-transport/Cargo.toml",
-  "crates/mudroom-transport/src/lib.rs",
-  "crates/mudroom-transport/src/endpoint.rs",
-  "crates/mudroom-transport/src/cloud/mod.rs",
-  "crates/mudroom-transport/src/cloud/auth.rs",
-  "crates/mudroom-transport/src/cloud/drive_io.rs",
-  "crates/mudroom-transport/src/nas/mod.rs",
+  "crates/mudroom-io",
+  "crates/mudroom-io/Cargo.toml",
+  "crates/mudroom-io/src/lib.rs",
+  "crates/mudroom-io/src/endpoint.rs",
+  "crates/mudroom-io/src/cloud/mod.rs",
+  "crates/mudroom-io/src/cloud/auth.rs",
+  "crates/mudroom-io/src/cloud/drive_io.rs",
+  "crates/mudroom-io/src/nas/mod.rs",
 ]
-owner_ref = "crates/mudroom-transport"
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
 l1_unit = [
-  "crates/mudroom-transport/tests/integration.rs",
-  "crates/mudroom-transport/tests/wave3.rs",
-  "crates/mudroom-transport/tests/cloud.rs",
-  "crates/mudroom-transport/tests/gdrive_dropbox.rs",
-  "crates/mudroom-transport/tests/box_onedrive.rs",
-  "crates/mudroom-transport/tests/nas.rs",
+  "crates/mudroom-io/tests/integration.rs",
+  "crates/mudroom-io/tests/wave3.rs",
+  "crates/mudroom-io/tests/cloud.rs",
+  "crates/mudroom-io/tests/gdrive_dropbox.rs",
+  "crates/mudroom-io/tests/box_onedrive.rs",
+  "crates/mudroom-io/tests/nas.rs",
 ]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", ".github/workflows/bench.yml"]
+l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", ".github/workflows/bench.yml"]
 
 [[feature]]
 id = "transport.engine"
@@ -147,12 +147,12 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["crates/mudroom-transport/src/engine.rs", "crates/mudroom-transport/src/endpoint.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/engine.rs", "crates/mudroom-io/src/endpoint.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/integration.rs", "crates/mudroom-transport/tests/wave3.rs"]
+l1_unit = ["crates/mudroom-io/tests/integration.rs", "crates/mudroom-io/tests/wave3.rs"]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
+l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "transport.watcher"
@@ -162,15 +162,15 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/watcher.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/watcher.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
 l1_unit = [
-  "crates/mudroom-transport/tests/integration.rs",
-  "crates/mudroom-transport/tests/cloud.rs",
-  "crates/mudroom-transport/tests/gdrive_dropbox.rs",
-  "crates/mudroom-transport/tests/box_onedrive.rs",
-  "crates/mudroom-transport/tests/nas.rs",
+  "crates/mudroom-io/tests/integration.rs",
+  "crates/mudroom-io/tests/cloud.rs",
+  "crates/mudroom-io/tests/gdrive_dropbox.rs",
+  "crates/mudroom-io/tests/box_onedrive.rs",
+  "crates/mudroom-io/tests/nas.rs",
 ]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
@@ -183,10 +183,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/journal.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/journal.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/integration.rs"]
+l1_unit = ["crates/mudroom-io/tests/integration.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
@@ -198,10 +198,10 @@ category = "tool"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["crates/mudroom-transport/src/bench.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/bench.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/throughput_correctness.rs"]
+l1_unit = ["crates/mudroom-io/tests/throughput_correctness.rs"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/bench.yml", "crates/mudroom-cli/tests/cli.rs"]
 
@@ -215,12 +215,12 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["crates/mudroom-transport/src/file.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/file.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/integration.rs", "crates/mudroom-transport/tests/wave3.rs"]
+l1_unit = ["crates/mudroom-io/tests/integration.rs", "crates/mudroom-io/tests/wave3.rs"]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
+l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "transport.backend.http"
@@ -230,12 +230,12 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["crates/mudroom-transport/src/http.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/http.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/integration.rs", "crates/mudroom-transport/tests/wave3.rs"]
+l1_unit = ["crates/mudroom-io/tests/integration.rs", "crates/mudroom-io/tests/wave3.rs"]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
+l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "transport.backend.s3"
@@ -245,10 +245,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/cloud/s3.rs", "crates/mudroom-transport/src/cloud/auth.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/cloud/s3.rs", "crates/mudroom-io/src/cloud/auth.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/cloud.rs"]
+l1_unit = ["crates/mudroom-io/tests/cloud.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -260,10 +260,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/cloud/gcs.rs", "crates/mudroom-transport/src/cloud/auth.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/cloud/gcs.rs", "crates/mudroom-io/src/cloud/auth.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/cloud.rs"]
+l1_unit = ["crates/mudroom-io/tests/cloud.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -275,10 +275,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/cloud/azure.rs", "crates/mudroom-transport/src/cloud/auth.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/cloud/azure.rs", "crates/mudroom-io/src/cloud/auth.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/cloud.rs"]
+l1_unit = ["crates/mudroom-io/tests/cloud.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -290,10 +290,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/cloud/gdrive.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/cloud/gdrive.rs", "crates/mudroom-io/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/gdrive_dropbox.rs"]
+l1_unit = ["crates/mudroom-io/tests/gdrive_dropbox.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -305,10 +305,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/cloud/dropbox.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/cloud/dropbox.rs", "crates/mudroom-io/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/gdrive_dropbox.rs"]
+l1_unit = ["crates/mudroom-io/tests/gdrive_dropbox.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -320,10 +320,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/cloud/box_drive.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/cloud/box_drive.rs", "crates/mudroom-io/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/box_onedrive.rs"]
+l1_unit = ["crates/mudroom-io/tests/box_onedrive.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -335,10 +335,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/cloud/onedrive.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/cloud/onedrive.rs", "crates/mudroom-io/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/box_onedrive.rs"]
+l1_unit = ["crates/mudroom-io/tests/box_onedrive.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -350,10 +350,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/nas/sftp.rs", "crates/mudroom-transport/src/nas/mod.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/nas/sftp.rs", "crates/mudroom-io/src/nas/mod.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/nas.rs"]
+l1_unit = ["crates/mudroom-io/tests/nas.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -365,10 +365,10 @@ category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-transport/src/nas/smb.rs", "crates/mudroom-transport/src/nas/mod.rs"]
-owner_ref = "crates/mudroom-transport"
+paths = ["crates/mudroom-io/src/nas/smb.rs", "crates/mudroom-io/src/nas/mod.rs"]
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/nas.rs"]
+l1_unit = ["crates/mudroom-io/tests/nas.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
@@ -702,9 +702,9 @@ tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = [".github/workflows/bench.yml"]
-owner_ref = "crates/mudroom-transport"
+owner_ref = "crates/mudroom-io"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-transport/tests/throughput_correctness.rs"]
+l1_unit = ["crates/mudroom-io/tests/throughput_correctness.rs"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/bench.yml"]
 
@@ -915,7 +915,7 @@ l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
 id = "catalog.postgres_store"
-title = "Pure-Rust tokio-postgres + rustls catalog hub, mudroom-transport catalog hub, and idempotent HLC sync"
+title = "Pure-Rust tokio-postgres + rustls catalog hub, mudroom-io catalog hub, and idempotent HLC sync"
 surface = "sdk"
 category = "service"
 tier = "core_keep"

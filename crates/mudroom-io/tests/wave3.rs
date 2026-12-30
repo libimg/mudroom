@@ -12,7 +12,7 @@ use mudroom_core::{
     PathTransform, PathTransformConfig, RelPath, TransferError, TransferMethod, TransferMode,
     TransferStatus, TransportConfig,
 };
-use mudroom_transport::{
+use mudroom_io::{
     BatchTransferRequest, CancellationToken, FileEndpoint, HttpConfig, HttpEndpoint, ListingResult,
     OpenedStream, STAGING_PREFIX, SeenStore, SourceEndpoint, TransferRequest, TransportEngine,
     hash_bytes, hash_file,

@@ -71,7 +71,7 @@ class VerifierDoctorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="mudroom_doc_mod_") as tmp:
             troot = pathlib.Path(tmp)
             copy_repo_subset(troot)
-            (troot / "crates" / "mudroom-transport" / "src" / "cloud" / "r2_extra.rs").write_text(
+            (troot / "crates" / "mudroom-io" / "src" / "cloud" / "r2_extra.rs").write_text(
                 "pub struct R2Extra;\n",
                 encoding="utf-8",
             )
@@ -134,7 +134,7 @@ class VerifierDoctorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="mudroom_doc_hyg_") as tmp:
             troot = pathlib.Path(tmp)
             copy_repo_subset(troot)
-            file_rs = troot / "crates" / "mudroom-transport" / "src" / "file.rs"
+            file_rs = troot / "crates" / "mudroom-io" / "src" / "file.rs"
             # Construct leak patterns via concatenation so this test file itself stays OSS-pure.
             corp_toks = [
                 "//" + "de" + "pot/goo" + "gle3/foo",

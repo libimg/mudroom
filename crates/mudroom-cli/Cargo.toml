@@ -16,7 +16,7 @@ anyhow.workspace = true
 clap.workspace = true
 mudroom-catalog.workspace = true
 mudroom-core.workspace = true
-mudroom-transport = { workspace = true, features = ["bench"] }
+mudroom-io = { workspace = true, features = ["bench"] }
 mudroom-ui.workspace = true
 mudroom-ui-core.workspace = true
 percent-encoding.workspace = true

@@ -2014,7 +2014,7 @@ fn find_ascii_ci_at_param(haystack: &str, key: &str) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckoutMode {
-    /// Connected to a remote hub (`postgres://` or `mudroom-transport` endpoint).
+    /// Connected to a remote hub (`postgres://` or `mudroom-io` endpoint).
     Online,
     /// Disconnected field checkout queuing changes into `events/<actor>.ndjson`.
     Offline,

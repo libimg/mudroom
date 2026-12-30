@@ -4,8 +4,8 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use mudroom_core::*;
-use mudroom_transport::bench::{BenchConfig, run_bench};
-use mudroom_transport::*;
+use mudroom_io::bench::{BenchConfig, run_bench};
+use mudroom_io::*;
 use serde_json::{json, to_string};
 
 use crate::config::{ConfigArgs, load_cfg};

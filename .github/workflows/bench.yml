@@ -40,7 +40,7 @@ jobs:
           set -euo pipefail
           out_dir="${RUNNER_TEMP}/bench-out"
           mkdir -p "${out_dir}"
-          cargo test --locked --release -p mudroom-transport --features bench \
+          cargo test --locked --release -p mudroom-io --features bench \
             --test throughput_correctness -- --nocapture --test-threads=1 \
             | tee "${out_dir}/throughput_correctness.log"
 
@@ -50,7 +50,7 @@ jobs:
           set -euo pipefail
           out_dir="${RUNNER_TEMP}/bench-out"
           mkdir -p "${out_dir}"
-          # mudroom-cli enables mudroom-transport's `bench` feature unconditionally.
+          # mudroom-cli enables mudroom-io's `bench` feature unconditionally.
           cargo run --locked --release -p mudroom-cli -- \
             io bench --json --iterations 3 --work-dir "${RUNNER_TEMP}" \
             > "${out_dir}/mudroom-bench.json"

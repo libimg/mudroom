@@ -11,7 +11,7 @@ use mudroom_core::{
     PathTransformConfig, RelPath, TransferError, TransferMethod, TransferMode, TransportConfig,
     WatchEvent, WatchEventKind, percent_decode_utf8,
 };
-use mudroom_transport::{
+use mudroom_io::{
     BatchTransferRequest, BoxEndpoint, CancellationToken, CloudOptions, CommitOutcome,
     DestEndpoint, FileEndpoint, ListingResult, OAuth2Credentials, OneDriveEndpoint, SeenStore,
     SourceEndpoint, TokenProvider, TransferRequest, TransportEngine, WatchConfig, Watcher,

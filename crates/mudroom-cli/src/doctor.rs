@@ -9,12 +9,12 @@ use mudroom_core::{
     GcsConfig, MudroomConfig, NasConfig, OAuth2EnvConfig, OneDriveConfig, S3Config, SftpConfig,
     SmbConfig, validate_env_name,
 };
-use mudroom_transport::cloud::auth::{AzureAuth, OAuth2Defaults};
-use mudroom_transport::cloud::{
+use mudroom_io::cloud::auth::{AzureAuth, OAuth2Defaults};
+use mudroom_io::cloud::{
     azure::AZURE_OAUTH_DEFAULTS, box_drive::BOX_OAUTH_DEFAULTS, dropbox::DROPBOX_OAUTH_DEFAULTS,
     gcs::GCS_OAUTH_DEFAULTS, gdrive::GDRIVE_OAUTH_DEFAULTS, onedrive::ONEDRIVE_OAUTH_DEFAULTS,
 };
-use mudroom_transport::{HttpConfig, HttpUploadMode, open_source_with};
+use mudroom_io::{HttpConfig, HttpUploadMode, open_source_with};
 use serde::Serialize;
 
 use crate::config::{ConfigArgs, load_cfg};

@@ -22,8 +22,8 @@ use mudroom_core::{
     EntryMeta, FastCopyMode, PathTransform, RelPath, TransferError, TransferMethod, TransferMode,
     TransferStatus, TransportConfig,
 };
-use mudroom_transport::http::HEADER_BLAKE3;
-use mudroom_transport::{
+use mudroom_io::http::HEADER_BLAKE3;
+use mudroom_io::{
     BatchTransferRequest, CancellationToken, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig,
     HttpEndpoint, STAGING_PREFIX, SeenStore, SourceEndpoint, StagedSink, TransferRequest,
     TransportEngine,
@@ -2025,7 +2025,7 @@ fn correctness_multisize_matrix_file_and_http() {
 #[test]
 fn bench_multi_iteration_json_invariants() {
     use mudroom_core::ResourcePreset;
-    use mudroom_transport::bench::{BenchConfig, run_bench};
+    use mudroom_io::bench::{BenchConfig, run_bench};
     use serde_json::Value;
 
     let work = tempdir().unwrap();

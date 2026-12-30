@@ -15,7 +15,7 @@ use mudroom_core::{
     PathTransformConfig, RelPath, TextTransform, TransferError, TransferMode, TransferStatus,
     TransformStep, TransformTarget, TransportConfig, WatchEventKind,
 };
-use mudroom_transport::{
+use mudroom_io::{
     BatchTransferRequest, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig, HttpEndpoint,
     HttpUploadMode, ListingResult, OpenedStream, RangeFallbackPolicy, SeenStore, SourceEndpoint,
     StagedSink, TransferRequest, TransportEngine, WatchConfig, Watcher, hash_bytes, hash_file,

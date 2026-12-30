@@ -7,7 +7,7 @@ updated: 2026-12-30
 
 # Mudroom — End-to-End Photo Pipeline & Catalog Specification
 
-- **Status:** Landed living architecture specification (imported from `libimg/specs/mudroom/SPEC.md` @ `33a4d6e1`; Waves 1–3B landed across `mudroom-core`, `mudroom-transport`, `mudroom-catalog`, `mudroom-cli`, and `mudroom-ui`).
+- **Status:** Landed living architecture specification (imported from `libimg/specs/mudroom/SPEC.md` @ `33a4d6e1`; Waves 1–3B landed across `mudroom-core`, `mudroom-io`, `mudroom-catalog`, `mudroom-cli`, and `mudroom-ui`).
 - **Location:** Canonical specification in [`libimg/mudroom`](https://github.com/libimg/mudroom),
   originally authored inside `libimg` to drive `libimg`'s modular,
   high-performance pure-image primitives. Mudroom itself is **not** a

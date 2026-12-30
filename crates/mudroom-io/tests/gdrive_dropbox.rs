@@ -11,7 +11,7 @@ use mudroom_core::{
     GDriveConfig, PathTransform, PathTransformConfig, RelPath, TransferError, TransferMethod,
     TransferMode, TransferStatus, TransportConfig, WatchEvent, WatchEventKind,
 };
-use mudroom_transport::{
+use mudroom_io::{
     BatchTransferRequest, CancellationToken, CloudOptions, CommitOutcome, DestEndpoint,
     DropboxEndpoint, FileEndpoint, GDriveEndpoint, ListingResult, OAuth2Credentials, SeenStore,
     SourceEndpoint, TokenProvider, TransferRequest, TransportEngine, WatchConfig, Watcher,
@@ -1229,7 +1229,7 @@ fn handle_dropbox(mut req: Request, state: &Mutex<DbState>) {
             if range.is_some() && omit_rev {
                 meta.as_object_mut().unwrap().remove("rev");
             }
-            let meta_hdr = mudroom_transport::cloud::dropbox::encode_header_json(&meta).unwrap();
+            let meta_hdr = mudroom_io::cloud::dropbox::encode_header_json(&meta).unwrap();
             if let Some(r) = range {
                 let (a, b) = parse_range_hdr(&r, f.data.len()).unwrap();
                 let cr = format!("bytes {a}-{b}/{}", f.data.len());

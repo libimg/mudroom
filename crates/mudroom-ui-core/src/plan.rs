@@ -153,7 +153,7 @@ pub fn build_plan_preview(
     }
 }
 
-/// Converts a [`TransferPlan`] returned by `mudroom-core`/`mudroom-transport`
+/// Converts a [`TransferPlan`] returned by `mudroom-core`/`mudroom-io`
 /// into a [`PlanPreview`] sorted consistently for UI rendering.
 pub fn from_transfer_plan(plan: &TransferPlan) -> PlanPreview {
     let mut rows = Vec::with_capacity(plan.items.len() + plan.skipped.len());

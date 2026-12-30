@@ -13,7 +13,7 @@ use std::{
 use mudroom_core::{
     AssetId, CloudConfig, CollisionPolicy, EndpointUri, NasConfig, RelPath, TransferError,
 };
-use mudroom_transport::{
+use mudroom_io::{
     DestEndpoint, HttpConfig, ListingResult, SourceEndpoint, open_dest_with, open_source_with,
 };
 use percent_encoding::percent_decode_str;
@@ -1884,7 +1884,7 @@ async fn search_pg_client(
     decode_pg_hit_rows(rows, cfg)
 }
 
-/// Remote `.mudroom/catalog/` hub backed by any `mudroom-transport` endpoint (`file://`, `smb://`,
+/// Remote `.mudroom/catalog/` hub backed by any `mudroom-io` endpoint (`file://`, `smb://`,
 /// `s3://`, `gs://`, `az://`, `sftp://`, `http(s)://`).
 #[derive(Clone)]
 pub struct TransportCatalogStore {
@@ -2168,7 +2168,7 @@ pub struct CatalogSyncDetail {
 }
 
 /// Performs idempotent, bidirectional HLC/CRDT event synchronization between `local_store`
-/// and `remote_store` (Postgres or `mudroom-transport` hub).
+/// and `remote_store` (Postgres or `mudroom-io` hub).
 pub fn sync(
     local_store: &dyn CatalogStore,
     remote_store: &dyn CatalogStore,

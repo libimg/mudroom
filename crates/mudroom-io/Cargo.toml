@@ -1,5 +1,5 @@
 [package]
-name = "mudroom-transport"
+name = "mudroom-io"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

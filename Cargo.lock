@@ -3447,7 +3447,7 @@ dependencies = [
  "libimg-core",
  "libimg-io",
  "mudroom-core",
- "mudroom-transport",
+ "mudroom-io",
  "percent-encoding",
  "roxmltree 0.20.0",
  "rusqlite",
@@ -3474,7 +3474,7 @@ dependencies = [
  "clap",
  "mudroom-catalog",
  "mudroom-core",
- "mudroom-transport",
+ "mudroom-io",
  "mudroom-ui",
  "mudroom-ui-core",
  "percent-encoding",
@@ -3502,7 +3502,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mudroom-transport"
+name = "mudroom-io"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
@@ -3558,7 +3558,7 @@ dependencies = [
  "libimg-io",
  "mudroom-catalog",
  "mudroom-core",
- "mudroom-transport",
+ "mudroom-io",
  "serde",
  "serde_json",
  "tempfile",
