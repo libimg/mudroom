@@ -1606,7 +1606,7 @@ fn xmp_handles_multi_description_prefix_collisions_whitespace_escapes_and_edge_c
         .insert(actor("a"), HlcTimestamp::new(1, 0, actor("b")));
     assert!(bad_state.validate().is_err());
 
-    // 5. Bare relative path write_file works atomically.
+    // 5. File write_file / read_file works atomically.
     let tmp_dir = TempDir::new().unwrap();
     let bare_target = tmp_dir.path().join("bare.xmp");
     reparsed.write_file(&bare_target).unwrap();

@@ -117,8 +117,8 @@ impl HlcClock {
     fn advance_logical(&mut self) {
         if let Some(next) = self.last.logical.checked_add(1) {
             self.last.logical = next;
-        } else {
-            self.last.wall_ms = self.last.wall_ms.saturating_add(1);
+        } else if let Some(next_wall) = self.last.wall_ms.checked_add(1) {
+            self.last.wall_ms = next_wall;
             self.last.logical = 0;
         }
     }
@@ -946,10 +946,13 @@ impl CatalogOp {
             Self::SetCaptureInfo { gps: Some(g), .. } => g.validate(),
             Self::UpsertVariant { variant, .. } => variant.validate(),
             Self::SetVariantForeignPassthrough { namespace, .. } => {
-                if namespace.is_empty() || namespace.chars().any(char::is_control) {
+                if namespace.is_empty()
+                    || namespace.len() > 128
+                    || namespace.chars().any(char::is_control)
+                {
                     return Err(CatalogError::invalid_field(
                         "namespace",
-                        "must be non-empty without control characters",
+                        "must be 1..=128 bytes without control characters",
                     ));
                 }
                 Ok(())
@@ -959,19 +962,19 @@ impl CatalogOp {
                 smart_query: Some(q),
                 ..
             } => {
-                if name.trim().is_empty() {
+                if name.trim().is_empty() || name.chars().any(char::is_control) {
                     return Err(CatalogError::invalid_field(
                         "collection.name",
-                        "must not be empty",
+                        "must be non-empty without control characters",
                     ));
                 }
                 q.validate()
             }
             Self::UpsertCollection { name, .. } => {
-                if name.trim().is_empty() {
+                if name.trim().is_empty() || name.chars().any(char::is_control) {
                     return Err(CatalogError::invalid_field(
                         "collection.name",
-                        "must not be empty",
+                        "must be non-empty without control characters",
                     ));
                 }
                 Ok(())

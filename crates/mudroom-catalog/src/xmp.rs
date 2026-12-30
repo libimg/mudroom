@@ -136,18 +136,19 @@ pub fn resolve_sidecars_for_asset(
             _ => None,
         });
 
+    if let Some(ref full) = full_parsed
+        && let (Some(found), Some(expected)) = (full.asset_id, asset_id)
+        && found != expected
+    {
+        return Err(CatalogError::Conflict(format!(
+            "sidecar '{full_path}' is bound to different asset {found} (expected {expected})"
+        )));
+    }
+
     if let Some(other_id) = stem_other {
         if full_path == stem_path {
             return Err(CatalogError::Conflict(format!(
                 "sidecar '{stem_path}' is bound to different asset {other_id} and extensionless path has no disambiguating <file>.<ext>.xmp"
-            )));
-        }
-        if let Some(ref full) = full_parsed
-            && let (Some(found), Some(expected)) = (full.asset_id, asset_id)
-            && found != expected
-        {
-            return Err(CatalogError::Conflict(format!(
-                "sidecar '{full_path}' is bound to different asset {found} (expected {expected})"
             )));
         }
         return Ok(SidecarResolution {
@@ -156,15 +157,6 @@ pub fn resolve_sidecars_for_asset(
             stem_owned_by_other: Some(other_id),
             conflict: None,
         });
-    }
-
-    if let Some(ref full) = full_parsed
-        && let (Some(found), Some(expected)) = (full.asset_id, asset_id)
-        && found != expected
-    {
-        return Err(CatalogError::Conflict(format!(
-            "sidecar '{full_path}' is bound to different asset {found} (expected {expected})"
-        )));
     }
 
     match (full_parsed, stem_parsed) {
@@ -563,6 +555,9 @@ impl XmpSidecar {
         }
         for c in &self.metadata.creator {
             validate_xml_chars("dc:creator", c)?;
+        }
+        for t in &self.metadata.tags {
+            validate_xml_chars("tag", t.as_str())?;
         }
         if let Some(ct) = &self.metadata.capture_time {
             validate_xml_chars("exif:DateTimeOriginal", ct)?;

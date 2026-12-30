@@ -119,7 +119,8 @@ pub(crate) fn read_limited_string(path: &Path, kind: &str, max_bytes: usize) -> 
         });
     }
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
         return Err(CatalogError::PayloadTooLarge {
             kind: kind.to_owned(),
