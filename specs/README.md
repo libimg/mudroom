@@ -60,7 +60,7 @@ _No specs currently in `draft`._
 
 | Spec | Summary | Updated |
 |---|---|---|
-| [`catalog-view.md`](catalog-view.md) | Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, and People/LinkSuggestion triage. | 2026-12-30 |
+| [`catalog-view.md`](catalog-view.md) | Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, People/LinkSuggestion triage, and Publish from Catalog View. | 2026-12-30 |
 | [`edit.md`](edit.md) | Query-driven bulk editing, bounded parallel proxy execution, atomic CRDT batch undo, human/agent CLI, editor matrix, and Stock Edit View. | 2026-12-30 |
 | [`io-view.md`](io-view.md) | I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component. | 2026-12-30 |
 | [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |

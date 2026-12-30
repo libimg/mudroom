@@ -1,22 +1,24 @@
 ---
-title: Mudroom Catalog View, Shared ContactSheetGrid, Tag Hierarchy CRUD/DnD, & Instant Collections
+title: Mudroom Catalog View, Shared ContactSheetGrid, Tag Hierarchy CRUD/DnD, Instant Collections, & Publish
 status: review
-summary: Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, and People/LinkSuggestion triage.
+summary: Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, People/LinkSuggestion triage, and Publish from Catalog View.
 updated: 2026-12-30
 ---
 
-# Mudroom `Catalog` View, Shared `ContactSheetGrid`, Tag Hierarchy CRUD/DnD, & Instant Collections
+# Mudroom `Catalog` View, Shared `ContactSheetGrid`, Tag Hierarchy CRUD/DnD, Instant Collections, & Publish
 
-- **Status:** `review` — Architecture, shared `ContactSheetGrid` contract, `CatalogWorkspaceState`, Tag Hierarchy Explorer CRUD, drag-and-drop safety matrix, instant `search_dsl` + 1-click Smart Collections, and People / `LinkSuggestion` triage specification ready for owner review.
-- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 strict workflow-agnostic engines vs. bundled views), [`search-and-tags.md`](search-and-tags.md) (typed `TagKey`/`TagValue`, provenance CRDT, `search_dsl`, `SmartPredicate`), [`io-view.md`](io-view.md) (`I/O` View, `ReadThroughMediaCache`, `I/O -> Cull`, & shared `LoupeDetailView` / `CompareView` §7.2), [`people-search.md`](people-search.md) (face regions, clusters, `Auto`/`Human`/`Rejected` provenance), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Catalog`, `LayoutClass`, `ScrollArea::show_rows` virtualization, `MudroomPalette`), [`adapters.md`](adapters.md) (8-format catalog interoperability), [`edit.md`](edit.md) (shared loupe & downstream editing).
+- **Status:** `review` — Architecture, shared `ContactSheetGrid` contract, `CatalogWorkspaceState`, Tag Hierarchy Explorer CRUD, drag-and-drop safety matrix, instant `search_dsl` + 1-click Smart Collections, People / `LinkSuggestion` triage, and **Publish from `Catalog` View** specification ready for owner review.
+- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 strict workflow-agnostic engines vs. bundled views, §2 Step 4 publishing & color management), [`search-and-tags.md`](search-and-tags.md) (typed `TagKey`/`TagValue`, provenance CRDT, `search_dsl`, `SmartPredicate`), [`io-view.md`](io-view.md) (`I/O` View, `ReadThroughMediaCache`, `I/O -> Cull`, & shared `LoupeDetailView` / `CompareView` §7.2), [`people-search.md`](people-search.md) (face regions, clusters, `Auto`/`Human`/`Rejected` provenance), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Catalog`, `LayoutClass`, `ScrollArea::show_rows` virtualization, `MudroomPalette`, `PlatformFileBridge`), [`adapters.md`](adapters.md) (8-format catalog interoperability, `ApplePhotosAdapter`), [`edit.md`](edit.md) (shared loupe, downstream editing, & `MetadataPolicy` / `libimg.dag@v1` boundary).
 - **Grounded codebase surfaces:**
   - `crates/mudroom-core/src/search_dsl.rs` (`parse_query`, `ParsedQuery`, `QueryTerm`, `SearchParseError`, `MAX_QUERY_DEPTH`)
+  - `crates/mudroom-core/src/schema.rs` (`CloudConfig`: `S3Config`, `GcsConfig`, `AzureConfig`, `GDriveConfig`, `DropboxConfig`, `BoxConfig`, `OneDriveConfig`; `NasConfig`: `SftpConfig`, `SmbConfig`; `OAuth2EnvConfig`)
   - `crates/mudroom-catalog/src/model.rs` (`TagPath`, `TagKey`, `TagKind`, `TagValue`, `TagProvenance`, `RejectReason`, `Collection`, `CollectionId`, `CollectionKind`, `CollectionRole`, `SmartPredicate`, `VariantRef`)
   - `crates/mudroom-catalog/src/crdt.rs` (`CatalogState`, `AssetCrdt`, `CollectionCrdt`, `TypedTagCrdt`, `CatalogOp`, `CatalogEvent`, `HlcTimestamp`)
+  - `crates/mudroom-catalog/src/apple_photos.rs` (`ApplePhotosAdapter`, `ApplePhotosManifest`, `ApplePhotosManifestAlbum`, `ApplePhotosManifestAsset`)
   - `crates/mudroom-catalog/src/store.rs` (`CatalogCheckout`, `SqliteCatalogStore`, `CatalogSearchQuery`) & `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`)
   - `crates/mudroom-ui-core/src/catalog.rs` (`CatalogUiState`, `CatalogAssetRow`, `CatalogFacets`, `CatalogFacetEntry`, `CatalogCheckoutUiStatus`)
   - `crates/mudroom-ui/src/catalog_panel.rs`, `crates/mudroom-ui/src/app.rs`, `crates/mudroom-ui/src/theme.rs`
-  - `crates/mudroom-cli/src/catalog.rs` (`mud catalog`) & `crates/mudroom-cli/src/ui.rs` (`/api/catalog/*`)
+  - `crates/mudroom-cli/src/catalog.rs` (`mud catalog`), `crates/mudroom-cli/src/io.rs` (`mud io`), & `crates/mudroom-cli/src/ui.rs` (`/api/catalog/*`)
 
 ---
 
@@ -47,6 +49,7 @@ Four foundational invariants govern this design:
 | Zero-I/O `search_dsl` (`parse_query`, `ParsedQuery`, `SearchParseError`) & `SmartPredicate` compilation | **Implemented** in `mudroom-core` & `mudroom-catalog` | `crates/mudroom-core/src/search_dsl.rs` parses queries into `ParsedQuery` identically on native and `wasm32`; `mudroom-catalog` compiles `ParsedQuery` into `SmartPredicate`. **Gap:** `catalog_panel.rs` does not yet surface inline syntax errors, live autocomplete chips, or 1-click "Save Filter as Smart Collection". |
 | Checkout status, 3-way facets, text asset list, Asset Inspector, & 8-format converter | **Implemented** in `mudroom-ui` & `mudroom-ui-core` | `crates/mudroom-ui/src/catalog_panel.rs` currently renders text-only rows capped at `.take(200)` (`facets` at `.take(24)` / `.take(32)`), single-asset selection only, and flat tag strings with no tag CRUD or DnD. |
 | Shared GPU-virtualized `ContactSheetGrid`, Tag Hierarchy Explorer CRUD/DnD, 1-click Smart Collections, & People / `LinkSuggestion` triage | **Proposed** (`[P0]`–`[P2]`) | Replaces bounded `.take(...)` lists with shared `ContactSheetGrid` (`show_rows` + `< 1 ms` `libimg` decode), adds full Tag Explorer CRUD + DnD matrix, 1-click Smart Collection creation, People cluster triage, and `[planned]` `LinkSuggestion` cross-ingest review. |
+| **Publish from `Catalog` View** (arbitrary groups -> Filesystem/NAS, `gdrive`/Cloud, `Google Photos`, `Apple Photos`, `Flickr`, extensible adapters) | **Partial / Proposed** (`[P1]`–`[P2]`) | **Implemented primitives:** `CloudConfig` (`s3`/`r2`, `gs`, `az`, `gdrive`, `dropbox`, `box`, `onedrive`), `NasConfig` (`sftp`, `smb`), `mudroom-io` WAL (`SeenStore`), & `ApplePhotosAdapter` (`apple_photos_manifest.json`). **Gap:** `Catalog` View `Publish...` sheet (`PublishScope` over selection/collection/tag/`search_dsl`), `libimg` render preset graph, `Google Photos` / `Apple Photos` PhotoKit / `Flickr` / extensible `PublishTargetAdapter`s, `PublishOffline` preflight, and raw `PublishRecord` incremental sync. |
 
 ---
 
@@ -148,6 +151,7 @@ CatalogWorkspaceState
 ├── loupe: LoupeViewportState                        // Shared LoupeDetailView / CompareView state
 ├── pending_links: Vec<LinkSuggestionRow>            // [planned] Ambiguous cross-ingest / late-original proposals
 ├── inspector: AssetInspectorState                   // Selected asset(s) batch metadata, typed tags, locations, variants
+├── publish_sheet: Option<PublishSheetState>         // Non-blocking Publish from Catalog View sheet (scope, preset, target, diff)
 ├── dnd: CatalogDragState                            // Active DragPayload + hovered DropTarget + validity/reason
 └── converter_open: bool                             // Collapsible 8-format Star-Topology Converter drawer
 ```
@@ -156,7 +160,7 @@ CatalogWorkspaceState
 
 | Surface / Zone | `Desktop` (`>= 960 pt`) | `Tablet` (`720..960 pt`) | `CompactMobile` (`< 720 pt`) / `CompactLandscape` |
 | :--- | :--- | :--- | :--- |
-| **Top Bar** | Checkout/Multi-Repo pill + Search DSL bar (`mudroom_core::search_dsl`) + 1-click **`+ Smart Collection`** CTA + `Grid \| Loupe \| People \| Links (N) \| Converter` switcher | Same compact bar; `Converter` & `Links` open as modal sheet | Compact Search DSL bar + `+ Smart` icon button + `>= 44 pt` sub-bar (`Browse \| Tags & Cols \| Inspect \| More`) |
+| **Top Bar** | Checkout/Multi-Repo pill + Search DSL bar (`mudroom_core::search_dsl`) + 1-click **`+ Smart Collection`** & **`Publish...`** (`Cmd/Ctrl+Shift+P`) CTAs + `Grid \| Loupe \| People \| Links (N) \| Converter` switcher | Same compact bar; `Publish...`, `Converter`, & `Links` open as modal sheet | Compact Search DSL bar + `+ Smart` / `Publish` actions + `>= 44 pt` sub-bar (`Browse \| Tags & Cols \| Inspect \| More`) |
 | **Left Pane** | Collapsible **Explorer Sidebar** (`ScrollArea::show_rows` throughout): **Collections** (`Smart`, `Static`, `Sets`), **Tag Hierarchy Explorer** (CRUD + DnD), **Locations** facet | Slide-over / left split column (`Collections` + `Tag Hierarchy Explorer`) | Dedicated **`Tags & Cols`** mobile tab (`>= 44x44 pt` rows, inline `+`, `Rename`, `Move to...`, `Save Smart Collection` sheet) |
 | **Center Canvas** | Shared **`ContactSheetGrid`** (or shared `LoupeDetailView` / `CompareView` + bottom filmstrip) with View-declared tag badges & `S/M/L/XL` zoom slider | Shared `ContactSheetGrid` / `LoupeDetailView` | Full-width 2–3 column `ContactSheetGrid` (or 55% top `LoupeDetailView` + bottom quick-tag bar) |
 | **Right Pane** | Collapsible **Multi-Asset Inspector**: shared metadata batch edit, `Human`/`Auto`/`Rejected` typed-tag chips, `FaceRegion` list, physical replicas (`Online`/`Offline`), variants | Below canvas or slide-over drawer | Dedicated **`Inspect`** mobile tab |
@@ -205,6 +209,7 @@ The **Tag Hierarchy Explorer** presents every hierarchical and typed tag in one 
 | **7** | **Collection** (`Static`, `Smart`, or `Container`) | **Collection Set (`Container`)** or **between sibling collections** | Re-parents (`parent_id`) or reorders (`sort_order`) via `CatalogOp::UpsertCollection`, rejecting container self/descendant cycles. |
 | **8** | **Photo(s)** inside a **Static `Collection`** | **Insertion gap between tiles** inside `ContactSheetGrid` | Reorders items by computing midpoint fractional `f64` `order_key` via `CatalogOp::AddCollectionItem` (with automatic sibling renormalization when `f64` midpoint precision saturates, i.e. `mid == prev \|\| mid == next`; only active when `allow_manual_reorder == true`). |
 | **9** | **Photo(s)** | **`Smart` Collection** (`CollectionKind::Smart`) | **Explicitly invalid drop:** shows a clear muted tooltip `"Smart Collections update automatically from their filter query — tag photos or edit the query instead"` (zero silent failure). |
+| **10** | **Photo(s)** (`1` or `K` selected), **Collection**, or **Tag node** | **Pinned `Publish Target` slot** (`DropTarget::PublishTarget` in Explorer sidebar) | Opens the non-blocking **Publish Sheet** (§8) pre-bound to that target and `PublishScope` (`Selection`, `Collection`, or `TagFilter`) with live incremental diff. |
 
 ### 5.2 Must-Handle Drag-and-Drop Edge Cases & CRDT Safety
 
@@ -286,13 +291,103 @@ When cross-ingest reconciliation encounters ambiguous ties (e.g., rapid burst sh
 
 ---
 
-## 8. CLI & `RemoteHttpBackend` (PWA) Parity & Security
+## 8. Publish from `Catalog` View (Arbitrary Groups & Multi-Target Delivery)
+
+Publishing happens directly from **`Catalog` View** (`UiMode::Catalog`) rather than forcing photographers into a separate top-level Publish mode. Photographers select any arbitrary group of photos in `Catalog` — an ad-hoc grid multi-selection, a curated Static Album, a live Smart Collection, a Tag branch, or an instant `search_dsl` result — choose render & metadata options, and ship incrementally to one or more targets.
+
+### 8.1 Arbitrary Group Selection (`PublishScope`) & Zero-Sprawl Trigger
+
+`Publish...` (`Cmd/Ctrl+Shift+P`, Top Bar CTA, `ContactSheetGrid` selection bar / context menu, Tag/Collection context menu, or `CompactMobile` `>= 44x44 pt` bottom action bar) accepts any of four `PublishScope` sources:
+
+1. **`Selection(Vec<VariantRef>)`:** Any ad-hoc multi-selection in `ContactSheetGrid` (`selected_ids`, including specific virtual-copy `VariantId`s), or dragging selected tiles onto a pinned **Publish Target** drop slot in the Explorer sidebar (`DragPayload::Assets` -> `DropTarget::PublishTarget`).
+2. **`Collection(CollectionId)`:** Any `CollectionKind::Static` album, `CollectionKind::Smart` live query, or `CollectionKind::Container` set (flattening nested collections with deterministic `(asset_id, variant_id)` deduplication).
+3. **`TagFilter(TagPath)`:** Any Tag Hierarchy Explorer node (`kw|*`, `person|*`, `geo|*`, or typed namespace subtree).
+4. **`SearchQuery(SmartPredicate)`:** Whatever active `search_dsl` AST / filter chip stack is currently displayed in `Catalog`.
+
+Clicking `Publish...` opens a non-blocking **Publish Sheet** (`Desktop`/`Tablet` dialog; `CompactMobile`/`CompactLandscape` full-height modal sheet) with saved **Target + Render Presets** and a live incremental preflight diff.
+
+### 8.2 Strict Layering & Workflow Coordination (`Catalog` View Coordinates; Engines Stay Workflow-Agnostic)
+
+Consistent with [`architecture.md`](architecture.md) §1.1, `mudroom-catalog`, `mudroom-io`, and `mudroom-edit` stay strictly **workflow-agnostic**: **`Catalog` View (`mudroom-ui` + `mudroom-ui-core`)** (and `mud catalog publish` / `mud io publish` CLI orchestrators) coordinates the 5-stage pipeline:
+
+```text
+Catalog View (PublishScope: Selection | Collection | TagFilter | SearchQuery)
+  │
+  ├─► 1. Resolve (mudroom-catalog + ReadThroughMediaCache)
+  │      Expand VariantRefs, compute publish_fingerprint, inspect PublishRecord
+  │      provenance (Unchanged | New | Modified | Removed) & offline reachability.
+  │
+  ├─► 2. Fetch on Demand (mudroom-io)
+  │      Stream missing FullOriginal bytes from highest-priority Online Location
+  │      into bounded ReadThroughMediaCache (or surface PublishOffline §8.4).
+  │
+  ├─► 3. Render Deliverables (mudroom-edit + libimg.dag@v1, or Original pass-through)
+  │      Apply EditDelta / StyleProfile / CropSpec + PublishPreset options:
+  │      format, max edge / physical print size, output sharpen, ICC + BPC,
+  │      MetadataPolicy, PathTransform naming, and optional watermark.
+  │
+  ├─► 4. Ship via Durable WAL (mudroom-io WalUploadQueue / SeenStore)
+  │      Chunked/resumable cloud, NAS, filesystem, or service-API uploads with
+  │      ResourcePreset concurrency, rate caps, and crash-safe resume/retry.
+  │
+  └─► 5. Record Raw Provenance (mudroom-catalog)
+         Commit non-secret PublishRecord / raw typed KV provenance + remote_item_id
+         so future re-publishes skip unchanged assets or replace/retract cleanly.
+```
+
+**Render & Delivery Options (`PublishPreset`, matching [`architecture.md`](architecture.md) §2 Step 4 & [`edit.md`](edit.md) §2):**
+
+| Option Group | Supported Controls | Engine & Boundary Notes |
+| :--- | :--- | :--- |
+| **Output Format & Quality** | `JPEG` (quality `1..=100`, `4:4:4`/`4:2:0`), `JXL`, `AVIF`, `WebP`, `PNG`, `TIFF` (`8`/`16`-bit RGB or CMYK), or `Original` pass-through | Rendered in a single linear-light `libimg.dag@v1` pass (zero intermediate lossy round-trips). `Original` streams raw bytes directly via `mudroom-io` (reflink/hardlink on same-volume `file://` when unmodified). |
+| **Sizing & Output Sharpening** | `Original`, `LongEdge(px)`, `FitBox { width, height }`, `ShortEdge(px)`, or `PhysicalPrint { width_in, height_in, ppi }` + `SharpenPreset::{None, Screen, Matte, Glossy}` | Uses `libimg` linear-light resampling and `sharpen_for_output_rgba_f32` tuned for screen vs. print media. |
+| **Color Space & Soft-Proof** | `sRGB`, `DisplayP3`, `AdobeRGB`, `ProPhotoRGB`, or custom ICC profile (`Perceptual \| RelativeColorimetric \| Saturation`, BPC, optional `ISO 21496-1` Ultra HDR gain-map) | Powered by `libimg` `SoftProofTransform`; enforces embedded ICC/CICP profile parity across social, web, and print targets. |
+| **Metadata & XMP Policy** | `MetadataPolicy::{KeepAll, WebSafe, StripAllExceptColor}` + optional keyword/caption include/exclude | Uses `libimg` `scrub_exif` / `scrub_xmp_preserving_gain_map` (`WebSafe` strips GPS coordinates & camera serials while preserving `dc:creator`, `dc:rights`, `dc:title`, `dc:description`, and `dc:subject`). |
+| **Naming & Watermark** | `PathTransformConfig` template (`crates/mudroom-core/src/transform.rs`), sequence numbering, collision policy, optional text/SVG corner watermark | Applied non-destructively to rendered exports only; camera originals and catalog CRDT recipes are never mutated. |
+
+### 8.3 Multi-Target Publisher Matrix (`PublishTarget`) & Zero-Secret Auth Boundaries
+
+| Target | URI / Config Surface | Upload, Album Sync & Retract Semantics | Credential & Security Boundary |
+| :--- | :--- | :--- | :--- |
+| **Filesystem & NAS** (`file`, `smb`, `nfs`, `sftp`) | `file://`, `smb://`, `sftp://` (`NasConfig` in `crates/mudroom-core/src/schema.rs`); `nfs://` via OS mount `file://` *(planned native `nfs://`)* | Uses `mudroom-io` endpoints + `PathTransform` folder/filename templates + `CollisionPolicy`. Optional subfolder per collection/album; retract deletes exported derivative inside target root only (`RelPath` jailed, never touches catalog originals). | SSH agent, `key_passphrase_env`, `password_env`, or OS Keychain/Keystore (`PlatformFileBridge`). Zero secrets persisted in catalog or `.mudroom.toml`. |
+| **Google Drive & Cloud Storage** (`gdrive`, `s3`/`r2`, `gs`, `az`, `dropbox`, `box`, `onedrive`) | `CloudConfig` (`GDriveConfig`, `S3Config` incl. Cloudflare R2/MinIO/Ceph, `GcsConfig`, `AzureConfig`, `DropboxConfig`, `BoxConfig`, `OneDriveConfig` in `crates/mudroom-core/src/schema.rs`) | Streams via `mudroom-io/src/cloud/mod.rs` resumable/multipart engines (`256 KiB` Drive chunk align, `8 MiB` multipart, `SeenStore` WAL resume). Maps albums/scopes to folder prefixes; supports overwrite/replace & remote delete on retract. | Strictly `OAuth2EnvConfig` / named `*_env` vars (`validate_env_name`) or OS Keychain/Keystore; `Redactor` (`crates/mudroom-cli/src/doctor.rs`, enforced in `crates/mudroom-cli/src/ui.rs`) scrubs all logs/APIs. |
+| **Google Photos** *(`[planned]`)* | `gphotos://<album_or_library>` (`GPhotosConfig` + `OAuth2EnvConfig`) | Resumable byte upload to Library API `uploads` + `mediaItems:batchCreate` + `albums.create` / `albums:batchAddMediaItems` with `dc:description` (scoped strictly to app-created albums/media under `photoslibrary.appendonly` / `*.appcreateddata`). Transcodes RAWs via `libimg` when target requires web formats; stores `mediaItem.id` in `PublishRecord.remote_item_id`. Because Google Photos has `supports_replace = false` and forbids 3rd-party library deletion, `Modified` uploads a new item (and optionally swaps it in the Mudroom-created album) while Retract removes from the app-created album (`albums:batchRemoveMediaItems`) and marks `PublishRecord` `Retracted`. | OAuth 2.0 PKCE + refresh token stored strictly in OS Keychain/Keystore or named env vars (`MUDROOM_GPHOTOS_*`); never written to CRDT logs, `.mudroom.cat.json`, or CLI `argv`. |
+| **Apple Photos** *(`[planned]`)* | `applephotos://<album_or_bundle>` (`ApplePhotosAdapter` in `crates/mudroom-catalog/src/apple_photos.rs`) | **macOS / iOS native:** PhotoKit bridge (`PHPhotoLibrary` / `PHAssetCreationRequest` + `PHAssetCollectionChangeRequest`) imports rendered deliverables or originals+XMP directly into system Photos & target albums. **Linux / Windows / PWA / cross-platform:** exports portable `apple_photos_manifest.json` (`ApplePhotosManifest`, `ApplePhotosManifestAlbum`) + rendered media + `.xmp` sidecars via `mudroom-io`. | Native PhotoKit uses OS TCC library authorization prompt (no static secrets); bundle export requires zero remote credentials. |
+| **Flickr** *(`[planned]`)* | `flickr://<photoset_or_stream>` (`FlickrConfig`) | Flickr Upload API (`upload`) & in-place **`replace`** API (keyed by `PublishRecord.remote_item_id` so re-publishing edited photos preserves Flickr URLs, comments, and faves!) + `flickr.photosets.{create,addPhoto,removePhoto}` + title/description/tags/privacy (`public`/`friends`/`family`) & license mapping. | OAuth 1.0a token + token secret held strictly in OS Keychain/Keystore or named env vars (`MUDROOM_FLICKR_*`); signed via `Authorization` header, never CLI `argv` or CRDT ops. |
+| **Extensible Target Adapters** *(`[planned]`)* | `PublishTargetAdapter` trait / plugin slot (`immich://`, `smugmug://`, `zenfolio://`, `pixieset://`, WebDAV, or CLI/MCP webhook) | Capability-driven descriptor (`scheme`, `supports_replace`, `supports_retract`, `supports_albums`, `allowed_formats`, `max_edge_px`) + `SecretRef` binding + `upload_batch` / `retract_batch`. New targets register cleanly without altering `Catalog` UI or `mudroom-catalog` schemas. | Every adapter declares `SecretRef` env/Keychain keys checked by `mud doctor` and scrubbed by `Redactor`. |
+
+### 8.4 Offline & Proxy Source Clarity (`PublishOffline`)
+
+Because `Catalog` View allows browsing and selecting `100,000+` assets even when external drives, NAS shares, or cloud originals are disconnected, Publish preflight evaluates `ReadThroughMediaCache` and `AssetLocationsView` for every item in `PublishScope`:
+
+1. **Online Pull:** If `FullOriginal` is absent from local cache but at least one `Location` holding it is `Online`, `mudroom-io` transparently fetches the original bytes into the bounded `ReadThroughMediaCache` before `libimg` renders.
+2. **Explicit `PublishOffline` State (Fail-Closed Default):** If `FullOriginal` is absent locally and **every** `LocationBinding` holding it is `Offline`, preflight flags those items with **`PublishOffline`** and names the exact missing replicas (e.g., `"4 originals unreachable — located on Studio NVMe (Offline) & Home NAS (Offline)"`).
+3. **No Silent Proxy Degradation:** By default, Publish refuses to silently downgrade offline originals (`SkipOffline` or `QueueUntilOnline` via `WalUploadQueue`). Only when a local `SmartProxy2048` is cached may the user explicitly opt into **"Allow Smart Preview (2048 px) Fallback"** — which marks the resulting `PublishRecord` with `source_tier: SmartProxy2048` so connecting the original `Location` later automatically surfaces the item as `Modified` / stale for full-res replacement.
+
+### 8.5 Raw Publish Provenance & Incremental Idempotency (`PublishRecord`)
+
+To preserve strict `mudroom-catalog` vs. View separation, `mudroom-catalog` stores **only raw, view-agnostic publish provenance** (no UI sheet state, preset layouts, or credentials):
+
+- **Data model (`PublishRecord` / typed KV provenance + optional `[P1]` `CatalogOp::RecordPublish` / `RetractPublish`):**
+  - Keyed by `(target_id, scope_id, asset_id, variant_id)` (where `scope_id: Option<String>` isolates collection/query/tag scopes sharing one `target_id`, mirrorable in `publish|<target_id>|...` KV metadata and CRDT `events/*.ndjson`).
+  - Fields: `scope_id: Option<String>`, `publish_fingerprint: [u8; 32]`, `source_tier: PublishSourceTier` (`FullOriginal | SmartProxy2048`), `remote_item_id: Option<String>`, `remote_url: Option<String>` (canonical permalink only, e.g., `productUrl` — **never** ephemeral/signed query-token URLs such as short-lived `baseUrl`), `published_at_ms: i64`, `status: PublishStatus` (`Published | Retracted | Failed`).
+- **Deterministic Fingerprint Formula (length-prefixed framing):**
+  `publish_fingerprint = blake3(len_prefix(asset_id) || len_prefix(variant_id) || edit_recipe_hash || metadata_hash || render_preset_hash || target_config_hash)` (domain-separated length-prefixed framing prevents variable-length `variant_id` boundary ambiguity; `target_config_hash` covers **only** non-secret destination/format settings and never tokens/credentials).
+- **Idempotent Incremental Sync (3-Way Diff):** Re-publishing any selection, collection, tag, or query to a target classifies every item before transferring bytes:
+  1. **`Unchanged` (Skip):** Matching `Published` `PublishRecord` exists for `(target_id, scope_id, asset_id, variant_id)` with identical `publish_fingerprint` and `source_tier >= required_tier` -> **`0` renders, `0` uploads** (repeated runs are strictly idempotent; `--force` overrides when requested).
+  2. **`New` / `Modified` (Upload or Replace):** Newly added asset/variant, edited `EditDelta`/`StyleProfile`, changed metadata/XMP, changed render/target settings, or `SmartProxy2048` -> `FullOriginal` upgrade -> renders and uploads (using in-place replace when `supports_replace == true`).
+  3. **`Removed` (Optional Retract):** For collection/tag/query-scoped targets (`scope_id: Some(..)`), assets previously `Published` for `(target_id, scope_id)` that are no longer in the group appear in a non-destructive **"Removed from group (Retract)"** bucket (explicit opt-in or target policy; isolated by `scope_id` so retracting from one album never affects another album on the same target): calls `retract_batch` when `supports_retract == true` and writes a `Retracted` tombstone.
+
+---
+
+## 9. CLI & `RemoteHttpBackend` (PWA) Parity & Security
 
 | Capability | CLI (`mud catalog`) | HTTP/SSE PWA Backend (`mud ui --web`) |
 | :--- | :--- | :--- |
 | **Search & Facets** | `mud catalog search <CATALOG> --query "<DSL>" --json` | `POST /api/catalog/search`, `POST /api/catalog/facets` (returns hierarchical tree counts + `auto_pending_count`) |
 | **Tag & Hierarchy CRUD** | `mud catalog tag ...` (`[planned]` `mud catalog tag {rename, move, merge, delete-subtree}` atomic batch ops) | `[planned]` `POST /api/catalog/tags/batch` (assign, remove, provenance confirm/reject, atomic rename/re-parent/merge/delete with cycle & collision checks) |
 | **Collections CRUD (Static / Smart / Set)** | `[planned]` `mud catalog collection {list, create, update, delete, add-items, remove-items, reorder}` | `[planned]` `GET/POST/PATCH/DELETE /api/catalog/collections`, `POST /api/catalog/collections/{id}/items` |
+| **Publish from `Catalog` View** | `[planned]` `mud catalog publish <CATALOG> (--query "<DSL>" \| --collection <ID> \| --tag <PATH> \| --assets <IDS>) --target <URI> [--preset <NAME>] [--retract-removed] [--allow-proxy-fallback] [--force] [--dry-run]` (aligns with `mud io publish`) | `[planned]` `POST /api/catalog/publish/plan` (incremental + `PublishOffline` diff), `POST /api/catalog/publish/run` (render + `mudroom-io` WAL upload, progress via `/api/events` SSE), `GET /api/catalog/publish/records` |
 | **Shared Previews & Lazy Escalation** | `mud io preview-remote <url>` / `libimg.probe@v1` | `[planned]` `GET /api/io/preview?asset_id=...&tier=embedded\|512\|2048\|roi` (shared with `I/O -> Cull` & `Edit`; `frame_epoch` cancellation headers) |
 | **People & `LinkSuggestion` Triage** | `[planned]` `mud catalog link {list, confirm, reject}`, `mud catalog people ...` (`people-search.md`) | `[planned]` `GET /api/catalog/links`, `POST /api/catalog/links/{id}/{confirm,reject}`, `POST /api/catalog/people/cluster` |
 | **Open, Sync & 8-Format Convert** | `mud catalog {inspect, init, convert, merge, verify, checkout, sync}` | `GET /api/catalog/config`, `POST /api/catalog/{open,convert,sync}` |
@@ -301,7 +396,7 @@ All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=
 
 ---
 
-## 9. Phased Rollout & Non-Goals
+## 10. Phased Rollout & Non-Goals
 
 ### Rollout Phases
 
@@ -309,16 +404,18 @@ All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=
   - Extract pure `ContactSheetState` / `ContactSheetSelection` in `mudroom-ui-core` and render one shared GPU-virtualized `ContactSheetGrid` (`ScrollArea::show_rows` + `< 1 ms` `libimg` embedded/scaled decode + `SlabPriority::Priority`/`FgGuard`) used identically by `I/O -> Ingest`, `I/O -> Cull`, and `Catalog`.
   - Eliminate `.take(...)` caps in `crates/mudroom-ui/src/catalog_panel.rs` (`facets` + `assets` + `converter` diagnostics).
   - Wire `mudroom_core::search_dsl::parse_query` into the `Catalog` search bar with live error spans, filter chips, and 1-click **`+ Smart Collection`** (`CatalogOp::UpsertCollection`).
-- **`[P1]` Tag Hierarchy Explorer CRUD, DnD Matrix & Batch CRDT Ops:**
+- **`[P1]` Tag Hierarchy Explorer CRUD, DnD Matrix, Batch CRDT Ops & Publish Core:**
   - Build the hierarchical `TagExplorerState` tree with recursive deduplicated count rollup, `auto_pending_count` pills, inline Create/Rename/Merge/Delete, and optional `TagVocabCrdt` (`UpsertTagVocab`/`RemoveTagVocab`) for unassigned vocabulary nodes.
   - Implement the full Drag-and-Drop Matrix (§5.1) with cycle detection (`TagHierarchyError::CycleDetected`), explicit collision resolution modal (`Merge | Rename | Cancel`), namespace guards, atomic `BatchId` rewrites, Smart Collection predicate sync, and keyboard/mobile (`T`, `B`, `>= 44x44 pt` sheet) parity.
   - Wire `ContactSheetGrid` -> shared `LoupeDetailView` / `CompareView` (`LoupeHostMode::Catalog` <-> `Edit` handoff).
-- **`[P2]` People Cluster Strip, `LinkSuggestion` Triage & Geometry/CDP Gate Coverage:**
+  - Land `PublishSheetState`, `PublishScope` (`Selection | Collection | TagFilter | SearchQuery`), `PublishPreset` (`libimg.dag@v1` / `MetadataPolicy`), `PublishOffline` preflight, raw `PublishRecord` incremental diffing, and first-wave targets (`file`/`smb`/`sftp`, `gdrive`, `s3`/`r2`/`gs`/`az`/`dropbox`/`box`/`onedrive`).
+- **`[P2]` People Cluster Strip, `LinkSuggestion` Triage, Service Publishers & Geometry/CDP Gate Coverage:**
   - Integrate inline People cluster naming/merge/split + `FaceRegion` `Auto`/`Human`/`Rejected` confirm/reject controls (`people-search.md`) and `LinkSuggestion` side-by-side `CompareView` cross-ingest triage (`[planned]`).
-  - Cover all `Catalog` layout tiers, tag-tree virtualization, DnD safety invariants, and keyboard parity in `ui_geometry_invariants`, `feature-map.toml`, and `MUDROOM_REQUIRE_CDP=1` headless browser gates.
+  - Add `Google Photos` (`gphotos://`), `Apple Photos` (`applephotos://` PhotoKit host bridge + `ApplePhotosAdapter` manifest fallback), `Flickr` (`flickr://` upload/replace + photosets), and extensible `PublishTargetAdapter` plugin registration.
+  - Cover all `Catalog` layout tiers, tag-tree virtualization, DnD safety invariants, Publish preflight/idempotency, and keyboard parity in `ui_geometry_invariants`, `feature-map.toml`, and `MUDROOM_REQUIRE_CDP=1` headless browser gates.
 
 ### Non-Goals
 
 - **No duplicate multi-image grid or loupe implementations:** `I/O -> Ingest`, `I/O -> Cull`, and `Catalog` MUST share `ContactSheetGrid`; `I/O -> Cull`, `Catalog`, and `Edit` MUST share `LoupeDetailView` / `CompareView`.
-- **No view schemas, hotkeys, or drag-and-drop state inside `mudroom-catalog`:** Core catalog storage remains strictly workflow-agnostic raw KV tags, hierarchies, predicates, and CRDT provenance.
+- **No view schemas, hotkeys, drag-and-drop state, or raw secrets inside `mudroom-catalog`:** Core catalog storage remains strictly workflow-agnostic raw KV tags, hierarchies, predicates, raw `PublishRecord` provenance, and CRDT state (never storing UI presets or OAuth/API secrets).
 - **No Rust code modifications in this specification:** Implementation slices land in follow-on `[P0]`–`[P2]` tasks after review of this spec.
