@@ -1382,7 +1382,7 @@ fn cache_key_for(catalog_path: &str, hub_uri: Option<&str>, catalog_id: Option<&
     }
 }
 
-fn scrub_uri_query_secrets(input: &str) -> String {
+pub fn scrub_uri_query_secrets(input: &str) -> String {
     let base = redact_uri_credentials(input);
     let mut out = base;
     for key in [
@@ -1570,11 +1570,12 @@ fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAsset
         }
         let endpoint = scrub_uri_query_secrets(loc.endpoint_uri.as_str());
         let rel_path = loc.rel_path.to_string();
-        let raw = format!(
-            "{}/{}",
-            endpoint.trim_end_matches('/'),
-            rel_path.trim_start_matches('/')
-        );
+        let rel_clean = rel_path.trim_start_matches('/');
+        let raw = if let Some((base, query)) = endpoint.split_once('?') {
+            format!("{}/{}?{}", base.trim_end_matches('/'), rel_clean, query)
+        } else {
+            format!("{}/{}", endpoint.trim_end_matches('/'), rel_clean)
+        };
         locations.push(CatalogLocationSummary {
             endpoint,
             rel_path,
@@ -1843,30 +1844,39 @@ fn open_remote_hub(
 
 const MAX_DIAGNOSTICS_PER_CONVERSION: usize = 200;
 
-fn collect_diagnostics(report: &ConversionReport, out: &mut Vec<CatalogDiagnosticRow>) {
+fn collect_diagnostics(
+    report: &ConversionReport,
+    out: &mut Vec<CatalogDiagnosticRow>,
+    lossless_kept: &mut usize,
+) {
     let dir = match report.direction {
         ConversionDirection::Import => "import",
         ConversionDirection::Export => "export",
     };
-    let mut lossless_kept = 0usize;
-    for d in &report.diagnostics {
-        if out.len() >= MAX_DIAGNOSTICS_PER_CONVERSION {
-            break;
-        }
-        if d.tier == FidelityTier::Lossless {
-            if lossless_kept >= 100 {
+    for non_lossless in [true, false] {
+        for d in &report.diagnostics {
+            if out.len() >= MAX_DIAGNOSTICS_PER_CONVERSION {
+                return;
+            }
+            let is_lossless = d.tier == FidelityTier::Lossless;
+            if non_lossless == is_lossless {
                 continue;
             }
-            lossless_kept += 1;
+            if is_lossless {
+                if *lossless_kept >= 100 {
+                    continue;
+                }
+                *lossless_kept += 1;
+            }
+            out.push(CatalogDiagnosticRow {
+                direction: dir.to_owned(),
+                tier: to_ui_fidelity(d.tier),
+                field: d.field.clone(),
+                asset_id: d.asset_id.map(|id| id.short_hex_8()),
+                path: d.path.as_deref().map(scrub_uri_query_secrets),
+                message: scrub_uri_query_secrets(&d.message),
+            });
         }
-        out.push(CatalogDiagnosticRow {
-            direction: dir.to_owned(),
-            tier: to_ui_fidelity(d.tier),
-            field: d.field.clone(),
-            asset_id: d.asset_id.map(|id| id.short_hex_8()),
-            path: d.path.as_deref().map(scrub_uri_query_secrets),
-            message: scrub_uri_query_secrets(&d.message),
-        });
     }
 }
 
@@ -1875,8 +1885,9 @@ fn summarize_star_conversion(
     dry_run: bool,
 ) -> CatalogConversionSummary {
     let mut diagnostics = Vec::new();
-    collect_diagnostics(&rep.import, &mut diagnostics);
-    collect_diagnostics(&rep.export, &mut diagnostics);
+    let mut lossless_kept = 0usize;
+    collect_diagnostics(&rep.import, &mut diagnostics, &mut lossless_kept);
+    collect_diagnostics(&rep.export, &mut diagnostics, &mut lossless_kept);
 
     let lossless_count = rep.import.count_tier(FidelityTier::Lossless)
         + rep.export.count_tier(FidelityTier::Lossless);
@@ -2313,7 +2324,7 @@ impl CatalogEngineHandle {
         let src_fmt = match req.from_fmt {
             Some(f) => to_catalog_format(f),
             None => CatalogFormat::infer_from_path(src)
-                .map_err(|e| redact_uri_credentials(&e.to_string()))?,
+                .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?,
         };
         let dst_fmt = match req.to_fmt {
             Some(f) => to_catalog_format(f),
@@ -2333,7 +2344,7 @@ impl CatalogEngineHandle {
 
         let (_, report) =
             run_convert_catalog(src_fmt, src, dst_fmt, dst, &import_opts, &export_opts)
-                .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+                .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
 
         Ok(summarize_star_conversion(report, req.dry_run))
     }
@@ -2345,22 +2356,23 @@ impl CatalogEngineHandle {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            validate_env_name(env_name).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
         }
         let raw_path = req.catalog_path.trim();
         if raw_path.is_empty() {
             return Err("checkout directory path is required to sync".to_owned());
         }
         let mut checkout = CatalogCheckout::open(raw_path, None)
-            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
-        if let Some(env_name) = checkout
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let manifest_pg_env = checkout
             .manifest()
             .pg_password_env
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            .map(str::to_owned);
+        if let Some(env_name) = manifest_pg_env.as_deref() {
+            validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
         }
 
         let hub_uri = req
@@ -2376,19 +2388,19 @@ impl CatalogEngineHandle {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(checkout.manifest().pg_password_env.as_deref())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| manifest_pg_env.clone());
 
         if is_postgres_uri(&hub_uri) && hub_uri.contains("[REDACTED]") && pg_env.is_none() {
             return Err(format!(
                 "manifest hub URI '{}' has redacted credentials; specify pg_password_env or full hub_uri",
-                redact_uri_credentials(&hub_uri)
+                scrub_uri_query_secrets(&hub_uri)
             ));
         }
 
         let cache = checkout
             .rebuild_cache()
-            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
         let (remote, redacted_hub) = open_remote_hub(
             &hub_uri,
             &checkout.manifest().catalog_id,
@@ -2398,25 +2410,22 @@ impl CatalogEngineHandle {
             false,
         )?;
         let detail = sync_with_events(&cache, remote.as_ref())
-            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
         checkout
             .record_synced(
                 &detail.pushed_events,
                 &detail.pulled_events,
                 &detail.remote_watermarks,
             )
-            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
 
         let status_after = checkout
             .status()
-            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
         let (state, _) = checkout
             .load_canonical_state()
-            .map_err(|e| redact_uri_credentials(&e.to_string()))?;
-        let ui_status = checkout_status_to_ui(
-            &status_after,
-            checkout.manifest().pg_password_env.as_deref(),
-        );
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let ui_status = checkout_status_to_ui(&status_after, manifest_pg_env.as_deref());
         let facets = build_facets_from_state(&state);
         let hits = hits_from_state(&state, 200);
         let rep = detail.report;

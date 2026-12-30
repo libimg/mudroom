@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
-use mudroom_catalog::{CatalogCheckout, redact_uri_credentials};
+use mudroom_catalog::CatalogCheckout;
 use mudroom_core::{CloudConfig, MudroomConfig, NasConfig, validate_env_name};
 use mudroom_ui_core::{
     BackendEvent, CatalogConvertRequest, CatalogOpenRequest, CatalogSearchRequest,
@@ -461,49 +461,7 @@ fn build_catalog_redactor(
 }
 
 fn scrub_catalog_str(redactor: &Redactor, input: &str) -> String {
-    let mut out = redactor.scrub(&redact_uri_credentials(input));
-    for key in [
-        "sig=",
-        "signature=",
-        "x-amz-signature=",
-        "x-amz-security-token=",
-        "x-goog-signature=",
-        "access_token=",
-        "token=",
-        "sas=",
-        "secret=",
-        "client_secret=",
-    ] {
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while !rest.is_empty() {
-            let lower = rest.to_ascii_lowercase();
-            if let Some(idx) = lower.find(key) {
-                let prefix_ok = idx == 0
-                    || matches!(rest.as_bytes()[idx - 1], b'?' | b'&' | b';' | b' ' | b',');
-                let val_start = idx + key.len();
-                if prefix_ok {
-                    rebuilt.push_str(&rest[..val_start]);
-                    rebuilt.push_str("[REDACTED]");
-                    let after = &rest[val_start..];
-                    let end = after
-                        .find(|c: char| {
-                            matches!(c, '&' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ')')
-                        })
-                        .unwrap_or(after.len());
-                    rest = &after[end..];
-                } else {
-                    rebuilt.push_str(&rest[..val_start]);
-                    rest = &rest[val_start..];
-                }
-            } else {
-                rebuilt.push_str(rest);
-                break;
-            }
-        }
-        out = rebuilt;
-    }
-    out
+    mudroom_ui_core::local_backend::scrub_uri_query_secrets(&redactor.scrub(input))
 }
 
 fn scrub_catalog_facets(redactor: &Redactor, facets: &mut mudroom_ui_core::CatalogFacets) {

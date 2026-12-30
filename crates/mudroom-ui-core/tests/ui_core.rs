@@ -1246,11 +1246,13 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
         ui.poll_backend(&mut backend);
         thread::sleep(Duration::from_millis(10));
     }
+    assert!(!ui.catalog.busy);
     assert!(
         ui.catalog.last_error.is_none(),
         "empty dst dry_run failed: {:?}",
         ui.catalog.last_error
     );
+    assert!(ui.catalog.last_report.is_some());
 
     let xmp_out = tmp.path().join("xmp-out");
     ui.catalog.convert_src = cat_file.display().to_string();

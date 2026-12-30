@@ -977,6 +977,27 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
     assert!(ui.catalog.last_error.is_none());
     assert!(ui.catalog.search_elapsed_us.is_some());
     assert_eq!(ui.catalog.hits.len(), 1);
+    let searched_json = serde_json::to_string(&(&ui.catalog.hits, &ui.catalog.facets)).unwrap();
+    assert!(!searched_json.contains("URL_SIG_SECRET"));
+
+    // Explicit query containing env secret must be scrubbed on /api/catalog/search.
+    let mut sec_search = agent
+        .post(&format!("{base_url}/api/catalog/search"))
+        .header("Authorization", &format!("Bearer {auth_token}"))
+        .header("Content-Type", "application/json")
+        .send(
+            &serde_json::json!({
+                "catalog_path": cat_arg,
+                "query": pg_secret,
+                "pg_password_env": "MUDROOM_TEST_PG_PW",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(sec_search.status().as_u16(), 200);
+    let sec_search_raw = sec_search.body_mut().read_to_string().unwrap();
+    assert!(!sec_search_raw.contains(pg_secret));
+    assert!(!sec_search_raw.contains("URL_SIG_SECRET"));
 
     // Non-matching search query verifies empty hits + elapsed_us.
     ui.catalog.query = "NoSuchPhotoXYZ".to_owned();
