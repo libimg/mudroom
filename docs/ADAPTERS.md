@@ -1,6 +1,6 @@
 # Mudroom — Bidirectional Catalog & Sidecar Adapters
 
-- **Status:** Design specification only (**not implemented yet**).
+- **Status:** Wave 1 (`mudroom-catalog` canonical CRDT, lossless `.xmp`, adapter contract) and Wave 2 (Lightroom Classic + Capture One bidirectional adapters, `ConversionPolicy`, `mudroom catalog` CLI) implemented; Wave 3 adapters (`darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos`) specified below.
 - **Companion document:** [`SPEC.md`](SPEC.md).
 - **Clean-room note:** All adapters must be implemented strictly from public
   specifications (Adobe XMP Parts 1–3, IPTC Photo Metadata, MWG Guidelines,
@@ -254,3 +254,56 @@ External Catalog / Sidecars (atomic write; dry-run supported)
 5. **XMP parser safety:** Enforce `ResourceBudget::max_metadata_bytes`, reject
    DTDs/external entities (XXE) and deeply nested RDF bombs, and preserve
    UTF-8 encoding and XML comments/processing instructions (`<?xpacket ...?>`).
+
+## Judgment Calls & Conversion Policy
+
+Because no two photo-catalog ecosystems share identical data models, star-topology conversion (`Source -> Mudroom Canonical -> Target`) requires explicit, repeatable semantic judgment calls. Mudroom models these defaults in `mudroom_catalog::ConversionPolicy`, documents them here for humans and agents, and emits active policy decisions inside every machine-readable `ConversionReport` (`policy` + `judgment_calls`).
+
+### 1. Pick / Reject Flags Across Applications
+- **The mismatch:**
+  - **Lightroom Classic** stores pick/reject in `.lrcat` (`Adobe_images.pick`: `1 = pick`, `-1 = reject`, `0 = unflagged`), which is **not** part of Adobe's standard XMP schema.
+  - **darktable** encodes reject as `xmp:Rating = -1` (overloading the star-rating field) and has no separate pick boolean.
+  - **digiKam** uses a 4-state `digiKam:PickLabel` (`0 = none`, `1 = rejected`, `2 = pending`, `3 = accepted`).
+  - **Capture One** has no dedicated pick/reject boolean; photographers typically sort into the Session `Selects` / `Trash` folders or assign the Green (`4`) / Red (`1`) color tag.
+- **Default judgment call (`PickRejectPolicy::PreserveCanonicalFlag` + `CaptureOnePickMapping::SelectsAndGreenColorTag`):**
+  1. Canonical stores `mudroom:Flag` (`pick | reject | none`) independently from `xmp:Rating` (`-1..=5`).
+  2. **Lightroom import:** `.lrcat` `pick` maps losslessly (`L`) to `Flag::Pick` / `Flag::Reject` / `Flag::None`. **Lightroom XMP export:** writes `mudroom:Flag` without clobbering `xmp:Rating` unless `PickRejectPolicy::MirrorRejectToNegativeRating` is enabled; opt-in `.lrcat` DB-copy export writes `Adobe_images.pick` directly (`L`).
+  3. **Capture One import:** if `mudroom:Flag` is `None`, Session `Selects` folder membership or Green color tag (`4`) maps to `Flag::Pick` (`A`) and Session `Trash` folder maps to `Flag::Reject` (`A`), leaving the underlying `ColorLabel` (`Green`) and folder `LocationBinding` intact. Callers can restrict this via `CaptureOnePickMapping::SelectsFolderOnly` or `CaptureOnePickMapping::ExplicitFlagOnly`.
+  4. **darktable / digiKam (Wave 3):** `xmp:Rating == -1` maps to `Flag::Reject`, and `digiKam:PickLabel` preserves `pending` losslessly via `digiKam:PickLabel` passthrough + `mudroom:Flag`.
+
+### 2. Color Labels & Multi-Color Vocabularies
+- **The mismatch:** Lightroom Classic uses a 5-color vocabulary (`Red`, `Yellow`, `Green`, `Blue`, `Purple` in `xmp:Label`); Capture One uses a 7-color numeric palette (`0 = None`, `1 = Red`, `2 = Orange`, `3 = Yellow`, `4 = Green`, `5 = Blue`, `6 = Pink`, `7 = Purple`); Photo Mechanic encodes 0–8 color classes in `photoshop:Urgency` alongside `xmp:Label`; darktable allows **multiple simultaneous** color labels in `darktable:colorlabels`.
+- **Default judgment call (`ColorLabelPolicy::CanonicalVocabulary`):**
+  1. Canonical `ColorLabel` preserves standard names (`Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Pink`, `Purple`) case-preservingly with case-insensitive `canonical_key()` comparison.
+  2. **Capture One ↔ Canonical:** all 7 numeric codes (`1..=7`) map losslessly (`L`) to canonical `ColorLabel` names.
+  3. **Capture One → Lightroom (`StrictFiveColor` option vs `CanonicalVocabulary`):** under default `CanonicalVocabulary`, `Orange` and `Pink` pass through in `xmp:Label` with an explicit `Approximate` diagnostic warning that Lightroom's default 5-color set will display them as custom/unmapped labels unless `ColorLabelPolicy::StrictFiveColor` is selected (which deterministically maps `Orange -> Yellow` and `Pink -> Purple` and records the mapping in `ConversionReport`).
+  4. **Multi-color / Urgency targets:** single `xmp:Label` holds the primary label while `darktable:colorlabels` and `photoshop:Urgency` are preserved verbatim (`Passthrough`) in foreign XMP.
+
+### 3. Physical Folders / Sessions / Film Rolls vs. Collections
+- **The mismatch:** Filesystem folders (and Lightroom `AgLibraryFolder` / Capture One Session `Capture`, `Selects`, `Output`, `Trash` directories / darktable Film Rolls) describe **where bytes live on a specific volume**, whereas Albums, Collection Sets, Capture One Projects/Groups, and Smart Collections describe **logical curation**. Moreover, one `blake3` asset may have replicas at different paths across NVMe, NAS, and cloud endpoints.
+- **Default judgment call (`FolderCollectionPolicy::SeparateLocationsAndCollections`):**
+  1. Physical directories map to `LocationBinding` (`endpoint_uri`, `rel_path`, `present`) rather than conflating storage paths with logical albums.
+  2. Logical hierarchy maps to `Collection` (`CollectionRole::Set` for Lightroom Collection Sets, `Project`/`Group` for Capture One containers, `Album` for static albums, `SmartAlbum` for matched predicates; unmatched smart queries emit `FidelityTier::Passthrough`).
+  3. Capture One Session special folders (`Capture`, `Selects`, `Output`, `Trash`) always populate `LocationBinding` and additionally drive `Selects`/`Trash` culling inference per `CaptureOnePickMapping`; callers wanting folders mirrored as virtual `CollectionRole::Set` nodes can opt into `FolderCollectionPolicy::MirrorFoldersAsCollections`.
+
+### 4. Virtual Copies / Variants (`base_asset_blake3 + variant_id`) vs. Flat Single-Variant XMP
+- **The mismatch:** Lightroom `.lrcat` (`Adobe_images.masterImage` + `copyName`) and Capture One (`.cos`/`.cocatalogdb` variants) support multiple independent non-destructive edit variants per original RAW file. Standard single-file XMP sidecars (`<stem>.xmp`) describe only one primary recipe (`crs:*`).
+- **Default judgment call (`VirtualCopyPolicy::MultiVariant`):**
+  1. Mudroom groups all virtual copies / variants under the single content-addressed `AssetId` (`base_asset_blake3`), keyed by `VariantId` (`"master"` plus deterministic variant IDs).
+  2. Canonical snapshots and opt-in DB exports preserve every variant losslessly (`L`).
+  3. `.xmp` sidecar export writes the `master` variant's `EditDelta` to `mudroom:EditDelta` (and `crs:` when applicable) and serializes the full multi-variant array into `mudroom:Variant` JSON so Mudroom round-trips never lose virtual copies. If `VirtualCopyPolicy::FlattenMasterOnly` is chosen for strict single-variant targets, omitted non-master variants emit explicit `Passthrough` warnings in `ConversionReport`.
+
+### 5. `<stem>.xmp` vs. `<file>.<ext>.xmp` (`RAW + JPEG` Collision Guard)
+- **The mismatch:** Lightroom, Photo Mechanic, and Capture One default to `<stem>.xmp` (`IMG_0001.xmp`), whereas darktable and digiKam default to `<file>.<ext>.xmp` (`IMG_0001.CR3.xmp`). When a `RAW + JPEG` pair shares a directory and stem (`IMG_0001.CR3` + `IMG_0001.JPG`), a single `<stem>.xmp` cannot represent divergent edits or distinct `mudroom:Blake3` IDs for both files.
+- **Default judgment call (`SidecarNaming::Auto` + `SidecarConflictPolicy::FailOnDivergence`):**
+  1. On **import**, `resolve_sidecars_for_asset` checks both `<stem>.xmp` and `<file>.<ext>.xmp`:
+     - If `<stem>.xmp` declares a `mudroom:Blake3` belonging to another asset (e.g., the paired JPEG), the RAW resolves cleanly to `<file>.<ext>.xmp`.
+     - If both exist for the same asset with differing canonical fields, `SidecarConflictPolicy::FailOnDivergence` surfaces a `ConflictRecord` (never silently dropping edits) unless `PreferFileWithExt` or `PreferStem` is explicitly configured.
+  2. On **export**, `SidecarNaming::Auto` defaults to `<stem>.xmp` for Lightroom/Capture One compatibility, and automatically promotes any stem-colliding asset in the same directory to `<file>.<ext>.xmp` while emitting a judgment-call diagnostic.
+
+### 6. Parametric Edits (`Approximate`) vs. Proprietary Masks / Layers / History (`Passthrough`)
+- **The mismatch:** Exposure EV, WB Kelvin/tint, tone sliders, saturation/vibrance, crop, straightening, and 1D tone curves use app-specific color science and process versions (e.g., Adobe Process Version 2012 `crs:*` vs Capture One Film Standard `.cos` engine vs darktable scene-referred `iop` modules), while AI masks, healing/clone layers, `.comask` bitmaps, lens cast calibrations (`.lcc`), and `darktable:history` blobs have no cross-vendor equivalent.
+- **Default judgment call (`ParametricEditPolicy::MapCoreApproximateAndPreservePassthrough`):**
+  1. Core global adjustments map to/from Mudroom `EditDelta` and are **always** tagged `FidelityTier::Approximate` in `ConversionReport` — never falsely claimed `Lossless`.
+  2. Proprietary/unmapped structures (`.cos` layers/styles/LCC, `crs:` AI masks/local gradients, `darktable:history`, unmatched `.lrcat` smart collections) are preserved verbatim (`FidelityTier::Passthrough`) in `Variant.foreign_passthrough` and `XmpSidecar` foreign XML/subtrees so round-tripping back to the origin app never destroys work.
+  3. **Live lock-file & `.eip` safety invariants:** Foreign SQLite catalogs open strictly `SQLITE_OPEN_READ_ONLY` and fail closed if `.lrcat-lock`, `.lrcat.lock`, `.lock`, or dirty `-wal` locks are present unless `--ignore-locks` (snapshot read-only override) is passed. Capture One `.eip` containers are inspected via `libimg-io`'s bounded `inspect_zip_*` span validator before hashing inner RAW bytes (`blake3`), rejecting path traversal, symlinks, overlap bombs, and ratio bombs.

@@ -507,6 +507,21 @@ l1_unit = ["crates/mudroom-cli/tests/doctor_config.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
+[[feature]]
+id = "cli.catalog"
+title = "mudroom catalog inspect, init, convert, merge, and verify star-topology commands"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/catalog.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+
 # --- Maintenance, specs, and CI workflows ---
 
 [[feature]]
@@ -634,18 +649,51 @@ l3_e2e = "na"
 
 [[feature]]
 id = "catalog.adapter"
-title = "CatalogImporter / CatalogExporter traits and FidelityTier ConversionReport"
+title = "CatalogImporter / CatalogExporter traits, ConversionPolicy, XmpSidecarAdapter, and FidelityTier ConversionReport"
 surface = "sdk"
 category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-catalog/src/adapter.rs"]
+paths = ["crates/mudroom-catalog/src/adapter.rs", "crates/mudroom-catalog/src/common.rs"]
 owner_ref = "crates/mudroom-catalog"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l1_unit = [
+  "crates/mudroom-catalog/tests/catalog_tests.rs",
+  "crates/mudroom-catalog/tests/adapters_and_roundtrip_tests.rs",
+]
 l2_ui = "na"
-l3_e2e = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+
+[[feature]]
+id = "catalog.lightroom"
+title = "Bidirectional Adobe Lightroom Classic (.lrcat + <stem>.xmp crs:) adapter with lock safety"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/lightroom.rs", "crates/mudroom-catalog/src/common.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/adapters_and_roundtrip_tests.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+
+[[feature]]
+id = "catalog.capture_one"
+title = "Bidirectional Capture One (.cocatalogdb, .cosessiondb, .cos, bounded .eip ZIP, <stem>.xmp) adapter"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/capture_one.rs", "crates/mudroom-catalog/src/common.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/adapters_and_roundtrip_tests.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 # --- UI crates (mudroom-ui-core + mudroom-ui) ---
 

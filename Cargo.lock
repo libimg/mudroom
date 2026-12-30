@@ -3403,12 +3403,17 @@ name = "mudroom-catalog"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "libimg-core",
+ "libimg-io",
  "mudroom-core",
  "roxmltree 0.20.0",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.27",
+ "url",
+ "walkdir",
 ]
 
 [[package]]
@@ -3418,6 +3423,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "mudroom-catalog",
  "mudroom-core",
  "mudroom-transport",
  "serde",

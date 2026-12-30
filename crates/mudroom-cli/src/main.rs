@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod config;
 mod doctor;
 
@@ -45,6 +46,8 @@ enum Cmd {
     Bench(BenchArgs),
     /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
     Doctor(doctor::DoctorArgs),
+    /// Inspect, initialize, convert, merge, and verify photo catalogs across Lightroom, Capture One, XMP, and Canonical.
+    Catalog(catalog::CatalogArgs),
 }
 #[derive(Args)]
 struct TuneArgs {
@@ -614,6 +617,7 @@ fn main() -> Result<()> {
         Cmd::Status(a) => cmd_status(a, cli.json),
         Cmd::Bench(a) => cmd_bench(a, cli.json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, cli.json),
+        Cmd::Catalog(a) => catalog::cmd_catalog(a, cli.json),
     }
 }
 fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {

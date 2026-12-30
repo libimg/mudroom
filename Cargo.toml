@@ -29,6 +29,7 @@ hmac = "0.13"
 libimg-codec = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f", default-features = false, features = ["jpeg", "png", "tiff"] }
 libimg-core = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
 libimg-io = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
+mudroom-catalog = { version = "0.1.0", path = "crates/mudroom-catalog" }
 mudroom-core = { version = "0.1.0", path = "crates/mudroom-core" }
 mudroom-transport = { version = "0.1.0", path = "crates/mudroom-transport" }
 mudroom-ui-core = { version = "0.1.0", path = "crates/mudroom-ui-core" }

@@ -1,13 +1,16 @@
-use std::{fmt, path::PathBuf};
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+};
 
 use mudroom_core::{AssetId, EndpointUri, RelPath};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    crdt::{CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogState},
+    crdt::{CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogState, HlcClock},
     error::{CatalogError, Result},
-    model::ActorId,
-    xmp::SidecarNaming,
+    model::{ActorId, AssetKey, LocationBinding},
+    xmp::{DEFAULT_MAX_XMP_BYTES, SidecarNaming, XmpSidecar},
 };
 
 /// Explicit semantic fidelity classification for mapped catalog fields (`docs/ADAPTERS.md` §1.1).
@@ -75,6 +78,188 @@ pub struct FieldDiagnostic {
     pub message: String,
 }
 
+/// Policy governing pick/reject flag translation across catalog ecosystems (`docs/ADAPTERS.md` §Judgment Calls #1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickRejectPolicy {
+    /// Keep `mudroom:Flag` independent from `xmp:Rating` (`L` in `.lrcat` / `mudroom:Flag`).
+    #[default]
+    PreserveCanonicalFlag,
+    /// Mirror `Flag::Reject` to `xmp:Rating = -1` (darktable convention) when rating is unrated/rejected.
+    MirrorRejectToNegativeRating,
+}
+
+/// Policy governing how Capture One folders/tags map to canonical pick/reject flags (`docs/ADAPTERS.md` §Judgment Calls #1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureOnePickMapping {
+    /// Map Session `Selects` folder -> `Flag::Pick` and `Trash` folder -> `Flag::Reject` (`A`); leave color tags purely as labels.
+    SelectsFolderOnly,
+    /// Map Session `Selects` OR Green color tag (`4`) -> `Flag::Pick`, and `Trash` -> `Flag::Reject` (`A`).
+    #[default]
+    SelectsAndGreenColorTag,
+    /// Never infer pick/reject from Capture One folders or color tags; honor explicit `mudroom:Flag` only.
+    ExplicitFlagOnly,
+}
+
+/// Policy governing cross-app color label vocabulary mapping (`docs/ADAPTERS.md` §Judgment Calls #2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorLabelPolicy {
+    /// Preserve standard canonical names (`Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Pink`, `Purple`) and emit an `Approximate` warning when `Orange`/`Pink` target 5-color Lightroom.
+    #[default]
+    CanonicalVocabulary,
+    /// Deterministically collapse Capture One 7-color `Orange -> Yellow` and `Pink -> Purple` when targeting 5-color vocabularies.
+    StrictFiveColor,
+    /// Preserve raw label strings verbatim without normalization or collapsing.
+    PreserveRawString,
+}
+
+/// Policy governing physical folders / Capture One Sessions vs. logical collections (`docs/ADAPTERS.md` §Judgment Calls #3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderCollectionPolicy {
+    /// Keep physical storage paths strictly in `LocationBinding` and logical albums/sets/projects/groups in `Collection`.
+    #[default]
+    SeparateLocationsAndCollections,
+    /// Additionally mirror physical folder/session hierarchies as virtual `Collection` nodes for cross-app browsing.
+    MirrorFoldersAsCollections,
+}
+
+/// Policy governing virtual copies / Capture One variants (`docs/ADAPTERS.md` §Judgment Calls #4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualCopyPolicy {
+    /// Group all virtual copies/variants under `base_asset_blake3` + `variant_id` and emit `mudroom:Variant` in XMP.
+    #[default]
+    MultiVariant,
+    /// Export only the `master` variant to flat targets, emitting `Passthrough` warnings for omitted variants.
+    FlattenMasterOnly,
+}
+
+/// Policy governing divergent `<stem>.xmp` vs `<file>.<ext>.xmp` sidecars (`docs/ADAPTERS.md` §Judgment Calls #5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarConflictPolicy {
+    /// Surface a `ConflictRecord` whenever both sidecars exist for one asset and differ.
+    #[default]
+    FailOnDivergence,
+    /// Prefer `<file>.<ext>.xmp` on divergence while recording a warning diagnostic.
+    PreferFileWithExt,
+    /// Prefer `<stem>.xmp` on divergence while recording a warning diagnostic.
+    PreferStem,
+}
+
+/// Policy governing parametric edits vs. proprietary masks/layers/history (`docs/ADAPTERS.md` §Judgment Calls #6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParametricEditPolicy {
+    /// Map shared core global adjustments (`Approximate`) and preserve proprietary namespaces/XML verbatim (`Passthrough`).
+    #[default]
+    MapCoreApproximateAndPreservePassthrough,
+    /// Skip parametric slider translation; preserve foreign adjustment payloads verbatim (`Passthrough`) only.
+    PassthroughOnly,
+}
+
+/// Explicit cross-format semantic conversion policy (`docs/ADAPTERS.md` §Judgment Calls & Conversion Policy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversionPolicy {
+    /// Pick/reject flag handling across Lightroom, darktable, and XMP.
+    pub pick_reject: PickRejectPolicy,
+    /// Capture One `Selects` / Green tag / `Trash` culling inference.
+    pub capture_one_pick: CaptureOnePickMapping,
+    /// Cross-app color-label vocabulary normalization.
+    pub color_labels: ColorLabelPolicy,
+    /// Physical directories / Sessions vs. logical `Collection` nodes.
+    pub folders_vs_collections: FolderCollectionPolicy,
+    /// Multi-variant virtual copy handling vs. flat XMP.
+    pub virtual_copies: VirtualCopyPolicy,
+    /// `<stem>.xmp` vs. `<file>.<ext>.xmp` sidecar naming strategy.
+    pub sidecar_naming: SidecarNaming,
+    /// Handling when both `<stem>.xmp` and `<file>.<ext>.xmp` exist and diverge.
+    pub sidecar_conflict: SidecarConflictPolicy,
+    /// Parametric `EditDelta` translation vs. verbatim foreign passthrough.
+    pub parametric_edits: ParametricEditPolicy,
+}
+
+impl Default for ConversionPolicy {
+    fn default() -> Self {
+        Self {
+            pick_reject: PickRejectPolicy::default(),
+            capture_one_pick: CaptureOnePickMapping::default(),
+            color_labels: ColorLabelPolicy::default(),
+            folders_vs_collections: FolderCollectionPolicy::default(),
+            virtual_copies: VirtualCopyPolicy::default(),
+            sidecar_naming: SidecarNaming::Auto,
+            sidecar_conflict: SidecarConflictPolicy::default(),
+            parametric_edits: ParametricEditPolicy::default(),
+        }
+    }
+}
+
+impl ConversionPolicy {
+    /// Returns structured judgment-call documentation entries for the active policy configuration.
+    pub fn judgment_call_notes(&self) -> Vec<JudgmentCallNote> {
+        vec![
+            JudgmentCallNote {
+                topic: "pick_reject_flags".to_owned(),
+                decision: format!("{:?} / {:?}", self.pick_reject, self.capture_one_pick),
+                tier: FidelityTier::Approximate,
+                rationale: "Canonical separates mudroom:Flag from xmp:Rating; Capture One infers Picks from Selects/Green tag unless ExplicitFlagOnly; XMP mirrors Reject->-1 only if configured.".to_owned(),
+            },
+            JudgmentCallNote {
+                topic: "color_labels".to_owned(),
+                decision: format!("{:?}", self.color_labels),
+                tier: match self.color_labels {
+                    ColorLabelPolicy::StrictFiveColor => FidelityTier::Approximate,
+                    _ => FidelityTier::Lossless,
+                },
+                rationale: "Preserves 7-color Capture One names (Orange/Pink) in Canonical unless StrictFiveColor collapses Orange->Yellow and Pink->Purple for 5-color Lightroom.".to_owned(),
+            },
+            JudgmentCallNote {
+                topic: "folders_vs_collections".to_owned(),
+                decision: format!("{:?}", self.folders_vs_collections),
+                tier: FidelityTier::Lossless,
+                rationale: "Physical folders/Session directories bind to LocationBinding while Albums/Sets/Projects/Groups map to Collection.".to_owned(),
+            },
+            JudgmentCallNote {
+                topic: "virtual_copies_variants".to_owned(),
+                decision: format!("{:?}", self.virtual_copies),
+                tier: match self.virtual_copies {
+                    VirtualCopyPolicy::MultiVariant => FidelityTier::Lossless,
+                    VirtualCopyPolicy::FlattenMasterOnly => FidelityTier::Approximate,
+                },
+                rationale: "Multi-variant recipes group under one base_asset_blake3 + variant_id and serialize via mudroom:Variant in XMP.".to_owned(),
+            },
+            JudgmentCallNote {
+                topic: "sidecar_naming_collision_guard".to_owned(),
+                decision: format!("{:?} / {:?}", self.sidecar_naming, self.sidecar_conflict),
+                tier: FidelityTier::Lossless,
+                rationale: "Defaults to <stem>.xmp and promotes stem-colliding RAW+JPEG pairs to <file>.<ext>.xmp without clobbering.".to_owned(),
+            },
+            JudgmentCallNote {
+                topic: "parametric_edits_vs_passthrough".to_owned(),
+                decision: format!("{:?}", self.parametric_edits),
+                tier: FidelityTier::Approximate,
+                rationale: "Core EV/WB/tone/crop parameters map approximately to EditDelta while proprietary crs:/cos layers/masks stay verbatim Passthrough.".to_owned(),
+            },
+        ]
+    }
+}
+
+/// Machine-readable judgment-call decision recorded in [`ConversionReport`] for humans and agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgmentCallNote {
+    /// Judgment-call topic key matching `docs/ADAPTERS.md` §Judgment Calls.
+    pub topic: String,
+    /// Selected policy rule / variant.
+    pub decision: String,
+    /// Effective semantic fidelity tier for this mapping.
+    pub tier: FidelityTier,
+    /// Concise rationale for humans and automated agents.
+    pub rationale: String,
+}
+
 /// Explicit conflict surfaced during import/export (never silently clobbered).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictRecord {
@@ -120,6 +305,12 @@ pub struct ConversionReport {
     /// Non-fatal warnings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Active cross-format conversion policy applied during this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ConversionPolicy>,
+    /// Explicit cross-format judgment-call notes emitted for humans and agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub judgment_calls: Vec<JudgmentCallNote>,
 }
 
 impl ConversionReport {
@@ -142,7 +333,15 @@ impl ConversionReport {
             conflicts: Vec::new(),
             diagnostics: Vec::new(),
             warnings: Vec::new(),
+            policy: None,
+            judgment_calls: Vec::new(),
         }
+    }
+
+    /// Records the active [`ConversionPolicy`] and populates its judgment-call notes.
+    pub fn attach_policy(&mut self, policy: &ConversionPolicy) {
+        self.policy = Some(policy.clone());
+        self.judgment_calls = policy.judgment_call_notes();
     }
 
     /// Appends a [`FieldDiagnostic`].
@@ -198,6 +397,10 @@ pub struct ImportOptions {
     pub prefer_blake3_relink: bool,
     /// Emit `Lossless` diagnostics in addition to `Approximate`/`Passthrough`.
     pub include_lossless_diagnostics: bool,
+    /// Override active lock-file rejection for read-only snapshot inspection (`--ignore-locks`).
+    pub ignore_locks: bool,
+    /// Cross-format semantic conversion policy (`docs/ADAPTERS.md`).
+    pub policy: ConversionPolicy,
 }
 
 impl ImportOptions {
@@ -209,6 +412,8 @@ impl ImportOptions {
             sidecar_naming: SidecarNaming::Auto,
             prefer_blake3_relink: true,
             include_lossless_diagnostics: false,
+            ignore_locks: false,
+            policy: ConversionPolicy::default(),
         }
     }
 }
@@ -224,6 +429,8 @@ pub struct ExportOptions {
     pub allow_db_copy_write: bool,
     /// Emit `Lossless` diagnostics in addition to `Approximate`/`Passthrough`.
     pub include_lossless_diagnostics: bool,
+    /// Cross-format semantic conversion policy (`docs/ADAPTERS.md`).
+    pub policy: ConversionPolicy,
 }
 
 impl Default for ExportOptions {
@@ -233,6 +440,7 @@ impl Default for ExportOptions {
             dry_run: false,
             allow_db_copy_write: false,
             include_lossless_diagnostics: false,
+            policy: ConversionPolicy::default(),
         }
     }
 }
@@ -300,6 +508,7 @@ impl CatalogImporter for CanonicalJsonAdapter {
             ConversionDirection::Import,
             false,
         );
+        report.attach_policy(&opts.policy);
         let assets = snap.state.active_assets();
         let cols = snap.state.active_collections();
         report.assets_processed = assets.len();
@@ -340,6 +549,7 @@ impl CatalogExporter for CanonicalJsonAdapter {
             ConversionDirection::Export,
             dry_run,
         );
+        report.attach_policy(&opts.policy);
         report.assets_processed = catalog.active_assets().len();
         report.collections_processed = catalog.active_collections().len();
 
@@ -369,4 +579,408 @@ impl CatalogExporter for CanonicalJsonAdapter {
         }
         Ok(report)
     }
+}
+
+/// Built-in lossless `.xmp` sidecar directory/bundle adapter supporting `<stem>.xmp` and `<file>.<ext>.xmp`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct XmpSidecarAdapter;
+
+impl CatalogImporter for XmpSidecarAdapter {
+    fn format_id(&self) -> &'static str {
+        "xmp"
+    }
+
+    fn import(&self, source: &ImportSource, opts: &ImportOptions) -> Result<ImportOutput> {
+        let mut state = CatalogState::new(opts.catalog_id.clone())?;
+        let mut report = ConversionReport::new(
+            CatalogImporter::format_id(self),
+            ConversionDirection::Import,
+            false,
+        );
+        report.attach_policy(&opts.policy);
+        let now_ms = crate::common::now_unix_ms();
+        let mut clock = HlcClock::new(opts.actor_id.clone(), now_ms);
+
+        let mut items: Vec<(RelPath, String, Option<PathBuf>, Option<EndpointUri>)> = Vec::new();
+        match source {
+            ImportSource::Sidecars(pairs) => {
+                for (rel, xml) in pairs {
+                    items.push((rel.clone(), xml.clone(), None, None));
+                }
+            }
+            ImportSource::Bytes { name, data } => {
+                let xml = std::str::from_utf8(data)
+                    .map_err(|e| CatalogError::InvalidXmp(format!("XMP must be UTF-8: {e}")))?;
+                let rel = crate::common::sanitize_rel_path(name)?;
+                items.push((rel, xml.to_owned(), None, None));
+            }
+            ImportSource::Path(path) => {
+                if !path.exists() {
+                    return Err(CatalogError::NotFound(format!(
+                        "XMP source '{}' does not exist",
+                        path.display()
+                    )));
+                }
+                if path.is_file() {
+                    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+                    let ep = crate::common::dir_endpoint_uri(parent)?;
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .ok_or_else(|| CatalogError::InvalidPath("missing XMP filename".into()))?;
+                    let rel = RelPath::parse(&fname)?;
+                    let xml =
+                        crate::error::read_limited_string(path, "XMP", DEFAULT_MAX_XMP_BYTES)?;
+                    items.push((rel, xml, Some(path.clone()), Some(ep)));
+                } else {
+                    let ep = crate::common::dir_endpoint_uri(path)?;
+                    let mut xmp_paths = Vec::new();
+                    for entry in walkdir::WalkDir::new(path).follow_links(false) {
+                        let entry = entry.map_err(|e| CatalogError::Io(e.to_string()))?;
+                        if entry.file_type().is_file()
+                            && entry
+                                .path()
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
+                        {
+                            xmp_paths.push(entry.path().to_path_buf());
+                        }
+                    }
+                    xmp_paths.sort();
+                    for p in xmp_paths {
+                        let rel_os = p
+                            .strip_prefix(path)
+                            .map_err(|e| CatalogError::Io(e.to_string()))?;
+                        let rel = crate::common::sanitize_rel_path(&rel_os.to_string_lossy())?;
+                        let xml =
+                            crate::error::read_limited_string(&p, "XMP", DEFAULT_MAX_XMP_BYTES)?;
+                        items.push((rel, xml, Some(p), Some(ep.clone())));
+                    }
+                }
+            }
+            ImportSource::Uri(_) => {
+                return Err(CatalogError::invalid_field(
+                    "source",
+                    "xmp adapter expects a local Path, Sidecars, or Bytes source",
+                ));
+            }
+        }
+
+        for (rel, xml, disk_path, endpoint_uri) in items {
+            let sidecar = XmpSidecar::parse(&xml)?;
+            // Attempt to find a paired media file on disk if importing from a Path.
+            let mut byte_len = None;
+            let mut media_rel = rel.clone();
+            let mut media_present = false;
+            let mut hashed_id = None;
+            let mut format = None;
+            if let Some(ref xmp_file) = disk_path {
+                let probe = crate::common::probe_xmp_paired_media(xmp_file, &rel, &sidecar)?;
+                hashed_id = probe.asset_id;
+                byte_len = probe.byte_len;
+                media_rel = probe.media_rel;
+                media_present = probe.present;
+                format = probe.format;
+            }
+
+            let asset_id = match (hashed_id, sidecar.asset_id) {
+                (Some(h), _) => h,
+                (None, Some(id)) => id,
+                (None, None) => {
+                    let id = crate::common::offline_surrogate_id("xmp", rel.as_str());
+                    report.push_diagnostic(FieldDiagnostic {
+                        tier: FidelityTier::Passthrough,
+                        field: "mudroom:Blake3".to_owned(),
+                        asset_id: Some(id),
+                        path: Some(rel.to_string()),
+                        message: "no physical media or mudroom:Blake3 in sidecar; assigned deterministic offline surrogate ID".to_owned(),
+                    });
+                    id
+                }
+            };
+
+            let location = endpoint_uri.map(|ep| LocationBinding {
+                endpoint_uri: ep,
+                rel_path: media_rel,
+                present: media_present,
+                byte_len,
+                mtime_ns: None,
+                sidecar_path: Some(rel.clone()),
+                sidecar_blake3: Some(AssetId(blake3::hash(xml.as_bytes()))),
+            });
+
+            let is_new = !state.assets.contains_key(&AssetKey(asset_id));
+            crate::common::apply_sidecar_to_state(
+                &mut state,
+                &mut clock,
+                now_ms,
+                crate::common::ImportedAssetInfo {
+                    asset_id,
+                    byte_len,
+                    format,
+                    pair_key: None,
+                    location,
+                },
+                &sidecar,
+            )?;
+            report.assets_processed += 1;
+            if is_new {
+                report.assets_created += 1;
+            } else {
+                report.assets_updated += 1;
+            }
+            if !sidecar.foreign_attrs.is_empty()
+                || !sidecar.foreign_children.is_empty()
+                || !sidecar.foreign_descriptions.is_empty()
+            {
+                report.push_diagnostic(FieldDiagnostic {
+                    tier: FidelityTier::Passthrough,
+                    field: "foreign_xml".to_owned(),
+                    asset_id: Some(asset_id),
+                    path: Some(rel.to_string()),
+                    message: "preserved foreign XMP namespaces/subtrees verbatim".to_owned(),
+                });
+            }
+        }
+
+        Ok(ImportOutput { state, report })
+    }
+}
+
+impl CatalogExporter for XmpSidecarAdapter {
+    fn format_id(&self) -> &'static str {
+        "xmp"
+    }
+
+    fn export(
+        &self,
+        catalog: &CatalogState,
+        target: &ExportTarget,
+        opts: &ExportOptions,
+    ) -> Result<ConversionReport> {
+        let dry_run = opts.dry_run || matches!(target, ExportTarget::DryRun);
+        let mut report = ConversionReport::new(
+            CatalogExporter::format_id(self),
+            ConversionDirection::Export,
+            dry_run,
+        );
+        report.attach_policy(&opts.policy);
+        let root_dir = match target {
+            ExportTarget::Path(p) => Some(p.as_path()),
+            ExportTarget::DryRun => None,
+            ExportTarget::Uri(_) => {
+                return Err(CatalogError::invalid_field(
+                    "target",
+                    "xmp adapter expects a local Path or DryRun target",
+                ));
+            }
+        };
+        let mut eff_opts = opts.clone();
+        eff_opts.dry_run = dry_run;
+        let _ = crate::common::export_assets_to_xmp_dir(
+            catalog,
+            root_dir,
+            &eff_opts,
+            false,
+            |_, _, _| Ok(()),
+            &mut report,
+        )?;
+        Ok(report)
+    }
+}
+
+/// Supported catalog formats in Mudroom's star-topology converter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogFormat {
+    /// Mudroom canonical CRDT snapshot (`.mudroom.cat.json` / `.json`).
+    Canonical,
+    /// Adobe Lightroom Classic (`.lrcat` or `<stem>.xmp` `crs:` tree).
+    Lightroom,
+    /// Capture One / Phase One (`.cocatalogdb`, `.cosessiondb`, `.cos`, `.eip`, `<stem>.xmp`).
+    CaptureOne,
+    /// Standard `.xmp` sidecar directory or single `.xmp` file.
+    Xmp,
+}
+
+impl CatalogFormat {
+    /// Canonical lowercase format identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Canonical => "canonical",
+            Self::Lightroom => "lightroom",
+            Self::CaptureOne => "capture_one",
+            Self::Xmp => "xmp",
+        }
+    }
+
+    /// Infers [`CatalogFormat`] from a filesystem path extension or bundle contents.
+    pub fn infer_from_path(path: &Path) -> Result<Self> {
+        let lower_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if lower_name.ends_with(".mudroom.cat.json") || lower_name.ends_with(".json") {
+            return Ok(Self::Canonical);
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "lrcat" => Ok(Self::Lightroom),
+            "cocatalogdb" | "cosessiondb" | "cos" | "eip" => Ok(Self::CaptureOne),
+            "xmp" => Ok(Self::Xmp),
+            _ if path.is_dir() => {
+                if let Ok(rd) = fs::read_dir(path) {
+                    let mut names: Vec<String> = rd
+                        .flatten()
+                        .filter_map(|e| e.file_name().to_str().map(str::to_ascii_lowercase))
+                        .collect();
+                    names.sort();
+                    for name in names {
+                        if name.ends_with(".lrcat") {
+                            return Ok(Self::Lightroom);
+                        }
+                        if name.ends_with(".cocatalogdb") || name.ends_with(".cosessiondb") {
+                            return Ok(Self::CaptureOne);
+                        }
+                    }
+                }
+                if path.join("CaptureOne").is_dir() {
+                    return Ok(Self::CaptureOne);
+                }
+                Ok(Self::Xmp)
+            }
+            _ => Err(CatalogError::invalid_field(
+                "format",
+                format!(
+                    "could not infer catalog format from '{}'; specify --from / --to explicitly",
+                    path.display()
+                ),
+            )),
+        }
+    }
+}
+
+impl std::str::FromStr for CatalogFormat {
+    type Err = CatalogError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "canonical" | "canonical_json" | "mudroom" | "json" => Ok(Self::Canonical),
+            "lightroom" | "lr" | "lrcat" => Ok(Self::Lightroom),
+            "capture_one" | "capture-one" | "captureone" | "c1" | "eip" | "cos" => {
+                Ok(Self::CaptureOne)
+            }
+            "xmp" | "sidecar" => Ok(Self::Xmp),
+            other => Err(CatalogError::invalid_field(
+                "format",
+                format!(
+                    "unknown catalog format '{other}' (expected canonical, lightroom, capture-one, or xmp)"
+                ),
+            )),
+        }
+    }
+}
+
+impl fmt::Display for CatalogFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Combined import + export report emitted by star-topology conversion (`convert_catalog`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StarConversionReport {
+    /// Source catalog format.
+    pub source_format: CatalogFormat,
+    /// Target catalog format.
+    pub target_format: CatalogFormat,
+    /// Canonical catalog ID.
+    pub catalog_id: String,
+    /// Import stage report.
+    pub import: ConversionReport,
+    /// Export stage report.
+    pub export: ConversionReport,
+}
+
+/// Imports a catalog from `src_path` using `src_fmt`.
+pub fn import_with_format(
+    src_fmt: CatalogFormat,
+    src_path: &Path,
+    opts: &ImportOptions,
+) -> Result<ImportOutput> {
+    let source = ImportSource::Path(src_path.to_path_buf());
+    match src_fmt {
+        CatalogFormat::Canonical => CanonicalJsonAdapter.import(&source, opts),
+        CatalogFormat::Lightroom => crate::lightroom::LightroomAdapter.import(&source, opts),
+        CatalogFormat::CaptureOne => crate::capture_one::CaptureOneAdapter.import(&source, opts),
+        CatalogFormat::Xmp => XmpSidecarAdapter.import(&source, opts),
+    }
+}
+
+/// Exports `catalog` to `dst_path` using `dst_fmt`.
+pub fn export_with_format(
+    dst_fmt: CatalogFormat,
+    catalog: &CatalogState,
+    dst_path: &Path,
+    opts: &ExportOptions,
+) -> Result<ConversionReport> {
+    let target = ExportTarget::Path(dst_path.to_path_buf());
+    match dst_fmt {
+        CatalogFormat::Canonical => CanonicalJsonAdapter.export(catalog, &target, opts),
+        CatalogFormat::Lightroom => {
+            crate::lightroom::LightroomAdapter.export(catalog, &target, opts)
+        }
+        CatalogFormat::CaptureOne => {
+            crate::capture_one::CaptureOneAdapter.export(catalog, &target, opts)
+        }
+        CatalogFormat::Xmp => XmpSidecarAdapter.export(catalog, &target, opts),
+    }
+}
+
+/// Performs star-topology conversion (`src_fmt -> Mudroom Canonical -> dst_fmt`).
+pub fn convert_catalog(
+    src_fmt: CatalogFormat,
+    src_path: &Path,
+    dst_fmt: CatalogFormat,
+    dst_path: &Path,
+    import_opts: &ImportOptions,
+    export_opts: &ExportOptions,
+) -> Result<(CatalogState, StarConversionReport)> {
+    if !export_opts.dry_run {
+        let same_path = match (fs::canonicalize(src_path), fs::canonicalize(dst_path)) {
+            (Ok(s), Ok(d)) => s == d,
+            _ => std::path::absolute(src_path).ok() == std::path::absolute(dst_path).ok(),
+        };
+        let is_foreign_db_export = matches!(
+            dst_fmt,
+            CatalogFormat::Lightroom | CatalogFormat::CaptureOne | CatalogFormat::Canonical
+        ) && dst_path.extension().and_then(|e| e.to_str()).is_some_and(
+            |e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "lrcat" | "cocatalogdb" | "cosessiondb" | "cos" | "json"
+                )
+            },
+        );
+        if same_path && (is_foreign_db_export || src_path.is_file()) {
+            return Err(CatalogError::Conflict(format!(
+                "refusing to overwrite source catalog '{}' in place; export to a distinct destination path",
+                dst_path.display()
+            )));
+        }
+    }
+    let imported = import_with_format(src_fmt, src_path, import_opts)?;
+    let export_report = export_with_format(dst_fmt, &imported.state, dst_path, export_opts)?;
+    let report = StarConversionReport {
+        source_format: src_fmt,
+        target_format: dst_fmt,
+        catalog_id: imported.state.catalog_id.clone(),
+        import: imported.report,
+        export: export_report,
+    };
+    Ok((imported.state, report))
 }
