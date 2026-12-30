@@ -1134,6 +1134,14 @@ if specs_dir.is_dir():
                     f"missing or empty required frontmatter key `{req_k}`",
                 )
                 fm_ok = False
+        summary_val = fm.get("summary", "")
+        if summary_val and re.search(r"(?<!\\)\|", summary_val):
+            add_finding(
+                "specs-index-sync",
+                rel_sp,
+                "frontmatter `summary` must not contain unescaped `|` (breaks index table columns)",
+            )
+            fm_ok = False
         st = fm.get("status", "")
         if st and st not in SPEC_STATUSES:
             add_finding(
