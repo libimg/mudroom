@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 use libimg_core::ImgResult;
 use libimg_io::{ByteSink, ByteSource, CancellationToken, SlabPoolStats};
 use mudroom_catalog::{
-    ActorId, Asset, CatalogCheckout, CatalogCheckoutStatus, CatalogFormat, CatalogSearchHit,
-    CatalogSearchQuery, CatalogState, CatalogStore, CheckoutMode, CollectionKind,
+    ActorId, Asset, CatalogCheckout, CatalogCheckoutStatus, CatalogFormat, CatalogPredicateQuery,
+    CatalogSearchHit, CatalogState, CatalogStore, CheckoutMode, CollectionKind, ColorLabel,
     ConversionDirection, ConversionReport, ExportOptions, FidelityTier, Flag, ImportOptions,
-    PostgresCatalogStore, PostgresHubConfig, SqliteCatalogStore, TransportCatalogStore,
-    convert_catalog as run_convert_catalog, import_with_format, redact_uri_credentials,
-    sync_with_events,
+    PostgresCatalogStore, PostgresHubConfig, Rating, SearchSort, SmartPredicate,
+    SqliteCatalogStore, TagPath, TransportCatalogStore, convert_catalog as run_convert_catalog,
+    import_with_format, redact_uri_credentials, sync_with_events,
 };
 use mudroom_core::{
     AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig,
-    PathTransform, RelPath, Result as MudroomResult, TransferError, TransferStatus,
+    PathTransform, RelPath, Result as MudroomResult, TransferError, TransferStatus, parse_query,
     validate_env_name,
 };
 use mudroom_io::{
@@ -2075,7 +2075,7 @@ impl CatalogEngineHandle {
             let backend_name = if is_postgres_uri(hub_uri) {
                 "postgres (sqlite_fts5)"
             } else {
-                "transport (sqlite_fts5)"
+                "io (sqlite_fts5)"
             };
             (state, store, backend_name.to_owned(), None)
         } else {
@@ -2162,6 +2162,30 @@ impl CatalogEngineHandle {
             .map(Flag::from_str)
             .transpose()
             .map_err(|e| e.to_string())?;
+        let min_rating = req
+            .min_rating
+            .map(Rating::new)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let color_label = req
+            .color_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ColorLabel::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let tag_filter = req
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(TagPath::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let parsed_dsl = parse_query(&req.query).map_err(|e| e.format_with_input(&req.query))?;
+        let parsed_pred =
+            SmartPredicate::from_parsed_query(&parsed_dsl).map_err(|e| e.to_string())?;
         let effective_limit = req.limit.clamp(1, 10_000);
         let col_filter = req
             .collection
@@ -2201,7 +2225,7 @@ impl CatalogEngineHandle {
         let mut has_static_match = false;
         if let Some(col_name) = &col_filter {
             for c in &active_cols {
-                if &c.name == col_name {
+                if c.name.eq_ignore_ascii_case(col_name) {
                     match &c.kind {
                         CollectionKind::Smart { query } => smart_queries.push(query),
                         CollectionKind::Static { .. } => has_static_match = true,
@@ -2210,86 +2234,88 @@ impl CatalogEngineHandle {
                 }
             }
         }
-        let has_smart_col = !smart_queries.is_empty();
-        let needs_post_filter = loc_filter.is_some() || has_smart_col;
 
-        let query = CatalogSearchQuery {
-            text: req.query.clone(),
-            min_rating: req.min_rating,
-            flag,
-            color_label: req
-                .color_label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            tag: req
-                .tag
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            collection: if has_smart_col {
-                None
+        let mut clauses = Vec::new();
+        if let Some(p) = parsed_pred {
+            clauses.push(p);
+        }
+        if let Some(r) = min_rating {
+            clauses.push(SmartPredicate::RatingGte(r));
+        }
+        if let Some(f) = flag {
+            clauses.push(SmartPredicate::FlagIs(f));
+        }
+        if let Some(c) = color_label {
+            clauses.push(SmartPredicate::ColorLabelIs(c));
+        }
+        if let Some(t) = tag_filter {
+            clauses.push(SmartPredicate::TagSubtree(t));
+        }
+        if let Some(col_name) = &col_filter {
+            if smart_queries.is_empty() {
+                clauses.push(SmartPredicate::CollectionMatch(col_name.clone()));
             } else {
-                col_filter.clone()
-            },
-            limit: if needs_post_filter {
-                10_000
-            } else {
-                effective_limit
-            },
+                let mut col_preds: Vec<SmartPredicate> =
+                    smart_queries.into_iter().cloned().collect();
+                if has_static_match {
+                    col_preds.push(SmartPredicate::CollectionMatch(col_name.clone()));
+                }
+                if col_preds.len() == 1 {
+                    if let Some(single) = col_preds.into_iter().next() {
+                        clauses.push(single);
+                    }
+                } else {
+                    clauses.push(SmartPredicate::Or(col_preds));
+                }
+            }
+        }
+
+        let predicate = match clauses.len() {
+            0 => None,
+            1 => clauses.into_iter().next(),
+            _ => Some(SmartPredicate::And(clauses)),
+        };
+        // `CatalogPredicateQuery` caps at `MAX_SEARCH_LIMIT` (10_000) without a separate `COUNT(*)`
+        // helper in `mudroom-catalog`; UI surfaces `10000+` when `total == 10_000` and the catalog
+        // holds more active assets.
+        let pred_query = CatalogPredicateQuery {
+            predicate,
+            sort: SearchSort::Relevance,
+            desc: false,
+            offset: 0,
+            limit: 10_000,
         };
 
         let raw_hits = entry
             .store
-            .search_with_query(&query)
+            .search_with_predicate(&pred_query)
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
         let asset_map: HashMap<AssetId, &Asset> = active.iter().map(|a| (a.id, a)).collect();
         let col_map = collections_for_asset_map(&entry.state);
-        let static_ids: HashSet<AssetId> = if has_smart_col && has_static_match {
-            let mut ids = HashSet::new();
-            if let Some(col_name) = &col_filter {
-                for c in &active_cols {
-                    if &c.name == col_name
-                        && let CollectionKind::Static { items } = &c.kind
-                    {
-                        for it in items {
-                            ids.insert(it.asset_id);
-                        }
-                    }
-                }
-            }
-            ids
-        } else {
-            HashSet::new()
-        };
 
-        let mut rows: Vec<CatalogAssetRow> = raw_hits
-            .iter()
-            .filter(|h| {
-                if !has_smart_col {
-                    return true;
-                }
-                if has_static_match && static_ids.contains(&h.asset_id) {
-                    return true;
-                }
-                asset_map
-                    .get(&h.asset_id)
-                    .is_some_and(|a| smart_queries.iter().any(|sq| sq.matches(a)))
-            })
-            .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map)))
-            .collect();
-
-        if let Some(loc_needle) = &loc_filter {
+        let (total, rows) = if let Some(loc_needle) = &loc_filter {
             let clean_needle = scrub_uri_query_secrets(loc_needle);
-            rows.retain(|row| {
-                row.locations
-                    .iter()
-                    .any(|l| l.endpoint == clean_needle || l.endpoint == *loc_needle)
-            });
-        }
-        rows.truncate(effective_limit);
+            let mut filtered: Vec<CatalogAssetRow> = raw_hits
+                .iter()
+                .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map)))
+                .filter(|row| {
+                    row.locations
+                        .iter()
+                        .any(|l| l.endpoint == clean_needle || l.endpoint == *loc_needle)
+                })
+                .collect();
+            let total = filtered.len();
+            filtered.truncate(effective_limit);
+            (total, filtered)
+        } else {
+            let total = raw_hits.len();
+            let rows: Vec<CatalogAssetRow> = raw_hits
+                .iter()
+                .take(effective_limit)
+                .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map)))
+                .collect();
+            (total, rows)
+        };
 
         let backend_name = if entry.checkout_status.is_some() {
             "sqlite_fts5".to_owned()
@@ -2299,7 +2325,6 @@ impl CatalogEngineHandle {
         let facets = Some(build_facets_from_state(&entry.state));
         let catalog_id = entry.state.catalog_id.clone();
 
-        let total = rows.len();
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(CatalogSearchResponse {
             catalog_id,

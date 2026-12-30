@@ -712,6 +712,7 @@ pub struct MudroomConfig {
     pub schema_version: u32,
     pub transform: PathTransformConfig,
     pub watch: WatchConfigSchema,
+    #[serde(rename = "io", alias = "transport")]
     pub transport: TransportConfig,
     pub nas: NasConfig,
     pub cloud: CloudConfig,
@@ -730,7 +731,7 @@ impl Default for MudroomConfig {
 }
 impl MudroomConfig {
     pub fn from_toml_str(input: &str) -> Result<Self> {
-        let bad = |e| bad_cfg(format!("invalid .mudroom.toml: {e}"));
+        let bad = |e| bad_cfg(format!("invalid config TOML: {e}"));
         let cfg: Self = toml::from_str(input).map_err(bad)?;
         cfg.validate().map(|()| cfg)
     }

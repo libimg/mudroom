@@ -460,6 +460,8 @@ pub struct CatalogUiState {
     pub selected_flag: Option<String>,
     pub selected_asset_id: Option<String>,
     pub hits: Vec<CatalogAssetRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_hits: Option<usize>,
     pub facets: CatalogFacets,
     pub checkout_status: Option<CatalogCheckoutUiStatus>,
     pub convert_src: String,
@@ -495,6 +497,7 @@ impl Default for CatalogUiState {
             selected_flag: None,
             selected_asset_id: None,
             hits: Vec::new(),
+            total_hits: None,
             facets: CatalogFacets::default(),
             checkout_status: None,
             convert_src: String::new(),
@@ -535,6 +538,18 @@ impl CatalogUiState {
         self.selected_flag = None;
     }
 
+    /// Parses [`Self::query`] with the zero-I/O Mudroom Search DSL and returns
+    /// an underlined parse error + hint when invalid.
+    pub fn query_parse_error(&self) -> Option<String> {
+        let q = self.query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        mudroom_core::parse_query(q)
+            .err()
+            .map(|e| e.format_with_input(q))
+    }
+
     pub fn build_open_request(&self, rebuild_cache: bool) -> Result<CatalogOpenRequest, String> {
         let path = self.catalog_path.trim().to_owned();
         let hub = clean_opt(&self.sync_hub_uri);
@@ -557,12 +572,16 @@ impl CatalogUiState {
         if path.is_empty() && hub.is_none() {
             return Err("load a catalog path or hub URI before searching".to_owned());
         }
+        let q = self.query.trim().to_owned();
+        if !q.is_empty() {
+            mudroom_core::parse_query(&q).map_err(|e| e.format_with_input(&q))?;
+        }
         Ok(CatalogSearchRequest {
             catalog_path: path,
             hub_uri: hub,
             catalog_id: None,
             pg_password_env: clean_opt(&self.pg_password_env),
-            query: self.query.trim().to_owned(),
+            query: q,
             min_rating: self.min_rating,
             flag: self.selected_flag.clone(),
             color_label: None,

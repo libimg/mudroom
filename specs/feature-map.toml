@@ -123,11 +123,11 @@ l1_unit = ["crates/mudroom-core/src/fingerprint.rs", "crates/mudroom-catalog/tes
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
-# --- Transport core & engine ---
+# --- I/O core & engine ---
 
 [[feature]]
 id = "crate.mudroom-io"
-title = "Thin transport adapters, engine, watcher, WAL seen store, and bench harness"
+title = "Thin I/O adapters, engine, watcher, WAL seen store, and bench harness"
 surface = "sdk"
 category = "package"
 tier = "core_keep"
@@ -157,7 +157,7 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", ".github/workflows/bench.yml"]
 
 [[feature]]
-id = "transport.engine"
+id = "io.engine"
 title = "TransportEngine 1->N fan-out, SlabPool budgets, copy_file_fast, StripedReader, and resume"
 surface = "sdk"
 category = "service"
@@ -172,8 +172,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "transport.watcher"
-title = "Quiescence-gated local notify and remote ETag/delta polling Watcher"
+id = "io.watcher"
+title = "Quiescence-gated local notify and remote ETag/delta polling I/O Watcher"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -193,7 +193,7 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "transport.seen_store"
+id = "io.seen_store"
 title = "SQLite WAL SeenStore durable checkpoint, resume, and read-only status inspection"
 surface = "sdk"
 category = "service"
@@ -208,8 +208,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "transport.bench"
-title = "Feature-gated deterministic transport throughput and bandwidth benchmark suite"
+id = "io.bench"
+title = "Feature-gated deterministic I/O throughput and bandwidth benchmark suite"
 surface = "sdk"
 category = "tool"
 tier = "opt_in_keep"
@@ -222,11 +222,11 @@ l1_unit = ["crates/mudroom-io/tests/throughput_correctness.rs"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/bench.yml", "crates/mudroom-cli/tests/cli.rs"]
 
-# --- All 11 transport backends ---
+# --- All 11 I/O backends ---
 
 [[feature]]
-id = "transport.backend.file"
-title = "Local filesystem transport backend (file://) with atomic staged commit"
+id = "io.backend.file"
+title = "Local filesystem I/O backend (file://) with atomic staged commit"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -240,8 +240,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "transport.backend.http"
-title = "Pooled HTTP/HTTPS + WebDAV transport backend (http://, https://) with Range coalescing"
+id = "io.backend.http"
+title = "Pooled HTTP/HTTPS + WebDAV I/O backend (http://, https://) with Range coalescing"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -255,8 +255,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-io/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
-id = "transport.backend.s3"
-title = "S3-compatible object storage adapter (s3://) with SigV4 and multipart upload"
+id = "io.backend.s3"
+title = "S3-compatible object storage I/O adapter (s3://) with SigV4 and multipart upload"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -270,8 +270,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.gs"
-title = "Google Cloud Storage JSON API adapter (gs://) with OAuth2 and resumable uploads"
+id = "io.backend.gs"
+title = "Google Cloud Storage JSON API I/O adapter (gs://) with OAuth2 and resumable uploads"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -285,8 +285,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.az"
-title = "Azure Blob Storage adapter (az://) with SharedKey/SAS/OAuth2 and Put Block"
+id = "io.backend.az"
+title = "Azure Blob Storage I/O adapter (az://) with SharedKey/SAS/OAuth2 and Put Block"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -300,8 +300,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.gdrive"
-title = "Google Drive v3 adapter (gdrive://) with resumable uploads and drive_io spooling"
+id = "io.backend.gdrive"
+title = "Google Drive v3 I/O adapter (gdrive://) with resumable uploads and drive_io spooling"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -315,8 +315,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.dropbox"
-title = "Dropbox API v2 adapter (dropbox://) with upload sessions and cursor pagination"
+id = "io.backend.dropbox"
+title = "Dropbox API v2 I/O adapter (dropbox://) with upload sessions and cursor pagination"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -330,8 +330,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.box"
-title = "Box Content API v2 adapter (box://) with chunked upload_sessions and events polling"
+id = "io.backend.box"
+title = "Box Content API v2 I/O adapter (box://) with chunked upload_sessions and events polling"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -345,8 +345,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.onedrive"
-title = "Microsoft Graph OneDrive adapter (onedrive://) with createUploadSession and delta polling"
+id = "io.backend.onedrive"
+title = "Microsoft Graph OneDrive I/O adapter (onedrive://) with createUploadSession and delta polling"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -360,8 +360,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.sftp"
-title = "Pure-Rust SFTP transport adapter (sftp://) with known_hosts verification"
+id = "io.backend.sftp"
+title = "Pure-Rust SFTP I/O adapter (sftp://) with known_hosts verification"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -375,8 +375,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "transport.backend.smb"
-title = "Pure-Rust SMB2/3 transport adapter (smb://) with signing and encryption"
+id = "io.backend.smb"
+title = "Pure-Rust SMB2/3 I/O adapter (smb://) with signing and encryption"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
@@ -468,7 +468,7 @@ l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
 id = "cli.io"
-title = "mud io grouped transfer and transport I/O subcommands (plan, copy/cp, move/mv, watch, preview-remote, status, bench)"
+title = "mud io grouped I/O subcommands (plan, copy/cp, move/mv, watch, preview-remote, status, bench)"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -573,7 +573,7 @@ l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
 
 [[feature]]
 id = "cli.io.bench"
-title = "mud io bench deterministic transport benchmark command"
+title = "mud io bench deterministic I/O benchmark command"
 surface = "cli"
 category = "cli"
 tier = "opt_in_keep"
@@ -603,7 +603,7 @@ l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
 id = "cli.catalog"
-title = "mud catalog inspect, init, convert, merge, verify, search, tag, checkout, sync, ingest, relink, link, and promote"
+title = "mud catalog inspect, init, convert, merge, verify, search, checkout, and sync"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -613,6 +613,36 @@ paths = ["crates/mudroom-cli/src/catalog.rs", "crates/mudroom-cli/src/main.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+
+[[feature]]
+id = "cli.catalog.tag"
+title = "mud catalog tag {list, set, auto, confirm, reject, remove} typed-tag and provenance CLI"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/catalog.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
+
+[[feature]]
+id = "cli.catalog.matching"
+title = "mud catalog {ingest, relink, link, promote} cross-ingest matching and surrogate promotion CLI"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/catalog.rs", "crates/mudroom-catalog/src/matching.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs", "crates/mudroom-catalog/tests/matching_and_promotion_tests.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
@@ -661,8 +691,13 @@ paths = [
   "specs/README.md",
   "specs/architecture.md",
   "specs/adapters.md",
+  "specs/catalog-view.md",
+  "specs/edit.md",
+  "specs/io-view.md",
+  "specs/library-and-onboarding.md",
   "specs/people-search.md",
   "specs/search-and-tags.md",
+  "specs/ui-platforms.md",
   "verifiers/README.md",
   "verifiers/_cargo_env.sh",
   "verifiers/doctor.sh",
@@ -1021,7 +1056,7 @@ l3_e2e = [".github/workflows/ci.yml"]
 
 [[feature]]
 id = "ui.web_server"
-title = "tiny_http PWA static asset server and JSON/SSE transport backend API (mud ui --web)"
+title = "tiny_http PWA static asset server and JSON/SSE I/O + Catalog backend API (mud ui --web)"
 surface = "web"
 category = "service"
 tier = "core_keep"
@@ -1029,12 +1064,14 @@ status = "implemented"
 priority = 1
 paths = [
   "crates/mudroom-cli/src/ui.rs",
+  "crates/mudroom-ui/src/web.rs",
   "crates/mudroom-ui/pwa/index.html",
+  "crates/mudroom-ui/pwa/manifest.webmanifest",
   "crates/mudroom-ui/pwa/sw.js",
 ]
 owner_ref = "crates/mudroom-cli"
 route = "/"
-notes = "Binds 127.0.0.1:7878 by default; jails static PWA reads, omits raw secrets, and streams BackendEvents over GET /api/events SSE."
+notes = "Binds 127.0.0.1:7878 by default; jails static PWA reads, omits raw secrets, exposes /api/{auth,config,doctor,plan,transfers,events,catalog/*}, and streams BackendEvents over GET /api/events SSE."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/ui.rs"]
 l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
@@ -1114,6 +1151,395 @@ paths = [
 ]
 owner_ref = "crates/mudroom-ui"
 notes = "Specified in specs/catalog-view.md §8; drives mudroom-io WAL + mudroom-edit/libimg render + raw PublishRecord incremental provenance."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+# --- Planned Wave 1C / 1D & Wave 2A-2D features ---
+
+[[feature]]
+id = "library.sqlite_store"
+title = "Unified local SQLite Library ($XDG_DATA_HOME/mudroom/library.sqlite), onboarding, and mud library {init, status, open, mirror, migrate, merge, split}"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "planned"
+priority = 0
+paths = [
+  "specs/library-and-onboarding.md",
+  "crates/mudroom-catalog/src/store.rs",
+  "crates/mudroom-cli/src/main.rs",
+]
+owner_ref = "crates/mudroom-catalog"
+notes = "Keeps mudroom-catalog crate name; unifies I/O + Catalog + Edit state with First-Run Welcome and lifecycle commands."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "io.locations_and_index"
+title = "Persisted LocationRecord CRUD, OS volume UUID rebinding, offline location_index, and unified AssetLocationsView"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/io-view.md",
+  "crates/mudroom-catalog/src/model.rs",
+  "crates/mudroom-ui-core/src/state.rs",
+]
+owner_ref = "crates/mudroom-catalog"
+notes = "Specified in specs/io-view.md §2-3."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "io.catalog_bridge"
+title = "mud io copy/move/watch asset, blake3, LocationBinding, and raw ingest|* KV registration into CatalogState/Library"
+surface = "sdk"
+category = "workflow"
+tier = "core_keep"
+status = "planned"
+priority = 0
+paths = [
+  "specs/io-view.md",
+  "crates/mudroom-io/src/engine.rs",
+  "crates/mudroom-catalog/src/crdt.rs",
+  "crates/mudroom-cli/src/io.rs",
+]
+owner_ref = "crates/mudroom-io"
+notes = "Specified in specs/io-view.md §5-6."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "na"
+l3_e2e = "missing"
+
+[[feature]]
+id = "io.multi_repo_and_cache"
+title = "Git-model multi-repo RepoRemote sync (origin + mirrors, ahead/behind, auto-sync), LRU ReadThroughMediaCache, and WalUploadQueue"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/io-view.md",
+  "crates/mudroom-catalog/src/store.rs",
+  "crates/mudroom-io/src/journal.rs",
+]
+owner_ref = "crates/mudroom-catalog"
+notes = "Specified in specs/io-view.md §4."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "io.watchers_and_mn_ingest"
+title = "Persisted WatcherSpec CRUD (OnMount/Continuous), queued filter handoff, and M -> N MultiSourceTransferRequest with blake3 dedup"
+surface = "sdk"
+category = "workflow"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/io-view.md",
+  "crates/mudroom-io/src/watcher.rs",
+  "crates/mudroom-io/src/engine.rs",
+]
+owner_ref = "crates/mudroom-io"
+notes = "Specified in specs/io-view.md §5-6."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "ui.io_panel"
+title = "I/O View (UiMode::Io) with 5 subtabs (Locations, Watchers, Ingest, Cull, Repos & Sync) and Photo-Mechanic-speed I/O -> Cull"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/io-view.md",
+  "crates/mudroom-ui-core/src/layout.rs",
+  "crates/mudroom-ui-core/src/state.rs",
+  "crates/mudroom-ui/src/app.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "UiMode::Io rename landed in Wave 1B; 5-subtab workspace & I/O -> Cull planned in Wave 2B."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "ui.shared_media_canvases"
+title = "Single shared ContactSheetGrid (show_rows, < 1 ms libimg) and shared LoupeDetailView/CompareView (frame_epoch cancellation, lazy RAW escalation)"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 0
+paths = [
+  "specs/catalog-view.md",
+  "specs/io-view.md",
+  "crates/mudroom-ui-core/src/catalog.rs",
+  "crates/mudroom-ui/src/catalog_panel.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "ScrollArea::show_rows virtualization started in Wave 1B; shared GPU ContactSheetGrid & LoupeDetailView planned in Wave 2A."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "catalog.search_dsl_ui"
+title = "Search DSL UI chips/autocomplete, live syntax validation, and 1-click + Smart Collection creation"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 0
+paths = [
+  "specs/catalog-view.md",
+  "crates/mudroom-ui-core/src/local_backend.rs",
+  "crates/mudroom-ui-core/src/catalog.rs",
+  "crates/mudroom-ui/src/catalog_panel.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "Backend SEARCH_DSL + inline parse-error hints landed in Wave 1B; DSL autocomplete chips & + Smart Collection button planned in Wave 2C."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "catalog.tag_explorer_and_collections"
+title = "Tag Hierarchy Explorer CRUD/DnD matrix (CycleDetected, collision modal, TagVocabCrdt) and Static/Smart/Container Collections CRUD"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/catalog-view.md",
+  "crates/mudroom-catalog/src/crdt.rs",
+  "crates/mudroom-ui/src/catalog_panel.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "Specified in specs/catalog-view.md §4-6."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "catalog.inspector_actions"
+title = "Interactive batch Asset Inspector (rating, flag, color label, tag, collection editing) and /api/catalog/{tags,collections}"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/catalog-view.md",
+  "crates/mudroom-ui/src/catalog_panel.rs",
+  "crates/mudroom-cli/src/ui.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "Specified in specs/catalog-view.md §3 & §9."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "ui.catalog_links"
+title = "CatalogWorkspaceState.pending_links badge, side-by-side CompareView LinkSuggestion triage UI, and GET/POST /api/catalog/links*"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 2
+paths = [
+  "specs/catalog-view.md",
+  "crates/mudroom-ui-core/src/catalog.rs",
+  "crates/mudroom-ui/src/catalog_panel.rs",
+  "crates/mudroom-cli/src/ui.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "catalog.matching backend landed; UI/PWA LinkSuggestion triage planned in Wave 2C."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "catalog.lightroom_universal"
+title = "Universal Lightroom import (.lrcat smart collection Lua rules, stacks, virtual copy snapshots, .lrlibrary, Downloader trees, crs: parity)"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/adapters.md",
+  "crates/mudroom-catalog/src/lightroom.rs",
+]
+owner_ref = "crates/mudroom-catalog"
+notes = "Wave 1D universal Lightroom importer extensions."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "na"
+l3_e2e = "missing"
+
+[[feature]]
+id = "catalog.people_regions"
+title = "People search RegionRect, FaceRegion, PersonRecord, mwg-rs:Regions XMP, cluster CRDT ops, and ui.people_panel"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "planned"
+priority = 2
+paths = [
+  "specs/people-search.md",
+  "crates/mudroom-catalog/src/model.rs",
+  "crates/mudroom-catalog/src/xmp.rs",
+]
+owner_ref = "crates/mudroom-catalog"
+notes = "Specified in specs/people-search.md."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "edit.batch_engine"
+title = "EditPatch algebra, CRDT batch_id/undo-batch, libimg-{raw,ops,store,wgpu} wiring, and LookProfile/StyleProfile orchestrator"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/edit.md",
+  "crates/mudroom-catalog/src/model.rs",
+  "crates/mudroom-catalog/src/crdt.rs",
+]
+owner_ref = "crates/mudroom-catalog"
+notes = "Specified in specs/edit.md §2-4."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "na"
+l3_e2e = "missing"
+
+[[feature]]
+id = "cli.edit"
+title = "mud edit {apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage} bulk editing CLI"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/edit.md",
+  "crates/mudroom-cli/src/main.rs",
+]
+owner_ref = "crates/mudroom-cli"
+notes = "Specified in specs/edit.md §5."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "na"
+l3_e2e = "missing"
+
+[[feature]]
+id = "ui.edit_panel"
+title = "Stock Edit View reusing shared LoupeDetailView/CompareView + scopes, 5 inspector cards, Speed-Edit hotkeys, and 1-to-N sync"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 2
+paths = [
+  "specs/edit.md",
+  "crates/mudroom-ui-core/src/layout.rs",
+  "crates/mudroom-ui/src/app.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "Specified in specs/edit.md §7."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "ui.settings_panel"
+title = "Settings View (live .mudroom.toml / config.toml editor, env bindings, theme, Keyboard Shortcuts, and Settings -> Library lifecycle)"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = [
+  "specs/ui-platforms.md",
+  "specs/library-and-onboarding.md",
+  "crates/mudroom-ui/src/app.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "Specified in specs/ui-platforms.md §2.5 & specs/library-and-onboarding.md."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "ui.platform_shells"
+title = "Unified 5-platform UI shells (LayoutClass, SafeAreaInsets, KeyboardInset, Android/iOS/macOS/Linux native hosts)"
+surface = "mobile"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 2
+paths = [
+  "specs/ui-platforms.md",
+  "crates/mudroom-ui-core/src/layout.rs",
+  "crates/mudroom-ui/src/app.rs",
+]
+owner_ref = "crates/mudroom-ui"
+notes = "Specified in specs/ui-platforms.md."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
+
+[[feature]]
+id = "ui.pwa_packaging"
+title = "Bundle/embed pwa/dist in release.yml + install.sh + upgrade.rs + mud, content-hashed sw.js, and proxy-safe Host/Secure cookie"
+surface = "cli"
+category = "tool"
+tier = "core_keep"
+status = "planned"
+priority = 0
+paths = [
+  "specs/ui-platforms.md",
+  ".github/workflows/release.yml",
+  "install.sh",
+  "crates/mudroom-cli/src/ui.rs",
+  "crates/mudroom-cli/src/upgrade.rs",
+  "crates/mudroom-ui/pwa/build-wasm.sh",
+  "crates/mudroom-ui/pwa/sw.js",
+]
+owner_ref = "crates/mudroom-cli"
+notes = "Wave 1A PWA packaging & proxy security."
 [feature.test_layers]
 l1_unit = "missing"
 l2_ui = "missing"

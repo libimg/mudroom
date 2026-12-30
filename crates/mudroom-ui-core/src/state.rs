@@ -69,14 +69,16 @@ pub struct RouteBuilderState {
     pub cloud: CloudConfig,
     pub nas: NasConfig,
     pub bearer_token_env: Option<String>,
+    #[serde(default)]
+    pub transport: TransportConfig,
 }
 
 impl Default for RouteBuilderState {
     fn default() -> Self {
         Self {
-            source_input: "file:///Volumes/EOS_R5_CFX".to_owned(),
+            source_input: "file:///photos/card".to_owned(),
             dest_inputs: vec![
-                "file:///Volumes/WorkNVMe/Raw".to_owned(),
+                "file:///photos/raw".to_owned(),
                 "smb://nas.local/photos".to_owned(),
                 "s3://mudroom-archive/2026".to_owned(),
             ],
@@ -93,6 +95,7 @@ impl Default for RouteBuilderState {
             cloud: CloudConfig::default(),
             nas: NasConfig::default(),
             bearer_token_env: None,
+            transport: TransportConfig::default(),
         }
     }
 }
@@ -120,6 +123,18 @@ impl RouteValidation {
     }
 }
 
+fn switch_preset_preserving_overrides(
+    prev: &TransportConfig,
+    preset: ResourcePreset,
+) -> TransportConfig {
+    let mut next = preset.config();
+    next.header_probe_bytes = prev.header_probe_bytes;
+    next.max_mbps = prev.max_mbps;
+    next.max_iops = prev.max_iops;
+    next.fast_copy = prev.fast_copy;
+    next
+}
+
 impl RouteBuilderState {
     pub fn from_mudroom_config(cfg: &MudroomConfig) -> Self {
         Self {
@@ -139,6 +154,7 @@ impl RouteBuilderState {
             ignore_input: cfg.transform.ignore.join(", "),
             cloud: cfg.cloud.clone(),
             nas: cfg.nas.clone(),
+            transport: cfg.transport.clone(),
             ..Self::default()
         }
     }
@@ -175,7 +191,11 @@ impl RouteBuilderState {
     }
 
     pub fn to_transport_config(&self) -> Result<TransportConfig, String> {
-        let mut cfg = self.preset.config();
+        let mut cfg = if self.transport.preset == self.preset {
+            self.transport.clone()
+        } else {
+            switch_preset_preserving_overrides(&self.transport, self.preset)
+        };
         cfg.max_mbps = self.parse_max_mbps()?;
         cfg.max_iops = self.parse_max_iops()?;
         cfg.validate().map_err(|e| e.to_string())?;
@@ -291,7 +311,7 @@ impl Default for UiState {
             using_sample_entries: true,
             active_job_id: None,
             layout_mode: LayoutMode::Desktop,
-            ui_mode: UiMode::Transport,
+            ui_mode: UiMode::Io,
             mobile_tab: MobileTab::Route,
             catalog_mobile_tab: CatalogMobileTab::Browse,
             catalog: CatalogUiState::default(),
@@ -329,7 +349,7 @@ impl UiState {
             using_sample_entries: true,
             active_job_id: None,
             layout_mode: LayoutMode::Desktop,
-            ui_mode: UiMode::Transport,
+            ui_mode: UiMode::Io,
             mobile_tab: MobileTab::Route,
             catalog_mobile_tab: CatalogMobileTab::Browse,
             catalog: CatalogUiState::default(),
@@ -393,7 +413,11 @@ impl UiState {
 
     pub fn set_preset(&mut self, preset: ResourcePreset) {
         self.route_dirty = true;
-        self.route.preset = preset;
+        if self.route.preset != preset {
+            self.route.preset = preset;
+            self.route.transport =
+                switch_preset_preserving_overrides(&self.route.transport, preset);
+        }
         self.validation = self.route.validate();
     }
 
@@ -789,6 +813,7 @@ impl UiState {
                 }
                 self.catalog.checkout_status = checkout_status;
                 self.catalog.facets = facets;
+                self.catalog.total_hits = Some(self.catalog.facets.total_assets);
                 self.catalog.hits = hits;
                 sync_selected_asset(&mut self.catalog);
                 self.catalog.status_message = format!(
@@ -819,6 +844,7 @@ impl UiState {
                 if let Some(f) = facets {
                     self.catalog.facets = f;
                 }
+                self.catalog.total_hits = Some(total);
                 self.catalog.hits = hits;
                 sync_selected_asset(&mut self.catalog);
                 self.catalog.status_message = format!("Found {total} hit(s) in {elapsed_us} us");
@@ -858,6 +884,7 @@ impl UiState {
                 self.catalog.catalog_id = Some(sync.catalog_id.clone());
                 self.catalog.checkout_status = checkout_status;
                 self.catalog.facets = facets;
+                self.catalog.total_hits = Some(self.catalog.facets.total_assets);
                 self.catalog.hits = hits;
                 sync_selected_asset(&mut self.catalog);
                 self.catalog.status_message = format!(

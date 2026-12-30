@@ -413,11 +413,11 @@ Before locking Mudroom's Stock Visual Editor layout, this section surveys the **
 
 ## 7. Proposed Stock Mudroom Edit View (`mudroom-ui` + `mudroom-ui-core`)
 
-Grounded in `crates/mudroom-ui` (`eframe` / `egui` + `wgpu`, `MudroomPalette` in `crates/mudroom-ui/src/theme.rs`) and `crates/mudroom-ui-core/src/layout.rs` (`LayoutMode`, `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`), Mudroom adds a third top-level workspace mode alongside `Transport` and `Catalog`:
+Grounded in `crates/mudroom-ui` (`eframe` / `egui` + `wgpu`, `MudroomPalette` in `crates/mudroom-ui/src/theme.rs`) and `crates/mudroom-ui-core/src/layout.rs` (`LayoutMode`, `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`), Mudroom adds `Edit` alongside `Io` (`"I/O"`) and `Catalog`:
 
 ```rust
 pub enum UiMode {
-    Transport,
+    Io,
     Catalog,
     Edit, // Proposed [P2] Stock Visual Editor
 }
@@ -427,11 +427,11 @@ pub enum UiMode {
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ Header: Mudroom [Transport] [Catalog] [Edit]  |  Batch/Undo: b_01J.. [Undo] │
+│ Header: Mudroom [I/O] [Catalog] [Edit]        |  Batch/Undo: b_01J.. [Undo] │
 ├───────────────────────────────────────────────┬──────────────────────────────┤
 │                                               │ Scopes (Histogram / Waveform │
-│          GPU Tiled Loupe Canvas               │         / Vectorscope)       │
-│            (libimg-wgpu)                      ├──────────────────────────────┤
+│   Shared LoupeDetailView / CompareView        │         / Vectorscope)       │
+│        (libimg-wgpu, LoupeHostMode::Edit)     ├──────────────────────────────┤
 │   [Fit] [1:1] [2:1]  [\ Wipe] [J Clip]        │ Card 1: Tone & WB            │
 │   [R Crop/Persp] [F Faces/Regions]            │ Card 2: Presence & Detail    │
 │                                               │ Card 3: Color, Curve & Look  │
@@ -447,8 +447,8 @@ pub enum UiMode {
 
 ### 7.2 Core Viewport, Scopes, & Filmstrip Components
 
-1. **GPU Tiled Loupe Canvas (`libimg-wgpu` + `libimg-store`):**
-   - Renders `SmartRAW` + `EditDelta` + 6-stage `StyleProfile` directly into a `wgpu` texture via `libimg-wgpu` using `ImageStore` / `TileSource` mip pyramids (`IdleSyncPolicy` + `FgGuard` preempting background bulk work, and `libimg_io::SlabPriority::Priority` on transport reads).
+1. **Shared `LoupeDetailView` / `CompareView` (`libimg-wgpu` + `libimg-store`, [`io-view.md`](io-view.md) §7.2):**
+   - Renders `SmartRAW` + `EditDelta` + 6-stage `StyleProfile` inside the single shared `LoupeDetailView` (`LoupeHostMode::Edit`, never a forked canvas) via `libimg-wgpu` using `ImageStore` / `TileSource` mip pyramids (`IdleSyncPolicy` + `FgGuard` preempting background bulk work, and `libimg_io::SlabPriority::Priority` on I/O reads).
    - **Zoom & Pan:** `Fit`, `1:1` (`100%`), and `2:1` (`200%`) centered around cursor or focus peak; `±K` neighbor frame prefetch (`IdleSyncPolicy`).
    - **Overlays:**
      - **Before | After (`\`):** Instant full toggle or draggable vertical split wipe (`Original / Master` vs `Current Variant`).

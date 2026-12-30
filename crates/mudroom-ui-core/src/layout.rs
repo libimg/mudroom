@@ -48,21 +48,22 @@ impl LayoutMode {
     }
 }
 
-/// Top-level workspace mode in Mudroom UI (`Transport` vs `Catalog`).
+/// Top-level workspace mode in Mudroom UI (`I/O` vs `Catalog`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiMode {
     #[default]
-    Transport,
+    #[serde(alias = "transport")]
+    Io,
     Catalog,
 }
 
 impl UiMode {
-    pub const ALL: [Self; 2] = [Self::Transport, Self::Catalog];
+    pub const ALL: [Self; 2] = [Self::Io, Self::Catalog];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Transport => "Transport",
+            Self::Io => "I/O",
             Self::Catalog => "Catalog",
         }
     }

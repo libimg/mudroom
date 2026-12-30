@@ -275,7 +275,7 @@ fn render_search_bar(
                 [search_w, input_h],
                 egui::TextEdit::singleline(&mut state.catalog.query)
                     .desired_width(search_w)
-                    .hint_text("Search FTS5 / Hub: filename, title, tag, camera, blake3..."),
+                    .hint_text("Search DSL: rating:>=4 flag:pick camera:fuji iso:100..<1600 near:lat,lon:10km person:Alice"),
             );
             if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 trigger_search = true;
@@ -290,6 +290,13 @@ fn render_search_bar(
                 trigger_search = true;
             }
         });
+
+        if let Some(parse_err) = state.catalog.query_parse_error() {
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(RichText::new(parse_err).monospace().small().color(pal.err)).wrap(),
+            );
+        }
 
         ui.add_space(4.0);
         ui.add_enabled_ui(!state.catalog.busy, |ui| {
@@ -428,7 +435,8 @@ fn render_facets_panel(
             if locs.is_empty() {
                 ui.label(RichText::new("None").small().color(pal.muted));
             } else {
-                for entry in locs.iter().take(24) {
+                const LOC_CAP: usize = 24;
+                for entry in locs.iter().take(LOC_CAP) {
                     let selected = state.catalog.selected_location.as_deref() == Some(&entry.name);
                     let label = format!(
                         "{} ({}/{} online)",
@@ -441,6 +449,13 @@ fn render_facets_panel(
                         next_loc = Some((!selected).then(|| entry.name.clone()));
                         trigger_search = true;
                     }
+                }
+                if locs.len() > LOC_CAP {
+                    ui.label(
+                        RichText::new(format!("Showing {LOC_CAP} of {} locations", locs.len()))
+                            .small()
+                            .color(pal.muted),
+                    );
                 }
             }
 
@@ -456,7 +471,8 @@ fn render_facets_panel(
             if tags.is_empty() {
                 ui.label(RichText::new("None").small().color(pal.muted));
             } else {
-                for entry in tags.iter().take(32) {
+                const TAG_CAP: usize = 32;
+                for entry in tags.iter().take(TAG_CAP) {
                     let selected = state.catalog.selected_tag.as_deref() == Some(&entry.name);
                     let label = format!("{} ({})", entry.name, entry.count);
                     let btn = egui::Button::selectable(selected, RichText::new(label).small())
@@ -466,6 +482,13 @@ fn render_facets_panel(
                         next_tag = Some((!selected).then(|| entry.name.clone()));
                         trigger_search = true;
                     }
+                }
+                if tags.len() > TAG_CAP {
+                    ui.label(
+                        RichText::new(format!("Showing {TAG_CAP} of {} tags", tags.len()))
+                            .small()
+                            .color(pal.muted),
+                    );
                 }
             }
 
@@ -481,7 +504,8 @@ fn render_facets_panel(
             if cols.is_empty() {
                 ui.label(RichText::new("None").small().color(pal.muted));
             } else {
-                for entry in cols.iter().take(32) {
+                const COL_CAP: usize = 32;
+                for entry in cols.iter().take(COL_CAP) {
                     let selected =
                         state.catalog.selected_collection.as_deref() == Some(&entry.name);
                     let label = format!("{} ({})", entry.name, entry.count);
@@ -492,6 +516,13 @@ fn render_facets_panel(
                         next_col = Some((!selected).then(|| entry.name.clone()));
                         trigger_search = true;
                     }
+                }
+                if cols.len() > COL_CAP {
+                    ui.label(
+                        RichText::new(format!("Showing {COL_CAP} of {} collections", cols.len()))
+                            .small()
+                            .color(pal.muted),
+                    );
                 }
             }
         });
@@ -541,21 +572,51 @@ fn render_asset_grid(ui: &mut Ui, state: &mut UiState, pal: MudroomPalette, comp
 
         let scroll_max_h = if compact { 460.0 } else { 420.0 };
         let grid_w = (ui.available_width() - 4.0).max(40.0);
+        const ASSET_CAP: usize = 200;
+        let shown_len = state.catalog.hits.len().min(ASSET_CAP);
+        let total_hits = state
+            .catalog
+            .total_hits
+            .unwrap_or(state.catalog.hits.len())
+            .max(state.catalog.hits.len());
+        let row_h = if compact { 84.0 } else { 64.0 };
         egui::ScrollArea::vertical()
             .id_salt("catalog_asset_grid_scroll")
             .max_width(grid_w)
             .max_height(scroll_max_h)
             .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for row in state.catalog.hits.iter().take(200) {
+            .show_rows(ui, row_h, shown_len, |ui, row_range| {
+                for idx in row_range {
+                    let row = &state.catalog.hits[idx];
                     let selected =
                         state.catalog.selected_asset_id.as_deref() == Some(row.asset_id.as_str());
-                    if render_asset_row_card(ui, row, selected, pal, compact) {
-                        clicked_asset = Some(row.asset_id.clone());
-                    }
+                    let slot_h = (row_h - 4.0).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), slot_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            if render_asset_row_card(ui, row, selected, pal, compact) {
+                                clicked_asset = Some(row.asset_id.clone());
+                            }
+                        },
+                    );
                     ui.add_space(4.0);
                 }
             });
+        if total_hits > shown_len {
+            ui.add_space(2.0);
+            let total_label = if total_hits == 10_000 && state.catalog.facets.total_assets > 10_000
+            {
+                "10000+".to_owned()
+            } else {
+                total_hits.to_string()
+            };
+            ui.label(
+                RichText::new(format!("Showing {shown_len} of {total_label} assets"))
+                    .small()
+                    .color(pal.muted),
+            );
+        }
     });
 
     if let Some(id) = clicked_asset {
@@ -948,31 +1009,50 @@ fn render_converter_drawer(
                         .small(),
                 );
                 let diag_w = (ui.available_width() - 4.0).max(40.0);
+                const DIAG_CAP: usize = 100;
+                let shown_diags = rep.diagnostics.len().min(DIAG_CAP);
+                let total_diags =
+                    (rep.lossless_count + rep.approximate_count + rep.passthrough_count)
+                        .max(rep.diagnostics.len());
+                let diag_row_h = 20.0;
                 egui::ScrollArea::vertical()
                     .id_salt("converter_diagnostics_scroll")
                     .max_width(diag_w)
                     .max_height(180.0)
                     .auto_shrink([true, true])
-                    .show(ui, |ui| {
-                        for d in rep.diagnostics.iter().take(100) {
-                            ui.horizontal_wrapped(|ui| {
+                    .show_rows(ui, diag_row_h, shown_diags, |ui, row_range| {
+                        for idx in row_range {
+                            let d = &rep.diagnostics[idx];
+                            ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("[{}]", d.tier.label()))
                                         .small()
                                         .strong()
                                         .color(pal.fidelity_color(d.tier)),
                                 );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {} — {}",
-                                        d.direction, d.field, d.message
-                                    ))
-                                    .small()
-                                    .color(pal.muted),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} {} — {}",
+                                            d.direction, d.field, d.message
+                                        ))
+                                        .small()
+                                        .color(pal.muted),
+                                    )
+                                    .truncate(),
                                 );
                             });
                         }
                     });
+                if total_diags > shown_diags {
+                    ui.label(
+                        RichText::new(format!(
+                            "Showing {shown_diags} of {total_diags} diagnostics"
+                        ))
+                        .small()
+                        .color(pal.muted),
+                    );
+                }
             }
 
             for c in &rep.conflicts {

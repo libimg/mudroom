@@ -534,6 +534,7 @@ elif tomllib is not None:
 
         seen_ids: set[str] = set()
         active_mapped_paths: set[str] = set()
+        all_mapped_paths: set[str] = set()
         features = fmap.get("feature")
         if not isinstance(features, list) or not features:
             add_finding("feature-map-sync", fmap_rel, "expected non-empty [[feature]] list")
@@ -582,6 +583,7 @@ elif tomllib is not None:
                     ):
                         add_finding("feature-map-sync", fmap_rel, f"`{fid}` invalid path {p!r}")
                         continue
+                    all_mapped_paths.add(p)
                     if status != "planned":
                         active_mapped_paths.add(p)
                     if status in ("implemented", "partial", "degraded") and not (root / p).exists():
@@ -685,6 +687,20 @@ elif tomllib is not None:
                         "feature-map-sync",
                         fmap_rel,
                         f"unmapped workflow `{wf_rel}`",
+                    )
+
+        # Forward-coverage 5: every specs/*.md (other than specs/README.md)
+        specs_fc_dir = root / "specs"
+        if specs_fc_dir.is_dir():
+            for sp in sorted(specs_fc_dir.glob("*.md")):
+                if not sp.is_file() or sp.name == "README.md":
+                    continue
+                sp_rel = sp.relative_to(root).as_posix()
+                if sp_rel not in all_mapped_paths:
+                    add_finding(
+                        "feature-map-sync",
+                        fmap_rel,
+                        f"unmapped spec `{sp_rel}` (register it in {fmap_rel})",
                     )
 
 # --- 3. mudroom-core zero-I/O purity ---

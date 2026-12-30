@@ -290,14 +290,14 @@ pub trait TransportUiBackend: Send {
         Err("Catalog backend unavailable".to_owned())
     }
 
-    /// Bidirectionally syncs a local `CatalogCheckout` with a Postgres or Transport hub asynchronously.
+    /// Bidirectionally syncs a local `CatalogCheckout` with a Postgres or I/O hub asynchronously.
     fn sync_catalog(&mut self, _req: CatalogSyncRequest) -> Result<u64, String> {
         Err("Catalog backend unavailable".to_owned())
     }
 }
 
-/// Pure-Rust `wasm32`-compatible preview backend used by the browser PWA until
-/// Wave 2 connects `mudroom serve` HTTP/SSE remote execution.
+/// Pure-Rust `wasm32`-compatible preview backend used by the browser PWA when
+/// running without an active `mud ui --web` HTTP/SSE remote backend.
 #[derive(Debug, Default)]
 pub struct PreviewBackend {
     next_id: u64,

@@ -24,7 +24,7 @@ const TEMPLATE_PRESETS: &[(&str, &str)] = &[
 ];
 
 const DEST_QUICK_CHIPS: &[(&str, &str)] = &[
-    ("Local", "file:///Volumes/WorkNVMe/Raw"),
+    ("Local", "file:///photos/raw"),
     ("SMB NAS", "smb://nas.local/photos"),
     ("SFTP NAS", "sftp://backup@nas.local/raw"),
     ("S3 / R2", "s3://mudroom-archive/2026"),
@@ -37,11 +37,12 @@ const DEST_QUICK_CHIPS: &[(&str, &str)] = &[
     ("HTTPS", "https://media.example.com/ingest"),
 ];
 
-/// Pure-Rust GPU UI application for Mudroom Transport (`wgpu` native + `wasm32` PWA).
+/// Pure-Rust GPU UI application for Mudroom (`wgpu` native + `wasm32` PWA).
 pub struct MudroomApp {
     pub state: UiState,
     backend: Box<dyn TransportUiBackend>,
     applied_dark_mode: Option<bool>,
+    active_dest_idx: usize,
 }
 
 impl MudroomApp {
@@ -51,6 +52,7 @@ impl MudroomApp {
             state,
             backend,
             applied_dark_mode: None,
+            active_dest_idx: 0,
         }
     }
 
@@ -89,6 +91,7 @@ impl MudroomApp {
             state,
             backend,
             applied_dark_mode: None,
+            active_dest_idx: 0,
         }
     }
 
@@ -112,7 +115,7 @@ impl MudroomApp {
                 if !short_height {
                     self.render_header(ui, pal);
                     ui.add_space(6.0);
-                    if self.state.ui_mode == UiMode::Transport
+                    if self.state.ui_mode == UiMode::Io
                         && let Some(err) = self.state.last_error.clone()
                     {
                         self.render_error_banner(ui, pal, &err);
@@ -120,7 +123,7 @@ impl MudroomApp {
                     }
                     if self.state.layout_mode.is_compact() {
                         match self.state.ui_mode {
-                            UiMode::Transport => self.render_mobile_tabs(ui, pal),
+                            UiMode::Io => self.render_mobile_tabs(ui, pal),
                             UiMode::Catalog => render_catalog_mobile_tabs(ui, &mut self.state, pal),
                         }
                         ui.add_space(6.0);
@@ -134,7 +137,7 @@ impl MudroomApp {
                         if short_height {
                             self.render_header(ui, pal);
                             ui.add_space(6.0);
-                            if self.state.ui_mode == UiMode::Transport
+                            if self.state.ui_mode == UiMode::Io
                                 && let Some(err) = self.state.last_error.clone()
                             {
                                 self.render_error_banner(ui, pal, &err);
@@ -142,7 +145,7 @@ impl MudroomApp {
                             }
                             if self.state.layout_mode.is_compact() {
                                 match self.state.ui_mode {
-                                    UiMode::Transport => self.render_mobile_tabs(ui, pal),
+                                    UiMode::Io => self.render_mobile_tabs(ui, pal),
                                     UiMode::Catalog => {
                                         render_catalog_mobile_tabs(ui, &mut self.state, pal);
                                     }
@@ -163,7 +166,7 @@ impl MudroomApp {
                                     ui.add_space(56.0);
                                 }
                             }
-                            UiMode::Transport => {
+                            UiMode::Io => {
                                 if self.state.layout_mode.is_compact() {
                                     match self.state.mobile_tab {
                                         MobileTab::Route => self.render_route_panel(ui, pal),
@@ -224,7 +227,7 @@ impl MudroomApp {
                     ui.separator();
                 }
 
-                if self.state.ui_mode == UiMode::Transport {
+                if self.state.ui_mode == UiMode::Io {
                     // Copy vs Move selector
                     let mut mode = self.state.route.mode;
                     if ui
@@ -326,7 +329,7 @@ impl MudroomApp {
                 }
             });
 
-            if self.state.ui_mode == UiMode::Transport && self.state.route.mode == TransferMode::Move
+            if self.state.ui_mode == UiMode::Io && self.state.route.mode == TransferMode::Move
             {
                 ui.add_space(4.0);
                 ui.label(
@@ -438,19 +441,39 @@ impl MudroomApp {
                     .clicked()
                 {
                     self.state
-                        .add_destination("file:///Volumes/Backup/Raw".to_owned());
+                        .add_destination("file:///photos/backup".to_owned());
+                    self.active_dest_idx = self.state.route.dest_inputs.len().saturating_sub(1);
                     self.state.refresh_doctor(&*self.backend);
                 }
             });
 
-            // Quick scheme template chips
+            if !self.state.route.dest_inputs.is_empty() {
+                self.active_dest_idx = self
+                    .active_dest_idx
+                    .min(self.state.route.dest_inputs.len() - 1);
+            } else {
+                self.active_dest_idx = 0;
+            }
+
+            // Quick scheme template chips (edit/replace active destination row, or add if empty)
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Add scheme:").small().color(pal.muted));
+                let chip_prompt = if self.state.route.dest_inputs.is_empty() {
+                    "Add scheme:".to_owned()
+                } else {
+                    format!("Row #{} scheme:", self.active_dest_idx + 1)
+                };
+                ui.label(RichText::new(chip_prompt).small().color(pal.muted));
                 for (label, sample) in DEST_QUICK_CHIPS {
                     let chip = egui::Button::new(RichText::new(*label).small())
                         .min_size(egui::vec2(0.0, if compact { min_h } else { 22.0 }));
                     if ui.add(chip).clicked() {
-                        self.state.add_destination((*sample).to_owned());
+                        if self.state.route.dest_inputs.is_empty() {
+                            self.state.add_destination((*sample).to_owned());
+                            self.active_dest_idx = 0;
+                        } else {
+                            self.state
+                                .set_destination(self.active_dest_idx, (*sample).to_owned());
+                        }
                         self.state.refresh_doctor(&*self.backend);
                     }
                 }
@@ -460,29 +483,81 @@ impl MudroomApp {
             let mut remove_idx = None;
             let dest_count = self.state.route.dest_inputs.len();
             let remove_btn_w = if compact { min_h } else { 28.0 };
+            let scheme_combo_w = if compact { 82.0 } else { 116.0 };
+            let row_btn_w = if compact { 32.0 } else { 28.0 };
             for idx in 0..dest_count {
                 let mut val = self.state.route.dest_inputs[idx].clone();
                 let valid = self.state.validation.destinations.get(idx).cloned();
                 ui.horizontal(|ui| {
-                    if let Some(Ok(uri)) = &valid {
-                        scheme_pill(ui, pal, uri.scheme());
+                    if dest_count > 1 {
+                        let is_active = self.active_dest_idx == idx;
+                        if ui
+                            .add_sized(
+                                [row_btn_w, input_h],
+                                egui::Button::selectable(
+                                    is_active,
+                                    RichText::new(format!("#{}", idx + 1)).small(),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.active_dest_idx = idx;
+                        }
                     }
+
+                    let scheme_text = match &valid {
+                        Some(Ok(uri)) if compact => endpoint_scheme_label(uri.scheme()).to_owned(),
+                        Some(Ok(uri)) => format!(
+                            "{} · {}",
+                            endpoint_scheme_label(uri.scheme()),
+                            endpoint_category(uri.scheme())
+                        ),
+                        _ => "Scheme".to_owned(),
+                    };
+                    let mut picked_sample: Option<&str> = None;
+                    egui::ComboBox::from_id_salt(("dest_scheme_picker", idx))
+                        .width(scheme_combo_w)
+                        .selected_text(RichText::new(scheme_text).small())
+                        .show_ui(ui, |ui| {
+                            for (label, sample) in DEST_QUICK_CHIPS {
+                                let selected = matches!(
+                                    &valid,
+                                    Some(Ok(uri))
+                                        if sample
+                                            .split_once("://")
+                                            .and_then(|(s, _)| s.parse::<EndpointScheme>().ok())
+                                            == Some(uri.scheme())
+                                );
+                                if ui.selectable_label(selected, *label).clicked() {
+                                    picked_sample = Some(*sample);
+                                }
+                            }
+                        });
+                    if let Some(sample) = picked_sample {
+                        self.active_dest_idx = idx;
+                        self.state.set_destination(idx, sample.to_owned());
+                        self.state.refresh_doctor(&*self.backend);
+                        val = sample.to_owned();
+                    }
+
                     let remove_reserve = if dest_count > 1 {
-                        remove_btn_w + 8.0
+                        remove_btn_w + ui.spacing().item_spacing.x
                     } else {
                         0.0
                     };
                     let w = (ui.available_width() - remove_reserve).max(40.0);
-                    if ui
-                        .add_sized(
-                            [w, input_h],
-                            egui::TextEdit::singleline(&mut val)
-                                .desired_width(w)
-                                .align(egui::Align2::LEFT_CENTER)
-                                .hint_text("Destination endpoint URI"),
-                        )
-                        .changed()
-                    {
+                    let edit = ui.add_sized(
+                        [w, input_h],
+                        egui::TextEdit::singleline(&mut val)
+                            .desired_width(w)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .hint_text("Destination endpoint URI"),
+                    );
+                    if edit.gained_focus() {
+                        self.active_dest_idx = idx;
+                    }
+                    if edit.changed() {
+                        self.active_dest_idx = idx;
                         self.state.set_destination(idx, val);
                         self.state.refresh_doctor(&*self.backend);
                     }
@@ -500,6 +575,11 @@ impl MudroomApp {
             }
             if let Some(idx) = remove_idx {
                 self.state.remove_destination(idx);
+                if idx < self.active_dest_idx {
+                    self.active_dest_idx -= 1;
+                } else if self.active_dest_idx >= self.state.route.dest_inputs.len() {
+                    self.active_dest_idx = self.state.route.dest_inputs.len().saturating_sub(1);
+                }
                 self.state.refresh_doctor(&*self.backend);
             }
 
@@ -1491,5 +1571,237 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn catalog_truncation_indicators_and_dsl_hint_render() {
+        use mudroom_ui_core::{
+            CatalogAssetRow, CatalogConversionSummary, CatalogDiagnosticRow, CatalogFacetEntry,
+            CatalogFidelityTier,
+        };
+
+        let mut app = MudroomApp::new(Box::new(PreviewBackend::new()));
+        app.state.ui_mode = UiMode::Catalog;
+        app.state.catalog.query = "rating:>=".to_owned();
+        app.state.catalog.converter_open = true;
+        app.state.catalog.total_hits = Some(250);
+        for i in 0..36 {
+            app.state.catalog.facets.locations.push(CatalogFacetEntry {
+                name: format!("file:///loc/{i}"),
+                count: 1,
+                online_count: 1,
+            });
+            app.state.catalog.facets.tags.push(CatalogFacetEntry {
+                name: format!("Tag|{i}"),
+                count: 1,
+                online_count: 1,
+            });
+            app.state
+                .catalog
+                .facets
+                .collections
+                .push(CatalogFacetEntry {
+                    name: format!("Col {i}"),
+                    count: 1,
+                    online_count: 1,
+                });
+        }
+        for i in 0..205 {
+            app.state.catalog.hits.push(CatalogAssetRow {
+                asset_id: format!("{i:064x}"),
+                short_id: format!("{i:08x}"),
+                filenames: vec![format!("IMG_{i:04}.CR3")],
+                primary_filename: format!("IMG_{i:04}.CR3"),
+                title: None,
+                description: None,
+                rating: 4,
+                flag: "pick".to_owned(),
+                color_label: None,
+                tags: Vec::new(),
+                collections: Vec::new(),
+                locations: Vec::new(),
+                variants: Vec::new(),
+                camera_make: None,
+                camera_model: None,
+                lens: None,
+                capture_time: None,
+                format: None,
+                byte_len: None,
+                score: 0.0,
+            });
+        }
+        app.state.catalog.last_report = Some(CatalogConversionSummary {
+            source_format: "canonical".to_owned(),
+            target_format: "xmp".to_owned(),
+            catalog_id: "cap-test".to_owned(),
+            dry_run: true,
+            assets_processed: 120,
+            assets_created: 0,
+            assets_updated: 0,
+            assets_skipped: 0,
+            collections_processed: 0,
+            sidecars_written: 0,
+            lossless_count: 120,
+            approximate_count: 0,
+            passthrough_count: 0,
+            diagnostics: (0..105)
+                .map(|i| CatalogDiagnosticRow {
+                    direction: "export".to_owned(),
+                    tier: CatalogFidelityTier::Lossless,
+                    field: format!("f{i}"),
+                    asset_id: None,
+                    path: None,
+                    message: "ok".to_owned(),
+                })
+                .collect(),
+            judgment_calls: Vec::new(),
+            conflicts: Vec::new(),
+            warnings: Vec::new(),
+        });
+
+        let mut texts = Vec::new();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 3600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.render_ui(ui);
+        });
+        for shape in &output.shapes {
+            if let egui::epaint::Shape::Text(t) = &shape.shape {
+                texts.push(t.galley.text().to_owned());
+            }
+        }
+        output.textures_delta.clear();
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("Showing 24 of 36 locations"),
+            "missing loc cap: {joined}"
+        );
+        assert!(
+            joined.contains("Showing 32 of 36 tags"),
+            "missing tag cap: {joined}"
+        );
+        assert!(
+            joined.contains("Showing 32 of 36 collections"),
+            "missing col cap: {joined}"
+        );
+        assert!(
+            joined.contains("Showing 200 of 250 assets"),
+            "missing asset cap: {joined}"
+        );
+        assert!(
+            joined.contains("Showing 100 of 120 diagnostics"),
+            "missing diag cap: {joined}"
+        );
+        assert!(
+            joined.contains("query parse error"),
+            "missing inline DSL parse error: {joined}"
+        );
+    }
+
+    #[test]
+    fn io_destination_textedit_fills_row_and_quick_chips_replace_active() {
+        let mut app = MudroomApp::new(Box::new(PreviewBackend::new()));
+        app.state.ui_mode = UiMode::Io;
+        assert_eq!(app.state.route.dest_inputs.len(), 3);
+
+        for (vw, vh, min_expected_w) in [
+            (375.0, 667.0, 100.0),
+            (390.0, 844.0, 100.0),
+            (1440.0, 900.0, 900.0),
+        ] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(vw, vh),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.render_ui(ui);
+            });
+            let mut text_pos = None;
+            let mut rect_candidates = Vec::new();
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::epaint::Shape::Text(t)
+                        if t.galley.text().contains("file:///photos/raw") =>
+                    {
+                        text_pos = Some(t.pos);
+                    }
+                    egui::epaint::Shape::Rect(r) if r.rect.height() <= 46.0 => {
+                        rect_candidates.push(r.rect);
+                    }
+                    _ => {}
+                }
+            }
+            output.textures_delta.clear();
+            let pos = text_pos.expect("destination URI text should render");
+            let edit_rect = rect_candidates
+                .into_iter()
+                .filter(|r| r.contains(pos + egui::vec2(4.0, 4.0)))
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .expect("destination TextEdit rect should exist");
+            assert!(
+                edit_rect.width() >= min_expected_w,
+                "at {vw}x{vh}, destination TextEdit width {} < {min_expected_w}",
+                edit_rect.width()
+            );
+        }
+
+        // Clicking an S3 quick chip with active_dest_idx = 1 replaces row #2 instead of appending.
+        app.active_dest_idx = 1;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+        let mut s3_pos = None;
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        for clipped in &out1.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape
+                && t.galley.text() == "S3 / R2"
+            {
+                s3_pos = Some(t.pos + egui::vec2(6.0, 6.0));
+                break;
+            }
+        }
+        out1.textures_delta.clear();
+        let click_pos = s3_pos.expect("S3 quick chip should render");
+
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.state.route.dest_inputs.len(), 3);
+        assert!(
+            app.state.route.dest_inputs[1].starts_with("s3://"),
+            "expected row #2 replaced with s3://, got {:?}",
+            app.state.route.dest_inputs
+        );
     }
 }

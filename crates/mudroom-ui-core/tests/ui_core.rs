@@ -1364,3 +1364,355 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     assert!(!ui.catalog.busy);
     assert!(ui.catalog.last_error.is_some());
 }
+
+#[test]
+fn ui_mode_io_config_preservation_and_no_macos_defaults() {
+    use mudroom_core::{FastCopyMode, MudroomConfig};
+    use mudroom_ui_core::{RouteBuilderState, UiMode};
+
+    assert_eq!(UiMode::Io.label(), "I/O");
+    assert_eq!(UiMode::ALL, [UiMode::Io, UiMode::Catalog]);
+    let legacy_mode: UiMode = serde_json::from_str("\"transport\"").unwrap();
+    assert_eq!(legacy_mode, UiMode::Io);
+
+    let default_route = RouteBuilderState::default();
+    assert!(!default_route.source_input.contains("/Volumes/"));
+    assert!(
+        default_route
+            .dest_inputs
+            .iter()
+            .all(|d| !d.contains("/Volumes/"))
+    );
+
+    // [io] canonical section + [transport] backwards-compatible alias + path-aware error
+    let io_cfg = MudroomConfig::from_toml_str(
+        r#"
+        [io]
+        preset = "balanced"
+        threads = 6
+        chunk_size = "2MiB"
+        header_probe_bytes = "512KiB"
+        in_flight_chunks = 7
+        source_concurrency = 5
+        max_ram_bytes = "128MiB"
+        stripe_threshold_bytes = "32MiB"
+        fast_copy = "never"
+        max_mbps = "80MB/s"
+        max_iops = 900
+        "#,
+    )
+    .unwrap();
+    let legacy_cfg = MudroomConfig::from_toml_str(
+        r#"
+        [transport]
+        preset = "balanced"
+        threads = 6
+        chunk_size = "2MiB"
+        header_probe_bytes = "512KiB"
+        in_flight_chunks = 7
+        source_concurrency = 5
+        max_ram_bytes = "128MiB"
+        stripe_threshold_bytes = "32MiB"
+        fast_copy = "never"
+        max_mbps = "80MB/s"
+        max_iops = 900
+        "#,
+    )
+    .unwrap();
+    assert_eq!(io_cfg, legacy_cfg);
+
+    let toml_err = MudroomConfig::from_toml_str("unknown_key = 1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        toml_err.contains("invalid config TOML"),
+        "expected config TOML error, got: {toml_err}"
+    );
+
+    let route = RouteBuilderState::from_mudroom_config(&io_cfg);
+    let preserved = route.to_transport_config().unwrap();
+    assert_eq!(preserved.threads, Some(6));
+    assert_eq!(preserved.chunk_size, 2 << 20);
+    assert_eq!(preserved.header_probe_bytes, 512 << 10);
+    assert_eq!(preserved.in_flight_chunks, 7);
+    assert_eq!(preserved.source_concurrency, Some(5));
+    assert_eq!(preserved.max_ram_bytes, 128 << 20);
+    assert_eq!(preserved.stripe_threshold_bytes, 32 << 20);
+    assert_eq!(preserved.fast_copy, FastCopyMode::Never);
+    assert_eq!(preserved.max_mbps, Some(80));
+    assert_eq!(preserved.max_iops, Some(900));
+
+    // Re-selecting the active preset keeps all overrides intact; switching presets updates
+    // preset-derived fields while preserving user overrides (header_probe_bytes, max_mbps,
+    // max_iops, fast_copy) to match CLI `TuneArgs::apply`.
+    let mut state = UiState::from_route(route, &PreviewBackend::new());
+    assert_eq!(state.ui_mode, UiMode::Io);
+    state.set_preset(ResourcePreset::Balanced);
+    assert_eq!(state.route.to_transport_config().unwrap().threads, Some(6));
+
+    state.set_preset(ResourcePreset::Quiet);
+    let switched = state.route.to_transport_config().unwrap();
+    assert_eq!(switched.preset, ResourcePreset::Quiet);
+    assert_eq!(switched.threads, Some(2));
+    assert_eq!(switched.chunk_size, 256 << 10);
+    assert_eq!(switched.header_probe_bytes, 512 << 10);
+    assert_eq!(switched.fast_copy, FastCopyMode::Never);
+    assert_eq!(switched.max_mbps, Some(80));
+    assert_eq!(switched.max_iops, Some(900));
+}
+
+#[test]
+fn local_backend_search_dsl_parity_and_inline_parse_errors() {
+    use mudroom_catalog::{
+        ActorId, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState, Flag, GpsCoords,
+        HlcClock, LocationBinding, Rating, TagKey, TagPath, TagProvenance, TagValue,
+    };
+    use mudroom_core::{AssetId, RelPath};
+    use mudroom_ui_core::{CatalogOpenRequest, CatalogSearchRequest};
+
+    let tmp = TempDir::new().unwrap();
+    let mut state = CatalogState::new("dsl-parity").unwrap();
+    let actor = ActorId::parse("ui-dsl-test").unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 2_000_000);
+
+    let a1_id = AssetId::from_bytes([0x11; 32]);
+    let a2_id = AssetId::from_bytes([0x22; 32]);
+    let events = vec![
+        CatalogEvent::new(
+            clock.tick(2_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: a1_id,
+                byte_len: Some(25_000_000),
+                format: Some("RAF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_002),
+            CatalogOp::SetRating {
+                asset_id: a1_id,
+                rating: Rating::new(5).unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_003),
+            CatalogOp::SetFlag {
+                asset_id: a1_id,
+                flag: Flag::Pick,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_004),
+            CatalogOp::SetTitle {
+                asset_id: a1_id,
+                title: Some("Mt Fuji Sunrise".to_owned()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_005),
+            CatalogOp::AddTag {
+                asset_id: a1_id,
+                tag: TagPath::parse("Trip|Japan").unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_006),
+            CatalogOp::SetCaptureInfo {
+                asset_id: a1_id,
+                capture_time: Some("2026-12-30T06:15:00Z".to_owned()),
+                camera_make: Some("FUJIFILM".to_owned()),
+                camera_model: Some("X-T5".to_owned()),
+                lens: None,
+                orientation: None,
+                gps: Some(GpsCoords {
+                    latitude: 35.3606,
+                    longitude: 138.7274,
+                    altitude_m: None,
+                }),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_007),
+            CatalogOp::UpsertLocation {
+                asset_id: a1_id,
+                binding: LocationBinding {
+                    endpoint_uri: EndpointUri::parse("file:///photos/raw").unwrap(),
+                    rel_path: RelPath::parse("2026/FUJI_001.RAF").unwrap(),
+                    role: Default::default(),
+                    present: true,
+                    byte_len: Some(25_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_008),
+            CatalogOp::SetTypedTag {
+                asset_id: a1_id,
+                key: TagKey::parse_user("exif|iso").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 400.0,
+                    unit: Some("iso".to_owned()),
+                }),
+                provenance: TagProvenance::Human {
+                    actor_id: actor.clone(),
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_009),
+            CatalogOp::SetTypedTag {
+                asset_id: a1_id,
+                key: TagKey::parse_user("person|alice").unwrap(),
+                value: Some(TagValue::Keyword {
+                    value: "Alice".to_owned(),
+                }),
+                provenance: TagProvenance::Human {
+                    actor_id: actor.clone(),
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_010),
+            CatalogOp::UpsertAsset {
+                asset_id: a2_id,
+                byte_len: Some(30_000_000),
+                format: Some("ARW".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_011),
+            CatalogOp::SetRating {
+                asset_id: a2_id,
+                rating: Rating::new(3).unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_012),
+            CatalogOp::SetTitle {
+                asset_id: a2_id,
+                title: Some("Indoor Portrait".to_owned()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_013),
+            CatalogOp::SetCaptureInfo {
+                asset_id: a2_id,
+                capture_time: Some("2026-12-30T12:00:00Z".to_owned()),
+                camera_make: Some("SONY".to_owned()),
+                camera_model: Some("ILCE-7M4".to_owned()),
+                lens: None,
+                orientation: None,
+                gps: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_014),
+            CatalogOp::UpsertLocation {
+                asset_id: a2_id,
+                binding: LocationBinding {
+                    endpoint_uri: EndpointUri::parse("file:///photos/raw").unwrap(),
+                    rel_path: RelPath::parse("2026/SONY_002.ARW").unwrap(),
+                    role: Default::default(),
+                    present: true,
+                    byte_len: Some(30_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(2_000_015),
+            CatalogOp::SetTypedTag {
+                asset_id: a2_id,
+                key: TagKey::parse_user("exif|iso").unwrap(),
+                value: Some(TagValue::Number {
+                    value: 3200.0,
+                    unit: Some("iso".to_owned()),
+                }),
+                provenance: TagProvenance::Human {
+                    actor_id: actor.clone(),
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    state.apply_events(&events).unwrap();
+
+    let cat_file = tmp.path().join("dsl.mudroom.cat.json");
+    CanonicalCatalogSnapshot::new(state, None)
+        .unwrap()
+        .write_to_file(&cat_file)
+        .unwrap();
+
+    let backend = LocalBackend::new();
+    let cat_handle = backend.catalog_handle();
+    cat_handle
+        .open(&CatalogOpenRequest {
+            catalog_path: cat_file.display().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Full SEARCH_DSL query matching a1 only
+    let resp = cat_handle
+        .search(&CatalogSearchRequest {
+            catalog_path: cat_file.display().to_string(),
+            query: "rating:>=4 flag:pick camera:fuji iso:100..<1600 near:35.3606,138.7274:25km person:Alice"
+                .to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(resp.total, 1);
+    assert_eq!(resp.hits.len(), 1);
+    assert_eq!(resp.hits[0].primary_filename, "FUJI_001.RAF");
+
+    // Boolean OR / NOT works identically to mud catalog search
+    let bool_resp = cat_handle
+        .search(&CatalogSearchRequest {
+            catalog_path: cat_file.display().to_string(),
+            query: "(camera:sony OR camera:fuji) -flag:pick".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(bool_resp.total, 1);
+    assert_eq!(bool_resp.hits[0].primary_filename, "SONY_002.ARW");
+
+    // Invalid DSL returns an actionable parse error instead of 0 hits silently
+    let bad_err = cat_handle
+        .search(&CatalogSearchRequest {
+            catalog_path: cat_file.display().to_string(),
+            query: "rating:>=".to_owned(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        bad_err.contains("query parse error") && bad_err.contains("rating:>="),
+        "expected friendly parse error, got: {bad_err}"
+    );
+
+    // UI state also surfaces live parse errors before dispatch
+    let mut ui = UiState::new(&backend);
+    ui.catalog.catalog_path = cat_file.display().to_string();
+    ui.catalog.query = "(unclosed".to_owned();
+    assert!(ui.catalog.query_parse_error().is_some());
+    assert!(ui.catalog.build_search_request().is_err());
+}

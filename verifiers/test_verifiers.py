@@ -24,8 +24,10 @@ def run_doctor(target_root: pathlib.Path, *extra_args: str) -> subprocess.Comple
 
 def copy_repo_subset(dst: pathlib.Path) -> None:
     """Copies tracked workspace layout (without .git/target) into a temp directory."""
-    for rel in ("Cargo.toml", "LICENSE", "README.md", "install.sh"):
-        shutil.copy2(ROOT / rel, dst / rel)
+    for rel in ("Cargo.toml", "LICENSE", "README.md", "install.sh", "todo.md"):
+        src = ROOT / rel
+        if src.is_file():
+            shutil.copy2(src, dst / rel)
     for folder in ("crates", "docs", "specs", "verifiers", ".github"):
         shutil.copytree(
             ROOT / folder,
@@ -305,6 +307,34 @@ class VerifierDoctorTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("oss-leak-guard", res.stderr)
             self.assertIn("specs/people-search.md", res.stderr)
+
+    def test_unmapped_spec_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mudroom_specs_unmapped_") as tmp:
+            troot = pathlib.Path(tmp)
+            copy_repo_subset(troot)
+            extra_spec = troot / "specs" / "unmapped-spec.md"
+            extra_spec.write_text(
+                "---\n"
+                "title: Unmapped Spec\n"
+                "status: draft\n"
+                "summary: Synthetic unmapped spec for verifier test.\n"
+                "updated: 2026-12-30\n"
+                "---\n\n# Unmapped Spec\n",
+                encoding="utf-8",
+            )
+            rm = troot / "specs" / "README.md"
+            rm.write_text(
+                rm.read_text(encoding="utf-8").replace(
+                    "### `draft`\n",
+                    "### `draft`\n\n| Spec | Summary | Updated |\n|---|---|---|\n"
+                    "| [`unmapped-spec.md`](unmapped-spec.md) | Synthetic unmapped spec for verifier test. | 2026-12-30 |\n",
+                ),
+                encoding="utf-8",
+            )
+            res = run_doctor(troot)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("feature-map-sync", res.stderr)
+            self.assertIn("unmapped spec `specs/unmapped-spec.md`", res.stderr)
 
     def test_install_sh_hermetic(self) -> None:
         res = subprocess.run(
