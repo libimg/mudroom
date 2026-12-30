@@ -129,6 +129,25 @@ impl SeenStore {
         let p = [src.as_str(), key];
         lock(&self.0).execute(q, p).map_err(jerr).map(|_| ())
     }
+    pub fn is_watcher_seeded(&self, watcher_id: &str, src: &EndpointUri) -> Result<bool> {
+        let key = format!("watcher_seeded:{watcher_id}:{}", src.as_str());
+        let c = lock(&self.0);
+        let r: Option<String> = c
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(jerr)?;
+        Ok(r.is_some())
+    }
+    pub fn mark_watcher_seeded(&self, watcher_id: &str, src: &EndpointUri) -> Result<()> {
+        let key = format!("watcher_seeded:{watcher_id}:{}", src.as_str());
+        let c = lock(&self.0);
+        c.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+            [key],
+        )
+        .map_err(jerr)
+        .map(|_| ())
+    }
     pub fn get_transfer(
         &self,
         s: &EndpointUri,

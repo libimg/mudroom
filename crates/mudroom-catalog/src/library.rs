@@ -412,6 +412,15 @@ impl LibraryStore {
         Ok(())
     }
 
+    fn delete_meta(&self, key: &str) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute("DELETE FROM library_meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn library_id(&self) -> Result<String> {
         Ok(self
             .get_meta("library_id")?
@@ -620,6 +629,10 @@ impl LibraryStore {
         tx.execute(
             "DELETE FROM location_index WHERE location_id = ?1",
             [id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM library_meta WHERE key = ?1",
+            [format!("location_listing_etag:{}", id.as_str())],
         )?;
         let n = tx.execute(
             "DELETE FROM location_registry WHERE location_id = ?1",
@@ -1022,8 +1035,9 @@ impl LibraryStore {
         };
 
         let existing = self.list_indexed_files(id)?;
+        let listing_etag_key = format!("location_listing_etag:{}", id.as_str());
         let prev_etag = if opts.use_etag {
-            existing.iter().find_map(|e| e.etag.clone())
+            self.get_meta(&listing_etag_key)?
         } else {
             None
         };
@@ -1094,7 +1108,11 @@ impl LibraryStore {
                     seen_keys.insert(rel.as_str().to_owned());
                     let prev = existing_map.remove(rel.as_str());
                     let unchanged = prev.as_ref().is_some_and(|p| {
-                        p.byte_len == entry.size_bytes && p.mtime_ns == entry.mtime_ns
+                        (entry.size_bytes.is_some()
+                            && entry.mtime_ns.is_some()
+                            && p.byte_len == entry.size_bytes
+                            && p.mtime_ns == entry.mtime_ns)
+                            || (entry.etag.is_some() && p.etag == entry.etag)
                     });
                     let mut asset_id = entry.blake3.or_else(|| {
                         if unchanged {
@@ -1115,7 +1133,7 @@ impl LibraryStore {
                         rel_path: rel,
                         byte_len: entry.size_bytes,
                         mtime_ns: entry.mtime_ns,
-                        etag: etag.clone().or(entry.etag),
+                        etag: entry.etag,
                         asset_id,
                         sidecar_path: prev.as_ref().and_then(|p| p.sidecar_path.clone()),
                         sidecar_blake3: prev.as_ref().and_then(|p| p.sidecar_blake3),
@@ -1127,6 +1145,12 @@ impl LibraryStore {
                 let mut missing_marked = 0usize;
                 for (_, mut old) in existing_map {
                     if !seen_keys.contains(old.rel_path.as_str()) {
+                        if matches!(
+                            old.presence,
+                            LocationPresence::Tombstoned | LocationPresence::PendingUpload
+                        ) {
+                            continue;
+                        }
                         old.presence = if opts.prune_missing {
                             LocationPresence::Tombstoned
                         } else {
@@ -1139,6 +1163,11 @@ impl LibraryStore {
 
                 let scanned_entries = upserts.len().saturating_sub(missing_marked);
                 self.upsert_location(&loc)?;
+                if let Some(ref next_etag) = etag {
+                    self.set_meta(&listing_etag_key, next_etag)?;
+                } else {
+                    self.delete_meta(&listing_etag_key)?;
+                }
                 self.upsert_indexed_files(&upserts)?;
                 let refreshed = self.get_location(id)?.unwrap_or(loc);
                 Ok(ScanLocationReport {
@@ -1155,6 +1184,16 @@ impl LibraryStore {
 
     /// Paginated offline path browser over `location_index` (works even when the `Location` is `Offline`).
     pub fn list_location_index(&self, query: &LocationIndexQuery) -> Result<LocationIndexPage> {
+        fn escape_like(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if matches!(ch, '\\' | '%' | '_') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out
+        }
         let limit = query.limit.clamp(1, 1000);
         let prefix_norm = query
             .prefix
@@ -1167,43 +1206,61 @@ impl LibraryStore {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let all = self.list_indexed_files(&query.location_id)?;
-        let filtered: Vec<IndexedFileRecord> = all
-            .into_iter()
-            .filter(|rec| {
-                if !query.include_tombstoned && rec.presence == LocationPresence::Tombstoned {
-                    return false;
-                }
-                if let Some(pres) = query.presence
-                    && rec.presence != pres
-                {
-                    return false;
-                }
-                if let Some(ref pfx) = prefix_norm {
-                    let s = rec.rel_path.as_str();
-                    if s != pfx && !s.starts_with(&format!("{pfx}/")) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = search_norm {
-                    let path_hit = rec.rel_path.as_str().to_ascii_lowercase().contains(q);
-                    let hash_hit = rec
-                        .asset_id
-                        .is_some_and(|id| id.to_hex().to_ascii_lowercase().contains(q));
-                    if !path_hit && !hash_hit {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
+        let mut clauses = vec!["location_id = ?".to_owned()];
+        let mut args: Vec<rusqlite::types::Value> =
+            vec![query.location_id.as_str().to_owned().into()];
+        if !query.include_tombstoned {
+            clauses.push("presence != 'tombstoned'".to_owned());
+        }
+        if let Some(pres) = query.presence {
+            clauses.push("presence = ?".to_owned());
+            args.push(pres.as_str().to_owned().into());
+        }
+        if let Some(ref pfx) = prefix_norm {
+            clauses.push("(rel_path = ? OR rel_path LIKE ? ESCAPE '\\')".to_owned());
+            args.push(pfx.clone().into());
+            args.push(format!("{}/%", escape_like(pfx)).into());
+        }
+        if let Some(ref q) = search_norm {
+            clauses.push(
+                "(LOWER(rel_path) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(asset_id, '')) LIKE ? ESCAPE '\\')"
+                    .to_owned(),
+            );
+            let pat = format!("%{}%", escape_like(q));
+            args.push(pat.clone().into());
+            args.push(pat.into());
+        }
+        let where_sql = clauses.join(" AND ");
 
-        let total = filtered.len();
-        let entries = filtered
-            .into_iter()
-            .skip(query.offset)
-            .take(limit)
-            .collect();
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count_sql = format!("SELECT COUNT(*) FROM location_index WHERE {where_sql}");
+        let total_i64: i64 =
+            guard.query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| {
+                r.get(0)
+            })?;
+        let total = usize::try_from(total_i64).unwrap_or(0);
+
+        let page_sql = format!(
+            "SELECT location_id, rel_path, byte_len, mtime_ns, etag, asset_id, sidecar_path, \
+             sidecar_blake3, presence, last_seen_ms \
+             FROM location_index WHERE {where_sql} ORDER BY rel_path ASC LIMIT ? OFFSET ?"
+        );
+        let mut page_args = args;
+        page_args.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        page_args.push(i64::try_from(query.offset).unwrap_or(i64::MAX).into());
+
+        let mut stmt = guard.prepare(&page_sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(page_args.iter()),
+            decode_indexed_file_row,
+        )?;
+        let mut entries = Vec::new();
+        for r in rows {
+            entries.push(r??);
+        }
         Ok(LocationIndexPage {
             location_id: query.location_id.clone(),
             total,
@@ -1235,7 +1292,7 @@ impl LibraryStore {
 
         let mut matched_old_uris: Vec<(String, String)> =
             vec![(from_norm.clone(), to_norm.clone())];
-        let mut locations_rebound = 0usize;
+        let mut updated_locs: Vec<LocationRecord> = Vec::new();
         for mut loc in self.list_locations()? {
             let vol_matches = vol_norm.is_some()
                 && loc
@@ -1252,17 +1309,25 @@ impl LibraryStore {
             let new_ep = EndpointUri::parse(&new_uri)
                 .map_err(|e| CatalogError::invalid_field("to_prefix", e.to_string()))?;
             loc.redacted_uri = redact_uri_credentials(new_ep.as_str());
-            loc.kind = LocationKind::from_scheme(new_ep.scheme());
+            if !(loc.kind == LocationKind::RemovableMedia
+                && new_ep.scheme() == EndpointScheme::File)
+            {
+                loc.kind = LocationKind::from_scheme(new_ep.scheme());
+            }
             if let Some(ref v) = vol_norm {
                 loc.volume_identity = Some(v.clone());
             } else if let Some(ref cur_v) = loc.volume_identity {
                 loc.volume_identity = normalize_volume_identity(cur_v);
             }
-            self.upsert_location(&loc)?;
-            locations_rebound += 1;
             if old_uri != loc.redacted_uri {
-                matched_old_uris.push((old_uri.trim_end_matches('/').to_owned(), loc.redacted_uri));
+                let old_key = if old_uri == "file:///" {
+                    old_uri
+                } else {
+                    old_uri.trim_end_matches('/').to_owned()
+                };
+                matched_old_uris.push((old_key, loc.redacted_uri.clone()));
             }
+            updated_locs.push(loc);
         }
 
         let mut rebind_events = Vec::new();
@@ -1285,6 +1350,9 @@ impl LibraryStore {
                 let Some((cur_ep, cur_rel)) = new_ep_rel else {
                     continue;
                 };
+                if cur_ep == binding.endpoint_uri && cur_rel == binding.rel_path {
+                    continue;
+                }
                 if opts.verify && cur_ep.scheme() == EndpointScheme::File {
                     let base = PathBuf::from(cur_ep.file_path_str()?);
                     let target_file = join_rel_path(&base, &cur_rel);
@@ -1310,7 +1378,9 @@ impl LibraryStore {
                 let mut new_binding = binding.clone();
                 new_binding.endpoint_uri = cur_ep;
                 new_binding.rel_path = cur_rel;
-                new_binding.present = true;
+                if opts.verify {
+                    new_binding.present = true;
+                }
 
                 let rem_ev = make_event(
                     &mut clock,
@@ -1338,6 +1408,13 @@ impl LibraryStore {
             for ev in &rebind_events {
                 working_state.apply_event(ev)?;
             }
+        }
+        let locations_rebound = updated_locs.len();
+        for loc in &updated_locs {
+            self.upsert_location(loc)?;
+            self.delete_meta(&format!("location_listing_etag:{}", loc.id.as_str()))?;
+        }
+        if !rebind_events.is_empty() {
             self.append_events(&rebind_events)?;
         }
 
@@ -1692,10 +1769,13 @@ impl LibraryStore {
                         Err(err) => {
                             let msg = redact_uri_credentials(&err.to_string());
                             let ahead_events = self
-                                .pull_events_since(&rec.remote_watermarks)?
-                                .into_iter()
-                                .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
-                                .count();
+                                .pull_events_since(&rec.remote_watermarks)
+                                .map(|evs| {
+                                    evs.into_iter()
+                                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                                        .count()
+                                })
+                                .unwrap_or(0);
                             out.push(RepoSyncStatus {
                                 remote_name: r.name.clone(),
                                 redacted_uri: r.redacted_uri.clone(),
@@ -1711,39 +1791,67 @@ impl LibraryStore {
                         }
                     };
 
-                    let ahead_events = self
-                        .pull_events_since(&remote_state.actor_watermarks)?
-                        .into_iter()
-                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
-                        .count();
-                    let behind_events = remote_store
-                        .pull_events_since(&local_state.actor_watermarks)?
-                        .len();
-                    let health = match (ahead_events, behind_events) {
-                        (0, 0) => SyncHealth::Synced,
-                        (_, 0) => SyncHealth::Ahead,
-                        (0, _) => SyncHealth::Behind,
-                        (_, _) => SyncHealth::Diverged,
-                    };
-                    out.push(RepoSyncStatus {
-                        remote_name: r.name.clone(),
-                        redacted_uri: r.redacted_uri.clone(),
-                        role: r.role,
-                        auto_sync: r.auto_sync,
-                        ahead_events,
-                        behind_events,
-                        health,
-                        last_synced_ms: rec.last_synced_ms,
-                        error: None,
-                    });
+                    let ahead_res = self.pull_events_since(&remote_state.actor_watermarks);
+                    let behind_res = remote_store.pull_events_since(&local_state.actor_watermarks);
+                    match (ahead_res, behind_res) {
+                        (Ok(ahead_vec), Ok(behind_vec)) => {
+                            let ahead_events = ahead_vec
+                                .into_iter()
+                                .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                                .count();
+                            let behind_events = behind_vec.len();
+                            let health = match (ahead_events, behind_events) {
+                                (0, 0) => SyncHealth::Synced,
+                                (_, 0) => SyncHealth::Ahead,
+                                (0, _) => SyncHealth::Behind,
+                                (_, _) => SyncHealth::Diverged,
+                            };
+                            out.push(RepoSyncStatus {
+                                remote_name: r.name.clone(),
+                                redacted_uri: r.redacted_uri.clone(),
+                                role: r.role,
+                                auto_sync: r.auto_sync,
+                                ahead_events,
+                                behind_events,
+                                health,
+                                last_synced_ms: rec.last_synced_ms,
+                                error: None,
+                            });
+                        }
+                        (Err(err), _) | (_, Err(err)) => {
+                            let msg = redact_uri_credentials(&err.to_string());
+                            let ahead_events = self
+                                .pull_events_since(&rec.remote_watermarks)
+                                .map(|evs| {
+                                    evs.into_iter()
+                                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            out.push(RepoSyncStatus {
+                                remote_name: r.name.clone(),
+                                redacted_uri: r.redacted_uri.clone(),
+                                role: r.role,
+                                auto_sync: r.auto_sync,
+                                ahead_events,
+                                behind_events: 0,
+                                health: classify_sync_error(&msg),
+                                last_synced_ms: rec.last_synced_ms,
+                                error: Some(msg),
+                            });
+                        }
+                    }
                 }
                 Err(err) => {
                     let msg = redact_uri_credentials(&err.to_string());
                     let ahead_events = self
-                        .pull_events_since(&rec.remote_watermarks)?
-                        .into_iter()
-                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
-                        .count();
+                        .pull_events_since(&rec.remote_watermarks)
+                        .map(|evs| {
+                            evs.into_iter()
+                                .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                                .count()
+                        })
+                        .unwrap_or(0);
                     out.push(RepoSyncStatus {
                         remote_name: r.name.clone(),
                         redacted_uri: r.redacted_uri.clone(),

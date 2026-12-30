@@ -15,8 +15,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    CommitOutcome, DestEndpoint, SourceEndpoint, TransportEngine, hash_file, io_err, lock,
-    now_unix_ns,
+    CommitOutcome, DestEndpoint, SourceEndpoint, TransportEngine, io_err, lock, now_unix_ns,
 };
 
 const CACHE_SCHEMA: &str = "
@@ -28,10 +27,11 @@ CREATE TABLE IF NOT EXISTS read_through_cache (
     pinned INTEGER NOT NULL DEFAULT 0,
     cached_at_ms INTEGER NOT NULL,
     last_accessed_ms INTEGER NOT NULL,
+    access_seq INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (asset_id, tier)
 );
 CREATE INDEX IF NOT EXISTS idx_cache_lru
-    ON read_through_cache (pinned, last_accessed_ms ASC, cached_at_ms ASC);
+    ON read_through_cache (pinned, access_seq ASC, last_accessed_ms ASC, cached_at_ms ASC);
 CREATE TABLE IF NOT EXISTS wal_upload_queue (
     id TEXT PRIMARY KEY,
     source_path TEXT NOT NULL,
@@ -49,6 +49,40 @@ CREATE TABLE IF NOT EXISTS wal_upload_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_wal_upload_status
     ON wal_upload_queue (status, created_at_ms ASC);";
+
+fn ensure_cache_schema_on(conn: &Connection) -> Result<()> {
+    conn.execute_batch(CACHE_SCHEMA).map_err(cerr)?;
+    let has_seq: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(read_through_cache)")
+            .map_err(cerr)?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(cerr)?;
+        let mut found = false;
+        for c in cols {
+            if c.map_err(cerr)? == "access_seq" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_seq {
+        conn.execute(
+            "ALTER TABLE read_through_cache ADD COLUMN access_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(cerr)?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cache_lru \
+             ON read_through_cache (pinned, access_seq ASC, last_accessed_ms ASC, cached_at_ms ASC)",
+            [],
+        )
+        .map_err(cerr)?;
+    }
+    Ok(())
+}
 
 fn cerr(e: impl std::fmt::Display) -> TransferError {
     TransferError::Journal(e.to_string())
@@ -144,7 +178,7 @@ impl ReadThroughMediaCache {
         fs::create_dir_all(&root).map_err(|e| io_err("create cache root", e))?;
         {
             let guard = lock(&conn);
-            guard.execute_batch(CACHE_SCHEMA).map_err(cerr)?;
+            ensure_cache_schema_on(&guard)?;
         }
         Ok(Self {
             cache_root: root,
@@ -178,6 +212,58 @@ impl ReadThroughMediaCache {
             .join(format!("{hex}.{}", tier.ext()))
     }
 
+    fn next_access_seq(conn: &Connection) -> Result<i64> {
+        let cur: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(access_seq), 0) FROM read_through_cache",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(cerr)?;
+        Ok(cur.saturating_add(1))
+    }
+
+    fn pinned_bytes_for_insert(&self, exclude: (AssetId, CacheTier)) -> Result<u64> {
+        let guard = lock(&self.conn);
+        let mut stmt = guard
+            .prepare("SELECT asset_id, tier, byte_len FROM read_through_cache WHERE pinned != 0")
+            .map_err(cerr)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(cerr)?;
+        let ex_hex = exclude.0.to_hex();
+        let ex_tier = exclude.1.as_str();
+        let mut sum = 0u64;
+        for row in rows {
+            let (aid, t, bl) = row.map_err(cerr)?;
+            if aid == ex_hex && t == ex_tier {
+                continue;
+            }
+            sum = sum.saturating_add(u64::try_from(bl).unwrap_or(0));
+        }
+        Ok(sum)
+    }
+
+    fn checked_slot_unlink_path(
+        &self,
+        asset_id: AssetId,
+        tier: CacheTier,
+        stored_path: &str,
+    ) -> Option<PathBuf> {
+        let expected = self.slot_path(asset_id, tier);
+        if expected.starts_with(&self.cache_root) && Path::new(stored_path) == expected.as_path() {
+            Some(expected)
+        } else {
+            None
+        }
+    }
+
     pub fn get(&self, asset_id: AssetId, tier: CacheTier) -> Result<Option<(PathBuf, u64)>> {
         let guard = lock(&self.conn);
         let row: Option<(String, i64)> = guard
@@ -192,18 +278,22 @@ impl ReadThroughMediaCache {
             return Ok(None);
         };
         let path = PathBuf::from(&path_str);
-        if !path.is_file() {
-            let _ = guard.execute(
-                "DELETE FROM read_through_cache WHERE asset_id = ?1 AND tier = ?2",
-                params![asset_id.to_hex(), tier.as_str()],
-            );
+        if !path.starts_with(&self.cache_root) || !path.is_file() {
+            if !path.is_file() {
+                let _ = guard.execute(
+                    "DELETE FROM read_through_cache WHERE asset_id = ?1 AND tier = ?2",
+                    params![asset_id.to_hex(), tier.as_str()],
+                );
+            }
             return Ok(None);
         }
         let ts = now_ms();
+        let seq = Self::next_access_seq(&guard)?;
         guard
             .execute(
-                "UPDATE read_through_cache SET last_accessed_ms = ?1 WHERE asset_id = ?2 AND tier = ?3",
-                params![ts, asset_id.to_hex(), tier.as_str()],
+                "UPDATE read_through_cache SET last_accessed_ms = ?1, access_seq = ?2 \
+                 WHERE asset_id = ?3 AND tier = ?4",
+                params![ts, seq, asset_id.to_hex(), tier.as_str()],
             )
             .map_err(cerr)?;
         Ok(Some((path, u64::try_from(byte_len).unwrap_or(0))))
@@ -224,6 +314,16 @@ impl ReadThroughMediaCache {
                 )));
             }
         }
+        let len = bytes.len() as u64;
+        if !pin {
+            let pinned = self.pinned_bytes_for_insert((asset_id, tier))?;
+            if pinned.saturating_add(len) > self.max_bytes {
+                return Err(TransferError::InvalidConfig(format!(
+                    "cache entry ({len}B) exceeds remaining unpinned budget ({}B)",
+                    self.max_bytes.saturating_sub(pinned)
+                )));
+            }
+        }
         let dest = self.slot_path(asset_id, tier);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| io_err("create cache bucket dir", e))?;
@@ -236,19 +336,20 @@ impl ReadThroughMediaCache {
             .map_err(|e| io_err("cache persist", e.error))?;
 
         let ts = now_ms();
-        let len = bytes.len() as u64;
         {
             let guard = lock(&self.conn);
+            let seq = Self::next_access_seq(&guard)?;
             guard
                 .execute(
                     "INSERT INTO read_through_cache \
-                     (asset_id, tier, byte_len, cache_path, pinned, cached_at_ms, last_accessed_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                     (asset_id, tier, byte_len, cache_path, pinned, cached_at_ms, last_accessed_ms, access_seq) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                      ON CONFLICT(asset_id, tier) DO UPDATE SET \
                        byte_len = excluded.byte_len, \
                        cache_path = excluded.cache_path, \
                        pinned = MAX(read_through_cache.pinned, excluded.pinned), \
-                       last_accessed_ms = excluded.last_accessed_ms",
+                       last_accessed_ms = excluded.last_accessed_ms, \
+                       access_seq = excluded.access_seq",
                     params![
                         asset_id.to_hex(),
                         tier.as_str(),
@@ -257,11 +358,12 @@ impl ReadThroughMediaCache {
                         i64::from(pin),
                         ts,
                         ts,
+                        seq,
                     ],
                 )
                 .map_err(cerr)?;
         }
-        self.prune_to_budget()?;
+        self.prune_excluding(self.max_bytes, Some((asset_id, tier)))?;
         Ok(dest)
     }
 
@@ -270,7 +372,6 @@ impl ReadThroughMediaCache {
         asset_id: AssetId,
         tier: CacheTier,
         sources: &[CacheSourceCandidate],
-        _engine: Option<&TransportEngine>,
     ) -> Result<CacheFetchOutcome> {
         if let Some((path, bytes)) = self.get(asset_id, tier)? {
             return Ok(CacheFetchOutcome::Hit { path, bytes });
@@ -327,20 +428,29 @@ impl ReadThroughMediaCache {
                     )));
                 }
             }
+            let pinned = self.pinned_bytes_for_insert((asset_id, tier))?;
+            if pinned.saturating_add(total) > self.max_bytes {
+                return Err(TransferError::InvalidConfig(format!(
+                    "cache entry ({total}B) exceeds remaining unpinned budget ({}B)",
+                    self.max_bytes.saturating_sub(pinned)
+                )));
+            }
             tmp.persist(&dest)
                 .map_err(|e| io_err("cache persist", e.error))?;
             let ts = now_ms();
             {
                 let guard = lock(&self.conn);
+                let seq = Self::next_access_seq(&guard)?;
                 guard
                     .execute(
                         "INSERT INTO read_through_cache \
-                         (asset_id, tier, byte_len, cache_path, pinned, cached_at_ms, last_accessed_ms) \
-                         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6) \
+                         (asset_id, tier, byte_len, cache_path, pinned, cached_at_ms, last_accessed_ms, access_seq) \
+                         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7) \
                          ON CONFLICT(asset_id, tier) DO UPDATE SET \
                            byte_len = excluded.byte_len, \
                            cache_path = excluded.cache_path, \
-                           last_accessed_ms = excluded.last_accessed_ms",
+                           last_accessed_ms = excluded.last_accessed_ms, \
+                           access_seq = excluded.access_seq",
                         params![
                             asset_id.to_hex(),
                             tier.as_str(),
@@ -348,11 +458,12 @@ impl ReadThroughMediaCache {
                             dest.to_string_lossy().as_ref(),
                             ts,
                             ts,
+                            seq,
                         ],
                     )
                     .map_err(cerr)?;
             }
-            self.prune_to_budget()?;
+            self.prune_excluding(self.max_bytes, Some((asset_id, tier)))?;
             return Ok(CacheFetchOutcome::Fetched {
                 path: dest,
                 bytes: total,
@@ -430,16 +541,26 @@ impl ReadThroughMediaCache {
             out
         };
         let mut freed = 0u64;
+        let mut to_unlink = Vec::new();
         for (tier_str, bytes, path) in rows {
+            let parsed_tier: CacheTier = tier_str.parse()?;
+            let Some(safe_path) = self.checked_slot_unlink_path(asset_id, parsed_tier, &path)
+            else {
+                continue;
+            };
             tx.execute(
                 "DELETE FROM read_through_cache WHERE asset_id = ?1 AND tier = ?2",
                 params![asset_id.to_hex(), tier_str],
             )
             .map_err(cerr)?;
-            let _ = fs::remove_file(path);
+            to_unlink.push(safe_path);
             freed = freed.saturating_add(u64::try_from(bytes).unwrap_or(0));
         }
         tx.commit().map_err(cerr)?;
+        drop(guard);
+        for p in to_unlink {
+            let _ = fs::remove_file(p);
+        }
         Ok(freed)
     }
 
@@ -448,6 +569,14 @@ impl ReadThroughMediaCache {
     }
 
     pub fn prune(&self, target_max_bytes: u64) -> Result<CachePruneReport> {
+        self.prune_excluding(target_max_bytes, None)
+    }
+
+    fn prune_excluding(
+        &self,
+        target_max_bytes: u64,
+        exclude: Option<(AssetId, CacheTier)>,
+    ) -> Result<CachePruneReport> {
         let mut guard = lock(&self.conn);
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -457,7 +586,7 @@ impl ReadThroughMediaCache {
                 .prepare(
                     "SELECT asset_id, tier, byte_len, cache_path, pinned \
                      FROM read_through_cache \
-                     ORDER BY pinned ASC, last_accessed_ms ASC, cached_at_ms ASC, asset_id ASC",
+                     ORDER BY pinned ASC, access_seq ASC, last_accessed_ms ASC, cached_at_ms ASC, asset_id ASC",
                 )
                 .map_err(cerr)?;
             let rs = stmt
@@ -472,15 +601,21 @@ impl ReadThroughMediaCache {
             out
         };
 
-        let mut total_bytes: u64 = rows.iter().map(|r| u64::try_from(r.2).unwrap_or(0)).sum();
+        let mut total_bytes: u64 = rows
+            .iter()
+            .map(|r| u64::try_from(r.2).unwrap_or(0))
+            .fold(0u64, u64::saturating_add);
         let pinned_bytes_retained: u64 = rows
             .iter()
             .filter(|r| r.4 != 0)
             .map(|r| u64::try_from(r.2).unwrap_or(0))
-            .sum();
+            .fold(0u64, u64::saturating_add);
 
         let mut evicted_entries = 0usize;
         let mut freed_bytes = 0u64;
+        let mut to_unlink = Vec::new();
+        let ex_hex = exclude.as_ref().map(|(a, _)| a.to_hex());
+        let ex_tier = exclude.as_ref().map(|(_, t)| t.as_str());
 
         for (aid, tier_str, byte_len, path, pinned) in rows {
             if total_bytes <= target_max_bytes {
@@ -489,18 +624,35 @@ impl ReadThroughMediaCache {
             if pinned != 0 {
                 continue;
             }
+            if ex_hex.as_deref() == Some(aid.as_str()) && ex_tier == Some(tier_str.as_str()) {
+                continue;
+            }
+            let Ok(parsed_aid) = AssetId::from_hex(&aid) else {
+                continue;
+            };
+            let Ok(parsed_tier) = tier_str.parse::<CacheTier>() else {
+                continue;
+            };
+            let Some(safe_path) = self.checked_slot_unlink_path(parsed_aid, parsed_tier, &path)
+            else {
+                continue;
+            };
             let b = u64::try_from(byte_len).unwrap_or(0);
             tx.execute(
                 "DELETE FROM read_through_cache WHERE asset_id = ?1 AND tier = ?2",
                 params![aid, tier_str],
             )
             .map_err(cerr)?;
-            let _ = fs::remove_file(path);
+            to_unlink.push(safe_path);
             total_bytes = total_bytes.saturating_sub(b);
             freed_bytes = freed_bytes.saturating_add(b);
             evicted_entries += 1;
         }
         tx.commit().map_err(cerr)?;
+        drop(guard);
+        for p in to_unlink {
+            let _ = fs::remove_file(p);
+        }
         Ok(CachePruneReport {
             evicted_entries,
             freed_bytes,
@@ -692,7 +844,7 @@ impl WalUploadQueue {
     }
 
     pub fn init_schema_on(c: &Connection) -> Result<()> {
-        c.execute_batch(CACHE_SCHEMA).map_err(cerr)
+        ensure_cache_schema_on(c)
     }
 
     pub fn enqueue(&self, req: EnqueueWalUpload) -> Result<WalUploadRecord> {
@@ -903,10 +1055,28 @@ fn upload_one_wal(
             rec.source_path
         )));
     }
-    let (digest, total) = hash_file(src_path).map_err(|e| io_err("hash wal source", e))?;
+    let dest = dest_opener(&rec.dest_uri)?;
+    let cancel = engine.cancel_token();
+    let mut sink = dest.open_staged_with(&rec.dest_key, true, Some(&cancel))?;
+    let mut f = fs::File::open(src_path).map_err(|e| io_err("open wal source", e))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| io_err("read wal source", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+        sink.write_chunk(&buf[..n])
+            .map_err(|e| crate::img_err("wal write chunk", e))?;
+    }
+    let digest = AssetId(hasher.finalize());
     if let Some(exp_len) = rec.expected_bytes
         && exp_len != total
     {
+        sink.abort();
         return Err(TransferError::SizeMismatch(format!(
             "{}: expected {exp_len}, got {total}",
             rec.source_path
@@ -915,30 +1085,31 @@ fn upload_one_wal(
     if let Some(exp_hash) = rec.expected_blake3
         && exp_hash != digest
     {
+        sink.abort();
         return Err(TransferError::DigestMismatch(format!(
             "{}: expected {exp_hash}, got {digest}",
             rec.source_path
         )));
     }
-    let dest = dest_opener(&rec.dest_uri)?;
-    let cancel = engine.cancel_token();
-    let mut sink = dest.open_staged_with(&rec.dest_key, true, Some(&cancel))?;
-    let mut f = fs::File::open(src_path).map_err(|e| io_err("open wal source", e))?;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| io_err("read wal source", e))?;
-        if n == 0 {
-            break;
-        }
-        sink.write_chunk(&buf[..n])
-            .map_err(|e| crate::img_err("wal write chunk", e))?;
-    }
     sink.finish()
         .map_err(|e| crate::img_err("wal finish sink", e))?;
     match sink.commit(&rec.dest_key, total, digest, rec.collision)? {
         CommitOutcome::Committed(committed_key, bytes) => {
-            if let Some(meta) = dest.stat(&committed_key)?
-                && let Some(got_b3) = meta.blake3
+            let meta = dest.stat(&committed_key)?.ok_or_else(|| {
+                TransferError::NotFound(format!(
+                    "wal dest verify {}: missing after commit",
+                    committed_key
+                ))
+            })?;
+            if let Some(sz) = meta.size_bytes
+                && sz != total
+            {
+                return Err(TransferError::SizeMismatch(format!(
+                    "wal dest verify {}: expected {total}, got {sz}",
+                    committed_key
+                )));
+            }
+            if let Some(got_b3) = meta.blake3
                 && got_b3 != digest
             {
                 return Err(TransferError::DigestMismatch(format!(

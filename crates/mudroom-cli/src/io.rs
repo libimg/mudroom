@@ -286,31 +286,32 @@ fn resolve_endpoints(c: &Common) -> Result<(Vec<String>, Vec<String>)> {
     Ok((srcs, dests))
 }
 
-fn check_azure_accounts_multi(
-    az: &AzureConfig,
+fn check_cross_origin_endpoints(
+    cfg: &MudroomConfig,
     srcs: &[EndpointUri],
     ds: &[EndpointUri],
 ) -> Result<()> {
-    if az.anonymous {
-        return Ok(());
+    let all: Vec<EndpointUri> = srcs.iter().chain(ds).cloned().collect();
+    if let Some((first, rest)) = all.split_first() {
+        crate::check_azure_accounts(&cfg.cloud.azure, first, rest)?;
     }
-    let accts: BTreeSet<_> = srcs
-        .iter()
-        .chain(ds)
-        .filter(|u| u.scheme() == EndpointScheme::Az)
-        .filter_map(|u| u.cloud_location().ok()?.account)
-        .collect();
-    if accts.len() <= 1 {
-        return Ok(());
+    if cfg.nas.sftp.password_env.is_some() {
+        let sftp_origins: BTreeSet<_> = all
+            .iter()
+            .filter_map(|u| u.nas_origin().filter(|o| o.0 == EndpointScheme::Sftp))
+            .collect();
+        if sftp_origins.len() > 1 {
+            bail!("refusing --sftp-password-env across distinct SFTP origins");
+        }
     }
-    let has = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
-    let rt = az
-        .oauth
-        .refresh_token_env
-        .as_deref()
-        .unwrap_or(mudroom_io::cloud::azure::AZURE_OAUTH_DEFAULTS.refresh_token_env);
-    if !has(&az.token_env) && !has(rt) {
-        bail!("refusing shared Azure SAS/SharedKey credentials across distinct Azure accounts");
+    if cfg.nas.smb.password_env.is_some() {
+        let smb_origins: BTreeSet<_> = all
+            .iter()
+            .filter_map(|u| u.nas_origin().filter(|o| o.0 == EndpointScheme::Smb))
+            .collect();
+        if smb_origins.len() > 1 {
+            bail!("refusing --smb-password-env across distinct SMB origins");
+        }
     }
     Ok(())
 }
@@ -338,7 +339,10 @@ impl Session {
             .iter()
             .map(|d| parse_uri(d))
             .collect::<Result<_>>()?;
-        check_azure_accounts_multi(&cfg.cloud.azure, &srcs, &dests)?;
+        let all_uris: Vec<_> = srcs.iter().chain(&dests).cloned().collect();
+        if let Some((first, rest)) = all_uris.split_first() {
+            crate::check_azure_accounts(&cfg.cloud.azure, first, rest)?;
+        }
         let (src_http, dst_http) = http_cfgs(c, &srcs, &dests)?;
         let (src_nas, dst_nas) = nas_cfgs(c, &cfg.nas, &srcs, &dests)?;
 
@@ -427,13 +431,22 @@ fn http_cfgs(
     ss: &[EndpointUri],
     ds: &[EndpointUri],
 ) -> Result<(HttpConfig, HttpConfig)> {
+    let s_orig: BTreeSet<_> = ss.iter().filter_map(EndpointUri::http_origin).collect();
     let d_orig: BTreeSet<_> = ds.iter().filter_map(EndpointUri::http_origin).collect();
     if c.bearer_token_env.is_some() {
-        let mut all = d_orig.clone();
-        all.extend(ss.iter().filter_map(EndpointUri::http_origin));
+        let mut all = BTreeSet::new();
+        if c.source_bearer_token_env.is_none() {
+            all.extend(s_orig.iter().cloned());
+        }
+        if c.dest_bearer_token_env.is_none() {
+            all.extend(d_orig.iter().cloned());
+        }
         if all.len() > 1 {
             bail!("refusing --bearer-token-env across distinct HTTP origins");
         }
+    }
+    if c.source_bearer_token_env.is_some() && s_orig.len() > 1 {
+        bail!("refusing --source-bearer-token-env across distinct HTTP source origins");
     }
     if c.dest_bearer_token_env.is_some() && d_orig.len() > 1 {
         bail!("refusing --dest-bearer-token-env across distinct HTTP destination origins");
@@ -453,11 +466,12 @@ fn split_nas_pw(
     ds: &[EndpointUri],
 ) -> Result<(Option<String>, Option<String>)> {
     let orig = |u: &EndpointUri| u.nas_origin().filter(|o| o.0 == scheme);
+    let s_orig: BTreeSet<_> = ss.iter().filter_map(orig).collect();
     let d_orig: BTreeSet<_> = ds.iter().filter_map(orig).collect();
     if shared.is_some() {
         let mut all = BTreeSet::new();
         if src_ov.is_none() {
-            all.extend(ss.iter().filter_map(orig));
+            all.extend(s_orig.iter().cloned());
         }
         if dst_ov.is_none() {
             all.extend(d_orig.iter().cloned());
@@ -465,6 +479,9 @@ fn split_nas_pw(
         if all.len() > 1 {
             bail!("refusing --{flag} across distinct {label} origins");
         }
+    }
+    if src_ov.is_some() && s_orig.len() > 1 {
+        bail!("refusing --source-{flag} across distinct {label} source origins");
     }
     if dst_ov.is_some() && d_orig.len() > 1 {
         bail!("refusing --dest-{flag} across distinct {label} destination origins");
@@ -1170,22 +1187,33 @@ fn cmd_locations(a: LocationsArgs, j: bool) -> Result<()> {
                 Some(raw) => LocationId::parse(&raw)?,
                 None => LocationId::from_uri(&ep),
             };
-            let now_ms = now_unix_ns() / 1_000_000;
+            let existing = lib.get_location(&loc_id)?;
             let rec = LocationRecord {
                 id: loc_id.clone(),
                 name,
-                kind: kind.unwrap_or_else(|| LocationKind::from_scheme(ep.scheme())),
+                kind: kind
+                    .or_else(|| existing.as_ref().map(|e| e.kind))
+                    .unwrap_or_else(|| LocationKind::from_scheme(ep.scheme())),
                 redacted_uri: redact_uri_credentials(ep.as_str()),
-                volume_identity: volume_id.as_deref().and_then(normalize_volume_identity),
-                role: role.unwrap_or_default(),
-                auth_binding,
-                reachability: ReachabilityState::Offline {
-                    last_seen_ms: None,
-                    reason: "registered; not yet probed".to_owned(),
-                },
-                last_online_ms: None,
-                indexed_file_count: 0,
-                indexed_total_bytes: 0,
+                volume_identity: volume_id
+                    .as_deref()
+                    .and_then(normalize_volume_identity)
+                    .or_else(|| existing.as_ref().and_then(|e| e.volume_identity.clone())),
+                role: role
+                    .or_else(|| existing.as_ref().map(|e| e.role))
+                    .unwrap_or_default(),
+                auth_binding: auth_binding
+                    .or_else(|| existing.as_ref().and_then(|e| e.auth_binding.clone())),
+                reachability: existing.as_ref().map_or_else(
+                    || ReachabilityState::Offline {
+                        last_seen_ms: None,
+                        reason: "registered; not yet probed".to_owned(),
+                    },
+                    |e| e.reachability.clone(),
+                ),
+                last_online_ms: existing.as_ref().and_then(|e| e.last_online_ms),
+                indexed_file_count: existing.as_ref().map_or(0, |e| e.indexed_file_count),
+                indexed_total_bytes: existing.as_ref().map_or(0, |e| e.indexed_total_bytes),
             };
             lib.upsert_location(&rec)?;
             let final_rec = if probe {
@@ -1193,7 +1221,6 @@ fn cmd_locations(a: LocationsArgs, j: bool) -> Result<()> {
             } else {
                 lib.get_location(&loc_id)?.unwrap_or(rec)
             };
-            let _ = now_ms;
             emit(j, &final_rec, || {
                 println!(
                     "added {} ({}) [{}]",
@@ -1420,8 +1447,26 @@ fn cmd_persisted_watcher(a: PersistedWatcherArgs, j: bool) -> Result<()> {
             let spec = lib
                 .get_watcher_spec(&wid)?
                 .with_context(|| format!("watcher '{wid}' not found"))?;
-            let mut src_inputs = Vec::with_capacity(spec.sources.len());
+            let mut src_locs = Vec::with_capacity(spec.sources.len());
+            let mut src_uris = Vec::with_capacity(spec.sources.len());
             for ws in &spec.sources {
+                let loc = lib
+                    .get_location(&ws.location_id)?
+                    .with_context(|| format!("source location '{}' not found", ws.location_id))?;
+                src_uris.push(EndpointUri::parse(&loc.redacted_uri)?);
+                src_locs.push((ws, loc));
+            }
+            let mut dest_uris = Vec::with_capacity(spec.dest_location_ids.len());
+            for did in &spec.dest_location_ids {
+                let loc = lib
+                    .get_location(did)?
+                    .with_context(|| format!("destination location '{did}' not found"))?;
+                dest_uris.push(EndpointUri::parse(&loc.redacted_uri)?);
+            }
+            check_cross_origin_endpoints(&cfg, &src_uris, &dest_uris)?;
+
+            let mut src_inputs = Vec::with_capacity(src_locs.len());
+            for (ws, _) in &src_locs {
                 let probed = lib.probe_location_presence(&ws.location_id, &cfg)?;
                 let online = matches!(probed.reachability, ReachabilityState::Online { .. });
                 let ep = if online {
@@ -1437,29 +1482,29 @@ fn cmd_persisted_watcher(a: PersistedWatcherArgs, j: bool) -> Result<()> {
                     endpoint: ep,
                 });
             }
-            let mut dest_eps = Vec::with_capacity(spec.dest_location_ids.len());
-            for did in &spec.dest_location_ids {
-                let loc = lib
-                    .get_location(did)?
-                    .with_context(|| format!("destination location '{did}' not found"))?;
-                let uri = EndpointUri::parse(&loc.redacted_uri)?;
-                dest_eps.push(open_dest_with(
-                    &uri,
-                    &HttpConfig::default(),
-                    &cfg.cloud,
-                    &cfg.nas,
-                )?);
+            let mut dest_eps = Vec::new();
+            if spec.filter_mode == IngestFilterMode::Immediate {
+                for uri in &dest_uris {
+                    dest_eps.push(open_dest_with(
+                        uri,
+                        &HttpConfig::default(),
+                        &cfg.cloud,
+                        &cfg.nas,
+                    )?);
+                }
             }
-            let mut eng = TransportEngine::new(
-                spec.resource_preset.config(),
-                Some(lib.seen_store().clone()),
-            )?;
+            let mut tcfg = spec.resource_preset.config();
+            tcfg.header_probe_bytes = cfg.transport.header_probe_bytes;
+            tcfg.max_mbps = cfg.transport.max_mbps;
+            tcfg.max_iops = cfg.transport.max_iops;
+            tcfg.fast_copy = cfg.transport.fast_copy;
+            let mut eng = TransportEngine::new(tcfg, Some(lib.seen_store().clone()))?;
             let obs = lib.ingest_bridge_observer(ReconcileIngestOptions {
                 stamp_ingest_tags: spec.stamp_ingest_tags,
                 watcher_id: Some(spec.id.as_str().to_owned()),
                 ..Default::default()
             });
-            eng.set_commit_observer(Some(obs));
+            eng.set_commit_observer(Some(obs.clone()));
             let res =
                 run_watcher_spec_once(&spec, &src_inputs, &dest_eps, &eng, lib.seen_store(), None)?;
             emit(j, &res, || {
@@ -1470,7 +1515,20 @@ fn cmd_persisted_watcher(a: PersistedWatcherArgs, j: bool) -> Result<()> {
                     res.seen_skipped,
                     res.errors.len()
                 );
-            })
+            })?;
+            let obs_errs = obs.errors();
+            if !obs_errs.is_empty() {
+                bail!("ingest bridge error(s): {}", obs_errs.join("; "));
+            }
+            if !res.errors.is_empty() {
+                bail!("watcher sweep error(s): {}", res.errors.join("; "));
+            }
+            if let Some(ref rep) = res.transfer_report
+                && rep.files_failed > 0
+            {
+                bail!("watcher transfer failed for {} file(s)", rep.files_failed);
+            }
+            Ok(())
         }
     }
 }
@@ -1515,6 +1573,12 @@ fn cmd_cache(a: CacheArgs, j: bool) -> Result<()> {
             })
         }
         CacheCmd::Flush => {
+            let pending_dests: Vec<_> = wal
+                .list_pending()?
+                .into_iter()
+                .map(|r| r.dest_uri)
+                .collect();
+            check_cross_origin_endpoints(&cfg, &[], &pending_dests)?;
             let eng = TransportEngine::new(cfg.transport.clone(), Some(lib.seen_store().clone()))?;
             let rep = wal.flush_with(&eng, |uri| {
                 open_dest_with(uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas)
@@ -1862,5 +1926,100 @@ mod tests {
         assert!(!s1_moved.join("A.DNG").exists());
         assert!(!s2.join("B.DNG").exists());
         assert!(d3.join("A.DNG").is_file());
+    }
+
+    #[test]
+    fn wave2c_r1_cross_origin_and_location_add_preserves_counts() {
+        use clap::Parser;
+        use tempfile::TempDir;
+
+        #[derive(Parser)]
+        struct TestIoCli {
+            #[command(flatten)]
+            io: IoArgs,
+        }
+
+        // Cross-origin --source-bearer-token-env must fail.
+        let cli_http = TestIoCli::try_parse_from([
+            "io",
+            "plan",
+            "--from",
+            "https://a.example.com/1",
+            "--from",
+            "https://b.example.com/2",
+            "--to",
+            "/tmp/out",
+            "--source-bearer-token-env",
+            "TOK_A",
+        ])
+        .unwrap();
+        assert!(cmd_io(cli_http.io, false).is_err());
+
+        // Cross-origin --source-sftp-password-env must fail.
+        let cli_sftp = TestIoCli::try_parse_from([
+            "io",
+            "plan",
+            "--from",
+            "sftp://nas1.local/share",
+            "--from",
+            "sftp://nas2.local/share",
+            "--to",
+            "/tmp/out",
+            "--source-sftp-password-env",
+            "PW_A",
+        ])
+        .unwrap();
+        assert!(cmd_io(cli_sftp.io, false).is_err());
+
+        // `locations add` preserves existing indexed counts & last_online_ms.
+        let dir = TempDir::new().unwrap();
+        let lib_path = dir.path().join("lib.sqlite");
+        let media = dir.path().join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("P.DNG"), b"PAYLOAD").unwrap();
+        for args in [
+            vec![
+                "io",
+                "locations",
+                "add",
+                "Drive",
+                media.to_str().unwrap(),
+                "--id",
+                "loc-drv",
+                "--probe",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "scan",
+                "loc-drv",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "add",
+                "Drive Renamed",
+                media.to_str().unwrap(),
+                "--id",
+                "loc-drv",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+        ] {
+            let c = TestIoCli::try_parse_from(args).unwrap();
+            cmd_io(c.io, false).unwrap();
+        }
+        let lib = LibraryStore::open(&lib_path).unwrap();
+        let rec = lib
+            .get_location(&LocationId::parse("loc-drv").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.name, "Drive Renamed");
+        assert_eq!(rec.indexed_file_count, 1);
+        assert!(rec.last_online_ms.is_some());
     }
 }

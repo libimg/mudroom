@@ -426,15 +426,17 @@ impl TransportEngine {
         let mut skipped = Vec::new();
         let mut total_known_bytes = 0u64;
         let mut seen_hashes: HashMap<AssetId, (EndpointUri, String)> = HashMap::new();
+        let mut seq = tx.config().seq_start;
+        let mut taken = std::collections::BTreeSet::new();
 
         for inp in sources {
             let src_uri = inp.source.uri().clone();
             src_uris.push(src_uri.clone());
-            let entries = match &inp.entries {
+            let mut entries = match &inp.entries {
                 Some(v) => v.clone(),
                 None => list_entries(&*inp.source)?,
             };
-            let mut todo = Vec::with_capacity(entries.len());
+            entries.sort_by(|a, b| a.key.cmp(&b.key));
             for e in entries {
                 let mut cap = None;
                 if probe
@@ -444,46 +446,68 @@ impl TransportEngine {
                 {
                     cap = Some(self.probe_reader(&mut inp.source.open_stream(&k)?.reader)?);
                 }
-                todo.push((e, cap));
-            }
-            let plan = tx.plan_batch(src_uri.clone(), dests, mode, &todo)?;
-            skipped.extend(plan.skipped);
-            for it in plan.items {
+                let Some(res) = tx.resolve(&e, cap.as_ref(), seq, e.blake3)? else {
+                    skipped.push(PlannedSkip {
+                        key: e.key,
+                        reason: SkipReason::IgnoredByGlob,
+                    });
+                    continue;
+                };
+                seq = seq.saturating_add(1);
+                let p = res.path;
+                let dk = match (taken.contains(&p), tx.config().collision) {
+                    (true, CollisionPolicy::AutoSuffix) => {
+                        mudroom_core::next_suffix(&p, |c| taken.contains(c))?
+                    }
+                    (true, CollisionPolicy::Fail) => {
+                        return Err(TransferError::Collision(p.into()));
+                    }
+                    _ => p,
+                };
+                taken.insert(dk.clone());
+                let planned_dests: Vec<PlannedDest> = dests
+                    .iter()
+                    .map(|ep| PlannedDest {
+                        endpoint: ep.clone(),
+                        dest_key: dk.clone(),
+                        hash_pending: res.hash_pending,
+                    })
+                    .collect();
+
                 if resume
                     && !dests.is_empty()
                     && let Some(st) = &self.store
                 {
                     let mut done = true;
                     for d in dests {
-                        let r = st.get_transfer(&src_uri, &it.source_entry.key, d)?;
-                        done &= r.is_some_and(|r| r.is_completed_for(&it.source_entry));
+                        let r = st.get_transfer(&src_uri, &e.key, d)?;
+                        done &= r.is_some_and(|r| r.is_completed_for(&e));
                     }
                     if done {
                         skipped.push(PlannedSkip {
-                            key: it.source_entry.key,
+                            key: e.key,
                             reason: SkipReason::AlreadyCompleted,
                         });
                         continue;
                     }
                 }
-                let dedup_from = if let Some(h) = it.source_entry.blake3 {
+                let dedup_from = if let Some(h) = e.blake3 {
                     if let Some(prev) = seen_hashes.get(&h) {
                         Some(prev.clone())
                     } else {
-                        seen_hashes.insert(h, (src_uri.clone(), it.source_entry.key.clone()));
+                        seen_hashes.insert(h, (src_uri.clone(), e.key.clone()));
                         None
                     }
                 } else {
                     None
                 };
                 if dedup_from.is_none() {
-                    total_known_bytes =
-                        total_known_bytes.saturating_add(it.source_entry.size_bytes.unwrap_or(0));
+                    total_known_bytes = total_known_bytes.saturating_add(e.size_bytes.unwrap_or(0));
                 }
                 items.push(MultiSourcePlannedItem {
                     source_uri: src_uri.clone(),
-                    source_entry: it.source_entry,
-                    destinations: it.destinations,
+                    source_entry: e,
+                    destinations: planned_dests,
                     deduplicated_from: dedup_from,
                 });
             }
@@ -609,113 +633,148 @@ impl TransportEngine {
                     && let Some(canon) = seen_blobs.get(&digest)
                     && canon.all_dests_ok
                 {
-                    // Cross-source blake3 deduplication hit: never write redundant dest bytes.
-                    let dedup_dests: Vec<DestTransferOutcome> = canon
-                        .destinations
-                        .iter()
-                        .map(|d| DestTransferOutcome {
-                            dest_uri: d.dest_uri.clone(),
-                            dest_key: d.dest_key.clone(),
-                            status: TransferStatus::Skipped,
-                            bytes_written: 0,
-                            retryable: false,
-                            error: None,
-                        })
-                        .collect();
-
-                    let source_removed = if req.mode == TransferMode::Move
-                        && !matches_dest(&src_uri, &src_key, &dedup_dests)
-                    {
-                        let mut dests_verified = !req.destinations.is_empty();
-                        for (dest_ep, d_out) in req.destinations.iter().zip(&canon.destinations) {
-                            let Some(ref dk) = d_out.dest_key else {
-                                dests_verified = false;
-                                break;
-                            };
-                            match dest_ep.stat(dk) {
-                                Ok(Some(meta)) => {
-                                    if let Some(sz) = meta.size_bytes
-                                        && sz != canon.byte_len
-                                    {
-                                        dests_verified = false;
-                                        break;
-                                    }
-                                    if let Some(b3) = meta.blake3
-                                        && b3 != digest
-                                    {
-                                        dests_verified = false;
-                                        break;
-                                    }
-                                }
-                                _ => {
-                                    dests_verified = false;
+                    let dedup_dests_ok = if req.mode == TransferMode::Move {
+                        if canon.destinations.len() != req.destinations.len()
+                            || req.destinations.is_empty()
+                        {
+                            false
+                        } else {
+                            let mut ok = true;
+                            for dest_ep in &req.destinations {
+                                let Some(d_out) = canon
+                                    .destinations
+                                    .iter()
+                                    .find(|d| &d.dest_uri == dest_ep.uri())
+                                else {
+                                    ok = false;
                                     break;
+                                };
+                                let Some(ref dk) = d_out.dest_key else {
+                                    ok = false;
+                                    break;
+                                };
+                                match dest_ep.stat(dk) {
+                                    Ok(Some(meta))
+                                        if meta
+                                            .size_bytes
+                                            .is_none_or(|sz| sz == canon.byte_len)
+                                            && meta.blake3.is_none_or(|b3| b3 == digest) => {}
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        if dests_verified {
-                            inp.source.remove(&src_key)?;
-                            true
-                        } else {
-                            false
+                            ok
                         }
                     } else {
-                        false
+                        true
                     };
 
-                    if let Some(st) = &self.store {
-                        let mut recs = Vec::with_capacity(dedup_dests.len());
-                        for d in &dedup_dests {
-                            recs.push(mk_rec(&src_uri, &entry, d, Some(digest), 1));
+                    if dedup_dests_ok {
+                        // Cross-source blake3 deduplication hit: never write redundant dest bytes.
+                        let dedup_dests: Vec<DestTransferOutcome> = canon
+                            .destinations
+                            .iter()
+                            .map(|d| DestTransferOutcome {
+                                dest_uri: d.dest_uri.clone(),
+                                dest_key: d.dest_key.clone(),
+                                status: TransferStatus::Skipped,
+                                bytes_written: 0,
+                                retryable: false,
+                                error: None,
+                            })
+                            .collect();
+
+                        let mut remove_err: Option<String> = None;
+                        let source_removed = if req.mode == TransferMode::Move
+                            && !matches_dest(&src_uri, &src_key, &dedup_dests)
+                        {
+                            match inp.source.remove(&src_key) {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    remove_err = Some(err.to_string());
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+
+                        if let Some(err_msg) = remove_err {
+                            out_files.push(MultiSourceFileReport {
+                                source_uri: src_uri,
+                                source_key: entry.key,
+                                bytes_read: byte_len,
+                                blake3: Some(digest),
+                                deduplicated_from: Some((
+                                    canon.source_uri.clone(),
+                                    canon.source_key.clone(),
+                                )),
+                                source_removed: false,
+                                ignored: false,
+                                header_probed: false,
+                                method: None,
+                                destinations: dedup_dests,
+                                error: Some(err_msg),
+                            });
+                            continue;
                         }
-                        st.upsert_transfers(&recs)?;
+
+                        if let Some(st) = &self.store {
+                            let mut recs = Vec::with_capacity(dedup_dests.len());
+                            for d in &dedup_dests {
+                                recs.push(mk_rec(&src_uri, &entry, d, Some(digest), 1));
+                            }
+                            st.upsert_transfers(&recs)?;
+                        }
+
+                        let dedup_rep = FileTransferReport {
+                            source_key: entry.key.clone(),
+                            bytes_read: byte_len,
+                            blake3: Some(digest),
+                            source_removed,
+                            ignored: false,
+                            header_probed: false,
+                            method: None,
+                            destinations: dedup_dests.clone(),
+                            error: None,
+                        };
+                        self.notify_committed(
+                            &TransferRequest {
+                                source: Arc::clone(&inp.source),
+                                destinations: req.destinations.clone(),
+                                entry: entry.clone(),
+                                transform: Arc::clone(&req.transform),
+                                mode: req.mode,
+                                sequence: cur_seq,
+                                resume: req.resume,
+                            },
+                            &src_uri,
+                            &src_key,
+                            &entry,
+                            None,
+                            &dedup_rep,
+                        );
+
+                        out_files.push(MultiSourceFileReport {
+                            source_uri: src_uri,
+                            source_key: entry.key,
+                            bytes_read: byte_len,
+                            blake3: Some(digest),
+                            deduplicated_from: Some((
+                                canon.source_uri.clone(),
+                                canon.source_key.clone(),
+                            )),
+                            source_removed,
+                            ignored: false,
+                            header_probed: false,
+                            method: None,
+                            destinations: dedup_dests,
+                            error: None,
+                        });
+                        continue;
                     }
-
-                    let dedup_rep = FileTransferReport {
-                        source_key: entry.key.clone(),
-                        bytes_read: byte_len,
-                        blake3: Some(digest),
-                        source_removed,
-                        ignored: false,
-                        header_probed: false,
-                        method: None,
-                        destinations: dedup_dests.clone(),
-                        error: None,
-                    };
-                    self.notify_committed(
-                        &TransferRequest {
-                            source: Arc::clone(&inp.source),
-                            destinations: req.destinations.clone(),
-                            entry: entry.clone(),
-                            transform: Arc::clone(&req.transform),
-                            mode: req.mode,
-                            sequence: cur_seq,
-                            resume: req.resume,
-                        },
-                        &src_uri,
-                        &src_key,
-                        &entry,
-                        None,
-                        &dedup_rep,
-                    );
-
-                    out_files.push(MultiSourceFileReport {
-                        source_uri: src_uri,
-                        source_key: entry.key,
-                        bytes_read: byte_len,
-                        blake3: Some(digest),
-                        deduplicated_from: Some((
-                            canon.source_uri.clone(),
-                            canon.source_key.clone(),
-                        )),
-                        source_removed,
-                        ignored: false,
-                        header_probed: false,
-                        method: None,
-                        destinations: dedup_dests,
-                        error: None,
-                    });
-                    continue;
                 }
 
                 let one = TransferRequest {
@@ -1241,19 +1300,13 @@ fn hash_source_entry(
     key: &RelPath,
     entry: &EntryMeta,
 ) -> Result<(AssetId, u64)> {
-    if let Some(local) = src.local_path(key) {
-        return crate::hash_file(&local).map_err(|e| io_err("hash source file", e));
-    }
-    let mut opened = src.open_stream(key)?;
-    let (digest, total) =
-        crate::hash_reader(&mut opened.reader).map_err(|e| io_err("hash source stream", e))?;
-    if let Some(exp) = entry.blake3
-        && exp != digest
-    {
-        return Err(TransferError::DigestMismatch(format!(
-            "{key}: expected {exp}, got {digest}"
-        )));
-    }
+    let (digest, total) = if let Some(local) = src.local_path(key) {
+        crate::hash_file(&local).map_err(|e| io_err("hash source file", e))?
+    } else {
+        let mut opened = src.open_stream(key)?;
+        crate::hash_reader(&mut opened.reader).map_err(|e| io_err("hash source stream", e))?
+    };
+    verify_stream(key, entry, total, digest)?;
     Ok((digest, total))
 }
 fn merge_meta(req: &EntryMeta, open: EntryMeta) -> EntryMeta {

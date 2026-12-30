@@ -1601,13 +1601,17 @@ pub fn normalize_location_uri_prefix(raw: &str) -> Result<String> {
             "location prefix must not be empty".into(),
         ));
     }
-    if trimmed.contains("://") {
-        let ep = EndpointUri::parse(trimmed)?;
-        Ok(ep.as_str().trim_end_matches('/').to_owned())
+    let ep = if trimmed.contains("://") {
+        EndpointUri::parse(trimmed)?
     } else {
         let norm = trimmed.replace('\\', "/");
-        let ep = EndpointUri::parse(&format!("file://{norm}"))?;
-        Ok(ep.as_str().trim_end_matches('/').to_owned())
+        EndpointUri::parse(&format!("file://{norm}"))?
+    };
+    let s = ep.as_str();
+    if s == "file:///" {
+        Ok("file:///".to_owned())
+    } else {
+        Ok(s.trim_end_matches('/').to_owned())
     }
 }
 
@@ -1616,7 +1620,9 @@ pub fn normalize_location_uri_prefix(raw: &str) -> Result<String> {
 #[serde(rename_all = "snake_case")]
 pub enum CacheTier {
     EmbeddedPreview,
+    #[serde(rename = "smart_proxy_512", alias = "smart_proxy512")]
     SmartProxy512,
+    #[serde(rename = "smart_proxy_2048", alias = "smart_proxy2048")]
     SmartProxy2048,
     FullOriginal,
 }

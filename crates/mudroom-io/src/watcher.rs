@@ -509,6 +509,11 @@ impl WatcherMountTracker {
             false
         }
     }
+
+    pub fn unlatch(&mut self, watcher_id: &WatcherId, location_id: &LocationId) {
+        self.latched_online
+            .remove(&(watcher_id.clone(), location_id.clone()));
+    }
 }
 
 fn entry_matches_subpath(key: &str, subpath: Option<&RelPath>) -> bool {
@@ -517,6 +522,15 @@ fn entry_matches_subpath(key: &str, subpath: Option<&RelPath>) -> bool {
     };
     let sub_str = sub.as_str();
     key == sub_str || key.starts_with(&format!("{sub_str}/"))
+}
+
+fn send_cancellable<T>(tx: &crossbeam_channel::Sender<T>, mut val: T, stop: &CancellationToken) {
+    while !stop.is_cancelled() {
+        match tx.send_timeout(val, Duration::from_millis(25)) {
+            Ok(()) | Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => break,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(v)) => val = v,
+        }
+    }
 }
 
 /// Executes one evaluation sweep of a persisted [`WatcherSpec`] against its resolved sources
@@ -590,6 +604,7 @@ pub fn run_watcher_spec_once(
     let mut seen_skipped = 0usize;
     let mut queued_for_filter = Vec::new();
     let mut immediate_inputs = Vec::new();
+    let mut triggered_uri_locs: Vec<(EndpointUri, LocationId)> = Vec::new();
 
     for src in triggered_sources {
         let Some(ref ep) = src.endpoint else {
@@ -600,13 +615,23 @@ pub fn run_watcher_spec_once(
             Ok(ListingResult::Entries { entries, .. }) => entries,
             Ok(ListingResult::NotModified) => Vec::new(),
             Err(e) => {
+                if spec.trigger_mode == WatcherTriggerMode::OnMount
+                    && let Some(tr) = mount_tracker.as_deref_mut()
+                {
+                    tr.unlatch(&spec.id, &src.location_id);
+                }
                 errors.push(format!("{uri}: {e}"));
                 continue;
             }
         };
 
         let existing_seen = seen.list_seen(uri)?;
-        let initial_unseeded = !spec.emit_initial && existing_seen.is_empty();
+        let seen_map: HashMap<String, EntryMeta> = existing_seen
+            .into_iter()
+            .map(|e| (e.key.clone(), e))
+            .collect();
+        let initial_unseeded =
+            !spec.emit_initial && !seen.is_watcher_seeded(spec.id.as_str(), uri)?;
         let mut to_transfer = Vec::new();
 
         for entry in entries {
@@ -623,7 +648,7 @@ pub fn run_watcher_spec_once(
                 seen_skipped += 1;
                 continue;
             }
-            if let Some(prev) = seen.get_seen(uri, &entry.key)?
+            if let Some(prev) = seen_map.get(&entry.key)
                 && prev.fingerprint() == entry.fingerprint()
             {
                 seen_skipped += 1;
@@ -643,8 +668,12 @@ pub fn run_watcher_spec_once(
                 }
             }
         }
+        if initial_unseeded {
+            seen.mark_watcher_seeded(spec.id.as_str(), uri)?;
+        }
 
         if !to_transfer.is_empty() {
+            triggered_uri_locs.push((uri.clone(), src.location_id.clone()));
             immediate_inputs.push(MultiSourceInput {
                 source: Arc::clone(ep),
                 entries: Some(to_transfer),
@@ -690,13 +719,25 @@ pub fn run_watcher_spec_once(
                     errors,
                 });
             }
-            let report = engine.transfer_multi_source(MultiSourceTransferRequest {
+            let report = match engine.transfer_multi_source(MultiSourceTransferRequest {
                 sources: immediate_inputs.clone(),
                 destinations: destinations.to_vec(),
                 transform: tx,
                 mode: spec.mode,
                 resume: true,
-            })?;
+            }) {
+                Ok(rep) => rep,
+                Err(e) => {
+                    if spec.trigger_mode == WatcherTriggerMode::OnMount
+                        && let Some(tr) = mount_tracker.as_deref_mut()
+                    {
+                        for (_, loc_id) in &triggered_uri_locs {
+                            tr.unlatch(&spec.id, loc_id);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             for f in &report.files {
                 if f.is_ok()
                     && !f.ignored
@@ -709,11 +750,27 @@ pub fn run_watcher_spec_once(
                     let mut rec = orig.clone();
                     rec.blake3 = f.blake3.or(rec.blake3);
                     seen.upsert_seen(&f.source_uri, &rec)?;
+                } else if !f.is_ok()
+                    && spec.trigger_mode == WatcherTriggerMode::OnMount
+                    && let Some(tr) = mount_tracker.as_deref_mut()
+                {
+                    for (u, loc_id) in &triggered_uri_locs {
+                        if u == &f.source_uri {
+                            tr.unlatch(&spec.id, loc_id);
+                        }
+                    }
                 }
             }
             let run_state = if report.files_failed > 0 || !errors.is_empty() {
+                let mut msg = Vec::new();
+                if report.files_failed > 0 {
+                    msg.push(format!("{} transfer(s) failed", report.files_failed));
+                }
+                if !errors.is_empty() {
+                    msg.push(errors.join("; "));
+                }
                 WatcherRunState::Error {
-                    message: format!("{} transfer(s) failed", report.files_failed),
+                    message: msg.join("; "),
                 }
             } else {
                 WatcherRunState::Active
@@ -862,15 +919,19 @@ impl Watcher {
                                                 entry: ev.entry,
                                                 watcher_id: Some(spec_c.id.clone()),
                                             };
-                                            let _ = qtx.try_send(cand.clone());
-                                            let _ = rtx.try_send(WatcherIngestResult {
-                                                watcher_id: spec_c.id.clone(),
-                                                run_state: WatcherRunState::AwaitingFilter,
-                                                queued_for_filter: vec![cand],
-                                                transfer_report: None,
-                                                seen_skipped: 0,
-                                                errors: Vec::new(),
-                                            });
+                                            send_cancellable(&qtx, cand.clone(), &stop_c);
+                                            send_cancellable(
+                                                &rtx,
+                                                WatcherIngestResult {
+                                                    watcher_id: spec_c.id.clone(),
+                                                    run_state: WatcherRunState::AwaitingFilter,
+                                                    queued_for_filter: vec![cand],
+                                                    transfer_report: None,
+                                                    seen_skipped: 0,
+                                                    errors: Vec::new(),
+                                                },
+                                                &stop_c,
+                                            );
                                         }
                                         IngestFilterMode::Immediate => {
                                             let res = eng_c.transfer_multi_source(
@@ -896,17 +957,31 @@ impl Watcher {
                                                             .or(e.blake3);
                                                         let _ = seen_c.upsert_seen(&ev.source, &e);
                                                     }
-                                                    let _ = rtx.try_send(WatcherIngestResult {
-                                                        watcher_id: spec_c.id.clone(),
-                                                        run_state: WatcherRunState::Active,
-                                                        queued_for_filter: Vec::new(),
-                                                        transfer_report: Some(rep),
-                                                        seen_skipped: 0,
-                                                        errors: Vec::new(),
-                                                    });
+                                                    let run_state = if rep.files_failed > 0 {
+                                                        WatcherRunState::Error {
+                                                            message: format!(
+                                                                "{} transfer(s) failed",
+                                                                rep.files_failed
+                                                            ),
+                                                        }
+                                                    } else {
+                                                        WatcherRunState::Active
+                                                    };
+                                                    send_cancellable(
+                                                        &rtx,
+                                                        WatcherIngestResult {
+                                                            watcher_id: spec_c.id.clone(),
+                                                            run_state,
+                                                            queued_for_filter: Vec::new(),
+                                                            transfer_report: Some(rep),
+                                                            seen_skipped: 0,
+                                                            errors: Vec::new(),
+                                                        },
+                                                        &stop_c,
+                                                    );
                                                 }
                                                 Err(err) => {
-                                                    let _ = etx.try_send(err);
+                                                    send_cancellable(&etx, err, &stop_c);
                                                 }
                                             }
                                         }

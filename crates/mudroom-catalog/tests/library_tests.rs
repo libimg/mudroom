@@ -1632,3 +1632,160 @@ fn wave2c_repo_remote_ahead_behind_opportunistic_auto_sync_and_mn_reconcile() {
     // Both destination locations + both source locations attached cleanly.
     assert_eq!(asset.locations.len(), 4);
 }
+
+#[test]
+fn wave2c_r1_regressions_rebind_atomicity_and_scan_etag_tombstones() {
+    let dir = TempDir::new().unwrap();
+    let cfg = MudroomConfig::default();
+    let lib = LibraryStore::open(dir.path().join("lib.sqlite")).unwrap();
+
+    // 1. normalize_location_uri_prefix preserves file:///.
+    assert_eq!(
+        mudroom_core::normalize_location_uri_prefix("file:///").unwrap(),
+        "file:///"
+    );
+
+    // 2. scan_location_index preserves Tombstoned/PendingUpload rows and stores listing etag in meta.
+    let src_dir = dir.path().join("media_drive");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("KEEP.DNG"), b"KEEP-BYTES").unwrap();
+    fs::write(src_dir.join("GONE.DNG"), b"GONE-BYTES").unwrap();
+    let loc_id = LocationId::parse("loc-removable").unwrap();
+    let ep_uri = EndpointUri::parse(&format!("file://{}", src_dir.display())).unwrap();
+    lib.upsert_location(&LocationRecord {
+        id: loc_id.clone(),
+        name: "Removable Card".to_owned(),
+        kind: LocationKind::RemovableMedia,
+        redacted_uri: ep_uri.as_str().to_owned(),
+        volume_identity: Some("UUID:R1-TEST".to_owned()),
+        role: LocationUsageRole::default(),
+        auth_binding: None,
+        reachability: ReachabilityState::Offline {
+            last_seen_ms: None,
+            reason: "unscanned".to_owned(),
+        },
+        last_online_ms: None,
+        indexed_file_count: 0,
+        indexed_total_bytes: 0,
+    })
+    .unwrap();
+    lib.scan_location_index(
+        &loc_id,
+        &ScanLocationOptions {
+            compute_blake3: true,
+            use_etag: true,
+            prune_missing: false,
+        },
+        &cfg,
+    )
+    .unwrap();
+
+    fs::remove_file(src_dir.join("GONE.DNG")).unwrap();
+    lib.scan_location_index(
+        &loc_id,
+        &ScanLocationOptions {
+            compute_blake3: true,
+            use_etag: true,
+            prune_missing: true,
+        },
+        &cfg,
+    )
+    .unwrap();
+    // Insert a PendingUpload row and verify rescan does not overwrite Tombstoned or PendingUpload.
+    lib.upsert_indexed_files(&[IndexedFileRecord {
+        location_id: loc_id.clone(),
+        rel_path: RelPath::parse("PENDING.DNG").unwrap(),
+        byte_len: Some(42),
+        mtime_ns: Some(1),
+        etag: None,
+        asset_id: None,
+        sidecar_path: None,
+        sidecar_blake3: None,
+        presence: LocationPresence::PendingUpload,
+        last_seen_ms: 1,
+    }])
+    .unwrap();
+    lib.scan_location_index(
+        &loc_id,
+        &ScanLocationOptions {
+            compute_blake3: true,
+            use_etag: true,
+            prune_missing: false,
+        },
+        &cfg,
+    )
+    .unwrap();
+    let all_rows = lib.list_indexed_files(&loc_id).unwrap();
+    let gone = all_rows
+        .iter()
+        .find(|r| r.rel_path.as_str() == "GONE.DNG")
+        .unwrap();
+    assert_eq!(gone.presence, LocationPresence::Tombstoned);
+    let pend = all_rows
+        .iter()
+        .find(|r| r.rel_path.as_str() == "PENDING.DNG")
+        .unwrap();
+    assert_eq!(pend.presence, LocationPresence::PendingUpload);
+
+    // 3. rebind_location_prefix is atomic on verify failure and preserves RemovableMedia kind.
+    let keep_aid = AssetId(blake3::hash(b"KEEP-BYTES"));
+    let (mut clk, ts) = lib.next_clock().unwrap();
+    lib.append_events(&[
+        ev(
+            &mut clk,
+            ts,
+            CatalogOp::UpsertAsset {
+                asset_id: keep_aid,
+                byte_len: Some(10),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        ),
+        ev(
+            &mut clk,
+            ts,
+            CatalogOp::UpsertLocation {
+                asset_id: keep_aid,
+                binding: mudroom_catalog::LocationBinding {
+                    endpoint_uri: ep_uri.clone(),
+                    rel_path: RelPath::parse("KEEP.DNG").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(10),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        ),
+    ])
+    .unwrap();
+
+    let missing_dir = dir.path().join("does_not_exist");
+    assert!(
+        lib.rebind_location_prefix(&RebindLocationOptions {
+            from_prefix: src_dir.to_string_lossy().into_owned(),
+            to_prefix: missing_dir.to_string_lossy().into_owned(),
+            volume_identity: None,
+            verify: true,
+        })
+        .is_err()
+    );
+    // Location registry must be completely untouched after failed verify!
+    assert_eq!(
+        lib.get_location(&loc_id).unwrap().unwrap().redacted_uri,
+        ep_uri.as_str()
+    );
+
+    let moved_dir = dir.path().join("media_drive_new");
+    fs::rename(&src_dir, &moved_dir).unwrap();
+    lib.rebind_location_prefix(&RebindLocationOptions {
+        from_prefix: src_dir.to_string_lossy().into_owned(),
+        to_prefix: moved_dir.to_string_lossy().into_owned(),
+        volume_identity: None,
+        verify: true,
+    })
+    .unwrap();
+    let rebound_loc = lib.get_location(&loc_id).unwrap().unwrap();
+    assert_eq!(rebound_loc.kind, LocationKind::RemovableMedia);
+}
