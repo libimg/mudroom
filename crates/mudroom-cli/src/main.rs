@@ -3,6 +3,7 @@
 mod catalog;
 mod config;
 mod doctor;
+mod ui;
 
 use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -48,6 +49,8 @@ enum Cmd {
     Doctor(doctor::DoctorArgs),
     /// Inspect, initialize, convert, merge, and verify photo catalogs across Lightroom, Capture One, XMP, and Canonical.
     Catalog(catalog::CatalogArgs),
+    /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
+    Ui(ui::UiArgs),
 }
 #[derive(Args)]
 struct TuneArgs {
@@ -618,6 +621,7 @@ fn main() -> Result<()> {
         Cmd::Bench(a) => cmd_bench(a, cli.json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, cli.json),
         Cmd::Catalog(a) => catalog::cmd_catalog(a, cli.json),
+        Cmd::Ui(a) => ui::cmd_ui(a, cli.json),
     }
 }
 fn cmd_plan(a: PlanArgs, j: bool) -> Result<()> {

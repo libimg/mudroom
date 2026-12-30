@@ -5,9 +5,9 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use mudroom_core::{
-    AzureConfig, BoxConfig, DropboxConfig, EndpointScheme, EndpointUri, GDriveConfig, GcsConfig,
-    MudroomConfig, OAuth2EnvConfig, OneDriveConfig, S3Config, SftpConfig, SmbConfig,
-    validate_env_name,
+    AzureConfig, BoxConfig, CloudConfig, DropboxConfig, EndpointScheme, EndpointUri, GDriveConfig,
+    GcsConfig, MudroomConfig, NasConfig, OAuth2EnvConfig, OneDriveConfig, S3Config, SftpConfig,
+    SmbConfig, validate_env_name,
 };
 use mudroom_transport::cloud::auth::{AzureAuth, OAuth2Defaults};
 use mudroom_transport::cloud::{
@@ -112,6 +112,7 @@ pub(crate) struct DoctorReport {
     pub endpoints: Vec<EndpointReport>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Redactor {
     secrets: Vec<String>,
 }
@@ -122,16 +123,29 @@ impl Redactor {
         bearer_token_env: Option<&str>,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
+        Self::from_parts(&cfg.cloud, &cfg.nas, bearer_token_env, &[], env)
+    }
+
+    pub(crate) fn from_parts(
+        cloud: &CloudConfig,
+        nas: &NasConfig,
+        bearer_token_env: Option<&str>,
+        extra_env_names: &[&str],
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         let mut names = BTreeSet::<String>::new();
         if let Some(v) = bearer_token_env {
             names.insert(v.to_owned());
         }
-        names.insert(cfg.cloud.s3.access_key_env.clone());
-        names.insert(cfg.cloud.s3.secret_key_env.clone());
-        names.insert(cfg.cloud.s3.session_token_env.clone());
-        names.insert(cfg.cloud.azure.token_env.clone());
-        names.insert(cfg.cloud.azure.sas_env.clone());
-        names.insert(cfg.cloud.azure.account_key_env.clone());
+        for &n in extra_env_names {
+            names.insert(n.to_owned());
+        }
+        names.insert(cloud.s3.access_key_env.clone());
+        names.insert(cloud.s3.secret_key_env.clone());
+        names.insert(cloud.s3.session_token_env.clone());
+        names.insert(cloud.azure.token_env.clone());
+        names.insert(cloud.azure.sas_env.clone());
+        names.insert(cloud.azure.account_key_env.clone());
 
         let mut add_oauth = |tok: &str, oauth: &OAuth2EnvConfig, def: OAuth2Defaults| {
             names.insert(tok.to_owned());
@@ -154,43 +168,39 @@ impl Redactor {
                     .unwrap_or_else(|| def.refresh_token_env.to_owned()),
             );
         };
+        add_oauth(&cloud.gcs.token_env, &cloud.gcs.oauth, GCS_OAUTH_DEFAULTS);
         add_oauth(
-            &cfg.cloud.gcs.token_env,
-            &cfg.cloud.gcs.oauth,
-            GCS_OAUTH_DEFAULTS,
-        );
-        add_oauth(
-            &cfg.cloud.azure.token_env,
-            &cfg.cloud.azure.oauth,
+            &cloud.azure.token_env,
+            &cloud.azure.oauth,
             AZURE_OAUTH_DEFAULTS,
         );
         add_oauth(
-            &cfg.cloud.gdrive.token_env,
-            &cfg.cloud.gdrive.oauth,
+            &cloud.gdrive.token_env,
+            &cloud.gdrive.oauth,
             GDRIVE_OAUTH_DEFAULTS,
         );
         add_oauth(
-            &cfg.cloud.dropbox.token_env,
-            &cfg.cloud.dropbox.oauth,
+            &cloud.dropbox.token_env,
+            &cloud.dropbox.oauth,
             DROPBOX_OAUTH_DEFAULTS,
         );
         add_oauth(
-            &cfg.cloud.box_drive.token_env,
-            &cfg.cloud.box_drive.oauth,
+            &cloud.box_drive.token_env,
+            &cloud.box_drive.oauth,
             BOX_OAUTH_DEFAULTS,
         );
         add_oauth(
-            &cfg.cloud.onedrive.token_env,
-            &cfg.cloud.onedrive.oauth,
+            &cloud.onedrive.token_env,
+            &cloud.onedrive.oauth,
             ONEDRIVE_OAUTH_DEFAULTS,
         );
-        if let Some(v) = &cfg.nas.sftp.password_env {
+        if let Some(v) = &nas.sftp.password_env {
             names.insert(v.clone());
         }
-        if let Some(v) = &cfg.nas.sftp.key_passphrase_env {
+        if let Some(v) = &nas.sftp.key_passphrase_env {
             names.insert(v.clone());
         }
-        if let Some(v) = &cfg.nas.smb.password_env {
+        if let Some(v) = &nas.smb.password_env {
             names.insert(v.clone());
         }
 
@@ -206,7 +216,7 @@ impl Redactor {
                 if trimmed.len() >= 5 {
                     secrets.insert(trimmed.to_owned());
                 }
-                if n == cfg.cloud.azure.sas_env
+                if n == cloud.azure.sas_env
                     && let Some(stripped) = trimmed.strip_prefix('?')
                     && stripped.len() >= 5
                 {
@@ -217,6 +227,15 @@ impl Redactor {
         let mut sorted: Vec<String> = secrets.into_iter().collect();
         sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
         Self { secrets: sorted }
+    }
+
+    pub(crate) fn merge(mut self, other: Self) -> Self {
+        let mut set: BTreeSet<String> = self.secrets.into_iter().collect();
+        set.extend(other.secrets);
+        let mut sorted: Vec<String> = set.into_iter().collect();
+        sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.secrets = sorted;
+        self
     }
 
     pub(crate) fn scrub(&self, input: &str) -> String {

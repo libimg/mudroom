@@ -1,7 +1,7 @@
 use mudroom_core::{
-    CaptureMeta, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig,
-    PathTransform, PathTransformConfig, ResourcePreset, TransferMode, TransportConfig,
-    parse_rate_mbps,
+    CaptureMeta, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta,
+    MudroomConfig, NasConfig, PathTransform, PathTransformConfig, ResourcePreset, TransferMode,
+    TransportConfig, parse_rate_mbps,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,28 @@ impl RouteValidation {
 }
 
 impl RouteBuilderState {
+    pub fn from_mudroom_config(cfg: &MudroomConfig) -> Self {
+        Self {
+            preset: cfg.transport.preset,
+            max_mbps_input: cfg
+                .transport
+                .max_mbps
+                .map(|m| m.to_string())
+                .unwrap_or_default(),
+            max_iops_input: cfg
+                .transport
+                .max_iops
+                .map(|i| i.to_string())
+                .unwrap_or_default(),
+            template_input: cfg.transform.template.clone(),
+            collision: cfg.transform.collision,
+            ignore_input: cfg.transform.ignore.join(", "),
+            cloud: cfg.cloud.clone(),
+            nas: cfg.nas.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn to_path_transform_config(&self) -> PathTransformConfig {
         PathTransformConfig {
             template: self.template_input.trim().to_owned(),
@@ -228,6 +250,7 @@ impl RouteBuilderState {
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub route: RouteBuilderState,
+    pub route_dirty: bool,
     pub validation: RouteValidation,
     pub preview: PlanPreview,
     pub doctor: DoctorSummary,
@@ -255,6 +278,7 @@ impl Default for UiState {
         );
         Self {
             route,
+            route_dirty: false,
             validation,
             preview,
             doctor: DoctorSummary::default(),
@@ -277,6 +301,35 @@ impl UiState {
         s
     }
 
+    pub fn from_route(route: RouteBuilderState, backend: &dyn TransportUiBackend) -> Self {
+        let source_entries = sample_entries();
+        let validation = route.validate();
+        let preview = build_plan_preview(
+            &route.source_input,
+            &route.dest_inputs,
+            route.mode,
+            &route.to_path_transform_config(),
+            &source_entries,
+        );
+        let mut s = Self {
+            route,
+            route_dirty: false,
+            validation,
+            preview,
+            doctor: DoctorSummary::default(),
+            snapshot: TransferSnapshot::default(),
+            source_entries,
+            using_sample_entries: true,
+            active_job_id: None,
+            layout_mode: LayoutMode::Desktop,
+            mobile_tab: MobileTab::Route,
+            dark_mode: true,
+            last_error: None,
+        };
+        s.refresh_doctor(backend);
+        s
+    }
+
     pub fn set_viewport_width(&mut self, width_px: f32) {
         self.layout_mode = LayoutMode::from_viewport_width(width_px);
     }
@@ -293,6 +346,7 @@ impl UiState {
     }
 
     pub fn set_source(&mut self, uri: String) {
+        self.route_dirty = true;
         self.route.source_input = uri;
         self.source_entries = sample_entries();
         self.using_sample_entries = true;
@@ -300,12 +354,14 @@ impl UiState {
     }
 
     pub fn add_destination(&mut self, uri: String) {
+        self.route_dirty = true;
         self.route.dest_inputs.push(uri);
         self.recompute_live_preview();
     }
 
     pub fn set_destination(&mut self, idx: usize, uri: String) {
         if let Some(slot) = self.route.dest_inputs.get_mut(idx) {
+            self.route_dirty = true;
             *slot = uri;
             self.recompute_live_preview();
         }
@@ -313,42 +369,50 @@ impl UiState {
 
     pub fn remove_destination(&mut self, idx: usize) {
         if idx < self.route.dest_inputs.len() {
+            self.route_dirty = true;
             self.route.dest_inputs.remove(idx);
             self.recompute_live_preview();
         }
     }
 
     pub fn set_mode(&mut self, mode: TransferMode) {
+        self.route_dirty = true;
         self.route.mode = mode;
         self.recompute_live_preview();
     }
 
     pub fn set_preset(&mut self, preset: ResourcePreset) {
+        self.route_dirty = true;
         self.route.preset = preset;
         self.validation = self.route.validate();
     }
 
     pub fn set_template(&mut self, tpl: String) {
+        self.route_dirty = true;
         self.route.template_input = tpl;
         self.recompute_live_preview();
     }
 
     pub fn set_ignore(&mut self, ignore: String) {
+        self.route_dirty = true;
         self.route.ignore_input = ignore;
         self.recompute_live_preview();
     }
 
     pub fn set_collision(&mut self, collision: CollisionPolicy) {
+        self.route_dirty = true;
         self.route.collision = collision;
         self.recompute_live_preview();
     }
 
     pub fn set_max_mbps(&mut self, max_mbps: String) {
+        self.route_dirty = true;
         self.route.max_mbps_input = max_mbps;
         self.validation = self.route.validate();
     }
 
     pub fn set_max_iops(&mut self, max_iops: String) {
+        self.route_dirty = true;
         self.route.max_iops_input = max_iops;
         self.validation = self.route.validate();
     }
@@ -464,8 +528,18 @@ impl UiState {
     }
 
     pub fn poll_backend(&mut self, backend: &mut dyn TransportUiBackend) {
+        let mut refresh_doctor = false;
         for ev in backend.poll_progress() {
+            if matches!(ev, BackendEvent::RouteLoaded(_))
+                && !self.route_dirty
+                && self.active_job_id.is_none()
+            {
+                refresh_doctor = true;
+            }
             self.apply_backend_event(ev);
+        }
+        if refresh_doctor {
+            self.refresh_doctor(backend);
         }
     }
 
@@ -540,6 +614,15 @@ impl UiState {
                 }
                 self.active_job_id = None;
                 self.snapshot = snapshot;
+            }
+            BackendEvent::DoctorUpdated(summary) => {
+                self.doctor = summary;
+            }
+            BackendEvent::RouteLoaded(route) => {
+                if !self.route_dirty && self.active_job_id.is_none() {
+                    self.route = *route;
+                    self.recompute_live_preview();
+                }
             }
         }
     }

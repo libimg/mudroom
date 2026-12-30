@@ -3426,10 +3426,14 @@ dependencies = [
  "mudroom-catalog",
  "mudroom-core",
  "mudroom-transport",
+ "mudroom-ui",
+ "mudroom-ui-core",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tempfile",
  "tiny_http",
+ "ureq",
 ]
 
 [[package]]
@@ -3506,6 +3510,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tiny_http",
+ "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

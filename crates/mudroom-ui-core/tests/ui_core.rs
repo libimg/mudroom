@@ -779,3 +779,194 @@ fn local_backend_immediate_cancel_before_engine_init_and_unknown_size_live_bytes
     let snap = finished.expect("finished snapshot after immediate cancel");
     assert_eq!(snap.state, TransferRunState::Cancelled);
 }
+
+#[test]
+fn route_builder_from_mudroom_config_and_route_loaded_respects_dirty_flag() {
+    use mudroom_core::MudroomConfig;
+    use mudroom_ui_core::{DoctorSummary, RouteBuilderState};
+
+    let cfg = MudroomConfig::from_toml_str(
+        r#"
+        [transform]
+        template = "{yyyy}/{stem}.{ext_lower}"
+        ignore = ["*.TMP"]
+        collision = "auto_suffix"
+
+        [transport]
+        preset = "quiet"
+        max_mbps = "40MB/s"
+        max_iops = 250
+        "#,
+    )
+    .unwrap();
+    let route = RouteBuilderState::from_mudroom_config(&cfg);
+    assert_eq!(route.template_input, "{yyyy}/{stem}.{ext_lower}");
+    assert_eq!(route.ignore_input, "*.TMP");
+    assert_eq!(route.collision, CollisionPolicy::AutoSuffix);
+    assert_eq!(route.preset, ResourcePreset::Quiet);
+    assert_eq!(route.max_mbps_input, "40");
+    assert_eq!(route.max_iops_input, "250");
+
+    let backend = PreviewBackend::new();
+    let mut state = UiState::new(&backend);
+    assert!(!state.route_dirty);
+
+    state.apply_backend_event(BackendEvent::RouteLoaded(Box::new(route.clone())));
+    assert_eq!(state.route.template_input, "{yyyy}/{stem}.{ext_lower}");
+
+    state.apply_backend_event(BackendEvent::DoctorUpdated(DoctorSummary {
+        ready_count: 2,
+        total_count: 2,
+        ..Default::default()
+    }));
+    assert_eq!(state.doctor.ready_count, 2);
+
+    // Once user edits the route, late RouteLoaded events must NOT clobber their edits.
+    state.set_template("{stem}.{ext_lower}".to_owned());
+    assert!(state.route_dirty);
+    state.apply_backend_event(BackendEvent::RouteLoaded(Box::new(route)));
+    assert_eq!(state.route.template_input, "{stem}.{ext_lower}");
+}
+
+#[test]
+fn remote_http_backend_is_non_blocking_drops_stale_doctor_and_cancels_pre_ack_jobs() {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use mudroom_ui_core::{DoctorSummary, RemoteHttpBackend};
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let recorded_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_clone = Arc::clone(&recorded_paths);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        while !stop_clone.load(Ordering::Acquire) {
+            let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(20)) else {
+                continue;
+            };
+            let recorded_inner = Arc::clone(&recorded_clone);
+            thread::spawn(move || {
+                let path = req.url().split(['?', '#']).next().unwrap_or("/").to_owned();
+                let line = format!("{} {}", req.method(), req.url());
+                recorded_inner.lock().unwrap().push(line);
+                let mut req_body = String::new();
+                let _ = req.as_reader().read_to_string(&mut req_body);
+
+                if path == "/api/events" {
+                    let mut writer = req.into_writer();
+                    let _ = writer.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ok\n\n",
+                    );
+                    let _ = writer.flush();
+                    thread::sleep(Duration::from_millis(50));
+                    return;
+                }
+
+                let (code, body) = if path == "/api/config" {
+                    (200, "{}".to_owned())
+                } else if path == "/api/doctor" {
+                    if req_body.contains("file:///slow") {
+                        thread::sleep(Duration::from_millis(120));
+                        (
+                            200,
+                            serde_json::to_string(&DoctorSummary {
+                                ready_count: 1,
+                                total_count: 10,
+                                ..Default::default()
+                            })
+                            .unwrap(),
+                        )
+                    } else {
+                        (
+                            200,
+                            serde_json::to_string(&DoctorSummary {
+                                ready_count: 9,
+                                total_count: 10,
+                                ..Default::default()
+                            })
+                            .unwrap(),
+                        )
+                    }
+                } else if path == "/api/plan" {
+                    thread::sleep(Duration::from_millis(80));
+                    (202, r#"{"job_id":4242}"#.to_owned())
+                } else if path == "/api/transfers/4242/cancel" {
+                    (200, r#"{"ok":true}"#.to_owned())
+                } else {
+                    (404, "{}".to_owned())
+                };
+                let mut resp = tiny_http::Response::from_string(body).with_status_code(code);
+                if let Ok(h) = tiny_http::Header::from_bytes("Content-Type", "application/json") {
+                    resp.add_header(h);
+                }
+                let _ = req.respond(resp);
+            });
+        }
+    });
+
+    let mut backend = RemoteHttpBackend::new(format!("http://{addr}/"));
+    let mut state = UiState::new(&backend);
+
+    // 1. poll_progress never blocks on HTTP.
+    let t0 = Instant::now();
+    let _ = backend.poll_progress();
+    assert!(t0.elapsed() < Duration::from_millis(50));
+
+    // 2. Two rapid refresh_doctor calls: slow stale #1 must NOT overwrite fast #2.
+    state.set_source("file:///slow".to_owned());
+    state.refresh_doctor(&backend);
+    state.set_source("file:///fast".to_owned());
+    state.refresh_doctor(&backend);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        if state.doctor.ready_count == 9 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.doctor.ready_count, 9);
+    thread::sleep(Duration::from_millis(160));
+    state.poll_backend(&mut backend);
+    assert_eq!(
+        state.doctor.ready_count, 9,
+        "stale doctor response must not overwrite newer doctor summary"
+    );
+
+    // 3. Cancel before POST /api/plan finishes: must send server cancel once mapped AND stay Cancelling (not Planning).
+    state.request_plan(&mut backend);
+    assert!(state.snapshot.state.is_active());
+    state.request_cancel(&mut backend);
+    assert_eq!(state.snapshot.state, TransferRunState::Cancelling);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        state.poll_backend(&mut backend);
+        if recorded_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("/api/transfers/4242/cancel"))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        recorded_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("/api/transfers/4242/cancel")),
+        "expected deferred cancel for server job 4242, got: {:?}",
+        *recorded_paths.lock().unwrap()
+    );
+    assert_eq!(state.snapshot.state, TransferRunState::Cancelling);
+
+    stop.store(true, Ordering::Release);
+    drop(backend);
+    let _ = srv.join();
+}

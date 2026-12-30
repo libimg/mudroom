@@ -1,6 +1,6 @@
 use wasm_bindgen::prelude::*;
 
-use mudroom_ui_core::PreviewBackend;
+use mudroom_ui_core::RemoteHttpBackend;
 
 use crate::MudroomApp;
 
@@ -26,7 +26,8 @@ impl WebHandle {
         }
     }
 
-    /// Mounts Mudroom UI onto the target `<canvas>` element using WebGPU with WebGL2 fallback.
+    /// Mounts Mudroom UI onto the target `<canvas>` element using WebGPU with WebGL2 fallback,
+    /// connected to the host `mudroom ui --web` HTTP/SSE backend on the same origin.
     #[wasm_bindgen]
     pub async fn start(&self, canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
         let web_options = eframe::WebOptions::default();
@@ -37,7 +38,7 @@ impl WebHandle {
                 Box::new(|cc| {
                     Ok(Box::new(MudroomApp::new_with_ctx(
                         &cc.egui_ctx,
-                        Box::new(PreviewBackend::new()),
+                        Box::new(RemoteHttpBackend::same_origin()),
                     )))
                 }),
             )

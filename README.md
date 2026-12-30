@@ -12,7 +12,7 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 | :--- | :--- |
 | `crates/mudroom-core` | Strictly zero-I/O transport, watcher, and transform domain types (native + `wasm32-unknown-unknown`), `.mudroom.toml` rule configuration with `ResourcePreset` (`quiet`/`balanced`/`ludicrous`), `FastCopyMode` (`auto`/`always`/`never`), strict human byte/rate parsers, and deterministic `PathTransform` with fail-closed traversal jail. |
 | `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://`, pooled `http(s)://`, vendor-SDK-free cloud adapters (`s3://`, `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`) over a shared origin-pinned `ureq` REST/auth layer, and pure-Rust `sftp://` / `smb://` adapters, scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + remote `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
-| `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, `bench`, and `doctor` (all supporting `--json`, plus `--config` / `--no-config` auto-discovery and `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `copy`/`move`/`watch`/`bench`). |
+| `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, `bench`, `doctor`, `catalog`, and `ui` (`--web` for the installable `wasm32` PWA + HTTP/SSE server; `--json` across automation subcommands plus `--config` / `--no-config` auto-discovery and `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `copy`/`move`/`watch`/`bench`). |
 
 ## Architecture Highlights
 
@@ -57,6 +57,13 @@ SFTP_PW=... cargo run -p mudroom-cli -- copy sftp://alice@nas.local/photos \
 # Copy to SMB2/3 (embedded URI passwords are rejected; credentials come from env var)
 SMB_PW=... cargo run -p mudroom-cli -- copy file:///path/to/card \
   "smb://WORKGROUP;alice@nas.local/photos/2026" --smb-password-env SMB_PW
+
+# Launch the native wgpu GPU UI (pre-populated from discovered .mudroom.toml)
+cargo run -p mudroom-cli -- ui
+
+# Build the wasm32 PWA bundle and serve it with live HTTP/SSE backend API on http://127.0.0.1:7878/
+bash crates/mudroom-ui/pwa/build-wasm.sh
+cargo run -p mudroom-cli -- ui --web --open
 ```
 
 ## Configuration & Preflight (`doctor`)

@@ -24,10 +24,18 @@
       color: #e6edf3;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
+    body {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+    }
     #mudroom-canvas {
       display: block;
-      width: 100vw;
-      height: 100dvh;
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      height: 100%;
       touch-action: none;
     }
     #loading {
@@ -51,20 +59,96 @@
       color: #8b949e;
       max-width: 420px;
     }
-    #install-btn {
+    #auth-overlay {
       position: fixed;
-      right: 12px;
-      bottom: max(12px, env(safe-area-inset-bottom));
-      z-index: 20;
+      inset: 0;
       display: none;
-      border: 1px solid #30363d;
+      align-items: center;
+      justify-content: center;
+      background: rgba(13, 17, 23, 0.96);
+      z-index: 30;
+      padding: 20px;
+    }
+    #auth-overlay.visible {
+      display: flex;
+    }
+    #auth-card {
+      width: 100%;
+      max-width: 360px;
       background: #161b22;
-      color: #58a6ff;
-      border-radius: 999px;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    #auth-token-input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid #30363d;
+      background: #0d1117;
+      color: #e6edf3;
+      font-size: 13px;
+    }
+    #auth-submit {
       padding: 8px 14px;
-      font-size: 12px;
+      border-radius: 6px;
+      border: 1px solid #30363d;
+      background: #1f6feb;
+      color: #ffffff;
       font-weight: 600;
       cursor: pointer;
+    }
+    #auth-error {
+      font-size: 12px;
+      color: #f85149;
+      min-height: 16px;
+    }
+    #install-bar {
+      flex: 0 0 auto;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px max(14px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+      border-top: 1px solid #30363d;
+      background: #161b22;
+      font-size: 12px;
+      color: #8b949e;
+    }
+    #install-bar-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    #install-btn {
+      border: 1px solid #30363d;
+      background: #1f6feb;
+      color: #ffffff;
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    #install-dismiss {
+      border: none;
+      background: transparent;
+      color: #8b949e;
+      padding: 4px 8px;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      border-radius: 999px;
+    }
+    #install-dismiss:hover {
+      color: #e6edf3;
     }
   </style>
 </head>
@@ -75,7 +159,22 @@
     <div style="font-size:16px;font-weight:700;">Mudroom Transport</div>
     <div id="loading-status">Loading WebGPU/WASM runtime...</div>
   </div>
-  <button id="install-btn" type="button">Install App</button>
+  <form id="auth-overlay">
+    <div id="auth-card">
+      <div style="font-size:15px;font-weight:700;">Mudroom Remote Auth</div>
+      <div style="font-size:12px;color:#8b949e;">Enter the server bearer token from <code>--auth-token-env</code>.</div>
+      <input id="auth-token-input" type="password" autocomplete="current-password" placeholder="Bearer token" required>
+      <div id="auth-error"></div>
+      <button id="auth-submit" type="submit">Unlock Session</button>
+    </div>
+  </form>
+  <div id="install-bar">
+    <span>Install Mudroom Transport as a standalone app</span>
+    <div id="install-bar-actions">
+      <button id="install-btn" type="button">Install App</button>
+      <button id="install-dismiss" type="button" aria-label="Dismiss install prompt" title="Dismiss">&times;</button>
+    </div>
+  </div>
 
   <script>
     if ('serviceWorker' in navigator && window.isSecureContext) {
@@ -83,22 +182,31 @@
     }
 
     let deferredPrompt = null;
+    let dismissedInstall = false;
+    const installBar = document.getElementById('install-bar');
     const installBtn = document.getElementById('install-btn');
+    const installDismiss = document.getElementById('install-dismiss');
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       deferredPrompt = e;
-      installBtn.style.display = 'inline-flex';
+      if (!dismissedInstall) {
+        installBar.style.display = 'flex';
+      }
     });
     installBtn.addEventListener('click', async () => {
       if (!deferredPrompt) return;
       deferredPrompt.prompt();
       await deferredPrompt.userChoice;
       deferredPrompt = null;
-      installBtn.style.display = 'none';
+      installBar.style.display = 'none';
+    });
+    installDismiss.addEventListener('click', () => {
+      dismissedInstall = true;
+      installBar.style.display = 'none';
     });
     window.addEventListener('appinstalled', () => {
       deferredPrompt = null;
-      installBtn.style.display = 'none';
+      installBar.style.display = 'none';
     });
   </script>
 
@@ -106,6 +214,48 @@
     const statusEl = document.getElementById('loading-status');
     const loadingEl = document.getElementById('loading');
     const canvas = document.getElementById('mudroom-canvas');
+    const authOverlay = document.getElementById('auth-overlay');
+    const authInput = document.getElementById('auth-token-input');
+    const authError = document.getElementById('auth-error');
+
+    async function ensureAuthenticated() {
+      let resp;
+      try {
+        resp = await fetch('./api/auth/status', { credentials: 'same-origin' });
+      } catch (_err) {
+        return;
+      }
+      if (!resp.ok) return;
+      const st = await resp.json();
+      if (!st.auth_required || st.authenticated) return;
+      await new Promise((resolve) => {
+        authOverlay.classList.add('visible');
+        authInput.focus();
+        authOverlay.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          authError.textContent = '';
+          let res;
+          try {
+            res = await fetch('./api/auth', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ token: authInput.value }),
+            });
+          } catch (_err) {
+            authError.textContent = 'Network error authenticating.';
+            return;
+          }
+          if (res.ok) {
+            authInput.value = '';
+            authOverlay.classList.remove('visible');
+            resolve();
+          } else {
+            authError.textContent = 'Invalid bearer token.';
+          }
+        });
+      });
+    }
 
     async function boot() {
       const hasWebGpu = typeof navigator.gpu !== 'undefined';
@@ -117,6 +267,7 @@
       }
 
       try {
+        await ensureAuthenticated();
         const wasm = await import('./mudroom_ui.js');
         await wasm.default();
         const handle = new wasm.WebHandle();

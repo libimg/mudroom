@@ -1,0 +1,632 @@
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mudroom_core::TransferMode;
+use mudroom_ui_core::{
+    EndpointHealthStatus, EnvVarPresence, RemoteHttpBackend, TransferRunState, UiState,
+};
+use tempfile::TempDir;
+use ureq::Agent;
+use ureq::config::RedirectAuthHeaders;
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn create_fixture_pwa_dir(root: &Path) -> std::path::PathBuf {
+    let pwa = root.join("pwa-dist");
+    fs::create_dir_all(&pwa).unwrap();
+    fs::write(
+        pwa.join("index.html"),
+        "<!doctype html><html><body>Mudroom</body></html>",
+    )
+    .unwrap();
+    fs::write(
+        pwa.join("mudroom_ui.js"),
+        "export default async function() {}",
+    )
+    .unwrap();
+    fs::write(pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    fs::write(
+        pwa.join("manifest.webmanifest"),
+        r#"{"name":"Mudroom Transport","short_name":"Mudroom","start_url":"./","display":"standalone"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pwa.join("sw.js"),
+        "self.addEventListener('fetch', () => {});",
+    )
+    .unwrap();
+    pwa
+}
+
+fn http_agent() -> Agent {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .build()
+        .into()
+}
+
+fn spawn_web_ui(
+    cwd: &Path,
+    pwa_dir: &Path,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> (ChildGuard, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mudroom"));
+    cmd.current_dir(cwd)
+        .arg("ui")
+        .arg("--web")
+        .arg("--no-config")
+        .arg("--port")
+        .arg("0")
+        .arg("--pwa-dir")
+        .arg(pwa_dir)
+        .args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn mudroom ui --web");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let url = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for server URL"
+        );
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read stdout line");
+        assert!(n > 0, "mudroom ui --web exited before printing URL");
+        if let Some(rest) = line.strip_prefix("Mudroom Web UI listening on ") {
+            break rest.trim().trim_end_matches('/').to_owned();
+        }
+    };
+    (ChildGuard(child), url)
+}
+
+#[test]
+fn cli_ui_web_serves_pwa_assets_redacts_secrets_and_runs_remote_plan_and_transfer() {
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+    let outside_secret = tmp.path().join("outside-secret.txt");
+    fs::write(&outside_secret, "DO_NOT_SERVE").unwrap();
+
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    fs::create_dir_all(src_dir.join("DCIM")).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    fs::write(src_dir.join("DCIM/IMG_0001.CR3"), vec![42u8; 8192]).unwrap();
+    fs::write(src_dir.join("DCIM/IMG_0001.THM"), b"thumb").unwrap();
+
+    let sentinel = "SUPER_SECRET_SENTINEL_12345";
+    let (_guard, base_url) = spawn_web_ui(
+        tmp.path(),
+        &pwa_dir,
+        &[],
+        &[
+            ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", sentinel),
+        ],
+    );
+
+    let agent = http_agent();
+
+    // 1. Verify PWA MIME types, headers, and traversal jail.
+    let resp_wasm = agent
+        .get(&format!("{base_url}/mudroom_ui_bg.wasm"))
+        .call()
+        .unwrap();
+    assert_eq!(resp_wasm.status().as_u16(), 200);
+    assert_eq!(
+        resp_wasm
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/wasm")
+    );
+
+    let resp_js = agent
+        .get(&format!("{base_url}/mudroom_ui.js"))
+        .call()
+        .unwrap();
+    assert_eq!(resp_js.status().as_u16(), 200);
+    assert!(
+        resp_js
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .starts_with("application/javascript")
+    );
+
+    let resp_man = agent
+        .get(&format!("{base_url}/manifest.webmanifest"))
+        .call()
+        .unwrap();
+    assert_eq!(resp_man.status().as_u16(), 200);
+    assert!(
+        resp_man
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .starts_with("application/manifest+json")
+    );
+
+    let resp_sw = agent.get(&format!("{base_url}/sw.js")).call().unwrap();
+    assert_eq!(resp_sw.status().as_u16(), 200);
+    assert_eq!(
+        resp_sw
+            .headers()
+            .get("service-worker-allowed")
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    assert_eq!(
+        resp_sw
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    let resp_trav = agent
+        .get(&format!("{base_url}/../outside-secret.txt"))
+        .call()
+        .unwrap();
+    assert_eq!(resp_trav.status().as_u16(), 403);
+
+    // 2. Verify GET /api/doctor omits raw secret sentinel.
+    let mut doc_resp = agent
+        .get(&format!(
+            "{base_url}/api/doctor?source=file%3A%2F%2F%2Ftmp&dest=s3%3A%2F%2Fbucket%2Fprefix"
+        ))
+        .call()
+        .unwrap();
+    assert_eq!(doc_resp.status().as_u16(), 200);
+    let doc_body = doc_resp.body_mut().read_to_string().unwrap();
+    assert!(doc_body.contains("AWS_SECRET_ACCESS_KEY"));
+    assert!(!doc_body.contains(sentinel));
+
+    // 3. Drive RemoteHttpBackend + UiState end-to-end against live mudroom ui --web.
+    let mut backend = RemoteHttpBackend::new(&base_url);
+    let mut state = UiState::new(&backend);
+    state.set_source(format!("file://{}", src_dir.display()));
+    state.route.dest_inputs = vec![
+        format!("file://{}", dst_dir.display()),
+        "s3://mudroom-archive/2026".to_owned(),
+    ];
+    state.set_template("{stem}.{ext_lower}".to_owned());
+    state.set_ignore("*.THM".to_owned());
+
+    // Async doctor refresh via POST /api/doctor reports host SET env status without leaking secret.
+    state.refresh_doctor(&backend);
+    let doc_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < doc_deadline {
+        state.poll_backend(&mut backend);
+        if state.doctor.endpoints.iter().any(|ep| {
+            ep.env_vars
+                .iter()
+                .any(|v| v.presence == EnvVarPresence::Set)
+        }) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let s3_ep = state
+        .doctor
+        .endpoints
+        .iter()
+        .find(|ep| ep.uri.starts_with("s3://"))
+        .expect("s3 endpoint");
+    assert_eq!(s3_ep.status, EndpointHealthStatus::Ready);
+
+    // Narrow destinations to local dir for real file transfer E2E.
+    state.route.dest_inputs = vec![format!("file://{}", dst_dir.display())];
+    state.recompute_live_preview();
+
+    // Live plan over HTTP + SSE.
+    state.request_plan(&mut backend);
+    let plan_deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state == TransferRunState::Planning && Instant::now() < plan_deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(state.snapshot.state, TransferRunState::Idle);
+    assert!(!state.using_sample_entries);
+    assert_eq!(state.preview.planned_count, 1);
+    assert_eq!(state.preview.ignored_count, 1);
+
+    // Live transfer over HTTP + SSE.
+    state.set_mode(TransferMode::Copy);
+    state.request_start_transfer(&mut backend);
+    let tx_deadline = Instant::now() + Duration::from_secs(10);
+    while state.snapshot.state.is_active() && Instant::now() < tx_deadline {
+        state.poll_backend(&mut backend);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(state.snapshot.state, TransferRunState::Completed);
+    assert_eq!(state.snapshot.files_succeeded, 1);
+    assert_eq!(state.snapshot.files_failed, 0);
+    assert_eq!(
+        fs::read(dst_dir.join("IMG_0001.cr3")).unwrap(),
+        vec![42u8; 8192]
+    );
+    assert!(!dst_dir.join("IMG_0001.thm").exists());
+}
+
+#[test]
+fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+
+    // 1. Non-loopback bind without --allow-remote must fail closed.
+    let out = Command::new(env!("CARGO_BIN_EXE_mudroom"))
+        .current_dir(tmp.path())
+        .args([
+            "ui",
+            "--web",
+            "--no-config",
+            "--bind",
+            "0.0.0.0",
+            "--pwa-dir",
+        ])
+        .arg(&pwa_dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--allow-remote"), "stderr: {stderr}");
+
+    // 2. Missing mudroom_ui_bg.wasm fails with actionable build-wasm.sh message.
+    let empty_pwa = tmp.path().join("empty-pwa");
+    fs::create_dir_all(&empty_pwa).unwrap();
+    fs::write(empty_pwa.join("index.html"), "<html></html>").unwrap();
+    let out_missing = Command::new(env!("CARGO_BIN_EXE_mudroom"))
+        .current_dir(tmp.path())
+        .args(["ui", "--web", "--no-config", "--pwa-dir"])
+        .arg(&empty_pwa)
+        .output()
+        .unwrap();
+    assert!(!out_missing.status.success());
+    let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(
+        stderr_missing.contains("build-wasm.sh"),
+        "stderr: {stderr_missing}"
+    );
+
+    // 3. --auth-token-env rejects unauthenticated /api/* requests and accepts matching Bearer token.
+    let (_guard, base_url) = spawn_web_ui(
+        tmp.path(),
+        &pwa_dir,
+        &["--auth-token-env", "MUDROOM_UI_TEST_TOKEN"],
+        &[("MUDROOM_UI_TEST_TOKEN", "top-secret-bearer-token")],
+    );
+    let agent = http_agent();
+    let unauth = agent.get(&format!("{base_url}/api/doctor")).call().unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let wrong = agent
+        .get(&format!("{base_url}/api/doctor"))
+        .header("Authorization", "Bearer wrong")
+        .call()
+        .unwrap();
+    assert_eq!(wrong.status().as_u16(), 401);
+
+    let ok = agent
+        .get(&format!("{base_url}/api/doctor"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .call()
+        .unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
+
+    // 4. POST /api/transfers/{id}/cancel and $MUDROOM_PWA_DIR resolution.
+    let cancel_ok = agent
+        .post(&format!("{base_url}/api/transfers/99/cancel"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(cancel_ok.status().as_u16(), 200);
+
+    let cancel_bad = agent
+        .post(&format!("{base_url}/api/transfers/notanumber/cancel"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(cancel_bad.status().as_u16(), 400);
+
+    // 5. CSRF / Host / Origin / Content-Type / Cookie auth exchange gates.
+    let no_ct = agent
+        .post(&format!("{base_url}/api/transfers/99/cancel"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .header("Content-Type", "text/plain")
+        .send("{}")
+        .unwrap();
+    assert_eq!(no_ct.status().as_u16(), 415);
+
+    let bad_sfs = agent
+        .get(&format!("{base_url}/api/config"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .header("Sec-Fetch-Site", "cross-site")
+        .call()
+        .unwrap();
+    assert_eq!(bad_sfs.status().as_u16(), 403);
+
+    let bad_origin = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .header("Origin", "http://evil.attacker")
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .unwrap();
+    assert_eq!(bad_origin.status().as_u16(), 403);
+
+    let bound_port = base_url.rsplit(':').next().unwrap();
+    let bad_host = agent
+        .get(&format!("{base_url}/api/config"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .header("Host", &format!("evil.attacker:{bound_port}"))
+        .call()
+        .unwrap();
+    assert_eq!(bad_host.status().as_u16(), 403);
+
+    // Verify RemoteHttpBackend::with_auth_token authenticates /api/config + /api/events + plan().
+    let src_auth = tmp.path().join("src-auth");
+    let dst_auth = tmp.path().join("dst-auth");
+    fs::create_dir_all(&src_auth).unwrap();
+    fs::create_dir_all(&dst_auth).unwrap();
+    fs::write(src_auth.join("IMG_0002.CR3"), vec![1u8; 256]).unwrap();
+    let mut auth_backend =
+        RemoteHttpBackend::new(&base_url).with_auth_token(Some("top-secret-bearer-token".into()));
+    let mut auth_ui = UiState::new(&auth_backend);
+    auth_ui.set_source(format!("file://{}", src_auth.display()));
+    auth_ui.route.dest_inputs = vec![format!("file://{}", dst_auth.display())];
+    auth_ui.request_plan(&mut auth_backend);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while auth_ui.snapshot.state == TransferRunState::Planning && Instant::now() < deadline {
+        auth_ui.poll_backend(&mut auth_backend);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(auth_ui.snapshot.state, TransferRunState::Idle);
+    assert!(!auth_ui.using_sample_entries);
+    assert_eq!(auth_ui.preview.planned_count, 1);
+
+    // Cookie exchange via GET /api/auth/status + POST /api/auth.
+    let mut auth_st = agent
+        .get(&format!("{base_url}/api/auth/status"))
+        .call()
+        .unwrap();
+    assert_eq!(auth_st.status().as_u16(), 200);
+    let auth_st_json: serde_json::Value =
+        serde_json::from_str(&auth_st.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(auth_st_json["auth_required"], true);
+    assert_eq!(auth_st_json["authenticated"], false);
+
+    let auth_bad = agent
+        .post(&format!("{base_url}/api/auth"))
+        .header("Content-Type", "application/json")
+        .send(r#"{"token":"wrong"}"#)
+        .unwrap();
+    assert_eq!(auth_bad.status().as_u16(), 401);
+
+    let auth_ok = agent
+        .post(&format!("{base_url}/api/auth"))
+        .header("Content-Type", "application/json")
+        .send(r#"{"token":"top-secret-bearer-token"}"#)
+        .unwrap();
+    assert_eq!(auth_ok.status().as_u16(), 200);
+    let set_cookie = auth_ok
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(set_cookie.contains("mudroom_auth="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+
+    let cookie_pair = set_cookie.split(';').next().unwrap_or("");
+    assert!(
+        cookie_pair.contains("%2D"),
+        "expected percent-encoded cookie: {cookie_pair}"
+    );
+    let cookie_ok = agent
+        .get(&format!("{base_url}/api/config"))
+        .header("Cookie", cookie_pair)
+        .call()
+        .unwrap();
+    assert_eq!(cookie_ok.status().as_u16(), 200);
+
+    // Unknown /api/* returns JSON 404 rather than falling through to static asset handler.
+    let api_404 = agent
+        .get(&format!("{base_url}/api/does-not-exist"))
+        .header("Authorization", "Bearer top-secret-bearer-token")
+        .call()
+        .unwrap();
+    assert_eq!(api_404.status().as_u16(), 404);
+
+    // $MUDROOM_PWA_DIR works when --pwa-dir is omitted, and --json emits JSON startup metadata.
+    let mut cmd_env = Command::new(env!("CARGO_BIN_EXE_mudroom"));
+    cmd_env
+        .current_dir(tmp.path())
+        .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
+        .env("MUDROOM_PWA_DIR", &pwa_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd_env.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0);
+    let json_boot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(
+        json_boot["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+    let _guard_env = ChildGuard(child);
+}
+
+#[test]
+fn cli_ui_web_sse_replays_missed_events_and_redacts_per_job_secrets() {
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+    let per_job_secret = "PER_JOB_CUSTOM_S3_SECRET_VALUE";
+    let (_guard, base_url) = spawn_web_ui(
+        tmp.path(),
+        &pwa_dir,
+        &[],
+        &[("CUSTOM_JOB_SECRET_ENV", per_job_secret)],
+    );
+    let agent = http_agent();
+
+    // Open SSE stream to confirm X-Accel-Buffering: no header.
+    let sse_resp = agent
+        .get(&format!("{base_url}/api/events"))
+        .header("Accept", "text/event-stream")
+        .call()
+        .unwrap();
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    drop(sse_resp);
+
+    // Trigger a failing plan mentioning the custom secret env var, and verify error + replay scrub it.
+    let mut custom_cloud = mudroom_core::CloudConfig::default();
+    custom_cloud.s3.secret_key_env = "CUSTOM_JOB_SECRET_ENV".to_owned();
+    let req_struct = mudroom_ui_core::PlanBackendRequest {
+        source: mudroom_core::EndpointUri::parse(&format!(
+            "file://{}",
+            tmp.path()
+                .join(format!("missing-{per_job_secret}"))
+                .display()
+        ))
+        .unwrap(),
+        destinations: vec![
+            mudroom_core::EndpointUri::parse(&format!(
+                "file://{}",
+                tmp.path().join("dst").display()
+            ))
+            .unwrap(),
+        ],
+        mode: TransferMode::Copy,
+        transform: mudroom_core::PathTransformConfig::default(),
+        transport: mudroom_core::ResourcePreset::Balanced.config(),
+        cloud: custom_cloud,
+        nas: mudroom_core::NasConfig::default(),
+        bearer_token_env: Some("CUSTOM_JOB_SECRET_ENV".to_owned()),
+        db_path: None,
+        resume: false,
+        probe_headers: false,
+    };
+    let mut plan_body = serde_json::to_value(&req_struct).unwrap();
+    // Also exercise invalid env name validation returning 400.
+    plan_body["bearer_token_env"] = serde_json::Value::String("BAD ENV NAME".to_owned());
+    let bad_env = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Content-Type", "application/json")
+        .send(plan_body.to_string())
+        .unwrap();
+    assert_eq!(bad_env.status().as_u16(), 400);
+
+    // Now send valid env name so job starts and emits PlanFailed event into SSE replay buffer.
+    plan_body["bearer_token_env"] = serde_json::Value::String("CUSTOM_JOB_SECRET_ENV".to_owned());
+    let mut ok_plan = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Content-Type", "application/json")
+        .send(plan_body.to_string())
+        .unwrap();
+    let ok_status = ok_plan.status().as_u16();
+    let ok_text = ok_plan.body_mut().read_to_string().unwrap();
+    assert_eq!(
+        ok_status, 202,
+        "unexpected /api/plan status {ok_status}: {ok_text}"
+    );
+    assert!(!ok_text.contains(per_job_secret));
+
+    // Wait briefly for SSE pump to publish event, then connect WITHOUT Last-Event-ID to verify initial replay.
+    thread::sleep(Duration::from_millis(250));
+    let replay_resp = agent
+        .get(&format!("{base_url}/api/events"))
+        .header("Accept", "text/event-stream")
+        .call()
+        .unwrap();
+    assert_eq!(replay_resp.status().as_u16(), 200);
+    let mut reader = BufReader::new(replay_resp.into_body().into_reader());
+    let mut collected = String::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        collected.push_str(&line);
+        if collected.contains("PlanFailed") || collected.contains("Planned") {
+            break;
+        }
+    }
+    assert!(
+        collected.contains("id: 1") && collected.contains("PlanFailed"),
+        "expected replayed SSE event with id: 1 without Last-Event-ID, got: {collected}"
+    );
+    assert!(!collected.contains(per_job_secret));
+    assert!(collected.contains("[REDACTED]"));
+
+    // Trigger a 2nd failing plan (id: 2), then reconnect with Last-Event-ID: 1 -> must skip id: 1 and deliver id: 2.
+    let ok_plan2 = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Content-Type", "application/json")
+        .send(plan_body.to_string())
+        .unwrap();
+    assert_eq!(ok_plan2.status().as_u16(), 202);
+    thread::sleep(Duration::from_millis(250));
+
+    let skip_resp = agent
+        .get(&format!("{base_url}/api/events"))
+        .header("Accept", "text/event-stream")
+        .header("Last-Event-ID", "1")
+        .call()
+        .unwrap();
+    assert_eq!(skip_resp.status().as_u16(), 200);
+    let mut skip_reader = BufReader::new(skip_resp.into_body().into_reader());
+    let mut skip_collected = String::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if skip_reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        skip_collected.push_str(&line);
+        if skip_collected.contains("PlanFailed") {
+            break;
+        }
+    }
+    assert!(
+        !skip_collected.contains("id: 1\n") && skip_collected.contains("id: 2\n"),
+        "expected Last-Event-ID: 1 to skip id: 1 and replay id: 2, got: {skip_collected}"
+    );
+}

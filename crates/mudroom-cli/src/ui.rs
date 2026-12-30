@@ -1,0 +1,1207 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Args;
+use mudroom_core::{CloudConfig, MudroomConfig, NasConfig, validate_env_name};
+use mudroom_ui_core::{
+    BackendEvent, DoctorRequest, DoctorSummary, LocalBackend, PROGRESS_COALESCE_INTERVAL_MS,
+    PlanBackendRequest, RouteBuilderState, TransferBackendRequest, TransportUiBackend,
+};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use serde::{Deserialize, Serialize};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::config::{ConfigArgs, load_cfg};
+use crate::doctor::Redactor;
+
+const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
+const MAX_SSE_CLIENTS: usize = 64;
+const SSE_CHANNEL_CAPACITY: usize = 256;
+const SSE_REPLAY_CAPACITY: usize = 64;
+const MAX_HTTP_WORKERS: usize = 16;
+
+#[derive(Args)]
+pub(crate) struct UiArgs {
+    /// Serve the installable wasm32 PWA + HTTP/SSE backend API instead of opening a native window.
+    #[arg(long)]
+    pub web: bool,
+    /// IP address to bind `--web` to (loopback by default; non-loopback requires --allow-remote).
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: IpAddr,
+    /// TCP port for `--web` (pass 0 to bind an ephemeral port).
+    #[arg(long, default_value_t = 7878)]
+    pub port: u16,
+    /// Directory containing the built PWA bundle (overrides $MUDROOM_PWA_DIR).
+    #[arg(long)]
+    pub pwa_dir: Option<PathBuf>,
+    /// Open the `--web` URL in the default browser once bound.
+    #[arg(long)]
+    pub open: bool,
+    /// Allow binding `--web` to non-loopback addresses (e.g. LAN or Tailscale).
+    #[arg(long)]
+    pub allow_remote: bool,
+    /// Optional env var holding a bearer token required on `/api/*` requests.
+    #[arg(long)]
+    pub auth_token_env: Option<String>,
+    #[command(flatten)]
+    pub cfg: ConfigArgs,
+}
+
+pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
+    let loaded = load_cfg(&args.cfg)?;
+    let default_route = RouteBuilderState::from_mudroom_config(&loaded.config);
+
+    if !args.web {
+        return mudroom_ui::run_native_with_route(default_route)
+            .map_err(|e| anyhow!("mudroom native UI failed: {e}"));
+    }
+
+    if !args.bind.is_loopback() && !args.allow_remote {
+        bail!(
+            "refusing to bind `mudroom ui --web` to non-loopback address {} without --allow-remote \
+             (default is 127.0.0.1; for LAN/Tailscale pass --allow-remote and optionally --auth-token-env)",
+            args.bind
+        );
+    }
+
+    let auth_token = load_auth_token(args.auth_token_env.as_deref())?;
+    let pwa_dir = resolve_pwa_dir(args.pwa_dir.as_deref())?;
+
+    let server = WebUiServer::start(WebServerConfig {
+        bind: args.bind,
+        port: args.port,
+        pwa_dir: pwa_dir.clone(),
+        mudroom_config: loaded.config,
+        default_route,
+        auth_token,
+        auth_token_env: args.auth_token_env.clone(),
+    })?;
+
+    let bound = server.addr();
+    let url = browsable_url(bound);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "url": url,
+                "bind": bound.to_string(),
+                "pwa_dir": pwa_dir.display().to_string(),
+            }))?
+        );
+    } else {
+        println!("Mudroom Web UI listening on {url}");
+        if url != format!("http://{bound}/") {
+            println!("Bound socket: {bound}");
+        }
+        println!("Serving PWA bundle from {}", pwa_dir.display());
+    }
+    if !args.bind.is_loopback() && args.auth_token_env.is_none() {
+        eprintln!(
+            "warning: serving remotely without --auth-token-env; anyone reachable on {} can trigger transfers",
+            args.bind
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    if args.open {
+        open_browser(&url);
+    }
+
+    server.wait();
+    Ok(())
+}
+
+fn browsable_url(addr: SocketAddr) -> String {
+    let host = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_owned(),
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_owned(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!("http://{host}:{}/", addr.port())
+}
+
+fn load_auth_token(env_name: Option<&str>) -> Result<Option<Arc<str>>> {
+    let Some(name) = env_name else {
+        return Ok(None);
+    };
+    validate_env_name(name)?;
+    let raw =
+        std::env::var(name).with_context(|| format!("--auth-token-env '{name}' is not set"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--auth-token-env '{name}' is empty");
+    }
+    Ok(Some(Arc::<str>::from(trimmed)))
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+pub(crate) fn resolve_pwa_dir(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return validate_pwa_dir(dir, "--pwa-dir");
+    }
+    if let Some(raw) = std::env::var_os("MUDROOM_PWA_DIR").filter(|v| !v.is_empty()) {
+        return validate_pwa_dir(&PathBuf::from(raw), "$MUDROOM_PWA_DIR");
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("crates/mudroom-ui/pwa/dist"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("pwa/dist"));
+        candidates.push(exe_dir.join("../share/mudroom/pwa"));
+    }
+    candidates.push(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../mudroom-ui/pwa/dist"
+    )));
+
+    for cand in &candidates {
+        if cand.is_dir() {
+            return validate_pwa_dir(cand, "default PWA dist directory");
+        }
+    }
+
+    let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+    bail!(
+        "Mudroom PWA dist directory not found (searched: {}). \
+         Build it with `bash crates/mudroom-ui/pwa/build-wasm.sh` or pass `--pwa-dir <DIR>` / `$MUDROOM_PWA_DIR`.",
+        searched.join(", ")
+    );
+}
+
+fn validate_pwa_dir(dir: &Path, source_label: &str) -> Result<PathBuf> {
+    if !dir.is_dir() {
+        bail!(
+            "PWA directory from {source_label} does not exist or is not a directory: {}",
+            dir.display()
+        );
+    }
+    let canonical = fs::canonicalize(dir)
+        .with_context(|| format!("canonicalize PWA directory {}", dir.display()))?;
+    for required in ["index.html", "mudroom_ui_bg.wasm"] {
+        if !canonical.join(required).is_file() {
+            bail!(
+                "PWA bundle in '{}' ({source_label}) is missing `{required}`. \
+                 Build the wasm32 PWA bundle with `bash crates/mudroom-ui/pwa/build-wasm.sh`.",
+                canonical.display()
+            );
+        }
+    }
+    Ok(canonical)
+}
+
+pub(crate) struct WebServerConfig {
+    pub bind: IpAddr,
+    pub port: u16,
+    pub pwa_dir: PathBuf,
+    pub mudroom_config: MudroomConfig,
+    pub default_route: RouteBuilderState,
+    pub auth_token: Option<Arc<str>>,
+    pub auth_token_env: Option<String>,
+}
+
+pub(crate) struct WebUiServer {
+    addr: SocketAddr,
+    server: Arc<Server>,
+    shutdown: Arc<AtomicBool>,
+    http_thread: Option<JoinHandle<()>>,
+    pump_thread: Option<JoinHandle<()>>,
+}
+
+struct SseSubscription {
+    id: u64,
+    rx: mpsc::Receiver<Vec<u8>>,
+    replay_frames: Vec<Vec<u8>>,
+}
+
+struct SseHub {
+    next_sub_id: u64,
+    next_seq: u64,
+    subscribers: HashMap<u64, mpsc::SyncSender<Vec<u8>>>,
+    replay: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl SseHub {
+    fn new() -> Self {
+        Self {
+            next_sub_id: 1,
+            next_seq: 0,
+            subscribers: HashMap::new(),
+            replay: VecDeque::with_capacity(SSE_REPLAY_CAPACITY),
+        }
+    }
+
+    fn broadcast(&mut self, json_payload: &str, is_terminal: bool) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        let frame =
+            format!("id: {seq}\nevent: backend_event\ndata: {json_payload}\n\n").into_bytes();
+        if is_terminal {
+            if self.replay.len() >= SSE_REPLAY_CAPACITY {
+                self.replay.pop_front();
+            }
+            self.replay.push_back((seq, frame.clone()));
+        }
+        self.subscribers
+            .retain(|_, tx| tx.try_send(frame.clone()).is_ok());
+    }
+
+    fn subscribe(&mut self, last_event_id: Option<u64>) -> Option<SseSubscription> {
+        if self.subscribers.len() >= MAX_SSE_CLIENTS {
+            return None;
+        }
+        let id = self.next_sub_id;
+        self.next_sub_id = self.next_sub_id.saturating_add(1);
+        let (tx, rx) = mpsc::sync_channel(SSE_CHANNEL_CAPACITY);
+        let since = last_event_id.unwrap_or(0);
+        let replay_frames = self
+            .replay
+            .iter()
+            .filter(|(seq, _)| *seq > since)
+            .map(|(_, frame)| frame.clone())
+            .collect();
+        self.subscribers.insert(id, tx);
+        Some(SseSubscription {
+            id,
+            rx,
+            replay_frames,
+        })
+    }
+
+    fn unsubscribe(&mut self, sub_id: u64) {
+        self.subscribers.remove(&sub_id);
+    }
+}
+
+struct ServerState {
+    bound_addr: SocketAddr,
+    pwa_root: PathBuf,
+    backend: Mutex<LocalBackend>,
+    mudroom_config: MudroomConfig,
+    default_route: RouteBuilderState,
+    auth_token: Option<Arc<str>>,
+    auth_token_env: Option<String>,
+    job_redactors: Mutex<HashMap<u64, Redactor>>,
+    sse: Mutex<SseHub>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl WebUiServer {
+    pub(crate) fn start(cfg: WebServerConfig) -> Result<Self> {
+        let pwa_root = fs::canonicalize(&cfg.pwa_dir)
+            .with_context(|| format!("canonicalize PWA root {}", cfg.pwa_dir.display()))?;
+        let server = Server::http((cfg.bind, cfg.port))
+            .map_err(|e| anyhow!("bind {}:{} failed: {e}", cfg.bind, cfg.port))?;
+        let addr = server
+            .server_addr()
+            .to_ip()
+            .ok_or_else(|| anyhow!("failed to resolve bound socket address"))?;
+        let server = Arc::new(server);
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let state = Arc::new(ServerState {
+            bound_addr: addr,
+            pwa_root,
+            backend: Mutex::new(LocalBackend::new()),
+            mudroom_config: cfg.mudroom_config,
+            default_route: cfg.default_route,
+            auth_token: cfg.auth_token,
+            auth_token_env: cfg.auth_token_env,
+            job_redactors: Mutex::new(HashMap::new()),
+            sse: Mutex::new(SseHub::new()),
+            shutdown: Arc::clone(&shutdown),
+        });
+
+        let pump_state = Arc::clone(&state);
+        let pump_thread = thread::spawn(move || run_sse_pump(&pump_state));
+
+        let http_server = Arc::clone(&server);
+        let http_state = Arc::clone(&state);
+        let http_thread = thread::spawn(move || run_http_loop(&http_server, &http_state));
+
+        Ok(Self {
+            addr,
+            server,
+            shutdown,
+            http_thread: Some(http_thread),
+            pump_thread: Some(pump_thread),
+        })
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn wait(mut self) {
+        if let Some(h) = self.http_thread.take() {
+            let _ = h.join();
+        }
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.pump_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WebUiServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.server.unblock();
+        if let Some(h) = self.http_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.pump_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn build_redactor(
+    state: &ServerState,
+    cloud: Option<&CloudConfig>,
+    nas: Option<&NasConfig>,
+    bearer_token_env: Option<&str>,
+) -> Redactor {
+    let mut extra_envs: Vec<&str> = Vec::new();
+    if let Some(auth_env) = state.auth_token_env.as_deref() {
+        extra_envs.push(auth_env);
+    }
+    let lookup = |k: &str| std::env::var(k).ok();
+    let base = Redactor::from_parts(
+        &state.mudroom_config.cloud,
+        &state.mudroom_config.nas,
+        bearer_token_env,
+        &extra_envs,
+        &lookup,
+    );
+    match (cloud, nas) {
+        (None, None) => base,
+        _ => {
+            let req_r = Redactor::from_parts(
+                cloud.unwrap_or(&state.mudroom_config.cloud),
+                nas.unwrap_or(&state.mudroom_config.nas),
+                bearer_token_env,
+                &extra_envs,
+                &lookup,
+            );
+            base.merge(req_r)
+        }
+    }
+}
+
+fn event_job_id(ev: &BackendEvent) -> Option<(u64, bool)> {
+    match ev {
+        BackendEvent::Planned { job_id, .. }
+        | BackendEvent::PlanCancelled { job_id }
+        | BackendEvent::PlanFailed { job_id, .. }
+        | BackendEvent::Finished { job_id, .. } => Some((*job_id, true)),
+        BackendEvent::Progress(snap) => Some((snap.job_id, false)),
+        BackendEvent::DoctorUpdated(_) | BackendEvent::RouteLoaded(_) => None,
+    }
+}
+
+fn run_sse_pump(state: &ServerState) {
+    let poll_interval = Duration::from_millis((PROGRESS_COALESCE_INTERVAL_MS / 2).max(10));
+    while !state.shutdown.load(Ordering::Acquire) {
+        let events = {
+            let mut backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+            backend.poll_progress()
+        };
+        if !events.is_empty() {
+            let default_redactor = build_redactor(state, None, None, None);
+            for mut ev in events {
+                let (job_redactor, is_terminal) =
+                    if let Some((jid, is_terminal)) = event_job_id(&ev) {
+                        let mut map = state
+                            .job_redactors
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let r = if is_terminal {
+                            map.remove(&jid)
+                        } else {
+                            map.get(&jid).cloned()
+                        };
+                        (r, is_terminal)
+                    } else {
+                        (None, false)
+                    };
+                scrub_backend_event(&mut ev, job_redactor.as_ref().unwrap_or(&default_redactor));
+                if let Ok(json) = serde_json::to_string(&ev) {
+                    let mut sse = state.sse.lock().unwrap_or_else(|p| p.into_inner());
+                    sse.broadcast(&json, is_terminal);
+                }
+            }
+        }
+        thread::sleep(poll_interval);
+    }
+}
+
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn run_http_loop(server: &Arc<Server>, state: &Arc<ServerState>) {
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    while !state.shutdown.load(Ordering::Acquire) {
+        match server.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(req)) => {
+                let st = Arc::clone(state);
+                let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+                if prev < MAX_HTTP_WORKERS {
+                    let guard = WorkerGuard(Arc::clone(&active_workers));
+                    thread::spawn(move || {
+                        let _guard = guard;
+                        handle_request(req, &st);
+                    });
+                } else {
+                    active_workers.fetch_sub(1, Ordering::AcqRel);
+                    handle_request(req, &st);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AuthExchangeRequest {
+    token: String,
+}
+
+fn handle_request(mut req: Request, state: &Arc<ServerState>) {
+    let raw_url = req.url().to_owned();
+    let path = raw_url.split(['?', '#']).next().unwrap_or("/");
+    let method = req.method().clone();
+
+    if path.starts_with("/api/") {
+        if let Err((status, msg)) = check_api_security(&req, &method, state.bound_addr) {
+            let _ = req.respond(error_json(status, msg));
+            return;
+        }
+        match (&method, path) {
+            (Method::Get, "/api/auth/status") => {
+                let authenticated = is_authorized(&req, state.auth_token.as_deref());
+                let _ = req.respond(json_response(
+                    200,
+                    &serde_json::json!({
+                        "auth_required": state.auth_token.is_some(),
+                        "authenticated": authenticated,
+                    }),
+                ));
+                return;
+            }
+            (Method::Post, "/api/auth") => {
+                let resp =
+                    match read_json_body::<AuthExchangeRequest>(&mut req, MAX_AUTH_BODY_BYTES) {
+                        Ok(body) => match state.auth_token.as_deref() {
+                            None => json_response(200, &serde_json::json!({ "ok": true })),
+                            Some(expected)
+                                if constant_time_eq(
+                                    body.token.trim().as_bytes(),
+                                    expected.as_bytes(),
+                                ) =>
+                            {
+                                let encoded = utf8_percent_encode(expected, NON_ALPHANUMERIC);
+                                let cookie = format!(
+                                    "mudroom_auth={encoded}; HttpOnly; SameSite=Strict; Path=/api"
+                                );
+                                match Header::from_bytes("Set-Cookie", cookie) {
+                                    Ok(h) => {
+                                        let mut r =
+                                            json_response(200, &serde_json::json!({ "ok": true }));
+                                        r.add_header(h);
+                                        r
+                                    }
+                                    Err(_) => error_json(500, "failed to encode auth cookie"),
+                                }
+                            }
+                            Some(_) => error_json(401, "unauthorized"),
+                        },
+                        Err((400, _)) => error_json(400, "invalid JSON"),
+                        Err((code, msg)) => error_json(code, msg),
+                    };
+                let _ = req.respond(resp);
+                return;
+            }
+            _ => {}
+        }
+        if !is_authorized(&req, state.auth_token.as_deref()) {
+            let _ = req.respond(error_json(401, "unauthorized"));
+            return;
+        }
+    }
+
+    match (&method, path) {
+        (Method::Get, "/healthz") => {
+            let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
+        }
+        (Method::Get, "/api/config") => {
+            let _ = req.respond(json_response(200, &state.default_route));
+        }
+        (Method::Get, "/api/doctor") => {
+            let doc_req = doctor_request_from_query(&raw_url, &state.default_route);
+            let resp = match validate_doctor_request(&doc_req) {
+                Ok(()) => json_response(200, &evaluate_scrubbed_doctor(state, &doc_req)),
+                Err(msg) => {
+                    let redactor = build_redactor(
+                        state,
+                        Some(&doc_req.cloud),
+                        Some(&doc_req.nas),
+                        doc_req.bearer_token_env.as_deref(),
+                    );
+                    error_json(400, redactor.scrub(&msg))
+                }
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/doctor") => {
+            let base_redactor = build_redactor(state, None, None, None);
+            let resp = match read_json_body::<DoctorRequest>(&mut req, 256 * 1024) {
+                Ok(doc_req) => match validate_doctor_request(&doc_req) {
+                    Ok(()) => json_response(200, &evaluate_scrubbed_doctor(state, &doc_req)),
+                    Err(msg) => {
+                        let redactor = build_redactor(
+                            state,
+                            Some(&doc_req.cloud),
+                            Some(&doc_req.nas),
+                            doc_req.bearer_token_env.as_deref(),
+                        );
+                        error_json(400, redactor.scrub(&msg))
+                    }
+                },
+                Err((code, msg)) => error_json(code, base_redactor.scrub(&msg)),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/plan") => {
+            let base_redactor = build_redactor(state, None, None, None);
+            let resp = match read_json_body::<PlanBackendRequest>(&mut req, MAX_JSON_BODY_BYTES) {
+                Ok(plan_req) => {
+                    let redactor = build_redactor(
+                        state,
+                        Some(&plan_req.cloud),
+                        Some(&plan_req.nas),
+                        plan_req.bearer_token_env.as_deref(),
+                    );
+                    if let Err(msg) = validate_endpoint_configs(
+                        &plan_req.cloud,
+                        &plan_req.nas,
+                        plan_req.bearer_token_env.as_deref(),
+                    ) {
+                        error_json(400, redactor.scrub(&msg))
+                    } else {
+                        let mut backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                        match backend.plan(plan_req) {
+                            Ok(job_id) => {
+                                state
+                                    .job_redactors
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(job_id, redactor);
+                                json_response(202, &serde_json::json!({ "job_id": job_id }))
+                            }
+                            Err(err) => error_json(400, redactor.scrub(&err)),
+                        }
+                    }
+                }
+                Err((code, msg)) => error_json(code, base_redactor.scrub(&msg)),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, "/api/transfers") => {
+            let base_redactor = build_redactor(state, None, None, None);
+            let resp = match read_json_body::<TransferBackendRequest>(&mut req, MAX_JSON_BODY_BYTES)
+            {
+                Ok(tx_req) => {
+                    let redactor = build_redactor(
+                        state,
+                        Some(&tx_req.cloud),
+                        Some(&tx_req.nas),
+                        tx_req.bearer_token_env.as_deref(),
+                    );
+                    if let Err(msg) = validate_endpoint_configs(
+                        &tx_req.cloud,
+                        &tx_req.nas,
+                        tx_req.bearer_token_env.as_deref(),
+                    ) {
+                        error_json(400, redactor.scrub(&msg))
+                    } else {
+                        let mut backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                        match backend.start_transfer(tx_req) {
+                            Ok(job_id) => {
+                                state
+                                    .job_redactors
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(job_id, redactor);
+                                json_response(202, &serde_json::json!({ "job_id": job_id }))
+                            }
+                            Err(err) => error_json(400, redactor.scrub(&err)),
+                        }
+                    }
+                }
+                Err((code, msg)) => error_json(code, base_redactor.scrub(&msg)),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Post, p)
+            if p.strip_prefix("/api/transfers/")
+                .and_then(|s| s.strip_suffix("/cancel"))
+                .is_some() =>
+        {
+            let id_str = p
+                .strip_prefix("/api/transfers/")
+                .and_then(|s| s.strip_suffix("/cancel"))
+                .unwrap_or("");
+            let resp = match id_str.parse::<u64>() {
+                Ok(job_id) => {
+                    let mut backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                    backend.cancel(job_id);
+                    json_response(200, &serde_json::json!({ "ok": true, "job_id": job_id }))
+                }
+                Err(_) => error_json(400, format!("invalid job id '{id_str}'")),
+            };
+            let _ = req.respond(resp);
+        }
+        (Method::Get, "/api/events") => {
+            handle_sse_stream(req, state);
+        }
+        (_, p) if p.starts_with("/api/") => {
+            let _ = req.respond(error_json(404, "unknown API endpoint"));
+        }
+        (Method::Get, _) | (Method::Head, _) => {
+            let _ = req.respond(serve_static_asset(&state.pwa_root, path));
+        }
+        _ => {
+            let _ = req.respond(error_json(405, "method not allowed"));
+        }
+    }
+}
+
+fn validate_endpoint_configs(
+    cloud: &CloudConfig,
+    nas: &NasConfig,
+    bearer_token_env: Option<&str>,
+) -> std::result::Result<(), String> {
+    cloud.validate().map_err(|e| e.to_string())?;
+    nas.validate().map_err(|e| e.to_string())?;
+    if let Some(env_name) = bearer_token_env {
+        validate_env_name(env_name).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn validate_doctor_request(req: &DoctorRequest) -> std::result::Result<(), String> {
+    validate_endpoint_configs(&req.cloud, &req.nas, req.bearer_token_env.as_deref())
+}
+
+fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str().trim())
+}
+
+fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(&str, u16)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'/' | b'\\' | b'@')
+        })
+    {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        let close = trimmed.find(']')?;
+        let host = &trimmed[..=close];
+        let rest = &trimmed[close + 1..];
+        if rest.is_empty() {
+            Some((host, default_port))
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host, port))
+        } else {
+            None
+        }
+    } else if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host, port))
+    } else {
+        Some((trimmed, default_port))
+    }
+}
+
+fn is_valid_host_for_bind(host_hdr: &str, bound_addr: SocketAddr) -> bool {
+    let Some((host, port)) = parse_authority_host_port(host_hdr, 80) else {
+        return false;
+    };
+    if port != bound_addr.port() {
+        return false;
+    }
+    let ip = bound_addr.ip();
+    if ip.is_loopback() {
+        host.eq_ignore_ascii_case("127.0.0.1")
+            || host.eq_ignore_ascii_case("localhost")
+            || host.eq_ignore_ascii_case("[::1]")
+    } else if ip.is_unspecified() {
+        true
+    } else {
+        let bound_host = match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        host.eq_ignore_ascii_case(&bound_host)
+            || host.eq_ignore_ascii_case("127.0.0.1")
+            || host.eq_ignore_ascii_case("localhost")
+            || host.eq_ignore_ascii_case("[::1]")
+    }
+}
+
+fn check_api_security(
+    req: &Request,
+    method: &Method,
+    bound_addr: SocketAddr,
+) -> std::result::Result<(), (u16, String)> {
+    let host_hdr =
+        header_value(req, "Host").ok_or_else(|| (403, "missing Host header".to_owned()))?;
+    if !is_valid_host_for_bind(host_hdr, bound_addr) {
+        return Err((403, "rejected Host header".to_owned()));
+    }
+
+    if let Some(sfs) = header_value(req, "Sec-Fetch-Site")
+        && !sfs.eq_ignore_ascii_case("same-origin")
+        && !sfs.eq_ignore_ascii_case("none")
+    {
+        return Err((
+            403,
+            "cross-origin request blocked by Sec-Fetch-Site".to_owned(),
+        ));
+    }
+
+    if let Some(origin) = header_value(req, "Origin") {
+        let rest = match origin.split_once("://") {
+            Some((scheme, host))
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+            {
+                host
+            }
+            _ => return Err((403, "rejected Origin header".to_owned())),
+        };
+        if !rest.eq_ignore_ascii_case(host_hdr) || !is_valid_host_for_bind(rest, bound_addr) {
+            return Err((403, "cross-origin request blocked by Origin".to_owned()));
+        }
+    }
+
+    if matches!(
+        method,
+        Method::Post | Method::Put | Method::Patch | Method::Delete
+    ) {
+        let ct = header_value(req, "Content-Type")
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            .unwrap_or("");
+        if !ct.eq_ignore_ascii_case("application/json") {
+            return Err((415, "Content-Type must be application/json".to_owned()));
+        }
+    }
+
+    Ok(())
+}
+
+struct SseUnsubscribeGuard {
+    sse: Arc<ServerState>,
+    sub_id: u64,
+}
+
+impl Drop for SseUnsubscribeGuard {
+    fn drop(&mut self) {
+        let mut hub = self.sse.sse.lock().unwrap_or_else(|p| p.into_inner());
+        hub.unsubscribe(self.sub_id);
+    }
+}
+
+fn handle_sse_stream(req: Request, state: &Arc<ServerState>) {
+    let last_event_id = header_value(&req, "Last-Event-ID").and_then(|v| v.parse::<u64>().ok());
+    let Some(SseSubscription {
+        id: sub_id,
+        rx,
+        replay_frames,
+    }) = state
+        .sse
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .subscribe(last_event_id)
+    else {
+        let _ = req.respond(error_json(503, "too many SSE subscribers"));
+        return;
+    };
+
+    let state_clone = Arc::clone(state);
+    thread::spawn(move || {
+        let _guard = SseUnsubscribeGuard {
+            sse: Arc::clone(&state_clone),
+            sub_id,
+        };
+        let mut writer = req.into_writer();
+        let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n";
+        if writer.write_all(headers).is_err() {
+            return;
+        }
+        for frame in replay_frames {
+            if writer.write_all(&frame).is_err() {
+                return;
+            }
+        }
+        if writer.flush().is_err() {
+            return;
+        }
+
+        let keepalive_period = Duration::from_secs(10);
+        let mut next_keepalive = Instant::now() + keepalive_period;
+        while !state_clone.shutdown.load(Ordering::Acquire) {
+            let wait_for = next_keepalive.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait_for) {
+                Ok(frame) => {
+                    if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                    next_keepalive = Instant::now() + keepalive_period;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                    next_keepalive = Instant::now() + keepalive_period;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+}
+
+fn is_authorized(req: &Request, expected: Option<&str>) -> bool {
+    let Some(expected_tok) = expected else {
+        return true;
+    };
+    if let Some(auth_hdr) = header_value(req, "Authorization")
+        && let Some(bearer) = auth_hdr.strip_prefix("Bearer ")
+        && constant_time_eq(bearer.trim().as_bytes(), expected_tok.as_bytes())
+    {
+        return true;
+    }
+    if let Some(cookie_hdr) = header_value(req, "Cookie") {
+        for pair in cookie_hdr.split(';') {
+            let trimmed = pair.trim();
+            if let Some(raw_val) = trimmed.strip_prefix("mudroom_auth=")
+                && let Ok(decoded) = percent_decode_str(raw_val.trim()).decode_utf8()
+                && constant_time_eq(decoded.as_bytes(), expected_tok.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn evaluate_scrubbed_doctor(state: &ServerState, req: &DoctorRequest) -> DoctorSummary {
+    let mut summary = {
+        let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+        backend.doctor_summary(req)
+    };
+    let redactor = build_redactor(
+        state,
+        Some(&req.cloud),
+        Some(&req.nas),
+        req.bearer_token_env.as_deref(),
+    );
+    for ep in &mut summary.endpoints {
+        ep.uri = redactor.scrub(&ep.uri);
+        ep.detail = redactor.scrub(&ep.detail);
+    }
+    summary
+}
+
+fn scrub_backend_event(ev: &mut BackendEvent, redactor: &Redactor) {
+    match ev {
+        BackendEvent::PlanFailed { error, .. } => {
+            *error = redactor.scrub(error);
+        }
+        BackendEvent::Progress(snap) | BackendEvent::Finished { snapshot: snap, .. } => {
+            snap.status_message = redactor.scrub(&snap.status_message);
+            for lane in &mut snap.lanes {
+                lane.dest_uri = redactor.scrub(&lane.dest_uri);
+                if let Some(err) = &mut lane.last_error {
+                    *err = redactor.scrub(err);
+                }
+            }
+            for err in &mut snap.recent_errors {
+                err.dest_uri = redactor.scrub(&err.dest_uri);
+                err.message = redactor.scrub(&err.message);
+            }
+        }
+        BackendEvent::Planned { .. }
+        | BackendEvent::PlanCancelled { .. }
+        | BackendEvent::DoctorUpdated(_)
+        | BackendEvent::RouteLoaded(_) => {}
+    }
+}
+
+fn doctor_request_from_query(raw_url: &str, defaults: &RouteBuilderState) -> DoctorRequest {
+    let Some((_, query)) = raw_url.split_once('?') else {
+        return defaults.to_doctor_request();
+    };
+    let mut source: Option<String> = None;
+    let mut destinations: Vec<String> = Vec::new();
+    let mut bearer_token_env: Option<String> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k_plus = k.replace('+', " ");
+        let v_plus = v.replace('+', " ");
+        let k_dec = percent_decode_str(&k_plus).decode_utf8_lossy();
+        let v_dec = percent_decode_str(&v_plus).decode_utf8_lossy();
+        match k_dec.as_ref() {
+            "source" if !v_dec.trim().is_empty() => source = Some(v_dec.into_owned()),
+            "dest" if !v_dec.trim().is_empty() => destinations.push(v_dec.into_owned()),
+            "bearer_token_env" if !v_dec.trim().is_empty() => {
+                bearer_token_env = Some(v_dec.trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+    DoctorRequest {
+        source: source.unwrap_or_else(|| defaults.source_input.clone()),
+        destinations: if destinations.is_empty() {
+            defaults.dest_inputs.clone()
+        } else {
+            destinations
+        },
+        cloud: defaults.cloud.clone(),
+        nas: defaults.nas.clone(),
+        bearer_token_env: bearer_token_env.or_else(|| defaults.bearer_token_env.clone()),
+    }
+}
+
+fn read_json_body<T: serde::de::DeserializeOwned>(
+    req: &mut Request,
+    max_bytes: usize,
+) -> std::result::Result<T, (u16, String)> {
+    if let Some(len) = req.body_length()
+        && len > max_bytes
+    {
+        return Err((413, format!("request body exceeds {max_bytes} bytes")));
+    }
+    let mut buf = Vec::new();
+    let mut limited = req.as_reader().take((max_bytes + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| (400, format!("failed reading request body: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err((413, format!("request body exceeds {max_bytes} bytes")));
+    }
+    serde_json::from_slice(&buf).map_err(|e| (400, format!("invalid JSON: {e}")))
+}
+
+fn json_response(status: u16, payload: &impl Serialize) -> Response<std::io::Cursor<Vec<u8>>> {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+        resp.add_header(h);
+    }
+    resp
+}
+
+fn error_json(status: u16, msg: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(status, &serde_json::json!({ "error": msg.into() }))
+}
+
+fn serve_static_asset(pwa_root: &Path, raw_path: &str) -> Response<Box<dyn Read + Send>> {
+    let decoded = match percent_decode_str(raw_path).decode_utf8() {
+        Ok(s) => s,
+        Err(_) => return error_json(400, "invalid UTF-8 path").boxed(),
+    };
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return error_json(403, "forbidden path").boxed();
+    }
+    let rel = decoded.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+
+    let rel_path = Path::new(rel);
+    for comp in rel_path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return error_json(403, "forbidden path traversal").boxed();
+        }
+    }
+
+    let candidate = pwa_root.join(rel_path);
+    let canon = match fs::canonicalize(&candidate) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return error_json(404, "not found").boxed();
+        }
+        Err(_) => return error_json(403, "forbidden path").boxed(),
+    };
+    if !canon.starts_with(pwa_root) {
+        return error_json(403, "path escapes PWA root").boxed();
+    }
+    if !canon.is_file() {
+        return error_json(404, "not found").boxed();
+    }
+
+    let file = match fs::File::open(&canon) {
+        Ok(f) => f,
+        Err(_) => return error_json(404, "not found").boxed(),
+    };
+
+    let mut resp = Response::from_file(file);
+    let mime = content_type_for_path(&canon);
+    if let Ok(h) = Header::from_bytes("Content-Type", mime) {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes("Cache-Control", "no-cache") {
+        resp.add_header(h);
+    }
+    if canon.file_name().and_then(|n| n.to_str()) == Some("sw.js")
+        && let Ok(h) = Header::from_bytes("Service-Worker-Allowed", "/")
+    {
+        resp.add_header(h);
+    }
+    resp.boxed()
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("css") => "text/css; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_types_match_pwa_requirements() {
+        assert_eq!(
+            content_type_for_path(Path::new("mudroom_ui_bg.wasm")),
+            "application/wasm"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("mudroom_ui.js")),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("manifest.webmanifest")),
+            "application/manifest+json; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("index.html")),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("icon.svg")),
+            "image/svg+xml"
+        );
+    }
+
+    #[test]
+    fn static_asset_jail_rejects_traversal_and_symlink_escapes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pwa = dir.path().join("pwa");
+        let outside = dir.path().join("secret.txt");
+        fs::create_dir_all(&pwa).unwrap();
+        fs::write(&outside, "TOP_SECRET_VALUE").unwrap();
+        fs::write(pwa.join("index.html"), "<html>ok</html>").unwrap();
+        fs::write(pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, pwa.join("leak.txt")).unwrap();
+
+        let pwa_canon = fs::canonicalize(&pwa).unwrap();
+        assert_eq!(
+            serve_static_asset(&pwa_canon, "/").status_code(),
+            StatusCode(200)
+        );
+        assert_eq!(
+            serve_static_asset(&pwa_canon, "/../secret.txt").status_code(),
+            StatusCode(403)
+        );
+        assert_eq!(
+            serve_static_asset(&pwa_canon, "/%2e%2e/secret.txt").status_code(),
+            StatusCode(403)
+        );
+        assert_eq!(
+            serve_static_asset(&pwa_canon, "/sub\\..\\secret.txt").status_code(),
+            StatusCode(403)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            serve_static_asset(&pwa_canon, "/leak.txt").status_code(),
+            StatusCode(403)
+        );
+    }
+}

@@ -4,7 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 DIST_DIR="${1:-${SCRIPT_DIR}/dist}"
-TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  TARGET_DIR="${CARGO_TARGET_DIR}"
+elif command -v python3 >/dev/null 2>&1; then
+  TARGET_DIR="$(cargo metadata --manifest-path "${REPO_ROOT}/Cargo.toml" --format-version 1 --no-deps 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("target_directory",""))' 2>/dev/null || true)"
+  TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target}"
+else
+  TARGET_DIR="${REPO_ROOT}/target"
+fi
 
 WASM_BINDGEN="${WASM_BINDGEN:-wasm-bindgen}"
 

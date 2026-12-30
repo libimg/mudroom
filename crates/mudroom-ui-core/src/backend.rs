@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use mudroom_core::{
     CaptureMeta, CloudConfig, EndpointScheme, EndpointUri, EntryMeta, NasConfig,
     PathTransformConfig, TransferMode, TransferPlan, TransportConfig,
@@ -6,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::doctor::{DoctorRequest, DoctorSummary, EnvVarPresence, evaluate_doctor_with_lookup};
 use crate::plan::{build_plan_preview, sample_entries};
+use crate::state::RouteBuilderState;
 
 /// Maximum number of recent error entries retained in a [`TransferSnapshot`].
 pub const MAX_RECENT_ERRORS: usize = 32;
@@ -200,6 +203,8 @@ pub enum BackendEvent {
         job_id: u64,
         snapshot: TransferSnapshot,
     },
+    DoctorUpdated(DoctorSummary),
+    RouteLoaded(Box<RouteBuilderState>),
 }
 
 /// Non-blocking backend boundary for planning, executing, cancelling, and diagnosing
@@ -224,6 +229,9 @@ pub trait TransportUiBackend: Send {
     fn supports_live_transfer(&self) -> bool {
         true
     }
+
+    /// Registers an optional repaint callback triggered when async events arrive.
+    fn set_repaint_callback(&mut self, _cb: Arc<dyn Fn() + Send + Sync>) {}
 }
 
 /// Pure-Rust `wasm32`-compatible preview backend used by the browser PWA until

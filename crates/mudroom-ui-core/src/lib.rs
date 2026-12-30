@@ -8,6 +8,7 @@ pub mod layout;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_backend;
 pub mod plan;
+pub mod remote_backend;
 pub mod state;
 
 pub use backend::*;
@@ -16,4 +17,5 @@ pub use layout::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use local_backend::*;
 pub use plan::*;
+pub use remote_backend::*;
 pub use state::*;

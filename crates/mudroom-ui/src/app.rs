@@ -1,10 +1,11 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Align, CornerRadius, Layout, ProgressBar, RichText, Stroke, Ui};
 use mudroom_core::{CollisionPolicy, EndpointScheme, ResourcePreset, TransferMode};
 use mudroom_ui_core::{
     EndpointHealthStatus, LayoutMode, MobileTab, PROGRESS_COALESCE_INTERVAL_MS, PlanRowAction,
-    TransportUiBackend, UiState, endpoint_category, endpoint_scheme_label,
+    RouteBuilderState, TransportUiBackend, UiState, endpoint_category, endpoint_scheme_label,
 };
 
 use crate::theme::{MudroomPalette, apply_theme, card_frame};
@@ -51,10 +52,28 @@ impl MudroomApp {
         }
     }
 
-    pub fn new_with_ctx(ctx: &egui::Context, backend: Box<dyn TransportUiBackend>) -> Self {
+    pub fn new_with_ctx(ctx: &egui::Context, mut backend: Box<dyn TransportUiBackend>) -> Self {
+        let repaint_ctx = ctx.clone();
+        backend.set_repaint_callback(Arc::new(move || repaint_ctx.request_repaint()));
         let app = Self::new(backend);
         apply_theme(ctx, app.state.dark_mode);
         app
+    }
+
+    pub fn new_with_route(
+        ctx: &egui::Context,
+        route: RouteBuilderState,
+        mut backend: Box<dyn TransportUiBackend>,
+    ) -> Self {
+        let repaint_ctx = ctx.clone();
+        backend.set_repaint_callback(Arc::new(move || repaint_ctx.request_repaint()));
+        let state = UiState::from_route(route, &*backend);
+        apply_theme(ctx, state.dark_mode);
+        Self {
+            state,
+            backend,
+            applied_dark_mode: None,
+        }
     }
 
     /// Renders one complete UI frame into `ui` (also usable directly in headless frame tests).
@@ -451,8 +470,18 @@ impl MudroomApp {
                     self.state.set_collision(col);
                 }
 
-                ui.checkbox(&mut self.state.route.resume, "Resume");
-                ui.checkbox(&mut self.state.route.probe_headers, "Probe EXIF");
+                if ui
+                    .checkbox(&mut self.state.route.resume, "Resume")
+                    .changed()
+                {
+                    self.state.route_dirty = true;
+                }
+                if ui
+                    .checkbox(&mut self.state.route.probe_headers, "Probe EXIF")
+                    .changed()
+                {
+                    self.state.route_dirty = true;
+                }
             });
 
             ui.horizontal_wrapped(|ui| {
@@ -468,6 +497,7 @@ impl MudroomApp {
                     )
                     .changed()
                 {
+                    self.state.route_dirty = true;
                     self.state.route.db_path_input = db_path;
                 }
 
@@ -488,6 +518,7 @@ impl MudroomApp {
                     )
                     .changed()
                 {
+                    self.state.route_dirty = true;
                     let trimmed = bearer.trim();
                     self.state.route.bearer_token_env =
                         (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -710,31 +741,42 @@ impl MudroomApp {
                             .min_col_width(size_w)
                             .spacing([16.0, 6.0])
                             .show(ui, |ui| {
-                                ui.add_sized(
-                                    [src_w, 18.0],
-                                    egui::Label::new(
-                                        RichText::new("Source Key").strong().color(pal.muted),
-                                    ),
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(src_w, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Source Key").strong().color(pal.muted),
+                                        );
+                                    },
                                 );
-                                ui.add_sized(
-                                    [dst_w, 18.0],
-                                    egui::Label::new(
-                                        RichText::new("Resolved Destination")
-                                            .strong()
-                                            .color(pal.muted),
-                                    ),
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(dst_w, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Resolved Destination")
+                                                .strong()
+                                                .color(pal.muted),
+                                        );
+                                    },
                                 );
                                 ui.label(RichText::new("Size").strong().color(pal.muted));
                                 ui.label(RichText::new("Action").strong().color(pal.muted));
                                 ui.end_row();
 
                                 for row in self.state.preview.rows.iter().take(100) {
-                                    ui.add_sized(
-                                        [src_w, 18.0],
-                                        egui::Label::new(
-                                            RichText::new(&row.source_key).monospace(),
-                                        )
-                                        .wrap(),
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(src_w, 18.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&row.source_key).monospace(),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
                                     );
                                     let dest_str = match row.resolved_dests.first() {
                                         Some(d) if row.resolved_dests.len() > 1 => format!(
@@ -745,10 +787,17 @@ impl MudroomApp {
                                         Some(d) => d.dest_key.to_string(),
                                         None => "-".to_owned(),
                                     };
-                                    ui.add_sized(
-                                        [dst_w, 18.0],
-                                        egui::Label::new(RichText::new(dest_str).monospace())
-                                            .wrap(),
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(dst_w, 18.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(dest_str).monospace(),
+                                                )
+                                                .wrap(),
+                                            );
+                                        },
                                     );
                                     ui.label(
                                         row.size_bytes.map_or_else(|| "-".to_owned(), format_bytes),

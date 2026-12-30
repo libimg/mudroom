@@ -522,6 +522,21 @@ l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
+[[feature]]
+id = "cli.ui"
+title = "mudroom ui native wgpu desktop window and --web PWA server command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/ui.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/ui.rs", "crates/mudroom-cli/tests/ui_web.rs"]
+l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
+
 # --- Maintenance, specs, and CI workflows ---
 
 [[feature]]
@@ -759,7 +774,7 @@ l3_e2e = "na"
 
 [[feature]]
 id = "crate.mudroom-ui-core"
-title = "Zero-I/O headless UI controller, 0 ms plan preview, doctor preflight, and async LocalBackend"
+title = "Zero-I/O headless UI controller, 0 ms plan preview, doctor preflight, LocalBackend, and RemoteHttpBackend"
 surface = "sdk"
 category = "package"
 tier = "core_keep"
@@ -774,6 +789,7 @@ paths = [
   "crates/mudroom-ui-core/src/layout.rs",
   "crates/mudroom-ui-core/src/local_backend.rs",
   "crates/mudroom-ui-core/src/plan.rs",
+  "crates/mudroom-ui-core/src/remote_backend.rs",
   "crates/mudroom-ui-core/src/state.rs",
 ]
 owner_ref = "crates/mudroom-ui-core"
@@ -810,3 +826,44 @@ owner_ref = "crates/mudroom-ui"
 l1_unit = ["crates/mudroom-ui/src/app.rs"]
 l2_ui = ["crates/mudroom-ui/src/app.rs"]
 l3_e2e = [".github/workflows/ci.yml"]
+
+[[feature]]
+id = "ui.web_server"
+title = "tiny_http PWA static asset server and JSON/SSE transport backend API (mudroom ui --web)"
+surface = "web"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-cli/src/ui.rs",
+  "crates/mudroom-ui/pwa/index.html",
+  "crates/mudroom-ui/pwa/sw.js",
+]
+owner_ref = "crates/mudroom-cli"
+route = "/"
+notes = "Binds 127.0.0.1:7878 by default; jails static PWA reads, omits raw secrets, and streams BackendEvents over GET /api/events SSE."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/ui.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
+
+[[feature]]
+id = "ui.remote_backend"
+title = "RemoteHttpBackend HTTP + SSE client connecting wasm32 PWA and remote native UI to mudroom ui --web"
+surface = "web"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-ui-core/src/remote_backend.rs",
+  "crates/mudroom-ui/src/web.rs",
+  "crates/mudroom-ui-core/src/backend.rs",
+  "crates/mudroom-ui-core/src/state.rs",
+]
+owner_ref = "crates/mudroom-ui-core"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
+l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
