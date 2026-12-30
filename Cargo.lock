@@ -3555,6 +3555,7 @@ name = "mudroom-ui-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libimg-codec",
  "libimg-core",
  "libimg-io",
  "mudroom-catalog",

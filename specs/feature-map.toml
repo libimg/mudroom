@@ -1044,13 +1044,14 @@ paths = [
   "crates/mudroom-ui-core/src/doctor.rs",
   "crates/mudroom-ui-core/src/layout.rs",
   "crates/mudroom-ui-core/src/local_backend.rs",
+  "crates/mudroom-ui-core/src/media.rs",
   "crates/mudroom-ui-core/src/plan.rs",
   "crates/mudroom-ui-core/src/remote_backend.rs",
   "crates/mudroom-ui-core/src/state.rs",
 ]
 owner_ref = "crates/mudroom-ui-core"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
+l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs", "crates/mudroom-ui-core/tests/media_canvas.rs"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/ci.yml"]
 
@@ -1320,22 +1321,25 @@ l3_e2e = "missing"
 
 [[feature]]
 id = "ui.shared_media_canvases"
-title = "Single shared ContactSheetGrid (show_rows, < 1 ms libimg) and shared LoupeDetailView/CompareView (frame_epoch cancellation, lazy RAW escalation)"
+title = "Shared ContactSheetGrid/Loupe/Compare view-model state, lazy libimg preview pipeline (Display-P3/ICC + surrogates + frame_epoch), and /api/media/* HTTP endpoints"
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
-status = "planned"
+status = "partial"
 priority = 0
 paths = [
   "specs/catalog-view.md",
   "specs/io-view.md",
+  "crates/mudroom-ui-core/src/media.rs",
   "crates/mudroom-ui-core/src/catalog.rs",
-  "crates/mudroom-ui/src/catalog_panel.rs",
+  "crates/mudroom-ui-core/src/local_backend.rs",
+  "crates/mudroom-ui-core/src/remote_backend.rs",
+  "crates/mudroom-cli/src/ui.rs",
 ]
-owner_ref = "crates/mudroom-ui"
-notes = "ScrollArea::show_rows virtualization started in Wave 1B; shared GPU ContactSheetGrid & LoupeDetailView planned in Wave 2A."
+owner_ref = "crates/mudroom-ui-core"
+notes = "Pure media/grid/loupe/compare state, lazy libimg Tier-0..Full preview pipeline with Display-P3/ICC preservation, and /api/media/{thumb,preview,full,detail}/:id endpoints landed in Wave 2A; TypeScript UI components follow the TS UI pivot."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-ui-core/tests/media_canvas.rs", "crates/mudroom-cli/tests/ui_web.rs"]
 l2_ui = "missing"
 l3_e2e = "missing"
 

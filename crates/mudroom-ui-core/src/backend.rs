@@ -12,6 +12,7 @@ use crate::catalog::{
     CatalogSyncSummary,
 };
 use crate::doctor::{DoctorRequest, DoctorSummary, EnvVarPresence, evaluate_doctor_with_lookup};
+use crate::media::{AssetDetailSnapshot, MediaPreviewStatus, PreviewTier};
 use crate::plan::{build_plan_preview, sample_entries};
 use crate::state::RouteBuilderState;
 
@@ -247,6 +248,26 @@ pub enum BackendEvent {
         operation: String,
         error: String,
     },
+    MediaPreviewReady {
+        job_id: u64,
+        status: MediaPreviewStatus,
+    },
+    MediaPreviewFailed {
+        job_id: u64,
+        asset_id: String,
+        tier: PreviewTier,
+        frame_epoch: u64,
+        error: String,
+    },
+    AssetDetailLoaded {
+        job_id: u64,
+        detail: Box<AssetDetailSnapshot>,
+    },
+    AssetDetailFailed {
+        job_id: u64,
+        asset_id: String,
+        error: String,
+    },
 }
 
 /// Non-blocking backend boundary for planning, executing, cancelling, and diagnosing
@@ -294,7 +315,28 @@ pub trait TransportUiBackend: Send {
     fn sync_catalog(&mut self, _req: CatalogSyncRequest) -> Result<u64, String> {
         Err("Catalog backend unavailable".to_owned())
     }
+
+    /// Fetches or decodes a lazy media preview for `(asset_id, tier)` stamped with `frame_epoch`.
+    fn fetch_media_preview(
+        &mut self,
+        _asset_id: &str,
+        _tier: PreviewTier,
+        _frame_epoch: u64,
+    ) -> Result<u64, String> {
+        Err("Media preview backend unavailable".to_owned())
+    }
+
+    /// Fetches full asset detail (locations, surrogate availability, EXIF pill) for `asset_id`.
+    fn fetch_asset_detail(&mut self, _asset_id: &str) -> Result<u64, String> {
+        Err("Asset detail backend unavailable".to_owned())
+    }
+
+    /// Cancels queued/in-flight media preview work older than `min_frame_epoch`.
+    fn cancel_media_before_epoch(&mut self, _min_frame_epoch: u64) {}
 }
+
+/// Canonical UI backend trait alias.
+pub use TransportUiBackend as UiBackend;
 
 /// Pure-Rust `wasm32`-compatible preview backend used by the browser PWA when
 /// running without an active `mud ui --web` HTTP/SSE remote backend.

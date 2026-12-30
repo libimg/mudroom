@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -7,7 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use libimg_core::ImgResult;
+use libimg_codec::{
+    JpegScale, JpegScaledDecodeOptions, MetadataProbeOptions, decode_auto, decode_jpeg_scaled,
+    encode_png, probe_container_metadata_bytes,
+};
+use libimg_core::{
+    BitDepth, ChannelLayout, ImageSpec, ImgResult, PixelFormat, ResourceBudget, SampleType,
+};
 use libimg_io::{ByteSink, ByteSource, CancellationToken, SlabPoolStats};
 use mudroom_catalog::{
     ActorId, Asset, CatalogCheckout, CatalogCheckoutStatus, CatalogFormat, CatalogPredicateQuery,
@@ -23,9 +31,9 @@ use mudroom_core::{
     validate_env_name,
 };
 use mudroom_io::{
-    BatchTransferRequest, CommitOutcome, DestEndpoint, HttpConfig, ListingResult, OpenedRandom,
-    OpenedStream, SeenStore, SourceEndpoint, StagedSink, TransportEngine, open_dest_with,
-    open_source_with,
+    BatchTransferRequest, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig, ListingResult,
+    OpenedRandom, OpenedStream, SeenStore, SourceEndpoint, StagedSink, TransportEngine,
+    open_dest_with, open_source_with,
 };
 
 use crate::backend::{
@@ -43,6 +51,12 @@ use crate::catalog::{
 use crate::doctor::{
     DoctorRequest, DoctorSummary, EnvVarPresence, check_endpoint_credential_isolation,
     evaluate_doctor_with_lookup,
+};
+use crate::media::{
+    AssetDetailSnapshot, CachedPreviewEntry, MediaExifPill, MediaPreviewCache, MediaPreviewImage,
+    MediaPreviewStatus, PreviewTier, color_space_label, decode_preview_bytes_with_libimg,
+    decoded_image_to_rgba8, downscale_rgba8, extract_embedded_jpeg_from_bytes,
+    icc_looks_like_display_p3,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -114,15 +128,26 @@ impl JobCancelHandle {
 struct CachedCatalog {
     key: String,
     state: CatalogState,
+    assets_by_id: HashMap<AssetId, Asset>,
     store: SqliteCatalogStore,
     checkout_status: Option<CatalogCheckoutUiStatus>,
 }
 
+fn build_assets_index(state: &CatalogState) -> HashMap<AssetId, Asset> {
+    state
+        .active_assets()
+        .into_iter()
+        .map(|a| (a.id, a))
+        .collect()
+}
+
 /// Thread-safe handle allowing HTTP handlers or background workers to execute catalog
-/// open/search/convert/sync without holding the [`LocalBackend`] mutex.
+/// open/search/convert/sync and media preview rendering without holding the [`LocalBackend`] mutex.
 #[derive(Clone)]
 pub struct CatalogEngineHandle {
     cache: Arc<Mutex<Option<Arc<CachedCatalog>>>>,
+    preview_cache: Arc<Mutex<MediaPreviewCache>>,
+    latest_loupe_epoch: Arc<AtomicU64>,
     cloud: CloudConfig,
     nas: NasConfig,
 }
@@ -140,10 +165,15 @@ pub struct LocalBackend {
     open_source: SourceOpener,
     open_dest: DestOpener,
     catalog_cache: Arc<Mutex<Option<Arc<CachedCatalog>>>>,
+    preview_cache: Arc<Mutex<MediaPreviewCache>>,
+    latest_loupe_epoch: Arc<AtomicU64>,
     cloud: CloudConfig,
     nas: NasConfig,
     repaint_cb: RepaintCallback,
 }
+
+/// Alias matching [`LocalBackend`] for UI/media consumers.
+pub type LocalUiBackend = LocalBackend;
 
 impl Default for LocalBackend {
     fn default() -> Self {
@@ -167,6 +197,8 @@ impl LocalBackend {
             open_source,
             open_dest,
             catalog_cache: Arc::new(Mutex::new(None)),
+            preview_cache: Arc::new(Mutex::new(MediaPreviewCache::default())),
+            latest_loupe_epoch: Arc::new(AtomicU64::new(0)),
             cloud: CloudConfig::default(),
             nas: NasConfig::default(),
             repaint_cb: Arc::new(Mutex::new(None)),
@@ -183,6 +215,8 @@ impl LocalBackend {
     pub fn catalog_handle(&self) -> CatalogEngineHandle {
         CatalogEngineHandle {
             cache: Arc::clone(&self.catalog_cache),
+            preview_cache: Arc::clone(&self.preview_cache),
+            latest_loupe_epoch: Arc::clone(&self.latest_loupe_epoch),
             cloud: self.cloud.clone(),
             nas: self.nas.clone(),
         }
@@ -435,6 +469,77 @@ impl TransportUiBackend for LocalBackend {
             Self::wake_ui(&repaint);
         });
         Ok(job_id)
+    }
+
+    fn fetch_media_preview(
+        &mut self,
+        asset_id: &str,
+        tier: PreviewTier,
+        frame_epoch: u64,
+    ) -> Result<u64, String> {
+        let clean_id = asset_id.trim();
+        if clean_id.is_empty() {
+            return Err("asset_id is required".to_owned());
+        }
+        if frame_epoch > 0 {
+            self.latest_loupe_epoch
+                .fetch_max(frame_epoch, Ordering::AcqRel);
+        }
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let tx = self.tx.clone();
+        let handle = self.catalog_handle();
+        let repaint = Arc::clone(&self.repaint_cb);
+        let id_owned = clean_id.to_owned();
+        thread::spawn(move || {
+            let ev = match handle.render_media_preview_image(&id_owned, tier, frame_epoch) {
+                Ok(status) => BackendEvent::MediaPreviewReady { job_id, status },
+                Err(error) => BackendEvent::MediaPreviewFailed {
+                    job_id,
+                    asset_id: id_owned,
+                    tier,
+                    frame_epoch,
+                    error,
+                },
+            };
+            let _ = tx.send(ev);
+            Self::wake_ui(&repaint);
+        });
+        Ok(job_id)
+    }
+
+    fn fetch_asset_detail(&mut self, asset_id: &str) -> Result<u64, String> {
+        let clean_id = asset_id.trim();
+        if clean_id.is_empty() {
+            return Err("asset_id is required".to_owned());
+        }
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let tx = self.tx.clone();
+        let handle = self.catalog_handle();
+        let repaint = Arc::clone(&self.repaint_cb);
+        let id_owned = clean_id.to_owned();
+        thread::spawn(move || {
+            let ev = match handle.asset_detail(&id_owned) {
+                Ok(detail) => BackendEvent::AssetDetailLoaded {
+                    job_id,
+                    detail: Box::new(detail),
+                },
+                Err(error) => BackendEvent::AssetDetailFailed {
+                    job_id,
+                    asset_id: id_owned,
+                    error,
+                },
+            };
+            let _ = tx.send(ev);
+            Self::wake_ui(&repaint);
+        });
+        Ok(job_id)
+    }
+
+    fn cancel_media_before_epoch(&mut self, min_frame_epoch: u64) {
+        self.latest_loupe_epoch
+            .fetch_max(min_frame_epoch, Ordering::AcqRel);
     }
 }
 
@@ -2084,10 +2189,12 @@ impl CatalogEngineHandle {
 
         let facets = build_facets_from_state(&state);
         let hits = hits_from_state(&state, 200);
+        let assets_by_id = build_assets_index(&state);
         let key = cache_key_for(raw_path, hub_opt, req.catalog_id.as_deref());
         let entry = Arc::new(CachedCatalog {
             key,
             state,
+            assets_by_id,
             store,
             checkout_status,
         });
@@ -2470,11 +2577,13 @@ impl CatalogEngineHandle {
         };
 
         let key = cache_key_for(raw_path, None, Some(&sync_summary.catalog_id));
+        let assets_by_id = build_assets_index(&state);
         {
             let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             *guard = Some(Arc::new(CachedCatalog {
                 key,
                 state,
+                assets_by_id,
                 store: cache,
                 checkout_status: Some(ui_status.clone()),
             }));
@@ -2486,5 +2595,686 @@ impl CatalogEngineHandle {
             hits,
             facets,
         })
+    }
+
+    /// Returns `true` when `frame_epoch` belongs to an active loupe/compare stream and was superseded.
+    pub fn is_epoch_superseded(&self, frame_epoch: u64) -> bool {
+        frame_epoch > 0 && frame_epoch < self.latest_loupe_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances the minimum non-superseded loupe/compare `frame_epoch`.
+    pub fn cancel_media_before_epoch(&self, min_frame_epoch: u64) {
+        self.latest_loupe_epoch
+            .fetch_max(min_frame_epoch, Ordering::AcqRel);
+    }
+
+    /// Resolves and caches an encoded preview (`image/jpeg` or `image/png`) for `(asset_id, tier)`.
+    pub fn render_encoded_preview(
+        &self,
+        asset_id: &str,
+        tier: PreviewTier,
+        frame_epoch: u64,
+    ) -> Result<MediaEncodedOutcome, String> {
+        if frame_epoch > 0 {
+            self.latest_loupe_epoch
+                .fetch_max(frame_epoch, Ordering::AcqRel);
+        }
+        if self.is_epoch_superseded(frame_epoch) {
+            return Ok(MediaEncodedOutcome::Superseded);
+        }
+
+        if let Some(cached) = self
+            .preview_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(asset_id, tier)
+        {
+            if self.is_epoch_superseded(frame_epoch) {
+                return Ok(MediaEncodedOutcome::Superseded);
+            }
+            return Ok(MediaEncodedOutcome::Hit(cached));
+        }
+
+        let catalog = {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().cloned()
+        }
+        .ok_or_else(|| "no catalog is currently loaded".to_owned())?;
+
+        let parsed_id = AssetId::from_hex(asset_id)
+            .map_err(|_| format!("invalid asset_id '{asset_id}' (expected 64-hex blake3)"))?;
+        let asset = catalog
+            .assets_by_id
+            .get(&parsed_id)
+            .cloned()
+            .ok_or_else(|| format!("asset '{asset_id}' not found in loaded catalog"))?;
+
+        let resolved = resolve_asset_preview_sources(&asset);
+        let candidates: Vec<(PathBuf, bool, &'static str)> = match tier {
+            PreviewTier::EmbeddedThumb => resolved
+                .originals
+                .into_iter()
+                .map(|p| (p, false, "Original"))
+                .chain(
+                    resolved
+                        .surrogates
+                        .into_iter()
+                        .map(|p| (p, true, "SmartPreview")),
+                )
+                .collect(),
+            PreviewTier::ScreenPreview1280 | PreviewTier::HighRes2560 | PreviewTier::FullDecode => {
+                resolved
+                    .originals
+                    .into_iter()
+                    .map(|p| (p, false, "Original"))
+                    .chain(
+                        resolved
+                            .surrogates
+                            .into_iter()
+                            .map(|p| (p, true, "SmartPreview")),
+                    )
+                    .collect()
+            }
+        };
+
+        if candidates.is_empty() {
+            let locs = resolved.offline_locations;
+            let msg = if locs.is_empty() {
+                "No reachable local preview or original".to_owned()
+            } else {
+                format!("Offline ({}) — no cached preview", locs.join(", "))
+            };
+            return Ok(MediaEncodedOutcome::OfflinePlaceholder {
+                offline_locations: locs,
+                message: msg,
+            });
+        }
+
+        let mut last_err = None;
+        for (path, from_surrogate, source_label) in candidates {
+            if self.is_epoch_superseded(frame_epoch) {
+                return Ok(MediaEncodedOutcome::Superseded);
+            }
+            match build_cached_preview_from_file(
+                &path,
+                asset_id,
+                tier,
+                from_surrogate,
+                Some(source_label.to_owned()),
+            ) {
+                Ok(entry) => {
+                    if self.is_epoch_superseded(frame_epoch) {
+                        return Ok(MediaEncodedOutcome::Superseded);
+                    }
+                    self.preview_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(asset_id.to_owned(), tier, entry.clone());
+                    return Ok(MediaEncodedOutcome::Hit(entry));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| format!("unable to decode preview for '{asset_id}'")))
+    }
+
+    /// Resolves and decodes RGBA8 pixels + histogram for native UI consumption.
+    pub fn render_media_preview_image(
+        &self,
+        asset_id: &str,
+        tier: PreviewTier,
+        frame_epoch: u64,
+    ) -> Result<MediaPreviewStatus, String> {
+        match self.render_encoded_preview(asset_id, tier, frame_epoch)? {
+            MediaEncodedOutcome::Superseded => Ok(MediaPreviewStatus::Superseded {
+                asset_id: asset_id.to_owned(),
+                tier,
+                frame_epoch,
+            }),
+            MediaEncodedOutcome::OfflinePlaceholder {
+                offline_locations,
+                message,
+            } => Ok(MediaPreviewStatus::OfflinePlaceholder {
+                asset_id: asset_id.to_owned(),
+                tier,
+                frame_epoch,
+                offline_locations,
+                message,
+            }),
+            MediaEncodedOutcome::Hit(entry) => {
+                if self.is_epoch_superseded(frame_epoch) {
+                    return Ok(MediaPreviewStatus::Superseded {
+                        asset_id: asset_id.to_owned(),
+                        tier,
+                        frame_epoch,
+                    });
+                }
+                let img = decode_preview_bytes_with_libimg(
+                    asset_id,
+                    tier,
+                    frame_epoch,
+                    &entry.encoded_bytes,
+                    entry.from_surrogate,
+                    entry.source_label,
+                    Some(entry.etag),
+                )?;
+                if self.is_epoch_superseded(frame_epoch) {
+                    return Ok(MediaPreviewStatus::Superseded {
+                        asset_id: asset_id.to_owned(),
+                        tier,
+                        frame_epoch,
+                    });
+                }
+                Ok(MediaPreviewStatus::Ready(Box::new(img)))
+            }
+        }
+    }
+
+    /// Returns full detail metadata + EXIF pill for `asset_id`.
+    pub fn asset_detail(&self, asset_id: &str) -> Result<AssetDetailSnapshot, String> {
+        let catalog = {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().cloned()
+        }
+        .ok_or_else(|| "no catalog is currently loaded".to_owned())?;
+
+        let parsed_id = AssetId::from_hex(asset_id)
+            .map_err(|_| format!("invalid asset_id '{asset_id}' (expected 64-hex blake3)"))?;
+        let asset = catalog
+            .assets_by_id
+            .get(&parsed_id)
+            .ok_or_else(|| format!("asset '{asset_id}' not found in loaded catalog"))?;
+
+        let col_map = collections_for_asset_map(&catalog.state);
+        let cols = col_map.get(&asset.id).map_or(&[][..], Vec::as_slice);
+        let row = asset_to_row(asset, cols, 0.0);
+        let resolved = resolve_asset_preview_sources(asset);
+        let has_online_original = !resolved.originals.is_empty();
+        let has_surrogate_preview = !resolved.surrogates.is_empty();
+
+        let mut available_tiers = Vec::new();
+        if has_online_original || has_surrogate_preview {
+            available_tiers.push(PreviewTier::EmbeddedThumb);
+            available_tiers.push(PreviewTier::ScreenPreview1280);
+            if has_online_original {
+                available_tiers.push(PreviewTier::HighRes2560);
+                available_tiers.push(PreviewTier::FullDecode);
+            }
+        }
+
+        let mut exif = MediaExifPill {
+            camera: match (&row.camera_make, &row.camera_model) {
+                (Some(mk), Some(md)) if !md.starts_with(mk) => Some(format!("{mk} {md}")),
+                (_, Some(md)) => Some(md.clone()),
+                (Some(mk), None) => Some(mk.clone()),
+                (None, None) => None,
+            },
+            lens: row.lens.clone(),
+            capture_time: row.capture_time.clone(),
+            ..Default::default()
+        };
+
+        if let Some(path) = resolved
+            .originals
+            .first()
+            .or_else(|| resolved.surrogates.first())
+            && let Ok(prefix) = read_bounded_file_prefix(path, 256 * 1024)
+            && let Ok(meta) = probe_container_metadata_bytes(
+                &prefix,
+                MetadataProbeOptions {
+                    exif: true,
+                    icc: true,
+                    xmp: false,
+                },
+                &ResourceBudget::default(),
+            )
+        {
+            if let Some(icc) = meta.icc_profile.as_deref() {
+                exif.color_space = Some(if icc_looks_like_display_p3(icc) {
+                    "Display P3".to_owned()
+                } else {
+                    "ICC".to_owned()
+                });
+            } else if meta.primaries == Some(libimg_core::Primaries::DisplayP3) {
+                exif.color_space = Some("Display P3".to_owned());
+            } else {
+                exif.color_space = Some("sRGB".to_owned());
+            }
+            if let Some(ex) = meta.exif {
+                if exif.camera.is_none() {
+                    exif.camera = match (ex.make, ex.model) {
+                        (Some(mk), Some(md)) if !md.starts_with(&mk) => Some(format!("{mk} {md}")),
+                        (_, Some(md)) => Some(md),
+                        (Some(mk), None) => Some(mk),
+                        (None, None) => None,
+                    };
+                }
+                if exif.lens.is_none() {
+                    exif.lens = ex.lens_model;
+                }
+                if exif.capture_time.is_none() {
+                    exif.capture_time = ex.capture_time;
+                }
+                exif.iso = ex.iso;
+                exif.shutter_speed = ex.exposure_time;
+                exif.aperture = ex.aperture_f_number.map(|f| format!("f/{f:.1}"));
+                exif.focal_length = ex.focal_length_mm.map(|mm| format!("{mm:.0} mm"));
+            }
+        }
+
+        Ok(AssetDetailSnapshot {
+            asset: row,
+            available_tiers,
+            has_online_original,
+            has_surrogate_preview,
+            offline_locations: resolved.offline_locations,
+            exif,
+        })
+    }
+}
+
+/// Outcome of [`CatalogEngineHandle::render_encoded_preview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaEncodedOutcome {
+    Hit(CachedPreviewEntry),
+    OfflinePlaceholder {
+        offline_locations: Vec<String>,
+        message: String,
+    },
+    Superseded,
+}
+
+struct ResolvedPreviewSources {
+    originals: Vec<PathBuf>,
+    surrogates: Vec<PathBuf>,
+    offline_locations: Vec<String>,
+}
+
+fn local_path_from_binding(loc: &mudroom_catalog::LocationBinding) -> Option<PathBuf> {
+    if loc.endpoint_uri.scheme() != EndpointScheme::File {
+        return None;
+    }
+    FileEndpoint::from_uri(&loc.endpoint_uri)
+        .ok()?
+        .local_path(&loc.rel_path)
+}
+
+fn resolve_asset_preview_sources(asset: &Asset) -> ResolvedPreviewSources {
+    let mut originals = Vec::new();
+    let mut surrogates = Vec::new();
+    let mut offline_locations = Vec::new();
+    for loc in &asset.locations {
+        let label = scrub_uri_query_secrets(&format!(
+            "{}/{}",
+            loc.endpoint_uri.as_str().trim_end_matches('/'),
+            loc.rel_path.as_str().trim_start_matches('/')
+        ));
+        if loc.present
+            && let Some(path) = local_path_from_binding(loc)
+            && path.is_file()
+        {
+            if loc.role.is_preview_tier() {
+                surrogates.push(path);
+            } else {
+                originals.push(path);
+            }
+        } else {
+            offline_locations.push(label);
+        }
+    }
+    ResolvedPreviewSources {
+        originals,
+        surrogates,
+        offline_locations,
+    }
+}
+
+fn read_bounded_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat '{}': {e}", path.display()))?;
+    let to_read = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = vec![0u8; to_read];
+    let mut read_total = 0usize;
+    while read_total < to_read {
+        let n = file
+            .read(&mut buf[read_total..])
+            .map_err(|e| format!("read '{}': {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    buf.truncate(read_total);
+    Ok(buf)
+}
+
+/// Decodes a preview directly from a local file at `path` for `tier` (`< 1 ms` Tier-0 embedded
+/// JPEG extraction or DCT-scaled `libimg-codec` decode).
+pub fn decode_preview_from_file(
+    path: &Path,
+    asset_id: &str,
+    tier: PreviewTier,
+    frame_epoch: u64,
+    from_surrogate: bool,
+    source_label: Option<String>,
+) -> Result<MediaPreviewImage, String> {
+    let entry = build_cached_preview_from_file(path, asset_id, tier, from_surrogate, source_label)?;
+    let img = decode_preview_bytes_with_libimg(
+        asset_id,
+        tier,
+        frame_epoch,
+        &entry.encoded_bytes,
+        entry.from_surrogate,
+        entry.source_label,
+        Some(entry.etag),
+    )?;
+    Ok(img)
+}
+
+fn build_cached_preview_from_file(
+    path: &Path,
+    asset_id: &str,
+    tier: PreviewTier,
+    from_surrogate: bool,
+    source_label: Option<String>,
+) -> Result<CachedPreviewEntry, String> {
+    const TIER0_PREFIX_BYTES: usize = 4 * 1024 * 1024;
+    const FULL_READ_CAP_BYTES: usize = 64 * 1024 * 1024;
+
+    let meta = fs::metadata(path).map_err(|e| format!("stat '{}': {e}", path.display()))?;
+    let file_len = meta.len() as usize;
+    let max_read = match tier {
+        PreviewTier::EmbeddedThumb => TIER0_PREFIX_BYTES,
+        PreviewTier::ScreenPreview1280 | PreviewTier::HighRes2560 | PreviewTier::FullDecode => {
+            FULL_READ_CAP_BYTES
+        }
+    };
+    let mut raw = read_bounded_file_prefix(path, max_read)?;
+
+    // If Tier 0 read a bounded prefix of a large TIFF/RAW file and the embedded IFD JPEG
+    // sits past `TIER0_PREFIX_BYTES`, follow the TIFF IFD pointer directly on disk.
+    if tier == PreviewTier::EmbeddedThumb
+        && file_len > raw.len()
+        && extract_embedded_jpeg_from_bytes(&raw, false).is_none()
+        && let Some(ext_jpg) = read_tiff_embedded_jpeg_via_seek(path, &raw, false)
+    {
+        raw = ext_jpg;
+    }
+
+    let prefer_largest = !matches!(tier, PreviewTier::EmbeddedThumb);
+    let embedded = extract_embedded_jpeg_from_bytes(&raw, prefer_largest);
+    let budget = ResourceBudget::default();
+
+    let EncodedPreviewPart {
+        encoded_bytes,
+        content_type,
+        width,
+        height,
+        color_space,
+        icc_profile,
+    } = if let Some(jpg_slice) = embedded.filter(|s| {
+        // For Tier 0 always prefer embedded JPEG; for Tier 1/2 use embedded JPEG when source is not a plain JPEG/PNG.
+        tier == PreviewTier::EmbeddedThumb
+            || !raw.starts_with(&[0xFF, 0xD8, 0xFF])
+            || s.len() > 32 * 1024
+    }) {
+        if tier == PreviewTier::EmbeddedThumb && jpg_slice.len() <= 256 * 1024 {
+            let decoded = decode_jpeg_scaled(
+                jpg_slice,
+                JpegScaledDecodeOptions {
+                    scale: JpegScale::Full,
+                    apply_orientation: true,
+                },
+                &budget,
+            )
+            .map_err(|e| e.to_string())?;
+            let cs = color_space_label(&decoded.spec.color);
+            let icc = decoded
+                .spec
+                .color
+                .icc_profile
+                .as_deref()
+                .map(|b| b.to_vec());
+            EncodedPreviewPart {
+                encoded_bytes: jpg_slice.to_vec(),
+                content_type: "image/jpeg",
+                width: decoded.spec.width,
+                height: decoded.spec.height,
+                color_space: cs,
+                icc_profile: icc,
+            }
+        } else {
+            encode_scaled_jpeg_slice(jpg_slice, tier, &budget)?
+        }
+    } else if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        if tier == PreviewTier::FullDecode && raw.len() <= 16 * 1024 * 1024 {
+            let decoded = decode_jpeg_scaled(
+                &raw,
+                JpegScaledDecodeOptions {
+                    scale: JpegScale::Full,
+                    apply_orientation: true,
+                },
+                &budget,
+            )
+            .map_err(|e| e.to_string())?;
+            let cs = color_space_label(&decoded.spec.color);
+            let icc = decoded
+                .spec
+                .color
+                .icc_profile
+                .as_deref()
+                .map(|b| b.to_vec());
+            EncodedPreviewPart {
+                encoded_bytes: raw,
+                content_type: "image/jpeg",
+                width: decoded.spec.width,
+                height: decoded.spec.height,
+                color_space: cs,
+                icc_profile: icc,
+            }
+        } else {
+            encode_scaled_jpeg_slice(&raw, tier, &budget)?
+        }
+    } else {
+        let (_, decoded) = decode_auto(&raw, &budget).map_err(|e| e.to_string())?;
+        let color_info = decoded.spec.color.clone();
+        let cs = color_space_label(&color_info);
+        let icc = color_info.icc_profile.as_deref().map(|b| b.to_vec());
+        let (w, h, rgba) = decoded_image_to_rgba8(&decoded)?;
+        let (sw, sh, srgba) = match tier.max_edge() {
+            Some(edge) => downscale_rgba8(w, h, rgba, edge),
+            None => (w, h, rgba),
+        };
+        let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::U8, BitDepth::B8, false)
+            .map_err(|e| e.to_string())?;
+        let mut spec = ImageSpec::new(sw, sh, fmt).map_err(|e| e.to_string())?;
+        spec.color = color_info;
+        let png = encode_png(&spec, &srgba).map_err(|e| e.to_string())?;
+        EncodedPreviewPart {
+            encoded_bytes: png,
+            content_type: "image/png",
+            width: sw,
+            height: sh,
+            color_space: cs,
+            icc_profile: icc,
+        }
+    };
+
+    let digest = mudroom_io::hash_bytes(&encoded_bytes);
+    let etag = format!(
+        "W/\"{}-{}-{}-{}\"",
+        asset_id,
+        tier.query_param(),
+        if from_surrogate { "s" } else { "o" },
+        digest.short_hex_8()
+    );
+
+    Ok(CachedPreviewEntry {
+        encoded_bytes,
+        content_type,
+        etag,
+        width,
+        height,
+        from_surrogate,
+        source_label,
+        color_space,
+        icc_profile,
+    })
+}
+
+struct EncodedPreviewPart {
+    encoded_bytes: Vec<u8>,
+    content_type: &'static str,
+    width: u32,
+    height: u32,
+    color_space: String,
+    icc_profile: Option<Vec<u8>>,
+}
+
+fn encode_scaled_jpeg_slice(
+    jpg: &[u8],
+    tier: PreviewTier,
+    budget: &ResourceBudget,
+) -> Result<EncodedPreviewPart, String> {
+    let scale = match tier {
+        PreviewTier::EmbeddedThumb => JpegScale::Quarter,
+        PreviewTier::ScreenPreview1280 => JpegScale::Half,
+        PreviewTier::HighRes2560 | PreviewTier::FullDecode => JpegScale::Full,
+    };
+    let decoded = decode_jpeg_scaled(
+        jpg,
+        JpegScaledDecodeOptions {
+            scale,
+            apply_orientation: true,
+        },
+        budget,
+    )
+    .or_else(|_| {
+        decode_jpeg_scaled(
+            jpg,
+            JpegScaledDecodeOptions {
+                scale: JpegScale::Full,
+                apply_orientation: true,
+            },
+            budget,
+        )
+    })
+    .map_err(|e| e.to_string())?;
+    let mut color_info = decoded.spec.color.clone();
+    if color_info.icc_profile.is_none()
+        && let Ok(meta) = probe_container_metadata_bytes(
+            jpg,
+            MetadataProbeOptions {
+                exif: false,
+                icc: true,
+                xmp: false,
+            },
+            budget,
+        )
+        && let Some(icc) = meta.icc_profile
+    {
+        color_info.icc_profile = Some(Arc::from(icc));
+    }
+    let cs = color_space_label(&color_info);
+    let icc = color_info.icc_profile.as_deref().map(|b| b.to_vec());
+    let (w, h, rgba) = decoded_image_to_rgba8(&decoded)?;
+    let (sw, sh, srgba) = match tier.max_edge() {
+        Some(edge) => downscale_rgba8(w, h, rgba, edge),
+        None => (w, h, rgba),
+    };
+    let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::U8, BitDepth::B8, false)
+        .map_err(|e| e.to_string())?;
+    let mut spec = ImageSpec::new(sw, sh, fmt).map_err(|e| e.to_string())?;
+    spec.color = color_info;
+    let png = encode_png(&spec, &srgba).map_err(|e| e.to_string())?;
+    Ok(EncodedPreviewPart {
+        encoded_bytes: png,
+        content_type: "image/png",
+        width: sw,
+        height: sh,
+        color_space: cs,
+        icc_profile: icc,
+    })
+}
+
+fn read_tiff_embedded_jpeg_via_seek(
+    path: &Path,
+    header_prefix: &[u8],
+    prefer_largest: bool,
+) -> Option<Vec<u8>> {
+    if header_prefix.len() < 8 {
+        return None;
+    }
+    let le = match &header_prefix[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |b: &[u8]| {
+        if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let read_u32 = |b: &[u8]| {
+        if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    let magic = read_u16(&header_prefix[2..4]);
+    if magic != 42 && magic != 0x4F52 {
+        return None;
+    }
+    let ifd0 = read_u32(&header_prefix[4..8]) as usize;
+    if ifd0 + 2 > header_prefix.len() {
+        return None;
+    }
+    let n_entries = read_u16(&header_prefix[ifd0..ifd0 + 2]) as usize;
+    if n_entries == 0 || n_entries > 256 || ifd0 + 2 + n_entries * 12 > header_prefix.len() {
+        return None;
+    }
+    let mut off_opt = None;
+    let mut len_opt = None;
+    for i in 0..n_entries {
+        let entry = &header_prefix[ifd0 + 2 + i * 12..ifd0 + 2 + (i + 1) * 12];
+        let tag = read_u16(&entry[0..2]);
+        let ty = read_u16(&entry[2..4]);
+        let cnt = read_u32(&entry[4..8]);
+        if cnt == 1 && matches!(ty, 3 | 4) {
+            let val = if ty == 3 {
+                read_u16(&entry[8..10]) as u64
+            } else {
+                read_u32(&entry[8..12]) as u64
+            };
+            match tag {
+                0x0201 | 0x0111 => off_opt = Some(val),
+                0x0202 | 0x0117 => len_opt = Some(val),
+                _ => {}
+            }
+        }
+    }
+    let _ = prefer_largest;
+    let (off, len) = (off_opt?, len_opt?);
+    if !(64..=16 * 1024 * 1024).contains(&len) {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(off)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    if buf.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(buf)
+    } else {
+        None
     }
 }

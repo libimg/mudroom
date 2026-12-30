@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod layout;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_backend;
+pub mod media;
 pub mod plan;
 pub mod remote_backend;
 pub mod state;
@@ -18,6 +19,7 @@ pub use doctor::*;
 pub use layout::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use local_backend::*;
+pub use media::*;
 pub use plan::*;
 pub use remote_backend::*;
 pub use state::*;

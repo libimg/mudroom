@@ -910,6 +910,10 @@ impl UiState {
                 self.catalog.last_error = Some(error.clone());
                 self.catalog.status_message = format!("{operation} failed: {error}");
             }
+            BackendEvent::MediaPreviewReady { .. }
+            | BackendEvent::MediaPreviewFailed { .. }
+            | BackendEvent::AssetDetailLoaded { .. }
+            | BackendEvent::AssetDetailFailed { .. } => {}
         }
     }
 }

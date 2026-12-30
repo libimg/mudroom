@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -13,6 +13,9 @@ use crate::catalog::{
     CatalogSearchRequest, CatalogSearchResponse, CatalogSyncRequest, CatalogSyncResponse,
 };
 use crate::doctor::{DoctorRequest, DoctorSummary, EnvVarPresence, evaluate_doctor_with_lookup};
+use crate::media::{
+    AssetDetailSnapshot, MediaPreviewStatus, PreviewTier, decode_preview_bytes_with_libimg,
+};
 use crate::state::RouteBuilderState;
 
 const MAX_BUFFERED_SSE: usize = 256;
@@ -144,6 +147,10 @@ fn is_terminal_job_event(ev: &BackendEvent) -> bool {
             | BackendEvent::CatalogConverted { .. }
             | BackendEvent::CatalogSynced { .. }
             | BackendEvent::CatalogFailed { .. }
+            | BackendEvent::MediaPreviewReady { .. }
+            | BackendEvent::MediaPreviewFailed { .. }
+            | BackendEvent::AssetDetailLoaded { .. }
+            | BackendEvent::AssetDetailFailed { .. }
     )
 }
 
@@ -157,7 +164,11 @@ fn event_job_id(ev: &BackendEvent) -> Option<u64> {
         | BackendEvent::CatalogSearchResults { job_id, .. }
         | BackendEvent::CatalogConverted { job_id, .. }
         | BackendEvent::CatalogSynced { job_id, .. }
-        | BackendEvent::CatalogFailed { job_id, .. } => Some(*job_id),
+        | BackendEvent::CatalogFailed { job_id, .. }
+        | BackendEvent::MediaPreviewReady { job_id, .. }
+        | BackendEvent::MediaPreviewFailed { job_id, .. }
+        | BackendEvent::AssetDetailLoaded { job_id, .. }
+        | BackendEvent::AssetDetailFailed { job_id, .. } => Some(*job_id),
         BackendEvent::Progress(snap) => Some(snap.job_id),
         BackendEvent::DoctorUpdated(_)
         | BackendEvent::RouteLoaded(_)
@@ -250,6 +261,34 @@ fn remap_event_job_id(ev: BackendEvent, local_id: u64) -> BackendEvent {
         } => BackendEvent::CatalogFailed {
             job_id: local_id,
             operation,
+            error,
+        },
+        BackendEvent::MediaPreviewReady { status, .. } => BackendEvent::MediaPreviewReady {
+            job_id: local_id,
+            status,
+        },
+        BackendEvent::MediaPreviewFailed {
+            asset_id,
+            tier,
+            frame_epoch,
+            error,
+            ..
+        } => BackendEvent::MediaPreviewFailed {
+            job_id: local_id,
+            asset_id,
+            tier,
+            frame_epoch,
+            error,
+        },
+        BackendEvent::AssetDetailLoaded { detail, .. } => BackendEvent::AssetDetailLoaded {
+            job_id: local_id,
+            detail,
+        },
+        BackendEvent::AssetDetailFailed {
+            asset_id, error, ..
+        } => BackendEvent::AssetDetailFailed {
+            job_id: local_id,
+            asset_id,
             error,
         },
         other => other,
@@ -350,6 +389,7 @@ pub struct RemoteHttpBackend {
     shared: Arc<Mutex<RemoteSharedState>>,
     started: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    latest_loupe_epoch: Arc<AtomicU64>,
     #[cfg(target_arch = "wasm32")]
     sse_instance_id: u64,
 }
@@ -396,6 +436,7 @@ impl RemoteHttpBackend {
             shared: Arc::new(Mutex::new(RemoteSharedState::default())),
             started: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
+            latest_loupe_epoch: Arc::new(AtomicU64::new(0)),
             #[cfg(target_arch = "wasm32")]
             sse_instance_id,
         }
@@ -622,6 +663,402 @@ impl TransportUiBackend for RemoteHttpBackend {
         self.spawn_catalog_post("/api/catalog/sync", local_id, CatalogOpKind::Sync, payload);
         Ok(local_id)
     }
+
+    fn fetch_media_preview(
+        &mut self,
+        asset_id: &str,
+        tier: PreviewTier,
+        frame_epoch: u64,
+    ) -> Result<u64, String> {
+        self.ensure_started();
+        let clean_id = asset_id.trim();
+        if clean_id.is_empty() {
+            return Err("asset_id is required".to_owned());
+        }
+        if frame_epoch > 0 {
+            self.latest_loupe_epoch
+                .fetch_max(frame_epoch, Ordering::AcqRel);
+        }
+        self.next_id += 1;
+        let local_id = self.next_id;
+        if frame_epoch > 0 && frame_epoch < self.latest_loupe_epoch.load(Ordering::Acquire) {
+            let mut st = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            st.push_event(BackendEvent::MediaPreviewReady {
+                job_id: local_id,
+                status: MediaPreviewStatus::Superseded {
+                    asset_id: clean_id.to_owned(),
+                    tier,
+                    frame_epoch,
+                },
+            });
+            return Ok(local_id);
+        }
+
+        let seg = tier.route_segment();
+        let tp = tier.query_param();
+        let url = self.endpoint(&format!(
+            "/api/media/{seg}/{clean_id}?tier={tp}&frame_epoch={frame_epoch}"
+        ));
+        let token = self.auth_token.clone();
+        let req_args = RemoteMediaFetchArgs {
+            url,
+            token,
+            local_id,
+            asset_id: clean_id.to_owned(),
+            tier,
+            frame_epoch,
+            latest_epoch: Arc::clone(&self.latest_loupe_epoch),
+            shared: Arc::clone(&self.shared),
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_impl::fetch_media_preview(RemoteMediaFetchArgs {
+            url: format!("{}&format=json", req_args.url),
+            ..req_args
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        native_impl::fetch_media_preview(req_args);
+
+        Ok(local_id)
+    }
+
+    fn fetch_asset_detail(&mut self, asset_id: &str) -> Result<u64, String> {
+        self.ensure_started();
+        let clean_id = asset_id.trim();
+        if clean_id.is_empty() {
+            return Err("asset_id is required".to_owned());
+        }
+        self.next_id += 1;
+        let local_id = self.next_id;
+        let url = self.endpoint(&format!("/api/media/detail/{clean_id}"));
+        let token = self.auth_token.clone();
+        let shared = Arc::clone(&self.shared);
+        let id_owned = clean_id.to_owned();
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_impl::fetch_asset_detail(url, token, local_id, id_owned, shared);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        native_impl::fetch_asset_detail(url, token, local_id, id_owned, shared);
+
+        Ok(local_id)
+    }
+
+    fn cancel_media_before_epoch(&mut self, min_frame_epoch: u64) {
+        self.latest_loupe_epoch
+            .fetch_max(min_frame_epoch, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MediaOfflineResponse {
+    #[serde(default)]
+    offline_locations: Vec<String>,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    offline: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Deserialize)]
+struct MediaJsonResponse {
+    data_b64: String,
+    #[serde(default)]
+    from_surrogate: bool,
+    #[serde(default)]
+    source_label: Option<String>,
+    #[serde(default)]
+    etag: Option<String>,
+}
+
+struct RemoteMediaFetchArgs {
+    url: String,
+    token: Option<String>,
+    local_id: u64,
+    asset_id: String,
+    tier: PreviewTier,
+    frame_epoch: u64,
+    latest_epoch: Arc<AtomicU64>,
+    shared: Arc<Mutex<RemoteSharedState>>,
+}
+
+struct HttpMediaFetchOutput {
+    status: u16,
+    bytes: Vec<u8>,
+    from_surrogate: bool,
+    source_label: Option<String>,
+    etag: Option<String>,
+}
+
+fn is_superseded_epoch(latest_epoch: &AtomicU64, frame_epoch: u64) -> bool {
+    frame_epoch > 0 && frame_epoch < latest_epoch.load(Ordering::Acquire)
+}
+
+fn handle_media_binary_response(
+    shared: &Arc<Mutex<RemoteSharedState>>,
+    latest_epoch: &AtomicU64,
+    local_id: u64,
+    asset_id: String,
+    tier: PreviewTier,
+    frame_epoch: u64,
+    res: Result<HttpMediaFetchOutput, String>,
+) {
+    if is_superseded_epoch(latest_epoch, frame_epoch) {
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        st.push_event(BackendEvent::MediaPreviewReady {
+            job_id: local_id,
+            status: MediaPreviewStatus::Superseded {
+                asset_id,
+                tier,
+                frame_epoch,
+            },
+        });
+        return;
+    }
+
+    let ev = match res {
+        Ok(out) if (200..300).contains(&out.status) => {
+            match decode_preview_bytes_with_libimg(
+                &asset_id,
+                tier,
+                frame_epoch,
+                &out.bytes,
+                out.from_surrogate,
+                out.source_label,
+                out.etag,
+            ) {
+                Ok(img) => {
+                    if is_superseded_epoch(latest_epoch, frame_epoch) {
+                        MediaPreviewStatus::Superseded {
+                            asset_id,
+                            tier,
+                            frame_epoch,
+                        }
+                        .into_event(local_id)
+                    } else {
+                        MediaPreviewStatus::Ready(Box::new(img)).into_event(local_id)
+                    }
+                }
+                Err(error) => BackendEvent::MediaPreviewFailed {
+                    job_id: local_id,
+                    asset_id,
+                    tier,
+                    frame_epoch,
+                    error,
+                },
+            }
+        }
+        Ok(out) if out.status == 404 => {
+            if let Ok(off) = serde_json::from_slice::<MediaOfflineResponse>(&out.bytes)
+                && off.offline
+            {
+                MediaPreviewStatus::OfflinePlaceholder {
+                    asset_id,
+                    tier,
+                    frame_epoch,
+                    offline_locations: off.offline_locations,
+                    message: off.message,
+                }
+                .into_event(local_id)
+            } else {
+                let text = String::from_utf8_lossy(&out.bytes);
+                BackendEvent::MediaPreviewFailed {
+                    job_id: local_id,
+                    asset_id,
+                    tier,
+                    frame_epoch,
+                    error: parse_error_body(out.status, &text),
+                }
+            }
+        }
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.bytes);
+            BackendEvent::MediaPreviewFailed {
+                job_id: local_id,
+                asset_id,
+                tier,
+                frame_epoch,
+                error: parse_error_body(out.status, &text),
+            }
+        }
+        Err(error) => BackendEvent::MediaPreviewFailed {
+            job_id: local_id,
+            asset_id,
+            tier,
+            frame_epoch,
+            error,
+        },
+    };
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    st.push_event(ev);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn handle_media_json_response(
+    shared: &Arc<Mutex<RemoteSharedState>>,
+    latest_epoch: &AtomicU64,
+    local_id: u64,
+    asset_id: String,
+    tier: PreviewTier,
+    frame_epoch: u64,
+    res: Result<(u16, String), String>,
+) {
+    if is_superseded_epoch(latest_epoch, frame_epoch) {
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        st.push_event(
+            MediaPreviewStatus::Superseded {
+                asset_id,
+                tier,
+                frame_epoch,
+            }
+            .into_event(local_id),
+        );
+        return;
+    }
+    match res {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            match serde_json::from_str::<MediaJsonResponse>(&body) {
+                Ok(parsed) => match decode_base64_str(&parsed.data_b64) {
+                    Ok(bytes) => handle_media_binary_response(
+                        shared,
+                        latest_epoch,
+                        local_id,
+                        asset_id,
+                        tier,
+                        frame_epoch,
+                        Ok(HttpMediaFetchOutput {
+                            status,
+                            bytes,
+                            from_surrogate: parsed.from_surrogate,
+                            source_label: parsed.source_label,
+                            etag: parsed.etag,
+                        }),
+                    ),
+                    Err(e) => {
+                        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        st.push_event(BackendEvent::MediaPreviewFailed {
+                            job_id: local_id,
+                            asset_id,
+                            tier,
+                            frame_epoch,
+                            error: e,
+                        });
+                    }
+                },
+                Err(e) => {
+                    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    st.push_event(BackendEvent::MediaPreviewFailed {
+                        job_id: local_id,
+                        asset_id,
+                        tier,
+                        frame_epoch,
+                        error: format!("invalid media JSON: {e}"),
+                    });
+                }
+            }
+        }
+        Ok((status, body)) => handle_media_binary_response(
+            shared,
+            latest_epoch,
+            local_id,
+            asset_id,
+            tier,
+            frame_epoch,
+            Ok(HttpMediaFetchOutput {
+                status,
+                bytes: body.into_bytes(),
+                from_surrogate: false,
+                source_label: None,
+                etag: None,
+            }),
+        ),
+        Err(error) => {
+            let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+            st.push_event(BackendEvent::MediaPreviewFailed {
+                job_id: local_id,
+                asset_id,
+                tier,
+                frame_epoch,
+                error,
+            });
+        }
+    }
+}
+
+fn handle_asset_detail_response(
+    shared: &Arc<Mutex<RemoteSharedState>>,
+    local_id: u64,
+    asset_id: String,
+    res: Result<(u16, String), String>,
+) {
+    let ev = match res {
+        Ok((status, body)) if (200..300).contains(&status) => {
+            match serde_json::from_str::<AssetDetailSnapshot>(&body) {
+                Ok(detail) => BackendEvent::AssetDetailLoaded {
+                    job_id: local_id,
+                    detail: Box::new(detail),
+                },
+                Err(e) => BackendEvent::AssetDetailFailed {
+                    job_id: local_id,
+                    asset_id,
+                    error: format!("invalid asset detail JSON: {e}"),
+                },
+            }
+        }
+        Ok((status, body)) => BackendEvent::AssetDetailFailed {
+            job_id: local_id,
+            asset_id,
+            error: parse_error_body(status, &body),
+        },
+        Err(error) => BackendEvent::AssetDetailFailed {
+            job_id: local_id,
+            asset_id,
+            error,
+        },
+    };
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    st.push_event(ev);
+}
+
+impl MediaPreviewStatus {
+    fn into_event(self, job_id: u64) -> BackendEvent {
+        BackendEvent::MediaPreviewReady {
+            job_id,
+            status: self,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("invalid base64 character in media response".to_owned()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -778,10 +1215,11 @@ mod native_impl {
     use ureq::config::RedirectAuthHeaders;
 
     use super::{
-        BackendEvent, CatalogOpKind, DoctorRequest, JobKind, PlanBackendRequest, RemoteSharedState,
-        RouteBuilderState, TransferBackendRequest, handle_catalog_config_response,
+        BackendEvent, CatalogOpKind, DoctorRequest, HttpMediaFetchOutput, JobKind,
+        PlanBackendRequest, RemoteMediaFetchArgs, RemoteSharedState, RouteBuilderState,
+        TransferBackendRequest, handle_asset_detail_response, handle_catalog_config_response,
         handle_catalog_post_response, handle_doctor_response, handle_job_post_response,
-        join_endpoint,
+        handle_media_binary_response, join_endpoint,
     };
 
     fn http_agent() -> Agent {
@@ -944,6 +1382,91 @@ mod native_impl {
         });
     }
 
+    pub(super) fn fetch_media_preview(args: RemoteMediaFetchArgs) {
+        thread::spawn(move || {
+            if args.frame_epoch > 0 && args.frame_epoch < args.latest_epoch.load(Ordering::Acquire)
+            {
+                handle_media_binary_response(
+                    &args.shared,
+                    &args.latest_epoch,
+                    args.local_id,
+                    args.asset_id,
+                    args.tier,
+                    args.frame_epoch,
+                    Ok(HttpMediaFetchOutput {
+                        status: 200,
+                        bytes: Vec::new(),
+                        from_surrogate: false,
+                        source_label: None,
+                        etag: None,
+                    }),
+                );
+                return;
+            }
+            let res = get_media_bytes(&args.url, args.token.as_deref());
+            handle_media_binary_response(
+                &args.shared,
+                &args.latest_epoch,
+                args.local_id,
+                args.asset_id,
+                args.tier,
+                args.frame_epoch,
+                res,
+            );
+        });
+    }
+
+    pub(super) fn fetch_asset_detail(
+        url: String,
+        token: Option<String>,
+        local_id: u64,
+        asset_id: String,
+        shared: Arc<Mutex<RemoteSharedState>>,
+    ) {
+        thread::spawn(move || {
+            let res = get_json(&url, token.as_deref());
+            handle_asset_detail_response(&shared, local_id, asset_id, res);
+        });
+    }
+
+    fn get_media_bytes(url: &str, token: Option<&str>) -> Result<HttpMediaFetchOutput, String> {
+        let agent = http_agent();
+        let mut req = agent.get(url).header("Accept", "image/jpeg,image/png,*/*");
+        if let Some(tok) = token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut resp = req.call().map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let from_surrogate = resp
+            .headers()
+            .get("X-Mudroom-Surrogate")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let source_label = resp
+            .headers()
+            .get("X-Mudroom-Source")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let etag = resp
+            .headers()
+            .get("ETag")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        Ok(HttpMediaFetchOutput {
+            status,
+            bytes,
+            from_surrogate,
+            source_label,
+            etag,
+        })
+    }
+
     pub(super) fn start_sse_thread(
         url: String,
         token: Option<String>,
@@ -1030,9 +1553,10 @@ mod wasm_impl {
     use wasm_bindgen_futures::{JsFuture, spawn_local};
 
     use super::{
-        BackendEvent, CatalogOpKind, DoctorRequest, JobKind, PlanBackendRequest, RemoteSharedState,
-        RouteBuilderState, TransferBackendRequest, handle_catalog_config_response,
-        handle_catalog_post_response, handle_doctor_response, handle_job_post_response,
+        BackendEvent, CatalogOpKind, DoctorRequest, JobKind, PlanBackendRequest,
+        RemoteMediaFetchArgs, RemoteSharedState, RouteBuilderState, TransferBackendRequest,
+        handle_asset_detail_response, handle_catalog_config_response, handle_catalog_post_response,
+        handle_doctor_response, handle_job_post_response, handle_media_json_response,
         join_endpoint,
     };
 
@@ -1234,6 +1758,34 @@ mod wasm_impl {
     pub(super) fn post_cancel(url: String, token: Option<String>) {
         spawn_local(async move {
             let _ = fetch_text("POST", &url, token.as_deref(), Some("{}")).await;
+        });
+    }
+
+    pub(super) fn fetch_media_preview(args: RemoteMediaFetchArgs) {
+        spawn_local(async move {
+            let res = fetch_text("GET", &args.url, args.token.as_deref(), None).await;
+            handle_media_json_response(
+                &args.shared,
+                &args.latest_epoch,
+                args.local_id,
+                args.asset_id,
+                args.tier,
+                args.frame_epoch,
+                res,
+            );
+        });
+    }
+
+    pub(super) fn fetch_asset_detail(
+        url: String,
+        token: Option<String>,
+        local_id: u64,
+        asset_id: String,
+        shared: Arc<Mutex<RemoteSharedState>>,
+    ) {
+        spawn_local(async move {
+            let res = fetch_text("GET", &url, token.as_deref(), None).await;
+            handle_asset_detail_response(&shared, local_id, asset_id, res);
         });
     }
 }

@@ -15,8 +15,10 @@ use mudroom_catalog::CatalogCheckout;
 use mudroom_core::{CloudConfig, MudroomConfig, NasConfig, validate_env_name};
 use mudroom_ui_core::{
     BackendEvent, CatalogConvertRequest, CatalogOpenRequest, CatalogSearchRequest,
-    CatalogSyncRequest, DoctorRequest, DoctorSummary, LocalBackend, PROGRESS_COALESCE_INTERVAL_MS,
-    PlanBackendRequest, RouteBuilderState, TransferBackendRequest, TransportUiBackend,
+    CatalogSyncRequest, DoctorRequest, DoctorSummary, LocalBackend, MediaEncodedOutcome,
+    MediaPreviewStatus, PROGRESS_COALESCE_INTERVAL_MS, PlanBackendRequest, PreviewOutputFormat,
+    PreviewTier, RouteBuilderState, TransferBackendRequest, TransportUiBackend,
+    encode_preview_entry_as,
 };
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -546,7 +548,11 @@ fn event_job_id(ev: &BackendEvent) -> Option<(u64, bool)> {
         | BackendEvent::CatalogSearchResults { job_id, .. }
         | BackendEvent::CatalogConverted { job_id, .. }
         | BackendEvent::CatalogSynced { job_id, .. }
-        | BackendEvent::CatalogFailed { job_id, .. } => Some((*job_id, true)),
+        | BackendEvent::CatalogFailed { job_id, .. }
+        | BackendEvent::MediaPreviewReady { job_id, .. }
+        | BackendEvent::MediaPreviewFailed { job_id, .. }
+        | BackendEvent::AssetDetailLoaded { job_id, .. }
+        | BackendEvent::AssetDetailFailed { job_id, .. } => Some((*job_id, true)),
         BackendEvent::Progress(snap) => Some((snap.job_id, false)),
         BackendEvent::DoctorUpdated(_)
         | BackendEvent::RouteLoaded(_)
@@ -1003,6 +1009,9 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
         (Method::Get, "/api/events") => {
             handle_sse_stream(req, state);
         }
+        (Method::Get, p) if p.starts_with("/api/media/") => {
+            handle_media_request(req, state, p, &raw_url);
+        }
         (_, p) if p.starts_with("/api/") => {
             let _ = req.respond(error_json(404, "unknown API endpoint"));
         }
@@ -1396,6 +1405,32 @@ fn scrub_backend_event(ev: &mut BackendEvent, redactor: &Redactor) {
         BackendEvent::CatalogFailed { error, .. } => {
             *error = scrub_catalog_str(redactor, error);
         }
+        BackendEvent::MediaPreviewReady { status, .. } => {
+            if let MediaPreviewStatus::OfflinePlaceholder {
+                offline_locations,
+                message,
+                ..
+            } = status
+            {
+                for loc in offline_locations {
+                    *loc = scrub_catalog_str(redactor, loc);
+                }
+                *message = scrub_catalog_str(redactor, message);
+            }
+        }
+        BackendEvent::MediaPreviewFailed { error, .. }
+        | BackendEvent::AssetDetailFailed { error, .. } => {
+            *error = scrub_catalog_str(redactor, error);
+        }
+        BackendEvent::AssetDetailLoaded { detail, .. } => {
+            for loc in &mut detail.asset.locations {
+                loc.endpoint = scrub_catalog_str(redactor, &loc.endpoint);
+                loc.raw = scrub_catalog_str(redactor, &loc.raw);
+            }
+            for loc in &mut detail.offline_locations {
+                *loc = scrub_catalog_str(redactor, loc);
+            }
+        }
     }
 }
 
@@ -1434,6 +1469,300 @@ fn doctor_request_from_query(raw_url: &str, defaults: &RouteBuilderState) -> Doc
         cloud: defaults.cloud.clone(),
         nas: defaults.nas.clone(),
         bearer_token_env: bearer_token_env.or_else(|| defaults.bearer_token_env.clone()),
+    }
+}
+
+fn parse_query_params(raw_url: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some((_, query)) = raw_url.split_once('?') else {
+        return map;
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k_plus = k.replace('+', " ");
+        let v_plus = v.replace('+', " ");
+        let k_dec = percent_decode_str(&k_plus).decode_utf8_lossy().into_owned();
+        let v_dec = percent_decode_str(&v_plus).decode_utf8_lossy().into_owned();
+        map.insert(k_dec, v_dec);
+    }
+    map
+}
+
+fn strip_weak_etag(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix("W/").unwrap_or(t).trim()
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = strip_weak_etag(etag);
+    if_none_match.split(',').any(|cand| {
+        let c = cand.trim();
+        c == "*" || c == etag || strip_weak_etag(c) == target
+    })
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+    let redactor = build_catalog_redactor(state, None, state.default_catalog.as_deref());
+    let rest = path.strip_prefix("/api/media/").unwrap_or("");
+    let Some((kind, raw_id)) = rest.split_once('/') else {
+        let _ = req.respond(error_json(404, "unknown media endpoint"));
+        return;
+    };
+    let asset_id = raw_id.trim();
+    if asset_id.is_empty()
+        || asset_id.contains('/')
+        || asset_id.contains('\\')
+        || asset_id.contains("..")
+        || asset_id.bytes().any(|b| b.is_ascii_control())
+    {
+        let _ = req.respond(error_json(400, "invalid media asset_id"));
+        return;
+    }
+
+    let handle = {
+        let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+        backend.catalog_handle()
+    };
+
+    if kind == "detail" {
+        let resp = match handle.asset_detail(asset_id) {
+            Ok(mut detail) => {
+                for loc in &mut detail.asset.locations {
+                    loc.endpoint = scrub_catalog_str(&redactor, &loc.endpoint);
+                    loc.raw = scrub_catalog_str(&redactor, &loc.raw);
+                }
+                for loc in &mut detail.offline_locations {
+                    *loc = scrub_catalog_str(&redactor, loc);
+                }
+                json_response(200, &detail)
+            }
+            Err(err) => {
+                let status = if err.contains("not found") || err.contains("no catalog") {
+                    404
+                } else {
+                    400
+                };
+                error_json(status, scrub_catalog_str(&redactor, &err))
+            }
+        };
+        let _ = req.respond(resp);
+        return;
+    }
+
+    let params = parse_query_params(raw_url);
+    let default_tier = match kind {
+        "thumb" => PreviewTier::EmbeddedThumb,
+        "preview" => PreviewTier::ScreenPreview1280,
+        "full" => PreviewTier::HighRes2560,
+        _ => {
+            let _ = req.respond(error_json(404, "unknown media tier endpoint"));
+            return;
+        }
+    };
+    let tier = match params.get("tier") {
+        Some(raw) => match PreviewTier::from_query_param(raw) {
+            Some(t) => t,
+            None => {
+                let _ = req.respond(error_json(400, format!("invalid media tier '{raw}'")));
+                return;
+            }
+        },
+        None => default_tier,
+    };
+    let frame_epoch = params
+        .get("frame_epoch")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let (want_json, target_fmt) = match params.get("format").map(|s| s.trim()) {
+        None | Some("") => (false, None),
+        Some(raw) if raw.eq_ignore_ascii_case("json") => (true, None),
+        Some(raw) => match PreviewOutputFormat::from_query_param(raw) {
+            Some(fmt) => (false, Some(fmt)),
+            None => {
+                let _ = req.respond(error_json(400, format!("invalid media format '{raw}'")));
+                return;
+            }
+        },
+    };
+    let if_none_match = header_value(&req, "If-None-Match").map(ToOwned::to_owned);
+
+    match handle.render_encoded_preview(asset_id, tier, frame_epoch) {
+        Ok(MediaEncodedOutcome::Superseded) => {
+            let mut resp = Response::from_data(Vec::<u8>::new()).with_status_code(StatusCode(204));
+            if let Ok(h) = Header::from_bytes("X-Mudroom-Superseded", "true") {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
+                resp.add_header(h);
+            }
+            let _ = req.respond(resp);
+        }
+        Ok(MediaEncodedOutcome::OfflinePlaceholder {
+            mut offline_locations,
+            message,
+        }) => {
+            for loc in &mut offline_locations {
+                *loc = scrub_catalog_str(&redactor, loc);
+            }
+            let msg = scrub_catalog_str(&redactor, &message);
+            let _ = req.respond(json_response(
+                404,
+                &serde_json::json!({
+                    "offline": true,
+                    "asset_id": asset_id,
+                    "tier": tier,
+                    "offline_locations": offline_locations,
+                    "message": msg,
+                }),
+            ));
+        }
+        Ok(MediaEncodedOutcome::Hit(entry)) => {
+            let (out_bytes, out_ct, out_etag) = if let Some(fmt) = target_fmt {
+                if entry.content_type == fmt.content_type() {
+                    (entry.encoded_bytes, entry.content_type, entry.etag)
+                } else {
+                    match encode_preview_entry_as(&entry, fmt) {
+                        Ok((bytes, ct)) => {
+                            let fmt_etag = format!(
+                                "{}-{}\"",
+                                entry.etag.trim_end_matches('"'),
+                                fmt.query_param()
+                            );
+                            (bytes, ct, fmt_etag)
+                        }
+                        Err(err) => {
+                            let _ =
+                                req.respond(error_json(500, scrub_catalog_str(&redactor, &err)));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                (entry.encoded_bytes, entry.content_type, entry.etag)
+            };
+
+            if let Some(inm) = if_none_match.as_deref()
+                && etag_matches(inm, &out_etag)
+            {
+                let mut resp =
+                    Response::from_data(Vec::<u8>::new()).with_status_code(StatusCode(304));
+                if let Ok(h) = Header::from_bytes("ETag", out_etag.as_str()) {
+                    resp.add_header(h);
+                }
+                if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=300") {
+                    resp.add_header(h);
+                }
+                if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+                    resp.add_header(h);
+                }
+                let _ = req.respond(resp);
+                return;
+            }
+
+            if want_json {
+                let mut resp = json_response(
+                    200,
+                    &serde_json::json!({
+                        "data_b64": encode_base64(&out_bytes),
+                        "content_type": out_ct,
+                        "width": entry.width,
+                        "height": entry.height,
+                        "color_space": entry.color_space,
+                        "from_surrogate": entry.from_surrogate,
+                        "source_label": entry.source_label,
+                        "etag": out_etag,
+                    }),
+                );
+                if let Ok(h) = Header::from_bytes("ETag", out_etag.as_str()) {
+                    resp.add_header(h);
+                }
+                if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=300") {
+                    resp.add_header(h);
+                }
+                let _ = req.respond(resp);
+                return;
+            }
+
+            let mut resp = Response::from_data(out_bytes).with_status_code(StatusCode(200));
+            if let Ok(h) = Header::from_bytes("Content-Type", out_ct) {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("ETag", out_etag.as_str()) {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=300") {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("X-Mudroom-Frame-Epoch", frame_epoch.to_string()) {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("X-Mudroom-Preview-Tier", tier.query_param()) {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("X-Mudroom-Color-Space", entry.color_space.as_str()) {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("X-Mudroom-Width", entry.width.to_string()) {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes("X-Mudroom-Height", entry.height.to_string()) {
+                resp.add_header(h);
+            }
+            if let Ok(h) = Header::from_bytes(
+                "X-Mudroom-Surrogate",
+                if entry.from_surrogate {
+                    "true"
+                } else {
+                    "false"
+                },
+            ) {
+                resp.add_header(h);
+            }
+            if let Some(src) = entry.source_label.as_deref()
+                && let Ok(h) = Header::from_bytes("X-Mudroom-Source", src)
+            {
+                resp.add_header(h);
+            }
+            let _ = req.respond(resp);
+        }
+        Err(err) => {
+            let status = if err.contains("not found") || err.contains("no catalog") {
+                404
+            } else {
+                400
+            };
+            let _ = req.respond(error_json(status, scrub_catalog_str(&redactor, &err)));
+        }
     }
 }
 

@@ -1242,3 +1242,350 @@ fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
     let resp = http_agent().get(&format!("{url}/")).call().unwrap();
     assert_eq!(resp.status().as_u16(), 200);
 }
+
+#[test]
+fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
+    use mudroom_catalog::{
+        ActorId, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState, CheckoutInitOptions,
+        CheckoutMode, HlcClock, LocationBinding, LocationRole,
+    };
+    use mudroom_core::{AssetId, EndpointUri, RelPath};
+    use mudroom_ui_core::{
+        PreviewTier, decode_preview_bytes_with_libimg, encode_rgba8_to_png_with_icc,
+        icc_looks_like_display_p3,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+    let media_dir = tmp.path().join("media");
+    let proxy_dir = tmp.path().join("proxies");
+    let offline_dir = tmp.path().join("offline");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::create_dir_all(&proxy_dir).unwrap();
+
+    // Create a Display-P3 PNG original and an sRGB SmartPreview proxy.
+    let mut p3_icc = vec![0u8; 160];
+    p3_icc[0..4].copy_from_slice(&(160u32).to_be_bytes());
+    p3_icc[36..40].copy_from_slice(b"acsp");
+    p3_icc[128..138].copy_from_slice(b"Display P3");
+
+    let rgba = vec![190u8; 128 * 96 * 4];
+    let p3_png = encode_rgba8_to_png_with_icc(128, 96, &rgba, true, Some(&p3_icc)).unwrap();
+    fs::write(media_dir.join("p3.png"), &p3_png).unwrap();
+
+    let proxy_png =
+        encode_rgba8_to_png_with_icc(64, 48, &vec![110u8; 64 * 48 * 4], false, None).unwrap();
+    fs::write(proxy_dir.join("proxy.png"), &proxy_png).unwrap();
+
+    let id_p3 = AssetId::from_hex(&"aa".repeat(32)).unwrap();
+    let id_surr = AssetId::from_hex(&"bb".repeat(32)).unwrap();
+    let id_off = AssetId::from_hex(&"dd".repeat(32)).unwrap();
+
+    let actor = ActorId::parse("media-web-actor").unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 1_700_000_000_000);
+    let mut state = CatalogState::new("media-web-cat").unwrap();
+
+    let media_uri = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+    let proxy_uri = EndpointUri::parse(&format!("file://{}", proxy_dir.display())).unwrap();
+    let offline_uri = EndpointUri::parse(&format!("file://{}", offline_dir.display())).unwrap();
+
+    let events = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_010),
+            CatalogOp::UpsertAsset {
+                asset_id: id_p3,
+                byte_len: Some(p3_png.len() as u64),
+                format: Some("PNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_020),
+            CatalogOp::UpsertLocation {
+                asset_id: id_p3,
+                binding: LocationBinding {
+                    endpoint_uri: media_uri,
+                    rel_path: RelPath::parse("p3.png").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(p3_png.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_030),
+            CatalogOp::UpsertAsset {
+                asset_id: id_surr,
+                byte_len: Some(4_000_000),
+                format: Some("CR3".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_040),
+            CatalogOp::UpsertLocation {
+                asset_id: id_surr,
+                binding: LocationBinding {
+                    endpoint_uri: offline_uri.clone(),
+                    rel_path: RelPath::parse("missing.cr3").unwrap(),
+                    role: LocationRole::Original,
+                    present: false,
+                    byte_len: Some(4_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_050),
+            CatalogOp::UpsertLocation {
+                asset_id: id_surr,
+                binding: LocationBinding {
+                    endpoint_uri: proxy_uri,
+                    rel_path: RelPath::parse("proxy.png").unwrap(),
+                    role: LocationRole::SmartPreview,
+                    present: true,
+                    byte_len: Some(proxy_png.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_060),
+            CatalogOp::UpsertAsset {
+                asset_id: id_off,
+                byte_len: Some(3_000_000),
+                format: Some("ARW".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_070),
+            CatalogOp::UpsertLocation {
+                asset_id: id_off,
+                binding: LocationBinding {
+                    endpoint_uri: offline_uri,
+                    rel_path: RelPath::parse("offline.arw").unwrap(),
+                    role: LocationRole::Original,
+                    present: false,
+                    byte_len: Some(3_000_000),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    state.apply_events(&events).unwrap();
+
+    let cat_dir = tmp.path().join("checkout");
+    CatalogCheckout::init(
+        &cat_dir,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: state.catalog_id.clone(),
+            actor_id: actor,
+            mode: CheckoutMode::Offline,
+            hub_uri: None,
+            pg_password_env: None,
+            seeded_from_hub: false,
+            force: false,
+        },
+        &state,
+        &events,
+    )
+    .unwrap();
+
+    let token = "media-endpoint-secret";
+    let (_guard, base_url) = spawn_web_ui(
+        tmp.path(),
+        &pwa_dir,
+        &[
+            "--catalog",
+            &cat_dir.display().to_string(),
+            "--auth-token-env",
+            "MUDROOM_MEDIA_TEST_TOKEN",
+        ],
+        &[("MUDROOM_MEDIA_TEST_TOKEN", token)],
+    );
+    let agent = http_agent();
+    let p3_hex = id_p3.to_hex();
+    let surr_hex = id_surr.to_hex();
+    let off_hex = id_off.to_hex();
+
+    // Wait briefly for initial catalog open via --catalog, or open explicitly via /api/catalog/open.
+    let auth_header = format!("Bearer {token}");
+    let open_resp = agent
+        .post(&format!("{base_url}/api/catalog/open"))
+        .header("Authorization", &auth_header)
+        .header("Content-Type", "application/json")
+        .send(serde_json::json!({ "catalog_path": cat_dir.display().to_string() }).to_string())
+        .unwrap();
+    assert_eq!(open_resp.status().as_u16(), 200);
+
+    // 1. Unauthenticated /api/media/* returns 401
+    let unauth = agent
+        .get(&format!("{base_url}/api/media/thumb/{p3_hex}"))
+        .call()
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // 2. Bearer & cookie auth parity + 200 + ETag + 304 Not Modified
+    let thumb_resp = agent
+        .get(&format!("{base_url}/api/media/thumb/{p3_hex}"))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(thumb_resp.status().as_u16(), 200);
+    assert_eq!(
+        thumb_resp.headers().get("X-Mudroom-Color-Space").unwrap(),
+        "Display P3"
+    );
+    let etag = thumb_resp
+        .headers()
+        .get("ETag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        thumb_resp
+            .headers()
+            .get("Cache-Control")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("max-age=")
+    );
+
+    let not_mod = agent
+        .get(&format!("{base_url}/api/media/thumb/{p3_hex}"))
+        .header("Cookie", &format!("mudroom_auth={token}"))
+        .header("If-None-Match", &etag)
+        .call()
+        .unwrap();
+    assert_eq!(not_mod.status().as_u16(), 304);
+
+    // 3. ?format=jpeg|webp|png|json preserve Display-P3 ICC profile & return matching Content-Type
+    for (fmt_q, expected_ct) in [
+        ("jpeg", "image/jpeg"),
+        ("webp", "image/webp"),
+        ("png", "image/png"),
+    ] {
+        let mut r = agent
+            .get(&format!(
+                "{base_url}/api/media/preview/{p3_hex}?format={fmt_q}"
+            ))
+            .header("Authorization", &auth_header)
+            .call()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(
+            r.headers().get("Content-Type").unwrap().to_str().unwrap(),
+            expected_ct
+        );
+        let fmt_etag = r
+            .headers()
+            .get("ETag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let bytes = r.body_mut().read_to_vec().unwrap();
+        let decoded = decode_preview_bytes_with_libimg(
+            &p3_hex,
+            PreviewTier::ScreenPreview1280,
+            0,
+            &bytes,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            decoded
+                .icc_profile
+                .as_deref()
+                .is_some_and(icc_looks_like_display_p3),
+            "Display-P3 ICC must survive {fmt_q} transcoding"
+        );
+        let recheck = agent
+            .get(&format!(
+                "{base_url}/api/media/preview/{p3_hex}?format={fmt_q}"
+            ))
+            .header("Authorization", &auth_header)
+            .header("If-None-Match", &fmt_etag)
+            .call()
+            .unwrap();
+        assert_eq!(recheck.status().as_u16(), 304);
+    }
+
+    // 4. /api/media/detail/:id returns EXIF + color_space
+    let mut detail_resp = agent
+        .get(&format!("{base_url}/api/media/detail/{p3_hex}"))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(detail_resp.status().as_u16(), 200);
+    let detail: mudroom_ui_core::AssetDetailSnapshot =
+        serde_json::from_str(&detail_resp.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(detail.exif.color_space.as_deref(), Some("Display P3"));
+
+    // 5. Surrogate fallback headers + offline 404
+    let surr_resp = agent
+        .get(&format!("{base_url}/api/media/full/{surr_hex}"))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(surr_resp.status().as_u16(), 200);
+    assert_eq!(
+        surr_resp.headers().get("X-Mudroom-Surrogate").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        surr_resp.headers().get("X-Mudroom-Source").unwrap(),
+        "SmartPreview"
+    );
+
+    let mut off_resp = agent
+        .get(&format!("{base_url}/api/media/thumb/{off_hex}"))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(off_resp.status().as_u16(), 404);
+    let off_json: serde_json::Value =
+        serde_json::from_str(&off_resp.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(off_json["offline"], true);
+
+    // 6. frame_epoch supersession returns 204 X-Mudroom-Superseded: true
+    let fresh = agent
+        .get(&format!(
+            "{base_url}/api/media/preview/{p3_hex}?frame_epoch=20"
+        ))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(fresh.status().as_u16(), 200);
+    let stale = agent
+        .get(&format!(
+            "{base_url}/api/media/preview/{p3_hex}?frame_epoch=10"
+        ))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(stale.status().as_u16(), 204);
+    assert_eq!(stale.headers().get("X-Mudroom-Superseded").unwrap(), "true");
+}
