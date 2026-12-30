@@ -1,0 +1,149 @@
+name: Bench
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Throughput, bandwidth & correctness
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@1.101.0
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bench-release
+
+      - name: Run release throughput, bandwidth & correctness suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/bench-out"
+          mkdir -p "${out_dir}"
+          cargo test --locked --release -p mudroom-transport --features bench \
+            --test throughput_correctness -- --nocapture --test-threads=1 \
+            | tee "${out_dir}/throughput_correctness.log"
+
+      - name: Run release mudroom bench
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/bench-out"
+          mkdir -p "${out_dir}"
+          # mudroom-cli enables mudroom-transport's `bench` feature unconditionally.
+          cargo run --locked --release -p mudroom-cli -- \
+            bench --json --iterations 3 --work-dir "${RUNNER_TEMP}" \
+            > "${out_dir}/mudroom-bench.json"
+
+      - name: Validate JSON and write step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import pathlib
+          import subprocess
+
+          out_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "bench-out"
+          report = json.loads((out_dir / "mudroom-bench.json").read_text(encoding="utf-8"))
+          log_text = (out_dir / "throughput_correctness.log").read_text(encoding="utf-8")
+
+          expected = {
+              "small_1to1",
+              "large_1to1",
+              "large_1to2",
+              "preset_quiet",
+              "preset_balanced",
+              "preset_ludicrous",
+              "throttle",
+              "http_1to1",
+              "http_striped",
+          }
+          cases = report["cases"]
+          names = {c["name"] for c in cases}
+          if len(cases) != len(expected) or names != expected:
+              raise SystemExit(
+                  f"unexpected bench cases (n={len(cases)}): {sorted(names)} != {sorted(expected)}"
+              )
+          for c in cases:
+              for field in ("median_ms", "mb_per_s", "files_per_s"):
+                  val = float(c[field])
+                  if not (math.isfinite(val) and val > 0.0):
+                      raise SystemExit(f"invalid {c['name']}.{field}: {val!r}")
+          if sum(int(c["slab_reuses"]) for c in cases) <= 0:
+              raise SystemExit("expected positive aggregate slab_reuses")
+
+          rustc = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          sha = os.environ.get("GITHUB_SHA", "unknown")[:12]
+          lines = [
+              "## Mudroom Release Benchmark & Correctness",
+              "",
+              (
+                  f"- **Commit:** `{sha}` | **Toolchain:** `{rustc}` | "
+                  f"**Preset:** `{report['preset']}` | **Threads:** `{report['threads']}` | "
+                  f"**Chunk:** `{report['chunk_size']}` B | "
+                  f"**Max RAM:** `{report['max_ram_bytes']}` B | "
+                  f"**Iterations:** `{report['iterations']}` | **Quick:** `{report['quick']}`"
+              ),
+              "",
+              "| Case | Files | Bytes | Median (ms) | MB/s | Files/s | Slab Reuses | Fast Copy | Striped | Throttle |",
+              "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+          ]
+          for c in cases:
+              target = c.get("target_mbps")
+              err = c.get("throttle_err_pct")
+              throttle = f"{target} MB/s ({err:+.1f}%)" if target is not None and err is not None else "—"
+              lines.append(
+                  f"| `{c['name']}` | {c['files']} | {c['bytes']:,} | "
+                  f"{c['median_ms']:.2f} | {c['mb_per_s']:.1f} | {c['files_per_s']:.1f} | "
+                  f"{c['slab_reuses']} | {c['fast_copy_hits']} | {c['striped_reads']} | {throttle} |"
+              )
+
+          metrics = [
+              line[idx:]
+              for line in log_text.splitlines()
+              if (idx := line.find("[metric] ")) != -1
+          ]
+          if metrics:
+              lines.extend(["", "### WAN & Pacing Suite Metrics", "", "```text", *metrics, "```"])
+          lines.append("")
+
+          summary = "\n".join(lines)
+          (out_dir / "summary.md").write_text(summary, encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(summary)
+          print(summary)
+          PY
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mudroom-bench-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bench-out/mudroom-bench.json
+            ${{ runner.temp }}/bench-out/summary.md
+            ${{ runner.temp }}/bench-out/throughput_correctness.log
+          if-no-files-found: error
+          retention-days: 30
