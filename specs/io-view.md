@@ -8,7 +8,7 @@ updated: 2026-12-30
 # Mudroom `I/O` View, Locations, Offline Index, Multi-Repo Sync, Watchers, & Culling
 
 - **Status:** `review` — Architecture, domain state model (`IoViewState`), Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync, read-through media cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed `I/O` Culling, shared `LoupeDetailView` / `CompareView` contract, and cross-platform UI/CLI parity specification ready for owner review.
-- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §2 Step 1 single-read `1 -> N` ingest, §2 Step 2 tiered preview ladder), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Io`, `LayoutClass`, `RegionState`, `ScrollArea::show_rows` virtualization, credential isolation), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem catalog import/sync), [`edit.md`](edit.md) (downstream edit workflows & shared loupe consumer), [`../todo.md`](../todo.md) (deferred arbitrary image transforms/pipelines and agentic culling filter provider).
+- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §2 Step 1 single-read `1 -> N` ingest, §2 Step 2 tiered preview ladder), [`catalog-view.md`](catalog-view.md) (shared GPU-virtualized `ContactSheetGrid` reused by `I/O -> Ingest`, `I/O -> Cull`, & `Catalog`), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Io`, `LayoutClass`, `RegionState`, `ScrollArea::show_rows` virtualization, credential isolation), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem catalog import/sync), [`edit.md`](edit.md) (downstream edit workflows & shared loupe consumer), [`../todo.md`](../todo.md) (deferred arbitrary image transforms/pipelines and agentic culling filter provider).
 - **Grounded codebase surfaces:**
   - `crates/mudroom-core/src/domain.rs` (`AssetId`, `EndpointScheme`, `EndpointUri`, `RelPath`, `CollisionPolicy`, `TransferMode`, `EntryMeta`, `EntryFingerprint`, `WatchEvent`)
   - `crates/mudroom-core/src/transform.rs` (`PathTransformConfig`, `PathTransform`, `TransformStep`, `RouteRule`)
@@ -343,8 +343,8 @@ Consistent with [`architecture.md`](architecture.md) §1.1, `mudroom-io`, `mudro
      - **Direct browsing** over any mounted/cached `Location`, subpath, or `SmartPredicate` selection (`IndexedFileRecord` entries even prior to full catalog ingest or hashing).
    - Once the user finishes their fast Photo-Mechanic pass in `I/O -> Cull`, clicking **`Apply Filter -> Transform & Ingest`** passes the filtered subset (`flag:pick` / `rating >= k` / selected items) straight into Step 3 (`PathTransformConfig` -> `M -> N` commit) so rejected shots never trigger path transforms or waste destination I/O.
    - Switching between **Contact Sheet (`G`)**, **Full-Frame Loupe (`Space` / `Enter`)**, and **2-Up / N-Up Compare (`C`)** keeps selection and scroll index synchronized at `0 ms` with zero modal reload.
-2. **Instant Contact Sheet (`< 1 ms` Embedded Decode + Virtualized Grid):**
-   - Thumbnails extract the camera's embedded JPEG/thumbnail via `libimg-raw` (`extract_raw_preview`) and decode with `libimg-codec` DCT shrink-on-load (`decode_jpeg_scaled` at `Quarter`/`Eighth` scale, zero full-frame intermediate allocation), rendered through a virtualized `egui::ScrollArea::show_rows` grid (`O(visible_rows)` frame build, `<= 2 ms` CPU time for `100,000+` files).
+2. **Instant Contact Sheet (Shared `ContactSheetGrid`, `< 1 ms` Embedded Decode + Virtualized Grid):**
+   - `I/O -> Cull` (and `I/O -> Ingest` staged thumbnail view) renders the exact **shared `ContactSheetGrid`** component specified in [`catalog-view.md`](catalog-view.md) §2 (also shared identically by `Catalog` Browser — zero duplicate grid widgets). Thumbnails extract the camera's embedded JPEG/thumbnail via `libimg-raw` (`extract_raw_preview`) and decode with `libimg-codec` DCT shrink-on-load (`decode_jpeg_scaled` at `Quarter`/`Eighth` scale, zero full-frame intermediate allocation), rendered through a virtualized `egui::ScrollArea::show_rows` grid (`O(visible_rows)` frame build, `<= 2 ms` CPU time for `100,000+` files).
    - Optional non-blocking cull telemetry badges (focus score, clipped-highlight %, burst cluster ID from `libimg_ops::compute_cull_telemetry`) stream asynchronously in the background and never delay thumbnail paint or keyboard advance.
 3. **Keyboard-First Photo Mechanic Ergonomics & View-Owned KV Tag Bindings:**
    - Single-key triage mutates UI state optimistically at `0 ms` (with instant `Undo` and coalesced background `CatalogOp` / `.xmp` writes via `LocalBackend` or `RemoteHttpBackend` for cataloged assets; when culling unhashed `IndexedFileRecord`s prior to `M -> N` commit, `cull|*` decisions stage on the `CullFilterRequest` keyed by `(LocationId, RelPath)` and emit `CatalogOp`s once hashed/committed so rejected shots never pollute the catalog) and optionally auto-advances to the next frame (`auto_advance: bool`, Photo Mechanic default `true` in single-frame Loupe):
@@ -363,15 +363,18 @@ Consistent with [`architecture.md`](architecture.md) §1.1, `mudroom-io`, `mudro
 
    - Because tag bindings live exclusively on `IoCullWorkspaceState` (inside `mudroom-ui-core`), users or custom Views can rebind hotkeys to arbitrary `TagKey`/`TagValue` pairs (e.g., flag-only, color-only, or client-select custom `ns|key`) with zero schema changes in `mudroom-catalog`.
 
-### 7.2 Shared `LoupeDetailView` & `CompareView` Component Contract (`I/O -> Cull` + `Edit`)
+### 7.2 Shared `LoupeDetailView` & `CompareView` Component Contract (`I/O -> Cull` + `Catalog` + `Edit`)
 
-**Single-Component Rule:** `mudroom-ui`'s proposed `loupe` module (backed by pure state in `mudroom-ui-core`) provides **one** GPU `LoupeDetailView` and `CompareView` reused identically by **`I/O -> Cull`** and **`Edit`**. Separate or forked loupe widgets inside `I/O` or `Edit` are explicitly forbidden.
+**Single-Component Rule:** `mudroom-ui`'s proposed `loupe` module (backed by pure state in `mudroom-ui-core`) provides **one** GPU `LoupeDetailView` and `CompareView` reused identically by **`I/O -> Cull`**, **`Catalog`**, and **`Edit`** (pairing with the single shared `ContactSheetGrid` in [`catalog-view.md`](catalog-view.md) §2). Separate or forked loupe widgets inside `I/O`, `Catalog`, or `Edit` are explicitly forbidden.
 
 ```rust
 pub enum LoupeHostMode {
     /// I/O Culling host: surrounds the shared canvas with Photo-Mechanic cull bar,
     /// View-owned KV tag pills, location/cache badge, and rapid-advance keyboard routing.
     IoCull,
+    /// Catalog host: surrounds the exact same shared canvas with Tag/Collection quick-apply
+    /// chips, FaceRegion / Auto-Tag triage, and multi-replica inspector ([`catalog-view.md`]).
+    Catalog,
     /// Edit host: surrounds the exact same shared canvas with the 5-card Stock Edit
     /// Inspector, Scopes, Speed-Edit hold-key+drag HUD, and Crop/Straighten handles.
     Edit,

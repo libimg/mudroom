@@ -36,3 +36,20 @@ This file tracks intentionally deferred capabilities scoped out of current imple
 2. **Design requirements to resolve before coding:**
    - **Approval gate before `Move` / destructive transforms:** Decide whether an `Agentic` filter pass can auto-advance `Copy` ingests directly or always pauses at a 1-click human confirmation gate before `PathTransform` + `M -> N` commit.
    - **Offline & budget guards:** Ensure agentic culling degrades gracefully to local deterministic `compute_cull_telemetry` thresholds + `Human` fallback when offline or over token/time budget.
+
+---
+
+## 3. Unified Omnibox (`Cmd/Ctrl+K` / `/`) Across All Views
+
+- **Requested context:** Provide a single fast **Omnibox** command, query, navigation, and action palette (`Cmd/Ctrl+K` or `/`) reachable from every Mudroom View (`I/O`, `Catalog`, `Edit`, `Settings`, `Search`, `People`).
+- **Related specs:** [`specs/catalog-view.md`](specs/catalog-view.md) (§6 instant `search_dsl` bar & 1-click Smart Collections), [`specs/ui-platforms.md`](specs/ui-platforms.md) (§2.5 `Settings` View & Keyboard Shortcuts registry), [`specs/search-and-tags.md`](specs/search-and-tags.md) (`mudroom_core::search_dsl`).
+- **Why deferred:** Ship core `I/O`, `Catalog` (`ContactSheetGrid`, Tag Hierarchy Explorer, Search DSL bar), `Edit`, and `Settings` (Keyboard Shortcuts) cleanly first before adding a cross-view fuzzy command/query multiplexer.
+
+### Intended Architectural Seam (For Future Implementation)
+
+1. **Pure `OmniboxState` in `mudroom-ui-core` (`wasm32`-clean, zero UI-thread I/O):**
+   - Aggregates: (a) **View/Action Commands** (sourced from the same `Settings` `ShortcutMap` action registry so command names, bindings, and disabled reasons stay single-source), (b) **Navigation Jumps** (`Locations`, `Collections`, `TagPath`s, `PersonId`s, `Repos`), and (c) **Live `search_dsl` Queries & Quick-Apply Tag Actions** (`tag:...`, `Save as Smart Collection`, `Send to Edit`).
+   - Preserves strict engine separation: `mudroom-catalog` and `mudroom-io` stay completely unaware of Omnibox commands, palettes, or keybindings.
+2. **Design & ergonomics requirements to resolve before coding:**
+   - **Disambiguation & fast prefixes:** Clean mode routing between action commands (`>Sync All`, `>Reset Shortcuts`), jumps (`#Kyoto`, `@Alice`, `@StudioNVMe`), and inline `search_dsl` filtering without hijacking text inputs or rapid single-key `I/O -> Cull` hotkeys (`P/X/U/0-5`).
+   - **Mobile & touch parity:** Surface the Omnibox trigger as a `>= 44x44 pt` top/thumb search-and-command pill on `CompactMobile` / `CompactLandscape` with `KeyboardInset`-safe bottom-sheet results.
