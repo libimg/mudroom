@@ -62,6 +62,7 @@ _No specs currently in `draft`._
 |---|---|---|
 | [`edit.md`](edit.md) | Query-driven bulk editing, bounded parallel proxy execution, atomic CRDT batch undo, human/agent CLI, editor matrix, and Stock Edit View. | 2026-12-30 |
 | [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |
+| [`ui-platforms.md`](ui-platforms.md) | Single mudroom-ui-core and egui/wgpu UI across Android, iOS, PWA, macOS, and Linux with structural anti-drift, geometry, CDP, and CI enforcement. | 2026-12-30 |
 
 ### `active`
 
