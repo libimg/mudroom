@@ -53,15 +53,13 @@ jobs:
         with:
           shared-key: ci-check
 
-      - name: Verify mudroom-core contains no std I/O, FS, net, thread, env, or process imports
-        run: |
-          if grep -rnE '\bstd::(fs|net|io|thread|process|env)\b|SystemTime::now|Instant::now' crates/mudroom-core/src; then
-            echo "error: mudroom-core must remain strictly zero-I/O" >&2
-            exit 1
-          fi
+      - name: Run Stage 0 doctor checks (feature-map parity, boundaries, hygiene, & wasm32)
+        env:
+          REQUIRE_WASM32: "1"
+        run: bash verifiers/doctor.sh --strict
 
-      - name: Check mudroom-core on wasm32-unknown-unknown
-        run: cargo check --locked -p mudroom-core --target wasm32-unknown-unknown
+      - name: Run verifier mutation self-tests
+        run: python3 verifiers/test_verifiers.py
 
       - name: Run workspace clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

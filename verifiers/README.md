@@ -1,0 +1,82 @@
+# Mudroom Verifiers (`verifiers/`) & Feature Map
+
+Portable, deterministic Stage 0–2 verification ladder and canonical feature-map
+enforcement for Mudroom.
+
+## Canonical Feature Map (`specs/feature-map.toml`)
+
+[`specs/feature-map.toml`](../specs/feature-map.toml) (`schema_version = 1`) is
+the single machine-readable inventory of every Mudroom capability across:
+
+- `crates/mudroom-core`: zero-I/O domain URIs, `RelPath` traversal jail,
+  `PathTransform`, and `MudroomConfig` presets.
+- `crates/mudroom-transport`: `TransportEngine`, `Watcher`, `SeenStore`,
+  `bench`, and all 11 transport backends (`file://`, `http(s)://`, `s3://`,
+  `gs://`, `az://`, `gdrive://`, `dropbox://`, `box://`, `onedrive://`,
+  `sftp://`, `smb://`).
+- `crates/mudroom-cli`: config discovery and all `Cmd` subcommands (`plan`,
+  `copy`, `move`, `watch`, `preview-remote`, `status`, `bench`, `doctor`).
+- `crates/mudroom-catalog`: distributed CRDT catalog model, HLC/NDJSON event log,
+  lossless `.xmp` sidecar codec, and adapter/fidelity contract.
+- Active/planned waves (`mudroom-ui`) and GitHub Actions
+  workflows (`.github/workflows/ci.yml`, `.github/workflows/bench.yml`).
+
+Every feature records `id`, `title`, `surface`, `category`, `tier`, `status`,
+`priority`, `paths`, `owner_ref`, and 3-layer test coverage (`l1_unit`, `l2_ui`,
+`l3_e2e`).
+
+## Discovery & Commands
+
+When running the `verify` CLI inside Mudroom, it discovers `./verifiers/`
+automatically via `verifiers/compile.sh`:
+
+```bash
+verify path            # resolves to <repo>/verifiers
+verify doctor          # Stage 0: feature-map parity, boundaries, hygiene, wasm32
+verify compile         # Stage 1: cargo fmt --check, wasm32 check, cargo clippy -D warnings
+verify test            # Stage 2: verifier self-tests + cargo test --workspace
+verify final           # uninterrupted Stage 0 -> Stage 2 sweep
+```
+
+Or invoke scripts directly from any directory:
+
+```bash
+bash verifiers/doctor.sh --strict
+bash verifiers/compile.sh
+bash verifiers/test.sh --fast
+```
+
+## Stage 0 Invariants (`verifiers/doctor.sh --strict`)
+
+1. **Feature Map schema & forward-coverage parity:** Validates
+   `specs/feature-map.toml` (`schema_version = 1`), enforces path and test-layer
+   existence for `implemented` entries, and fails if any workspace member in
+   `Cargo.toml`, any source module under `crates/*/src/`, any `Cmd` subcommand
+   in `crates/mudroom-cli/src/main.rs`, or any `.github/workflows/*.yml` file is
+   unmapped.
+2. **`mudroom-core` zero-I/O purity:** Bans `std::{fs,net,io,thread,process,env}`,
+   `SystemTime::now`, `Instant::now`, and I/O crates in
+   `crates/mudroom-core`, and verifies `wasm32-unknown-unknown` compilation.
+3. **Unsafe & placeholder bans:** Enforces `[workspace.lints.rust] unsafe_code = "forbid"`,
+   crate lint inheritance / `#![forbid(unsafe_code)]`, and zero `unsafe`,
+   `#[allow(dead_code)]`, `#[allow(clippy::...)]`, `unimplemented!()`, `todo!()`,
+   or argv secrets in production `src/`.
+4. **Zero duplicate `#[test]` names:** Fails if the same `#[test]` function name
+   appears in more than one `.rs` file.
+5. **Comment hygiene & OSS purity:** Rejects bare `TODO`/`FIXME`/`HACK`/`XXX`
+   without a tracked reference in non-doc comments, and guards against internal
+   references in OSS files.
+6. **Documentation link & path integrity:** Verifies `README.md`, `docs/SPEC.md`,
+   `docs/ADAPTERS.md`, `verifiers/README.md`, and `specs/feature-map.toml` exist,
+   are non-empty, and contain no broken relative Markdown links or dead paths.
+
+## Environment Overrides
+
+- `CARGO_HOME` / `CARGO_TARGET_DIR`: Respected as-is when set. When
+  `CARGO_TARGET_DIR` is unset and Cargo configures an external shared
+  `build.target-dir`, `_cargo_env.sh` isolates builds into a per-toolchain pool
+  (`pool-<major.minor>-<slot>`) and enables `sccache` when available.
+- `MUDROOM_CHANGED_FILES`: Optional comma/newline list of modified repo paths for
+  `--changed-only` / `--fast`.
+- `CARGO_OFFLINE=1`: Passes `--offline` to `cargo` commands.
+- `REQUIRE_WASM32=1`: Fails Stage 0/1 if `wasm32-unknown-unknown` is missing.

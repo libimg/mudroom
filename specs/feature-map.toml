@@ -1,0 +1,666 @@
+# Canonical machine-readable Mudroom Feature Map (OSS-pure).
+#
+# Schema (schema_version = 1):
+#   id          - stable lowercase identifier ([a-z0-9][a-z0-9._-]*)
+#   title       - concise human-readable feature title
+#   surface     - web | mobile | cli | sdk | plugin
+#   category    - package | ui_page | ui_surface | ui_route | mobile_view |
+#                 mobile_native | cli | workflow | service | tool | overlay
+#   tier        - core_keep | opt_in_keep | candidate_cruft | deprecated
+#   status      - implemented | partial | degraded | planned | deprecated
+#   priority    - 0..=4 (P0 highest)
+#   paths       - non-empty list of repo-relative code/manifest paths
+#   owner_ref   - optional owning crate/directory label
+#   route       - optional in-app relative route starting with '/' (not '//')
+#   notes       - optional concise context
+#   test_layers - l1_unit (unit/integration), l2_ui (UI/viewport/CDP),
+#                 l3_e2e (end-to-end/bench/CI); each is a non-empty list of
+#                 repo-relative test pointers, "missing", or "na".
+
+schema_version = 1
+
+# --- Workspace crates (mudroom-core, mudroom-transport, mudroom-cli) ---
+
+[[feature]]
+id = "crate.mudroom-core"
+title = "Zero-I/O domain types, URI/path jail, PathTransform, and .mudroom.toml schema"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = [
+  "crates/mudroom-core",
+  "crates/mudroom-core/Cargo.toml",
+  "crates/mudroom-core/src/lib.rs",
+  "crates/mudroom-core/src/domain.rs",
+  "crates/mudroom-core/src/transform.rs",
+  "crates/mudroom-core/src/schema.rs",
+]
+owner_ref = "crates/mudroom-core"
+notes = "Strictly zero std::fs/std::env/std::net/std::io; verified on native + wasm32-unknown-unknown."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-core/tests/core.rs", "crates/mudroom-core/tests/box_onedrive.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/ci.yml"]
+
+[[feature]]
+id = "core.domain_uri"
+title = "EndpointUri, RelPath traversal jail, AssetId, and transfer/journal domain types"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-core/src/domain.rs"]
+owner_ref = "crates/mudroom-core"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-core/tests/core.rs", "crates/mudroom-core/tests/box_onedrive.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "core.path_transform"
+title = "Deterministic PathTransform template rendering, ignore globs, and collision policies"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-core/src/transform.rs"]
+owner_ref = "crates/mudroom-core"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-core/tests/core.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "core.config_presets"
+title = "MudroomConfig TOML schema, ResourcePreset (quiet/balanced/ludicrous), and rate/byte parsers"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-core/src/schema.rs"]
+owner_ref = "crates/mudroom-core"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-core/tests/core.rs", "crates/mudroom-core/tests/box_onedrive.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
+
+# --- Transport core & engine ---
+
+[[feature]]
+id = "crate.mudroom-transport"
+title = "Thin transport adapters, engine, watcher, WAL seen store, and bench harness"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = [
+  "crates/mudroom-transport",
+  "crates/mudroom-transport/Cargo.toml",
+  "crates/mudroom-transport/src/lib.rs",
+  "crates/mudroom-transport/src/endpoint.rs",
+  "crates/mudroom-transport/src/cloud/mod.rs",
+  "crates/mudroom-transport/src/cloud/auth.rs",
+  "crates/mudroom-transport/src/cloud/drive_io.rs",
+  "crates/mudroom-transport/src/nas/mod.rs",
+]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = [
+  "crates/mudroom-transport/tests/integration.rs",
+  "crates/mudroom-transport/tests/wave3.rs",
+  "crates/mudroom-transport/tests/cloud.rs",
+  "crates/mudroom-transport/tests/gdrive_dropbox.rs",
+  "crates/mudroom-transport/tests/box_onedrive.rs",
+  "crates/mudroom-transport/tests/nas.rs",
+]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", ".github/workflows/bench.yml"]
+
+[[feature]]
+id = "transport.engine"
+title = "TransportEngine 1->N fan-out, SlabPool budgets, copy_file_fast, StripedReader, and resume"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-transport/src/engine.rs", "crates/mudroom-transport/src/endpoint.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/integration.rs", "crates/mudroom-transport/tests/wave3.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "transport.watcher"
+title = "Quiescence-gated local notify and remote ETag/delta polling Watcher"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/watcher.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = [
+  "crates/mudroom-transport/tests/integration.rs",
+  "crates/mudroom-transport/tests/cloud.rs",
+  "crates/mudroom-transport/tests/gdrive_dropbox.rs",
+  "crates/mudroom-transport/tests/box_onedrive.rs",
+  "crates/mudroom-transport/tests/nas.rs",
+]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "transport.seen_store"
+title = "SQLite WAL SeenStore durable checkpoint, resume, and read-only status inspection"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/journal.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/integration.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "transport.bench"
+title = "Feature-gated deterministic transport throughput and bandwidth benchmark suite"
+surface = "sdk"
+category = "tool"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["crates/mudroom-transport/src/bench.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/throughput_correctness.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/bench.yml", "crates/mudroom-cli/tests/cli.rs"]
+
+# --- All 11 transport backends ---
+
+[[feature]]
+id = "transport.backend.file"
+title = "Local filesystem transport backend (file://) with atomic staged commit"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-transport/src/file.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/integration.rs", "crates/mudroom-transport/tests/wave3.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "transport.backend.http"
+title = "Pooled HTTP/HTTPS + WebDAV transport backend (http://, https://) with Range coalescing"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-transport/src/http.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/integration.rs", "crates/mudroom-transport/tests/wave3.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-transport/tests/throughput_correctness.rs", "crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "transport.backend.s3"
+title = "S3-compatible object storage adapter (s3://) with SigV4 and multipart upload"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/cloud/s3.rs", "crates/mudroom-transport/src/cloud/auth.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/cloud.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.gs"
+title = "Google Cloud Storage JSON API adapter (gs://) with OAuth2 and resumable uploads"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/cloud/gcs.rs", "crates/mudroom-transport/src/cloud/auth.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/cloud.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.az"
+title = "Azure Blob Storage adapter (az://) with SharedKey/SAS/OAuth2 and Put Block"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/cloud/azure.rs", "crates/mudroom-transport/src/cloud/auth.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/cloud.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.gdrive"
+title = "Google Drive v3 adapter (gdrive://) with resumable uploads and drive_io spooling"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/cloud/gdrive.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/gdrive_dropbox.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.dropbox"
+title = "Dropbox API v2 adapter (dropbox://) with upload sessions and cursor pagination"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/cloud/dropbox.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/gdrive_dropbox.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.box"
+title = "Box Content API v2 adapter (box://) with chunked upload_sessions and events polling"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/cloud/box_drive.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/box_onedrive.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.onedrive"
+title = "Microsoft Graph OneDrive adapter (onedrive://) with createUploadSession and delta polling"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/cloud/onedrive.rs", "crates/mudroom-transport/src/cloud/drive_io.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/box_onedrive.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.sftp"
+title = "Pure-Rust SFTP transport adapter (sftp://) with known_hosts verification"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/nas/sftp.rs", "crates/mudroom-transport/src/nas/mod.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/nas.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "transport.backend.smb"
+title = "Pure-Rust SMB2/3 transport adapter (smb://) with signing and encryption"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-transport/src/nas/smb.rs", "crates/mudroom-transport/src/nas/mod.rs"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/nas.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+
+# --- mudroom-cli crate, config discovery, and all subcommands ---
+
+[[feature]]
+id = "crate.mudroom-cli"
+title = "Mudroom CLI binary crate and shared argument/config wiring"
+surface = "cli"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli", "crates/mudroom-cli/Cargo.toml", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/doctor_config.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
+
+[[feature]]
+id = "cli.config_discovery"
+title = "Strict config auto-discovery (--config, $MUDROOM_CONFIG, ./.mudroom.toml, ./mudroom.toml, XDG, --no-config)"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/config.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/doctor_config.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
+
+[[feature]]
+id = "cli.plan"
+title = "mudroom plan dry-run transfer command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "cli.copy"
+title = "mudroom copy 1->N verified transfer command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
+
+[[feature]]
+id = "cli.move"
+title = "mudroom move copy-then-remove transfer command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "cli.watch"
+title = "mudroom watch quiescence-gated ingest daemon command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "cli.preview-remote"
+title = "mudroom preview-remote bounded HTTP Range header probe command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs"]
+
+[[feature]]
+id = "cli.status"
+title = "mudroom status read-only SQLite WAL journal inspection command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs"]
+
+[[feature]]
+id = "cli.bench"
+title = "mudroom bench deterministic transport benchmark command"
+surface = "cli"
+category = "cli"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/doctor_config.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/bench.yml"]
+
+[[feature]]
+id = "cli.doctor"
+title = "mudroom doctor non-destructive config, env-var audit, and endpoint preflight command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["crates/mudroom-cli/src/doctor.rs", "crates/mudroom-cli/src/main.rs"]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/tests/doctor_config.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
+
+# --- Maintenance, specs, and CI workflows ---
+
+[[feature]]
+id = "tool.verifiers"
+title = "Portable Stage 0-2 verifier ladder and feature-map parity guardrails"
+surface = "cli"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = [
+  "specs/feature-map.toml",
+  "verifiers/README.md",
+  "verifiers/_cargo_env.sh",
+  "verifiers/doctor.sh",
+  "verifiers/compile.sh",
+  "verifiers/test.sh",
+  "verifiers/test_verifiers.py",
+  "docs/SPEC.md",
+  "docs/ADAPTERS.md",
+  "README.md",
+]
+owner_ref = "verifiers"
+[feature.test_layers]
+l1_unit = ["verifiers/test_verifiers.py"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/ci.yml"]
+
+[[feature]]
+id = "workflow.ci"
+title = "GitHub Actions CI (fmt, doctor --strict, wasm32, clippy, rustdoc, workspace tests)"
+surface = "sdk"
+category = "workflow"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = [".github/workflows/ci.yml"]
+owner_ref = "verifiers"
+[feature.test_layers]
+l1_unit = ["verifiers/doctor.sh", "verifiers/compile.sh", "verifiers/test.sh"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/ci.yml"]
+
+[[feature]]
+id = "workflow.bench"
+title = "GitHub Actions Bench throughput, bandwidth, and correctness suite"
+surface = "sdk"
+category = "workflow"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/bench.yml"]
+owner_ref = "crates/mudroom-transport"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-transport/tests/throughput_correctness.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/bench.yml"]
+
+# --- Catalog crate (mudroom-catalog) ---
+
+[[feature]]
+id = "crate.mudroom-catalog"
+title = "Distributed CRDT catalog, canonical interchange snapshot, lossless XMP, and adapter contract"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-catalog",
+  "crates/mudroom-catalog/Cargo.toml",
+  "crates/mudroom-catalog/src/lib.rs",
+  "crates/mudroom-catalog/src/error.rs",
+]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/ci.yml"]
+
+[[feature]]
+id = "catalog.model"
+title = "Canonical catalog domain model (Asset, Location, hierarchical Tag, Collection, Variant)"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/model.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "catalog.crdt"
+title = "HLC + actor-sharded NDJSON CRDT event log and .mudroom.cat.json snapshot"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/crdt.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "catalog.xmp"
+title = "Lossless .xmp sidecar codec with foreign-namespace passthrough"
+surface = "sdk"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/xmp.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "catalog.adapter"
+title = "CatalogImporter / CatalogExporter traits and FidelityTier ConversionReport"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["crates/mudroom-catalog/src/adapter.rs"]
+owner_ref = "crates/mudroom-catalog"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+# --- Planned / active parallel waves (updated on rebase when landed) ---
+
+[[feature]]
+id = "crate.mudroom-ui"
+title = "Pure-Rust wgpu Desktop, Mobile-responsive, and wasm32 PWA UI (mudroom-ui-core + mudroom-ui)"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "planned"
+priority = 1
+paths = ["docs/SPEC.md"]
+owner_ref = "crates/mudroom-ui"
+notes = "Wave 1 in flight; update paths, status = 'implemented', and test_layers once merged."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "missing"
