@@ -725,3 +725,230 @@ fn cli_nas_flags_and_credential_guards() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not set"));
 }
+
+#[test]
+fn cli_preset_preserves_toml_limits_and_cloud_flags_e2e() {
+    let dir = TempDir::new().unwrap();
+    let (src, dst1, dst2) = (
+        dir.path().join("src"),
+        dir.path().join("d1"),
+        dir.path().join("d2"),
+    );
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.bin"), b"hello-cloud-world").unwrap();
+
+    // P2.3: TOML max_mbps / max_iops stay active when CLI --preset is passed.
+    let cfg = dir.path().join("mudroom.toml");
+    fs::write(
+        &cfg,
+        "[transport]\nheader_probe_bytes = \"64KiB\"\nmax_mbps = 20\nmax_iops = 500\n",
+    )
+    .unwrap();
+    let cp = mudroom_bin()
+        .args(["copy", "--json", "--config"])
+        .arg(&cfg)
+        .args(["--preset", "quiet"])
+        .args([&src, &dst1])
+        .output()
+        .unwrap();
+    assert!(
+        cp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cp.stderr)
+    );
+    let v: Value = serde_json::from_slice(&cp.stdout).unwrap();
+    assert_eq!(
+        v["stats"]["streamed_reads"], 1,
+        "preserved throttle disables fast-copy"
+    );
+    assert_eq!(v["stats"]["kernel_copies"], 0);
+
+    let bad_fc = mudroom_bin()
+        .args(["copy", "--config"])
+        .arg(&cfg)
+        .args(["--preset", "quiet", "--fast-copy", "always"])
+        .args([&src, &dst2])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_fc.status.success(),
+        "throttled config must reject --fast-copy always"
+    );
+
+    // E2E CLI cloud copy (s3:// -> az://) + preview-remote using real process env vars.
+    let s3_srv = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let s3_url = format!("http://{}", s3_srv.server_addr().to_ip().unwrap());
+    let s3_stop = Arc::new(AtomicBool::new(false));
+    let (s3c, s3s) = (Arc::clone(&s3_srv), Arc::clone(&s3_stop));
+    let s3_t = thread::spawn(move || {
+        let data = b"hello-from-s3-cli".to_vec();
+        while !s3s.load(Ordering::Acquire) {
+            let Ok(req) = s3c.recv() else { break };
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| {
+                    h.field
+                        .as_str()
+                        .as_str()
+                        .eq_ignore_ascii_case("authorization")
+                })
+                .map(|h| h.value.as_str().to_owned())
+                .unwrap_or_default();
+            assert!(
+                auth.starts_with("AWS4-HMAC-SHA256 Credential=CLIAK/"),
+                "got {auth}"
+            );
+            assert!(!req.url().contains("CLI_SAS_SIG"));
+            let h = |k: &str, v: &str| Header::from_bytes(k, v).unwrap();
+            if req.url().contains("list-type=2") {
+                let xml = format!(
+                    "<ListBucketResult><Contents><Key>a.bin</Key><Size>{}</Size>\
+                     <ETag>&quot;v1&quot;</ETag></Contents><IsTruncated>false</IsTruncated></ListBucketResult>",
+                    data.len()
+                );
+                let _ = req.respond(Response::from_string(xml));
+            } else if *req.method() == Method::Head {
+                let r = Response::new(
+                    StatusCode(200),
+                    vec![h("ETag", "\"v1\""), h("Accept-Ranges", "bytes")],
+                    std::io::empty(),
+                    Some(data.len()),
+                    None,
+                );
+                let _ = req.respond(r);
+            } else if req
+                .headers()
+                .iter()
+                .any(|x| x.field.as_str().as_str().eq_ignore_ascii_case("range"))
+            {
+                let r = Response::from_data(data[..5].to_vec())
+                    .with_status_code(206)
+                    .with_header(h("ETag", "\"v1\""))
+                    .with_header(h("Content-Range", &format!("bytes 0-4/{}", data.len())));
+                let _ = req.respond(r);
+            } else {
+                let _ =
+                    req.respond(Response::from_data(data.clone()).with_header(h("ETag", "\"v1\"")));
+            }
+        }
+    });
+
+    let az_srv = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let az_url = format!("http://{}", az_srv.server_addr().to_ip().unwrap());
+    let az_stop = Arc::new(AtomicBool::new(false));
+    let uploaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (azc, azs, up) = (
+        Arc::clone(&az_srv),
+        Arc::clone(&az_stop),
+        Arc::clone(&uploaded),
+    );
+    let az_t = thread::spawn(move || {
+        while !azs.load(Ordering::Acquire) {
+            let Ok(mut req) = azc.recv() else { break };
+            assert!(req.url().contains("sig=CLI_SAS_SIG"));
+            assert!(!req.headers().iter().any(|h| {
+                h.field
+                    .as_str()
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .starts_with("x-amz-")
+            }));
+            if *req.method() == Method::Head {
+                let _ = req.respond(Response::empty(404));
+            } else {
+                let mut b = Vec::new();
+                req.as_reader().read_to_end(&mut b).unwrap();
+                *up.lock().unwrap() = b;
+                let _ = req.respond(Response::empty(201));
+            }
+        }
+    });
+
+    let out = mudroom_bin()
+        .args([
+            "copy",
+            "--json",
+            "s3://src",
+            "az://acct1/dst",
+            "--s3-endpoint",
+            &s3_url,
+            "--s3-region",
+            "auto",
+            "--az-endpoint",
+            &az_url,
+            "--cloud-part-size",
+            "1MiB",
+        ])
+        .env("AWS_ACCESS_KEY_ID", "CLIAK")
+        .env("AWS_SECRET_ACCESS_KEY", "CLISK")
+        .env_remove("MUDROOM_AZURE_TOKEN")
+        .env_remove("MUDROOM_AZURE_REFRESH_TOKEN")
+        .env_remove("AZURE_STORAGE_ACCOUNT")
+        .env("AZURE_STORAGE_SAS", "sv=2023-11-03&sig=CLI_SAS_SIG")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(&*uploaded.lock().unwrap(), b"hello-from-s3-cli");
+
+    let prev = mudroom_bin()
+        .args([
+            "preview-remote",
+            "--json",
+            "s3://src/a.bin",
+            "--probe-bytes",
+            "5",
+            "--s3-endpoint",
+            &s3_url,
+        ])
+        .env("AWS_ACCESS_KEY_ID", "CLIAK")
+        .env("AWS_SECRET_ACCESS_KEY", "CLISK")
+        .output()
+        .unwrap();
+    assert!(
+        prev.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prev.stderr)
+    );
+    let pv: Value = serde_json::from_slice(&prev.stdout).unwrap();
+    assert_eq!(pv["probe_bytes_read"], 5);
+
+    // Refuse sharing Azure SAS across distinct Azure accounts.
+    let cross = mudroom_bin()
+        .args([
+            "copy",
+            "az://acct1/src",
+            "az://acct2/dst",
+            "--az-endpoint",
+            &az_url,
+        ])
+        .env_remove("MUDROOM_AZURE_TOKEN")
+        .env_remove("MUDROOM_AZURE_REFRESH_TOKEN")
+        .env("AZURE_STORAGE_SAS", "sv=2023-11-03&sig=CLI_SAS_SIG")
+        .output()
+        .unwrap();
+    assert!(!cross.status.success());
+    assert!(
+        String::from_utf8_lossy(&cross.stderr).contains("distinct Azure accounts"),
+        "{}",
+        String::from_utf8_lossy(&cross.stderr)
+    );
+
+    // Reject secret query strings in cloud URIs.
+    let bad_uri = mudroom_bin()
+        .args(["copy", "s3://src?sig=secret", "file:///tmp/nope"])
+        .output()
+        .unwrap();
+    assert!(!bad_uri.status.success());
+
+    s3_stop.store(true, Ordering::Release);
+    s3_srv.unblock();
+    az_stop.store(true, Ordering::Release);
+    az_srv.unblock();
+    s3_t.join().unwrap();
+    az_t.join().unwrap();
+}

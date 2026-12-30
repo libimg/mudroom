@@ -3,6 +3,7 @@
 
 #[cfg(feature = "bench")]
 pub mod bench;
+pub mod cloud;
 pub mod endpoint;
 pub mod engine;
 pub mod file;
@@ -20,11 +21,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use libimg_codec::{MetadataProbeOptions, probe_container_metadata_bytes};
 use libimg_core::{ImgError, ImgResult, IoErrorKind, ResourceBudget};
 use mudroom_core::{
-    AssetId, CaptureMeta, EndpointScheme, EndpointUri, NasConfig, RelPath, Result, TransferError,
-    parse_capture_date,
+    AssetId, CaptureMeta, CloudConfig, EndpointScheme, EndpointUri, NasConfig, RelPath, Result,
+    TransferError, parse_capture_date,
 };
 use tempfile::NamedTempFile;
 
+pub use cloud::{
+    AzureAuth, AzureEndpoint, CloudOptions, GcsEndpoint, OAuth2Cache, OAuth2Credentials,
+    S3Endpoint, SigV4Signer, TokenProvider,
+};
 pub use endpoint::*;
 pub use engine::{BatchTransferRequest, RemotePreviewReport, TransferRequest, TransportEngine};
 pub use file::FileEndpoint;
@@ -40,32 +45,64 @@ pub const STAGING_PREFIX: &str = ".mudroom-part-";
 pub(crate) const ETAG_CHANGED: &str = "ETag changed";
 
 pub fn open_source(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn SourceEndpoint>> {
-    open_source_with_nas(uri, http, &NasConfig::default())
+    open_source_with(uri, http, &CloudConfig::default(), &NasConfig::default())
 }
 pub fn open_dest(uri: &EndpointUri, http: &HttpConfig) -> Result<Arc<dyn DestEndpoint>> {
-    open_dest_with_nas(uri, http, &NasConfig::default())
+    open_dest_with(uri, http, &CloudConfig::default(), &NasConfig::default())
 }
 pub fn open_source_with_nas(
     uri: &EndpointUri,
     http: &HttpConfig,
     nas: &NasConfig,
 ) -> Result<Arc<dyn SourceEndpoint>> {
-    match uri.scheme() {
-        EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
-        s if s.is_http() => Ok(Arc::new(HttpEndpoint::new(uri.clone(), http.clone())?)),
-        EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
-        EndpointScheme::Smb => Ok(Arc::new(SmbEndpoint::new(uri.clone(), nas.smb.clone())?)),
-        _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
-    }
+    open_source_with(uri, http, &CloudConfig::default(), nas)
 }
 pub fn open_dest_with_nas(
     uri: &EndpointUri,
     http: &HttpConfig,
     nas: &NasConfig,
 ) -> Result<Arc<dyn DestEndpoint>> {
+    open_dest_with(uri, http, &CloudConfig::default(), nas)
+}
+pub fn open_source_with(
+    uri: &EndpointUri,
+    http: &HttpConfig,
+    cloud: &CloudConfig,
+    nas: &NasConfig,
+) -> Result<Arc<dyn SourceEndpoint>> {
+    let opts = || CloudOptions::from_http(http, cloud);
     match uri.scheme() {
         EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
         s if s.is_http() => Ok(Arc::new(HttpEndpoint::new(uri.clone(), http.clone())?)),
+        EndpointScheme::S3 => Ok(Arc::new(S3Endpoint::new(uri.clone(), &cloud.s3, opts())?)),
+        EndpointScheme::Gs => Ok(Arc::new(GcsEndpoint::new(uri.clone(), &cloud.gcs, opts())?)),
+        EndpointScheme::Az => Ok(Arc::new(AzureEndpoint::new(
+            uri.clone(),
+            &cloud.azure,
+            opts(),
+        )?)),
+        EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
+        EndpointScheme::Smb => Ok(Arc::new(SmbEndpoint::new(uri.clone(), nas.smb.clone())?)),
+        _ => Err(TransferError::UnsupportedScheme(uri.to_string())),
+    }
+}
+pub fn open_dest_with(
+    uri: &EndpointUri,
+    http: &HttpConfig,
+    cloud: &CloudConfig,
+    nas: &NasConfig,
+) -> Result<Arc<dyn DestEndpoint>> {
+    let opts = || CloudOptions::from_http(http, cloud);
+    match uri.scheme() {
+        EndpointScheme::File => Ok(Arc::new(FileEndpoint::from_uri(uri)?)),
+        s if s.is_http() => Ok(Arc::new(HttpEndpoint::new(uri.clone(), http.clone())?)),
+        EndpointScheme::S3 => Ok(Arc::new(S3Endpoint::new(uri.clone(), &cloud.s3, opts())?)),
+        EndpointScheme::Gs => Ok(Arc::new(GcsEndpoint::new(uri.clone(), &cloud.gcs, opts())?)),
+        EndpointScheme::Az => Ok(Arc::new(AzureEndpoint::new(
+            uri.clone(),
+            &cloud.azure,
+            opts(),
+        )?)),
         EndpointScheme::Sftp => Ok(Arc::new(SftpEndpoint::new(uri.clone(), nas.sftp.clone())?)),
         EndpointScheme::Smb => Ok(Arc::new(SmbEndpoint::new(uri.clone(), nas.smb.clone())?)),
         _ => Err(TransferError::UnsupportedScheme(uri.to_string())),

@@ -258,7 +258,7 @@ impl TransportEngine {
         Ok(plan)
     }
     pub fn transfer_one(&self, req: TransferRequest) -> Result<FileTransferReport> {
-        self.run_one(req, SlabPriority::Priority, None)
+        self.run_one(req, SlabPriority::Priority, None, None)
     }
     pub fn transfer_batch(&self, req: BatchTransferRequest) -> Result<BatchTransferReport> {
         self.check_cancel("batch")?;
@@ -275,10 +275,9 @@ impl TransportEngine {
             seq = seq.saturating_add(u64::from(inc));
         }
         let (s0, r0) = (self.pool.stats(), self.limiter.stats());
-        let workers = self
-            .threads
-            .min(items.len())
-            .min(self.src_limit(&*req.source));
+        let slim = self.src_limit(&*req.source);
+        let workers = self.threads.min(items.len()).min(slim);
+        let stripe_cap = (slim / workers).max(1);
         let (next, buf) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
         let results = Mutex::new(vec![None; items.len()]);
         let bbuf = (req.mode == TransferMode::Copy).then_some(&buf);
@@ -298,7 +297,7 @@ impl TransportEngine {
                     sequence,
                     resume: req.resume,
                 };
-                let r = self.run_one(one, SlabPriority::Bulk, bbuf);
+                let r = self.run_one(one, SlabPriority::Bulk, bbuf, Some(stripe_cap));
                 let rep = r.unwrap_or_else(|e| FileTransferReport {
                     source_key,
                     error: Some(e.to_string()),
@@ -424,6 +423,7 @@ impl TransportEngine {
         req: TransferRequest,
         prio: SlabPriority,
         buf: Option<&RecBuf>,
+        stripe_cap: Option<usize>,
     ) -> Result<FileTransferReport> {
         self.check_cancel("transfer")?;
         require_dests(&req.destinations)?;
@@ -497,7 +497,7 @@ impl TransportEngine {
             let mut sinks = Vec::new();
             for &i in &active {
                 let d = &req.destinations[i];
-                match d.open_staged(&hint) {
+                match d.open_staged_with(&hint, !init.hash_pending, Some(&self.cancel)) {
                     Ok(s) => {
                         sidx.push(i);
                         sinks.push(s);
@@ -585,7 +585,8 @@ impl TransportEngine {
                 self.save(recs, buf)?;
                 return Ok(empty_rep(entry.key, ig, !ig && probed, outs));
             }
-            let (exp, sw) = (entry.size_bytes, slim.min(self.threads));
+            let sw = stripe_cap.unwrap_or(slim).min(slim).min(self.threads);
+            let exp = entry.size_bytes;
             let fast = match &src {
                 OpenSrc::Local(lp) => self.try_fast_copy(lp, &mut *sinks[0], &ctx, &mut hasher),
                 _ => Ok(None),
@@ -621,6 +622,7 @@ impl TransportEngine {
         };
         let digest = AssetId(hasher.finalize());
         let verified = pumped.and_then(|(total, errs, method)| {
+            self.check_cancel("commit")?;
             verify_stream(&src_key, &entry, total, digest)?;
             let fk = if init.hash_pending {
                 let r = req
@@ -724,17 +726,23 @@ fn open_src(r: &TransferRequest, key: &RelPath, stripe: bool) -> Result<(EntryMe
     if stripe {
         let et = r.entry.etag.as_deref();
         match r.source.open_random_checked(key, et) {
-            Ok(raw) if raw.is_seekable() && raw.len().is_some() => {
-                let (len, mut e) = (raw.len().unwrap(), r.entry.clone());
+            Ok(o) if o.source.is_seekable() && o.source.len().is_some() => {
+                let (len, mut e) = (o.source.len().unwrap(), r.entry.clone());
+                e.etag = e.etag.or(o.etag);
                 if e.mtime_ns.is_none()
                     && r.source.local_path(key).is_some()
                     && let Some(m) = r.source.stat(key)?
                 {
                     e = merge_meta(&e, m);
                 }
-                return Ok((e, OpenSrc::Striped(raw, len)));
+                return Ok((e, OpenSrc::Striped(o.source, len)));
             }
-            Ok(_) | Err(TransferError::RangeUnsupported(_) | TransferError::Unsupported(_)) => {}
+            Ok(_)
+            | Err(
+                TransferError::RangeUnsupported(_)
+                | TransferError::Unsupported(_)
+                | TransferError::Http(405 | 501, _),
+            ) => {}
             Err(e) => return Err(e),
         }
     }
@@ -870,9 +878,19 @@ fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOu
         (u.scheme() == EndpointScheme::File).then_some(())?;
         FileEndpoint::from_uri(u).ok()?.resolve_jailed(k).ok()
     };
+    let cloud_of = |u: &EndpointUri, k: &RelPath| {
+        let l = u.cloud_location().ok()?;
+        Some((
+            l.scheme,
+            l.account.clone(),
+            l.bucket.clone(),
+            l.object_key(k),
+        ))
+    };
     let src_p = file_of(src_uri, src_key);
     let src_c = src_p.as_ref().and_then(|p| fs::canonicalize(p).ok());
     let (src_nj, src_nb) = (nas_of(src_uri, Some(src_key)), nas_of(src_uri, None));
+    let src_cl = cloud_of(src_uri, src_key);
     for o in outs.iter().filter(|o| o.status.is_done()) {
         let Some(dk) = &o.dest_key else { return true };
         if let Ok(dj) = o.dest_uri.join_key(dk)
@@ -883,6 +901,9 @@ fn matches_dest(src_uri: &EndpointUri, src_key: &RelPath, outs: &[DestTransferOu
         if let Some(dn) = nas_of(&o.dest_uri, Some(dk))
             && (src_nj.as_ref() == Some(&dn) || src_nb.as_ref() == Some(&dn))
         {
+            return true;
+        }
+        if src_cl.is_some() && src_cl == cloud_of(&o.dest_uri, dk) {
             return true;
         }
         if let (Some(sp), Some(dp)) = (&src_p, file_of(&o.dest_uri, dk)) {

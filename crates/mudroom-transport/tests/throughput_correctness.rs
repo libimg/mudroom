@@ -660,7 +660,8 @@ fn sustained_max_mbps_and_max_iops_pacing() {
         let engine = TransportEngine::new(
             TransportConfig {
                 threads: Some(4),
-                source_concurrency: Some(4),
+                // 4 file workers x 2 parallel stripes under the strict batch concurrency cap.
+                source_concurrency: Some(8),
                 chunk_size: 128 * KIB,
                 in_flight_chunks: 2,
                 max_ram_bytes: MAX_RAM,

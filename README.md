@@ -11,7 +11,7 @@ Mudroom keeps a strict boundary between pure-image primitives (`libimg`), pure z
 | Crate | Responsibility |
 | :--- | :--- |
 | `crates/mudroom-core` | Strictly zero-I/O transport, watcher, and transform domain types (native + `wasm32-unknown-unknown`), `.mudroom.toml` rule configuration with `ResourcePreset` (`quiet`/`balanced`/`ludicrous`), `FastCopyMode` (`auto`/`always`/`never`), strict human byte/rate parsers, and deterministic `PathTransform` with fail-closed traversal jail. |
-| `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://`, pooled `http(s)://`, and pure-Rust `sftp://` / `smb://` adapters (seam ready for `s3://`), scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + HTTP `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
+| `crates/mudroom-transport` | Thin `SourceEndpoint` / `DestEndpoint` traits composing `libimg-io` directly (`TransportContext`, `SlabPool`, `IoBudget`, `RateLimiter`, `CancellationToken`, `stream_header_then_tee`, `MultiSink`, `StripedReader`, `copy_file_fast`, `blake3`, and atomic staged commit; `open_random` `ByteSource` composable with `libimg_io::read_vectored_coalesced`), built-in `file://`, pooled `http(s)://`, vendor-SDK-free cloud object-storage adapters (`s3://`, `gs://`, `az://`) over a shared origin-pinned `ureq` REST/auth layer (seam ready for cloud drives), and pure-Rust `sftp://` / `smb://` adapters, scoped-worker `TransportEngine` with foreground priority (`SlabPriority::Priority` for `transfer_one` / `open_random` ahead of `SlabPriority::Bulk` `transfer_batch`), unified `notify` + remote `ETag` `Watcher` with a quiescence gate, minimal SQLite `WAL` `SeenStore`, and feature-gated `bench` harness. |
 | `crates/mudroom-cli` | Thin `mudroom` binary exposing `plan`, `copy`, `move`, `watch`, `preview-remote`, `status`, and `bench` (all supporting `--json`, plus `--preset`, `--max-ram`, `--max-mbps`, `--max-iops`, `--fast-copy`, and `--stripe-threshold` on `copy`/`move`/`watch`/`bench`). |
 
 ## Architecture Highlights
@@ -54,6 +54,20 @@ SFTP_PW=... cargo run -p mudroom-cli -- copy sftp://alice@nas.local/photos \
 SMB_PW=... cargo run -p mudroom-cli -- copy file:///path/to/card \
   "smb://WORKGROUP;alice@nas.local/photos/2026" --smb-password-env SMB_PW
 ```
+
+## Cloud Object Storage (`s3://`, `gs://`, `az://`)
+
+Cloud adapters run directly over Mudroom's pooled `ureq::Agent` with `max_redirects = 0`, strict per-endpoint origin pinning, pure-Rust `hmac`/`sha2` signing, and zero vendor SDKs. Raw secrets are never stored in `.mudroom.toml`, URIs (userinfo, ports, and query strings are rejected), or CLI flags — configure only environment variable names (or `[cloud.{s3,gcs,azure}]` in `.mudroom.toml`).
+
+| Scheme & URI grammar | Default auth env vars (in precedence order) | Key CLI flags |
+| :--- | :--- | :--- |
+| `s3://<bucket>[/<prefix>]` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN` (SigV4) | `--s3-endpoint`, `--s3-region` (default `us-east-1`), `--s3-path-style`, `--s3-access-key-env`, `--s3-secret-key-env`, `--s3-session-token-env`, `--s3-anonymous` |
+| `gs://<bucket>[/<prefix>]` | `MUDROOM_GCS_TOKEN` (Bearer), or OAuth2 refresh (`MUDROOM_GCS_CLIENT_ID`, `MUDROOM_GCS_CLIENT_SECRET`, `MUDROOM_GCS_REFRESH_TOKEN`) | `--gcs-endpoint`, `--gcs-token-env`, `--gcs-oauth-token-url`, `--gcs-anonymous` |
+| `az://<account>/<container>[/<prefix>]` | `MUDROOM_AZURE_TOKEN`, OAuth2 refresh (`MUDROOM_AZURE_CLIENT_ID`, `MUDROOM_AZURE_CLIENT_SECRET`, `MUDROOM_AZURE_REFRESH_TOKEN` + `--az-oauth-token-url`), `AZURE_STORAGE_SAS`, or `AZURE_STORAGE_KEY` (SharedKey); optional `AZURE_STORAGE_ACCOUNT` pins the allowed URI account | `--az-endpoint` (path-style `{endpoint}/{account}/{container}`), `--az-account-env`, `--az-token-env`, `--az-sas-env`, `--az-key-env`, `--az-oauth-token-url`, `--az-anonymous` |
+
+- **S3-compatible endpoints (MinIO, R2, Ceph):** pass `--s3-endpoint http://127.0.0.1:9000` (defaults to path-style when a custom endpoint is set or the bucket contains `.`).
+- **Staged uploads (`--cloud-part-size`, default `8MiB`):** files `<= part_size` upload in a single `PutObject` / `Put Blob` (or 1-chunk GCS resumable upload); larger files stream via S3 multipart, GCS resumable (`Content-Range`), or Azure `Put Block` + `Put Block List` (spooling locally only when the final key is hash-pending or the target already exists). Failures, `ETag` drift, and cancellation call `AbortMultipartUpload` (S3), `DELETE` the resumable session URI (GCS), or leave Azure blocks uncommitted. (Note: AWS S3 requires `>= 5MiB` non-final parts and GCS requires multiples of `256KiB`.)
+- **Preset precedence:** passing `--preset` on the CLI resets preset-tuned `[transport]` sizing fields while preserving `.mudroom.toml` `header_probe_bytes`, `max_mbps`, `max_iops`, and `fast_copy` unless overridden by explicit CLI flags.
 
 ## Development
 

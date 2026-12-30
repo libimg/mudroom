@@ -5,26 +5,32 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version = "1.93"
-description = "Thin transport, file/HTTP/NAS endpoints, quiescence-gated watchers, and WAL seen store over libimg-io"
+description = "Thin transport, file/HTTP/cloud/NAS endpoints, quiescence-gated watchers, and WAL seen store over libimg-io"
 
 [features]
 bench = ["dep:tiny_http"]
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
+chrono.workspace = true
 crossbeam-channel.workspace = true
 futures-util.workspace = true
+hmac.workspace = true
 libimg-codec.workspace = true
 libimg-core.workspace = true
 libimg-io.workspace = true
 mudroom-core.workspace = true
 notify.workspace = true
+percent-encoding.workspace = true
 regex.workspace = true
+roxmltree.workspace = true
 rusqlite.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 smb.workspace = true
 tempfile.workspace = true
 tiny_http = { workspace = true, optional = true }

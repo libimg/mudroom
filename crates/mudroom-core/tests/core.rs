@@ -795,6 +795,152 @@ fn nas_endpoint_uri_parsing_and_secret_rejection() {
 }
 
 #[test]
+fn cloud_uri_parsing_validation_and_helpers() {
+    let s3_a = EndpointUri::parse("s3://my-bucket").unwrap();
+    let s3_b = EndpointUri::parse("s3://my-bucket/").unwrap();
+    assert_eq!(s3_a, s3_b);
+    assert_eq!(s3_a.as_str(), "s3://my-bucket");
+    assert_eq!(s3_a.http_origin(), None);
+    assert!(s3_a.scheme().is_cloud() && s3_a.scheme().is_remote() && !s3_a.scheme().is_http());
+    assert!(!EndpointScheme::File.is_remote() && !EndpointScheme::File.is_cloud());
+    assert!(EndpointScheme::Https.is_remote() && !EndpointScheme::Https.is_cloud());
+    assert_eq!(
+        s3_a.join_key(&RelPath::parse("a/b.jpg").unwrap()).unwrap(),
+        "s3://my-bucket/a/b.jpg"
+    );
+    let (base, leaf) = EndpointUri::parse("s3://my-bucket/photo.jpg")
+        .unwrap()
+        .split_last_segment()
+        .unwrap();
+    assert_eq!((base, leaf.as_str()), (s3_a.clone(), "photo.jpg"));
+    assert!(s3_a.split_last_segment().is_err());
+
+    let s3_p = EndpointUri::parse("s3://my-bucket/2026/my%20shoot/").unwrap();
+    let loc = s3_p.cloud_location().unwrap();
+    assert_eq!(
+        loc,
+        CloudLocation {
+            scheme: EndpointScheme::S3,
+            account: None,
+            bucket: "my-bucket".into(),
+            prefix: "2026/my shoot".into(),
+        }
+    );
+    assert_eq!(loc.list_prefix(), "2026/my shoot/");
+    assert_eq!(
+        loc.object_key(&RelPath::parse("IMG_1.DNG").unwrap()),
+        "2026/my shoot/IMG_1.DNG"
+    );
+    assert_eq!(loc.strip_prefix("2026/my shoot/a.dng"), Some("a.dng"));
+    assert_eq!(loc.strip_prefix("2026/my shoot2/a.dng"), None);
+    assert_eq!(s3_a.cloud_location().unwrap().list_prefix(), "");
+    assert_eq!(
+        s3_a.cloud_location().unwrap().strip_prefix("x.jpg"),
+        Some("x.jpg")
+    );
+
+    let gs = EndpointUri::parse("gs://my_bucket.v1/raw").unwrap();
+    assert_eq!(gs.scheme(), EndpointScheme::Gs);
+    assert!(gs.scheme().is_cloud() && gs.http_origin().is_none());
+    assert_eq!(gs.cloud_location().unwrap().bucket, "my_bucket.v1");
+    assert_eq!(gs.cloud_location().unwrap().prefix, "raw");
+    assert_eq!(
+        EndpointUri::parse("gs://src")
+            .unwrap()
+            .cloud_location()
+            .unwrap()
+            .bucket,
+        "src"
+    );
+
+    let az = EndpointUri::parse("az://devstoreaccount1/photos/2026/12/").unwrap();
+    assert_eq!(az.scheme(), EndpointScheme::Az);
+    assert!(az.scheme().is_cloud() && az.http_origin().is_none());
+    assert_eq!(
+        az.cloud_location().unwrap(),
+        CloudLocation {
+            scheme: EndpointScheme::Az,
+            account: Some("devstoreaccount1".into()),
+            bucket: "photos".into(),
+            prefix: "2026/12".into(),
+        }
+    );
+    assert!(
+        EndpointUri::parse("az://acct/photos")
+            .unwrap()
+            .split_last_segment()
+            .is_err()
+    );
+    let (az_b, az_l) = EndpointUri::parse("az://acct/photos/a.dng")
+        .unwrap()
+        .split_last_segment()
+        .unwrap();
+    assert_eq!(
+        (az_b.as_str(), az_l.as_str()),
+        ("az://acct/photos", "a.dng")
+    );
+    assert!(
+        EndpointUri::parse("https://example.com/x")
+            .unwrap()
+            .cloud_location()
+            .is_err()
+    );
+
+    for bad in [
+        "s3://ab",
+        "s3://MY-BUCKET",
+        "s3://a..b",
+        "s3://-bad",
+        "s3://bad-",
+        "s3://user@bucket/x",
+        "s3://user:pw@bucket/x",
+        "s3://bucket:9000/x",
+        "s3://bucket/x?sig=1",
+        "s3://bucket/a/../b",
+        "s3://bucket/a/%2e%2e/b",
+        "s3://bucket/a/./b",
+        "s3://bucket/a//b",
+        "s3://bucket//a",
+        "s3://bucket/a%2Fb",
+        "s3://bucket/a%00b",
+        "gs://a..b",
+        "gs://BAD",
+        "gs://bucket?alt=media",
+        "az://acct",
+        "az://acct/",
+        "az://my-acct/cont",
+        "az://ACCT/cont",
+        "az://acct/my--cont",
+        "az://acct/ab",
+        "az://acct/cont?sv=1&sig=secret",
+        "az://acct/cont/../other",
+    ] {
+        assert!(
+            EndpointUri::parse(bad).is_err(),
+            "expected rejection: {bad}"
+        );
+    }
+
+    assert_eq!(
+        EndpointUri::parse_http_base("http://127.0.0.1:9000/")
+            .unwrap()
+            .as_str(),
+        "http://127.0.0.1:9000/"
+    );
+    for bad in [
+        "s3://bucket",
+        "http://u@example.com",
+        "https://example.com?a=1",
+        "file:///tmp",
+    ] {
+        assert!(
+            EndpointUri::parse_http_base(bad).is_err(),
+            "bad base: {bad}"
+        );
+    }
+}
+
+#[test]
 fn nas_config_toml_validation() {
     let cfg = MudroomConfig::from_toml_str(
         r#"
@@ -840,4 +986,70 @@ fn nas_config_toml_validation() {
             .to_string();
         assert!(!err.contains("p@ss!"), "leaked value in error: {err}");
     }
+}
+
+#[test]
+fn cloud_config_toml_rejects_raw_secrets_and_validates() {
+    let cfg = MudroomConfig::from_toml_str(
+        r#"
+        [cloud]
+        part_size = "4MiB"
+        max_retries = 3
+
+        [cloud.s3]
+        endpoint = "http://127.0.0.1:9000"
+        region = "auto"
+        path_style = true
+        access_key_env = "R2_KEY"
+        secret_key_env = "R2_SECRET"
+
+        [cloud.gcs]
+        token_env = "MY_GCS_TOK"
+        [cloud.gcs.oauth]
+        token_url = "https://oauth2.googleapis.com/token"
+        scope = "https://www.googleapis.com/auth/devstorage.read_write"
+
+        [cloud.azure]
+        sas_env = "MY_AZ_SAS"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(cfg.cloud.part_size, 4 << 20);
+    assert_eq!(cfg.cloud.max_retries, 3);
+    assert_eq!(cfg.cloud.s3.region, "auto");
+    assert_eq!(cfg.cloud.s3.path_style, Some(true));
+    assert_eq!(cfg.cloud.gcs.token_env, "MY_GCS_TOK");
+    assert_eq!(cfg.cloud.azure.sas_env, "MY_AZ_SAS");
+    let rt = MudroomConfig::from_toml_str(&toml::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(rt, cfg);
+
+    for bad in [
+        "[cloud.s3]\nsecret_access_key = \"raw\"",
+        "[cloud.gcs]\ntoken = \"raw\"",
+        "[cloud.gcs.oauth]\nclient_secret = \"raw\"",
+        "[cloud.gcs.oauth]\nrefresh_token = \"raw\"",
+        "[cloud.azure]\nsas = \"?sv=1&sig=raw\"",
+        "[cloud.azure]\naccount_key = \"raw\"",
+        "[cloud]\npart_size = 0",
+        "[cloud]\npart_size = \"128MiB\"",
+        "[cloud]\nmax_retries = 11",
+        "[cloud.s3]\nregion = \"us east\"",
+        "[cloud.s3]\nendpoint = \"s3://bucket\"",
+        "[cloud.s3]\nendpoint = \"https://example.com?sig=1\"",
+        "[cloud.gcs.oauth]\nscope = \"   \"",
+        "[cloud.s3]\naccess_key_env = \"1BAD\"",
+        "[cloud.gcs]\ntoken_env = \"\"",
+    ] {
+        assert!(
+            MudroomConfig::from_toml_str(bad).is_err(),
+            "should fail: {bad}"
+        );
+    }
+
+    let leaked = "?sv=2023&sig=SUPERSECRET999";
+    let err = validate_env_name(leaked).unwrap_err().to_string();
+    assert!(
+        !err.contains("SUPERSECRET999"),
+        "must not echo secret: {err}"
+    );
 }

@@ -14,12 +14,14 @@ use mudroom_core::{
 };
 use regex::Regex;
 use serde::Deserialize;
+use ureq::config::RedirectAuthHeaders;
 use ureq::http::{HeaderMap, Request, Response, request::Builder};
 use ureq::{Agent, Body, SendBody};
 
 use crate::{
-    CommitOutcome, DestEndpoint, ETAG_CHANGED, ListingResult, OpenedStream, RangeFallbackPolicy,
-    STAGING_PREFIX, SourceEndpoint, StagedSink, TempStage, hash_reader, io_err, to_img_io,
+    CommitOutcome, DestEndpoint, ETAG_CHANGED, ListingResult, OpenedRandom, OpenedStream,
+    RangeFallbackPolicy, STAGING_PREFIX, SourceEndpoint, StagedSink, TempStage, hash_reader,
+    io_err, to_img_io,
 };
 
 pub const HEADER_BLAKE3: &str = "X-Mudroom-Blake3";
@@ -94,22 +96,7 @@ impl HttpEndpoint {
             }
         };
         let dav = cfg.webdav_mkcol || cfg.upload_mode == HttpUploadMode::WebDavMove;
-        let t = Some(cfg.timeout);
-        let agent: Agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .allow_non_standard_methods(dav)
-            .timeout_connect(t)
-            .timeout_per_read(t)
-            .timeout_per_write(t)
-            .accept_encoding("identity")
-            .max_idle_connections(128)
-            .max_idle_connections_per_host(32)
-            .max_idle_age(Duration::from_secs(60))
-            .no_delay(true)
-            .input_buffer_size(256 * 1024)
-            .output_buffer_size(256 * 1024)
-            .build()
-            .into();
+        let agent = build_agent(cfg.timeout, dav, None);
         Ok(Self {
             uri,
             agent,
@@ -176,57 +163,7 @@ impl HttpEndpoint {
         }
         Ok(Arc::new(MemorySource::from(data)))
     }
-    fn resolve_target(
-        &self,
-        key: &RelPath,
-        exp: u64,
-        hash: AssetId,
-        col: CollisionPolicy,
-    ) -> Result<Option<RelPath>> {
-        let stat = |k: &RelPath| SourceEndpoint::stat(self, k);
-        let clash = || Err(TransferError::Collision(key.to_string()));
-        match col {
-            CollisionPolicy::Overwrite => Ok(Some(key.clone())),
-            CollisionPolicy::Fail => match stat(key)? {
-                Some(_) => clash(),
-                None => Ok(Some(key.clone())),
-            },
-            CollisionPolicy::SkipIfSameHash => {
-                let Some(ex) = stat(key)? else {
-                    return Ok(Some(key.clone()));
-                };
-                if ex.size_bytes.is_some_and(|s| s != exp) {
-                    return clash();
-                }
-                let same = match ex.blake3 {
-                    Some(h) => h == hash,
-                    None => {
-                        let mut s = self.open_stream(key)?;
-                        let got = hash_reader(&mut s.reader).map_err(|e| io_err("hash", e))?;
-                        got == (hash, exp)
-                    }
-                };
-                if same { Ok(None) } else { clash() }
-            }
-            CollisionPolicy::AutoSuffix => {
-                let (mut cand, mut n) = (key.clone(), 0u32);
-                while stat(&cand)?.is_some() {
-                    n += 1;
-                    if n > MAX_COLLISION_SUFFIX {
-                        return clash();
-                    }
-                    cand = key.with_numeric_suffix(n)?;
-                }
-                Ok(Some(cand))
-            }
-        }
-    }
-    fn open_range(
-        &self,
-        key: &RelPath,
-        exp: Option<&str>,
-        fb: bool,
-    ) -> Result<Arc<dyn ByteSource>> {
+    fn open_range(&self, key: &RelPath, exp: Option<&str>, fb: bool) -> Result<OpenedRandom> {
         let url = self.uri.join_key(key)?;
         let head = self.send("HEAD", &url, &[])?;
         check_ok(head.status().as_u16(), &url, "HEAD")?;
@@ -234,16 +171,15 @@ impl HttpEndpoint {
         let mut etag = hdr(head.headers(), "etag").map(str::to_owned);
         let ar = hdr(head.headers(), "accept-ranges").map(|s| s.trim().to_ascii_lowercase());
         drop(head);
-        let chk = |got: Option<&str>| match (exp, got) {
-            (Some(e), Some(g)) if e != g => {
-                Err(TransferError::EtagChanged(format!("{key}: {e} -> {g}")))
-            }
-            _ => Ok(()),
+        check_etag(key, exp, etag.as_deref())?;
+        let empty = |etag| {
+            Ok(OpenedRandom {
+                source: Arc::new(MemorySource::from(Vec::new())),
+                etag,
+            })
         };
-        chk(etag.as_deref())?;
-        let empty = || Ok(Arc::new(MemorySource::from(Vec::new())) as Arc<dyn ByteSource>);
         if len == Some(0) {
-            return empty();
+            return empty(etag.or_else(|| exp.map(str::to_owned)));
         }
         let ok = match ar.as_deref() {
             Some(v) if v.split(',').any(|t| t.trim() == "bytes") => true,
@@ -254,24 +190,34 @@ impl HttpEndpoint {
                 match (p.status().as_u16(), cr) {
                     (206, Some(ContentRange::Bytes(0, 0, tot))) => {
                         let pet = hdr(p.headers(), "etag").map(str::to_owned);
-                        chk(pet.as_deref())?;
+                        check_etag(key, exp, pet.as_deref())?;
                         len = tot.or_else(|| len.filter(|_| pet.is_none() || pet == etag));
                         etag = pet.or(etag);
                         let _ = p.body_mut().as_reader().read(&mut [0u8; 1]);
                         true
                     }
-                    (416, Some(ContentRange::Unsatisfied(0))) => return empty(),
+                    (416, Some(ContentRange::Unsatisfied(0))) => {
+                        return empty(etag.or_else(|| exp.map(str::to_owned)));
+                    }
                     _ => false,
                 }
             }
         };
         if ok {
             let etag = etag.or_else(|| exp.map(str::to_owned));
-            let ep = self.clone();
-            return Ok(Arc::new(HttpRange { ep, url, len, etag }));
+            let fetcher = HttpFetcher(self.clone(), url);
+            let source = Arc::new(RangeSource {
+                fetcher,
+                len,
+                etag: etag.clone(),
+            });
+            return Ok(OpenedRandom { source, etag });
         }
         match (fb, self.cfg.range_fallback) {
-            (true, RangeFallbackPolicy::BufferFull(max)) => self.buffer_full(&url, len, max),
+            (true, RangeFallbackPolicy::BufferFull(max)) => Ok(OpenedRandom {
+                source: self.buffer_full(&url, len, max)?,
+                etag,
+            }),
             _ => Err(TransferError::RangeUnsupported(url)),
         }
     }
@@ -337,9 +283,9 @@ impl SourceEndpoint for HttpEndpoint {
         Ok(OpenedStream { reader, meta })
     }
     fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>> {
-        self.open_range(key, None, true)
+        self.open_range(key, None, true).map(|o| o.source)
     }
-    fn open_random_checked(&self, key: &RelPath, et: Option<&str>) -> Result<Arc<dyn ByteSource>> {
+    fn open_random_checked(&self, key: &RelPath, et: Option<&str>) -> Result<OpenedRandom> {
         self.open_range(key, et, false)
     }
     fn remove(&self, key: &RelPath) -> Result<()> {
@@ -369,13 +315,28 @@ impl DestEndpoint for HttpEndpoint {
     }
 }
 
-struct HttpRange {
-    ep: HttpEndpoint,
-    url: String,
-    len: Option<u64>,
-    etag: Option<String>,
+pub(crate) trait RangeFetcher: Send + Sync {
+    fn get_range(&self, hdrs: &[(&str, &str)]) -> Result<Response<Body>>;
+    fn label(&self) -> &str;
+    fn etag_eq(&self, exp: &str, got: &str) -> bool {
+        exp == got
+    }
 }
-impl ByteSource for HttpRange {
+struct HttpFetcher(HttpEndpoint, String);
+impl RangeFetcher for HttpFetcher {
+    fn get_range(&self, hdrs: &[(&str, &str)]) -> Result<Response<Body>> {
+        self.0.send("GET", &self.1, hdrs)
+    }
+    fn label(&self) -> &str {
+        &self.1
+    }
+}
+pub(crate) struct RangeSource<F> {
+    pub fetcher: F,
+    pub len: Option<u64>,
+    pub etag: Option<String>,
+}
+impl<F: RangeFetcher> ByteSource for RangeSource<F> {
     fn len(&self) -> Option<u64> {
         self.len
     }
@@ -399,21 +360,24 @@ impl ByteSource for HttpRange {
         if let Some(et) = &self.etag {
             hdrs.push(("If-Match", et.as_str()));
         }
-        let res = self.ep.send("GET", &self.url, &hdrs);
-        let mut resp = res.map_err(|e| err(e.to_string()))?;
+        let lbl = self.fetcher.label();
+        let mut resp = self.fetcher.get_range(&hdrs).map_err(|e| match e {
+            TransferError::EtagChanged(m) => err(format!("{ETAG_CHANGED}: {m}")),
+            other => err(other.to_string()),
+        })?;
         let st = resp.status().as_u16();
         let cr = hdr(resp.headers(), "content-range").and_then(parse_content_range);
         if st == 412 {
-            return Err(err(format!("{ETAG_CHANGED} (412) for {}", self.url)));
+            return Err(err(format!("{ETAG_CHANGED} (412) for {lbl}")));
         }
         if st == 416 && matches!(cr, Some(ContentRange::Unsatisfied(t)) if off >= t) {
             return Ok(0);
         }
         if st != 206 {
-            return Err(err(format!("expected 206, got {st} for {}", self.url)));
+            return Err(err(format!("expected 206, got {st} for {lbl}")));
         }
         if let (Some(exp), Some(got)) = (&self.etag, hdr(resp.headers(), "etag"))
-            && exp != got
+            && !self.fetcher.etag_eq(exp, got)
         {
             return Err(err(format!("{ETAG_CHANGED} ({exp} -> {got})")));
         }
@@ -454,7 +418,7 @@ impl StagedSink for HttpSink {
         col: CollisionPolicy,
     ) -> Result<CommitOutcome> {
         self.1.check_len(key, exp)?;
-        let Some(target) = self.0.resolve_target(key, exp, hash, col)? else {
+        let Some(target) = resolve_target(&self.0, key, exp, hash, col)? else {
             return Ok(CommitOutcome::SkippedSameHash(key.clone()));
         };
         if self.0.cfg.webdav_mkcol {
@@ -494,15 +458,91 @@ impl StagedSink for HttpSink {
     }
 }
 
-fn staging_key(target: &RelPath) -> Result<RelPath> {
+pub(crate) fn build_agent(timeout: Duration, non_std: bool, max_redirects: Option<u32>) -> Agent {
+    let t = Some(timeout);
+    let mut b = Agent::config_builder()
+        .http_status_as_error(false)
+        .allow_non_standard_methods(non_std)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .timeout_connect(t)
+        .timeout_per_read(t)
+        .timeout_per_write(t)
+        .accept_encoding("identity")
+        .max_idle_connections(128)
+        .max_idle_connections_per_host(32)
+        .max_idle_age(Duration::from_secs(60))
+        .no_delay(true)
+        .input_buffer_size(256 * 1024)
+        .output_buffer_size(256 * 1024);
+    if let Some(n) = max_redirects {
+        b = b.max_redirects(n);
+    }
+    b.build().into()
+}
+pub(crate) fn resolve_target(
+    ep: &dyn SourceEndpoint,
+    key: &RelPath,
+    exp: u64,
+    hash: AssetId,
+    col: CollisionPolicy,
+) -> Result<Option<RelPath>> {
+    let clash = || Err(TransferError::Collision(key.to_string()));
+    match col {
+        CollisionPolicy::Overwrite => Ok(Some(key.clone())),
+        CollisionPolicy::Fail => match ep.stat(key)? {
+            Some(_) => clash(),
+            None => Ok(Some(key.clone())),
+        },
+        CollisionPolicy::SkipIfSameHash => {
+            let Some(ex) = ep.stat(key)? else {
+                return Ok(Some(key.clone()));
+            };
+            if ex.size_bytes.is_some_and(|s| s != exp) {
+                return clash();
+            }
+            let same = match ex.blake3 {
+                Some(h) => h == hash,
+                None => {
+                    let mut s = ep.open_stream(key)?;
+                    let got = hash_reader(&mut s.reader).map_err(|e| io_err("hash", e))?;
+                    got == (hash, exp)
+                }
+            };
+            if same { Ok(None) } else { clash() }
+        }
+        CollisionPolicy::AutoSuffix => {
+            let (mut cand, mut n) = (key.clone(), 0u32);
+            while ep.stat(&cand)?.is_some() {
+                n += 1;
+                if n > MAX_COLLISION_SUFFIX {
+                    return clash();
+                }
+                cand = key.with_numeric_suffix(n)?;
+            }
+            Ok(Some(cand))
+        }
+    }
+}
+pub(crate) fn check_etag(key: &RelPath, exp: Option<&str>, got: Option<&str>) -> Result<()> {
+    match (exp, got) {
+        (Some(e), Some(g)) if e != g => {
+            Err(TransferError::EtagChanged(format!("{key}: {e} -> {g}")))
+        }
+        _ => Ok(()),
+    }
+}
+pub(crate) fn next_nonce() -> (u32, u64, u64) {
     let (pid, seq) = (std::process::id(), PART_SEQ.fetch_add(1, Ordering::Relaxed));
-    let nonce = RandomState::new().hash_one((pid, seq));
+    (pid, seq, RandomState::new().hash_one((pid, seq)))
+}
+fn staging_key(target: &RelPath) -> Result<RelPath> {
+    let (pid, seq, nonce) = next_nonce();
     let name = format!("{STAGING_PREFIX}{pid}-{seq}-{nonce:016x}");
     let p = target.parent_dir();
     let sep = if p.is_empty() { "" } else { "/" };
     RelPath::parse(&format!("{p}{sep}{name}"))
 }
-fn drain(resp: &mut Response<Body>) {
+pub(crate) fn drain(resp: &mut Response<Body>) {
     let mut r = resp.body_mut().as_reader().take(4096);
     let _ = io::copy(&mut r, &mut io::sink());
 }
@@ -512,17 +552,17 @@ fn dir_url(mut u: String) -> String {
     }
     u
 }
-fn check_ok(st: u16, url: &str, op: &str) -> Result<()> {
+pub(crate) fn check_ok(st: u16, url: &str, op: &str) -> Result<()> {
     match st {
         200..=299 => Ok(()),
         404 => Err(TransferError::NotFound(url.to_owned())),
         _ => Err(TransferError::Http(st, format!("{op} {url}"))),
     }
 }
-fn hdr<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn hdr<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name)?.to_str().ok()
 }
-fn content_len(h: &HeaderMap) -> Option<u64> {
+pub(crate) fn content_len(h: &HeaderMap) -> Option<u64> {
     hdr(h, "content-length")?.trim().parse().ok()
 }
 fn entry_from_headers(key: String, h: &HeaderMap) -> EntryMeta {
@@ -535,7 +575,7 @@ fn entry_from_headers(key: String, h: &HeaderMap) -> EntryMeta {
         blake3: bh,
     }
 }
-fn read_bounded(r: &mut dyn Read, max: u64, ctx: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded(r: &mut dyn Read, max: u64, ctx: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut lim = r.take(max.saturating_add(1));
     lim.read_to_end(&mut out).map_err(|e| io_err(ctx, e))?;
@@ -544,7 +584,7 @@ fn read_bounded(r: &mut dyn Read, max: u64, ctx: &str) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn ureq_err(m: &str, url: &str, e: ureq::Error) -> TransferError {
+pub(crate) fn ureq_err(m: &str, url: &str, e: ureq::Error) -> TransferError {
     use ureq::Error::*;
     let retry = matches!(e, Timeout(_) | Io(_) | ConnectionFailed | HostNotFound);
     TransferError::Io(format!("{m} {url}: {e}"), retry)

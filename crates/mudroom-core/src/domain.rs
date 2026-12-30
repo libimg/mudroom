@@ -81,6 +81,8 @@ pub enum EndpointScheme {
     Https,
     Smb,
     S3,
+    Gs,
+    Az,
     Sftp,
 }
 impl EndpointScheme {
@@ -89,6 +91,9 @@ impl EndpointScheme {
     }
     pub const fn is_nas(self) -> bool {
         matches!(self, Self::Sftp | Self::Smb)
+    }
+    pub const fn is_cloud(self) -> bool {
+        matches!(self, Self::S3 | Self::Gs | Self::Az)
     }
     pub const fn is_remote(self) -> bool {
         !matches!(self, Self::File)
@@ -117,6 +122,101 @@ pub struct SmbLocation {
     pub path: String,
 }
 
+/// Parsed object-storage coordinates from `s3://`, `gs://`, or `az://`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CloudLocation {
+    pub scheme: EndpointScheme,
+    /// Storage account name (`Some` for `az://<account>/<container>[/<prefix>]`).
+    pub account: Option<String>,
+    /// Bucket (`s3://`, `gs://`) or container (`az://`) name.
+    pub bucket: String,
+    /// Decoded key prefix without leading or trailing slashes (`""` at root).
+    pub prefix: String,
+}
+impl CloudLocation {
+    pub fn object_key(&self, key: &RelPath) -> String {
+        if self.prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}/{key}", self.prefix)
+        }
+    }
+    pub fn list_prefix(&self) -> String {
+        if self.prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.prefix)
+        }
+    }
+    pub fn strip_prefix<'a>(&self, full: &'a str) -> Option<&'a str> {
+        if self.prefix.is_empty() {
+            Some(full)
+        } else {
+            full.strip_prefix(&self.prefix)?.strip_prefix('/')
+        }
+    }
+}
+
+fn valid_cloud_name(s: &str, max: usize, extra: &[u8], forbid: Option<&str>) -> bool {
+    let b = s.as_bytes();
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (3..=max).contains(&b.len())
+        && alnum(b[0])
+        && alnum(b[b.len() - 1])
+        && b.iter().all(|&c| alnum(c) || extra.contains(&c))
+        && forbid.is_none_or(|f| !s.contains(f))
+}
+
+fn parse_cloud_location(sc: EndpointScheme, url: &Url) -> Result<CloudLocation> {
+    let bad = |m: String| TransferError::InvalidUri(m);
+    let host = url.host_str().filter(|h| !h.is_empty());
+    let host = host.ok_or_else(|| bad(format!("{}:// requires a bucket/account", url.scheme())))?;
+    let mut segs = Vec::new();
+    let raw = url.path().trim_matches('/');
+    if !raw.is_empty() {
+        for s in raw.split('/') {
+            let dec = percent_decode_utf8(s).map_err(bad)?;
+            validate_single_segment(&dec)?;
+            segs.push(dec);
+        }
+    }
+    let (account, bucket, rest) = match sc {
+        EndpointScheme::S3 => {
+            if !valid_cloud_name(host, 63, b"-.", Some("..")) {
+                return Err(bad(format!("invalid S3 bucket '{host}'")));
+            }
+            (None, host.to_owned(), &segs[..])
+        }
+        EndpointScheme::Gs => {
+            if !valid_cloud_name(host, 222, b"-_.", Some("..")) {
+                return Err(bad(format!("invalid GCS bucket '{host}'")));
+            }
+            (None, host.to_owned(), &segs[..])
+        }
+        EndpointScheme::Az => {
+            if !valid_cloud_name(host, 24, b"", None) {
+                return Err(bad(format!("invalid Azure account '{host}'")));
+            }
+            let Some((c, rest)) = segs.split_first() else {
+                return Err(bad(
+                    "az:// requires az://<account>/<container>[/<prefix>]".into()
+                ));
+            };
+            if !valid_cloud_name(c, 63, b"-", Some("--")) {
+                return Err(bad(format!("invalid Azure container '{c}'")));
+            }
+            (Some(host.to_owned()), c.clone(), rest)
+        }
+        _ => return Err(bad(format!("not a cloud URI: {url}"))),
+    };
+    Ok(CloudLocation {
+        scheme: sc,
+        account,
+        bucket,
+        prefix: rest.join("/"),
+    })
+}
+
 /// Validated, normalized endpoint URI (no embedded passwords, fragments, or NULs).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -140,14 +240,14 @@ impl EndpointUri {
         }
         let mut url = Url::parse(input).map_err(|e| bad(&format!("{input}: {e}")))?;
         let s = url.scheme();
-        let Ok(scheme) = s.parse::<EndpointScheme>() else {
-            return Err(TransferError::UnsupportedScheme(s.to_owned()));
-        };
+        let sc = s
+            .parse::<EndpointScheme>()
+            .map_err(|_| TransferError::UnsupportedScheme(s.to_owned()))?;
         if url.password().is_some() {
             return Err(bad("embedded passwords are forbidden"));
         }
         url.set_fragment(None);
-        if scheme == EndpointScheme::File {
+        if sc == EndpointScheme::File {
             if !matches!(url.host_str(), None | Some("" | "localhost")) {
                 return Err(bad("remote file:// hosts are forbidden"));
             }
@@ -157,26 +257,53 @@ impl EndpointUri {
             }
         } else if url.host_str().is_none_or(str::is_empty) {
             return Err(bad(&format!("{}:// requires a host", url.scheme())));
+        } else if sc.is_cloud() {
+            if !url.username().is_empty() || url.port().is_some() || url.query().is_some() {
+                return Err(bad("cloud URI must not include userinfo, port, or query"));
+            }
+            let body = input.trim().split(['?', '#']).next().unwrap_or("");
+            if let Some((_, after)) = body.split_once("://")
+                && let Some((_, rp)) = after.split_once('/')
+            {
+                let rp = rp.trim_end_matches('/');
+                for seg in rp.split('/').filter(|_| !rp.is_empty()) {
+                    validate_single_segment(&percent_decode_utf8(seg).map_err(|e| bad(&e))?)?;
+                }
+            }
+            parse_cloud_location(sc, &url)?;
         }
-        if scheme.is_nas() {
+        if sc.is_nas() {
             let (auth, raw_path) =
                 raw_auth.ok_or_else(|| bad(&format!("{}:// requires authority", url.scheme())))?;
-            validate_nas_uri(scheme, &url, auth, raw_path)?;
+            validate_nas_uri(sc, &url, auth, raw_path)?;
             if url.path().is_empty() {
                 url.set_path("/");
             }
         }
         let trimmed = url.path().trim_end_matches('/').to_owned();
         if trimmed.len() != url.path().len() {
-            url.set_path(if trimmed.is_empty() { "/" } else { &trimmed });
+            let root = if sc.is_cloud() { "" } else { "/" };
+            url.set_path(if trimmed.is_empty() { root } else { &trimmed });
         }
         Ok(Self(url))
+    }
+    /// Parse an `http(s)://` base or token URL without userinfo, query, or fragment.
+    pub fn parse_http_base(input: &str) -> Result<Self> {
+        let u = Self::parse(input)?;
+        if !u.scheme().is_http() || !u.0.username().is_empty() || u.0.query().is_some() {
+            let m = "expected http(s):// URL without userinfo or query";
+            return Err(TransferError::InvalidUri(m.to_owned()));
+        }
+        Ok(u)
     }
     pub fn scheme(&self) -> EndpointScheme {
         self.0.scheme().parse().expect("validated scheme")
     }
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+    pub fn cloud_location(&self) -> Result<CloudLocation> {
+        parse_cloud_location(self.scheme(), &self.0)
     }
     pub fn file_path_str(&self) -> Result<String> {
         if self.scheme() != EndpointScheme::File {

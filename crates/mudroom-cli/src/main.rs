@@ -11,7 +11,11 @@ use mudroom_transport::*;
 use serde_json::{json, to_string, to_string_pretty};
 
 #[derive(Parser)]
-#[command(name = "mudroom", version, about = "Media transport over libimg-io")]
+#[command(
+    name = "mudroom",
+    version,
+    about = "Media transport over libimg-io (file://, http(s)://, s3://bucket[/prefix], gs://bucket[/prefix], az://account/container[/prefix], sftp://, smb://)"
+)]
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
@@ -57,7 +61,9 @@ struct TuneArgs {
 impl TuneArgs {
     fn apply(&self, t: &mut TransportConfig) -> Result<()> {
         if let Some(p) = self.preset {
+            let keep = (t.header_probe_bytes, t.max_mbps, t.max_iops, t.fast_copy);
             *t = p.config();
+            (t.header_probe_bytes, t.max_mbps, t.max_iops, t.fast_copy) = keep;
         }
         t.threads = self.threads.or(t.threads);
         if let Some(cs) = self.chunk_size {
@@ -68,6 +74,87 @@ impl TuneArgs {
         t.max_iops = self.max_iops.or(t.max_iops);
         t.fast_copy = self.fast_copy.unwrap_or(t.fast_copy);
         t.stripe_threshold_bytes = self.stripe_threshold.unwrap_or(t.stripe_threshold_bytes);
+        Ok(())
+    }
+}
+#[derive(Args, Default)]
+struct CloudArgs {
+    /// Custom S3-compatible endpoint URL (e.g. MinIO, R2, Ceph).
+    #[arg(long)]
+    s3_endpoint: Option<String>,
+    #[arg(long)]
+    s3_region: Option<String>,
+    #[arg(long)]
+    s3_path_style: Option<bool>,
+    #[arg(long)]
+    s3_access_key_env: Option<String>,
+    #[arg(long)]
+    s3_secret_key_env: Option<String>,
+    #[arg(long)]
+    s3_session_token_env: Option<String>,
+    #[arg(long)]
+    s3_anonymous: bool,
+    /// Custom GCS JSON API endpoint URL.
+    #[arg(long)]
+    gcs_endpoint: Option<String>,
+    #[arg(long)]
+    gcs_token_env: Option<String>,
+    #[arg(long)]
+    gcs_oauth_token_url: Option<String>,
+    #[arg(long)]
+    gcs_anonymous: bool,
+    /// Custom Azure Blob endpoint URL (path-style `{endpoint}/{account}/{container}`).
+    #[arg(long)]
+    az_endpoint: Option<String>,
+    #[arg(long)]
+    az_account_env: Option<String>,
+    #[arg(long)]
+    az_token_env: Option<String>,
+    #[arg(long)]
+    az_sas_env: Option<String>,
+    #[arg(long)]
+    az_key_env: Option<String>,
+    #[arg(long)]
+    az_oauth_token_url: Option<String>,
+    #[arg(long)]
+    az_anonymous: bool,
+    /// Multipart/resumable/block upload part size (default 8MiB).
+    #[arg(long, value_parser = parse_bytes)]
+    cloud_part_size: Option<u64>,
+}
+impl CloudArgs {
+    fn apply(&self, c: &mut CloudConfig) -> Result<()> {
+        let set = |dst: &mut String, src: &Option<String>| {
+            if let Some(v) = src {
+                dst.clone_from(v);
+            }
+        };
+        let set_opt = |dst: &mut Option<String>, src: &Option<String>| {
+            if src.is_some() {
+                dst.clone_from(src);
+            }
+        };
+        set_opt(&mut c.s3.endpoint, &self.s3_endpoint);
+        set(&mut c.s3.region, &self.s3_region);
+        c.s3.path_style = self.s3_path_style.or(c.s3.path_style);
+        set(&mut c.s3.access_key_env, &self.s3_access_key_env);
+        set(&mut c.s3.secret_key_env, &self.s3_secret_key_env);
+        set(&mut c.s3.session_token_env, &self.s3_session_token_env);
+        c.s3.anonymous |= self.s3_anonymous;
+        set_opt(&mut c.gcs.endpoint, &self.gcs_endpoint);
+        set(&mut c.gcs.token_env, &self.gcs_token_env);
+        set_opt(&mut c.gcs.oauth.token_url, &self.gcs_oauth_token_url);
+        c.gcs.anonymous |= self.gcs_anonymous;
+        set_opt(&mut c.azure.endpoint, &self.az_endpoint);
+        set(&mut c.azure.account_env, &self.az_account_env);
+        set(&mut c.azure.token_env, &self.az_token_env);
+        set(&mut c.azure.sas_env, &self.az_sas_env);
+        set(&mut c.azure.account_key_env, &self.az_key_env);
+        set_opt(&mut c.azure.oauth.token_url, &self.az_oauth_token_url);
+        c.azure.anonymous |= self.az_anonymous;
+        if let Some(ps) = self.cloud_part_size {
+            c.part_size = usize::try_from(ps).context("cloud_part_size overflow")?;
+        }
         Ok(())
     }
 }
@@ -179,6 +266,8 @@ struct Common {
     source_smb_password_env: Option<String>,
     #[arg(long)]
     dest_smb_password_env: Option<String>,
+    #[command(flatten)]
+    cloud: CloudArgs,
 }
 #[derive(Args)]
 struct PlanArgs {
@@ -209,6 +298,8 @@ struct WatchArgs {
 #[derive(Args)]
 struct PreviewArgs {
     url: String,
+    #[arg(long)]
+    config: Option<PathBuf>,
     #[arg(long, default_value_t = 256 * 1024)]
     probe_bytes: usize,
     #[arg(long)]
@@ -217,6 +308,8 @@ struct PreviewArgs {
     bearer_token_env: Option<String>,
     #[command(flatten)]
     nas: NasArgs,
+    #[command(flatten)]
+    cloud: CloudArgs,
 }
 #[derive(Args)]
 struct StatusArgs {
@@ -255,13 +348,7 @@ struct Session {
 }
 impl Session {
     fn open(c: &Common, create_db: bool) -> Result<Self> {
-        let mut cfg = match &c.config {
-            Some(p) => {
-                let s = std::fs::read_to_string(p).with_context(|| format!("read {p:?}"))?;
-                MudroomConfig::from_toml_str(&s)?
-            }
-            None => MudroomConfig::default(),
-        };
+        let mut cfg = load_cfg(c.config.as_deref())?;
         if let Some(t) = &c.template {
             cfg.transform.template.clone_from(t);
         }
@@ -269,6 +356,7 @@ impl Session {
         cfg.transform.collision = c.collision.unwrap_or(cfg.transform.collision);
         c.tune.apply(&mut cfg.transport)?;
         c.nas.apply(&mut cfg.nas);
+        c.cloud.apply(&mut cfg.cloud)?;
         let sc = c.sequential.map(|n| n.clamp(1, 2)).or(c.concurrency);
         cfg.transport.source_concurrency = sc.or(cfg.transport.source_concurrency);
         cfg.validate()?;
@@ -278,6 +366,7 @@ impl Session {
             .iter()
             .map(|d| parse_uri(d))
             .collect::<Result<_>>()?;
+        check_azure_accounts(&cfg.cloud.azure, &src, &dests)?;
         let (src_http, dst_http) = http_cfgs(c, &src, &dests)?;
         let (src_nas, dst_nas) = nas_cfgs(c, &cfg.nas, &src, &dests)?;
         let store = match &c.db {
@@ -300,16 +389,55 @@ impl Session {
         })
     }
     fn open_src(&self) -> Result<Arc<dyn SourceEndpoint>> {
-        Ok(open_source_with_nas(
+        Ok(open_source_with(
             &self.src,
             &self.src_http,
+            &self.cfg.cloud,
             &self.src_nas,
         )?)
     }
     fn open_dests(&self) -> Result<Vec<Arc<dyn DestEndpoint>>> {
-        let open = |u: &EndpointUri| Ok(open_dest_with_nas(u, &self.dst_http, &self.dst_nas)?);
+        let open = |u: &EndpointUri| {
+            Ok(open_dest_with(
+                u,
+                &self.dst_http,
+                &self.cfg.cloud,
+                &self.dst_nas,
+            )?)
+        };
         self.dests.iter().map(open).collect()
     }
+}
+
+fn load_cfg(path: Option<&std::path::Path>) -> Result<MudroomConfig> {
+    let Some(p) = path else {
+        return Ok(MudroomConfig::default());
+    };
+    let s = std::fs::read_to_string(p).with_context(|| format!("read {p:?}"))?;
+    Ok(MudroomConfig::from_toml_str(&s)?)
+}
+fn check_azure_accounts(az: &AzureConfig, s: &EndpointUri, ds: &[EndpointUri]) -> Result<()> {
+    if az.anonymous {
+        return Ok(());
+    }
+    let accts: BTreeSet<_> = std::iter::once(s)
+        .chain(ds)
+        .filter(|u| u.scheme() == EndpointScheme::Az)
+        .filter_map(|u| u.cloud_location().ok()?.account)
+        .collect();
+    if accts.len() <= 1 {
+        return Ok(());
+    }
+    let has = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+    let rt = az
+        .oauth
+        .refresh_token_env
+        .as_deref()
+        .unwrap_or(mudroom_transport::cloud::azure::AZURE_OAUTH_DEFAULTS.refresh_token_env);
+    if !has(&az.token_env) && !has(rt) {
+        bail!("refusing shared Azure SAS/SharedKey credentials across distinct Azure accounts");
+    }
+    Ok(())
 }
 
 fn parse_uri(raw: &str) -> Result<EndpointUri> {
@@ -541,6 +669,9 @@ fn cmd_watch(a: WatchArgs, j: bool) -> Result<()> {
     Ok(())
 }
 fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
+    let mut cfg = load_cfg(a.config.as_deref())?;
+    a.cloud.apply(&mut cfg.cloud)?;
+    cfg.cloud.validate()?;
     let (base, key) = EndpointUri::parse(&a.url)?.split_last_segment()?;
     let fb = a.buffer_fallback_bytes.map(RangeFallbackPolicy::BufferFull);
     let hc = HttpConfig {
@@ -548,11 +679,11 @@ fn cmd_preview(a: PreviewArgs, j: bool) -> Result<()> {
         bearer_token_env: a.bearer_token_env,
         ..Default::default()
     };
-    let mut nc = NasConfig::default();
-    a.nas.apply(&mut nc);
-    nc.validate()?;
+    a.nas.apply(&mut cfg.nas);
+    cfg.nas.validate()?;
     let eng = TransportEngine::new(TransportConfig::default(), None)?;
-    let r = eng.preview_remote(open_source_with_nas(&base, &hc, &nc)?, key, a.probe_bytes)?;
+    let src = open_source_with(&base, &hc, &cfg.cloud, &cfg.nas)?;
+    let r = eng.preview_remote(src, key, a.probe_bytes)?;
     emit(j, &r, || {
         let (k, sz, pr) = (&r.key, r.size_bytes, r.probe_bytes_read);
         let (rq, h) = (r.range_requests, &r.header_blake3_8);
@@ -606,4 +737,59 @@ fn cmd_bench(a: BenchArgs, j: bool) -> Result<()> {
             );
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_preserves_non_preset_toml_transport_fields() {
+        let cfg = MudroomConfig::from_toml_str(
+            r#"
+            [transport]
+            header_probe_bytes = "512KiB"
+            max_mbps = "20MB/s"
+            max_iops = 123
+            fast_copy = "never"
+            "#,
+        )
+        .unwrap();
+        let mut t = cfg.transport.clone();
+        let args = TuneArgs {
+            preset: Some(ResourcePreset::Quiet),
+            threads: None,
+            chunk_size: None,
+            max_ram: None,
+            max_mbps: None,
+            max_iops: None,
+            fast_copy: None,
+            stripe_threshold: None,
+        };
+        args.apply(&mut t).unwrap();
+        assert_eq!(t.preset, ResourcePreset::Quiet);
+        assert_eq!(t.threads, Some(2));
+        assert_eq!(t.chunk_size, 256 << 10);
+        assert_eq!(t.max_ram_bytes, 32 << 20);
+        assert_eq!(t.stripe_threshold_bytes, 64 << 20);
+        assert_eq!(t.header_probe_bytes, 512 << 10);
+        assert_eq!(t.max_mbps, Some(20));
+        assert_eq!(t.max_iops, Some(123));
+        assert_eq!(t.fast_copy, FastCopyMode::Never);
+
+        // Explicit CLI flags still override preserved TOML values.
+        let mut t2 = cfg.transport;
+        let args2 = TuneArgs {
+            preset: Some(ResourcePreset::Ludicrous),
+            max_mbps: Some(50),
+            max_iops: Some(999),
+            fast_copy: Some(FastCopyMode::Always),
+            ..args
+        };
+        args2.apply(&mut t2).unwrap();
+        assert_eq!(t2.header_probe_bytes, 512 << 10);
+        assert_eq!(t2.max_mbps, Some(50));
+        assert_eq!(t2.max_iops, Some(999));
+        assert_eq!(t2.fast_copy, FastCopyMode::Always);
+    }
 }

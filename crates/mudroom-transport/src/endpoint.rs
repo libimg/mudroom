@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::{io::Read, sync::Arc};
 
-use libimg_io::{ByteSink, ByteSource};
+use libimg_io::{ByteSink, ByteSource, CancellationToken};
 use mudroom_core::{
     AssetId, CollisionPolicy, EndpointUri, EntryMeta, RelPath, Result, TransferError,
 };
@@ -17,6 +17,10 @@ pub enum ListingResult {
 pub struct OpenedStream {
     pub reader: Box<dyn Read + Send>,
     pub meta: EntryMeta,
+}
+pub struct OpenedRandom {
+    pub source: Arc<dyn ByteSource>,
+    pub etag: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitOutcome {
@@ -55,8 +59,11 @@ pub trait SourceEndpoint: Send + Sync {
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>>;
     fn open_stream(&self, key: &RelPath) -> Result<OpenedStream>;
     fn open_random(&self, key: &RelPath) -> Result<Arc<dyn ByteSource>>;
-    fn open_random_checked(&self, k: &RelPath, _et: Option<&str>) -> Result<Arc<dyn ByteSource>> {
-        self.open_random(k)
+    fn open_random_checked(&self, k: &RelPath, _et: Option<&str>) -> Result<OpenedRandom> {
+        Ok(OpenedRandom {
+            source: self.open_random(k)?,
+            etag: None,
+        })
     }
     fn local_path(&self, _key: &RelPath) -> Option<PathBuf> {
         None
@@ -73,4 +80,12 @@ pub trait DestEndpoint: Send + Sync {
     }
     fn stat(&self, key: &RelPath) -> Result<Option<EntryMeta>>;
     fn open_staged(&self, hint_key: &RelPath) -> Result<Box<dyn StagedSink>>;
+    fn open_staged_with(
+        &self,
+        hint_key: &RelPath,
+        _key_final: bool,
+        _cancel: Option<&CancellationToken>,
+    ) -> Result<Box<dyn StagedSink>> {
+        self.open_staged(hint_key)
+    }
 }

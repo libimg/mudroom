@@ -1,15 +1,17 @@
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::domain::serde_from_str;
-use crate::{PathTransform, PathTransformConfig, Result, TransferError};
+use crate::{EndpointUri, PathTransform, PathTransformConfig, Result, TransferError};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_DEFAULT_THREADS: usize = 16;
 pub const MAX_IN_FLIGHT_CHUNKS: usize = 16;
 pub const MAX_HEADER_PROBE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_CLOUD_PART_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CLOUD_RETRIES: u32 = 10;
 pub const MAX_CONCURRENCY: usize = 32;
 pub const BYTES_PER_MB: u64 = 1_000_000;
 
@@ -336,6 +338,211 @@ impl NasConfig {
     }
 }
 
+fn de_bytes_usize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
+    let raw = NumOrStr::deserialize(d)?;
+    let n = opt_num(Some(raw), parse_bytes)
+        .map_err(serde::de::Error::custom)?
+        .unwrap();
+    usize::try_from(n).map_err(|_| serde::de::Error::custom("size overflow"))
+}
+
+/// Validate a POSIX-style environment variable identifier (rejects raw secrets/URLs/queries).
+pub fn validate_env_name(name: &str) -> Result<()> {
+    let mut b = name.bytes();
+    let head = b
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_');
+    if head && b.all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        Ok(())
+    } else {
+        Err(bad_cfg(
+            "invalid env var name (expected [A-Za-z_][A-Za-z0-9_]*)",
+        ))
+    }
+}
+fn check_http_opt(url: Option<&str>, label: &str) -> Result<()> {
+    let Some(u) = url else { return Ok(()) };
+    EndpointUri::parse_http_base(u)
+        .map(|_| ())
+        .map_err(|e| bad_cfg(format!("{label}: {e}")))
+}
+
+/// OAuth2 refresh-token configuration referencing environment variable names only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OAuth2EnvConfig {
+    pub token_url: Option<String>,
+    pub client_id_env: Option<String>,
+    pub client_secret_env: Option<String>,
+    pub refresh_token_env: Option<String>,
+    pub scope: Option<String>,
+}
+impl OAuth2EnvConfig {
+    pub fn validate(&self, label: &str) -> Result<()> {
+        check_http_opt(self.token_url.as_deref(), &format!("{label}.token_url"))?;
+        let vars = [
+            &self.client_id_env,
+            &self.client_secret_env,
+            &self.refresh_token_env,
+        ];
+        for v in vars.into_iter().flatten() {
+            validate_env_name(v)?;
+        }
+        if self.scope.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(bad_cfg(format!("{label}.scope must be non-empty")));
+        }
+        Ok(())
+    }
+}
+
+/// S3 / S3-compatible (R2, MinIO, Ceph) endpoint config (env var names only, no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct S3Config {
+    pub endpoint: Option<String>,
+    pub region: String,
+    pub path_style: Option<bool>,
+    pub access_key_env: String,
+    pub secret_key_env: String,
+    pub session_token_env: String,
+    pub anonymous: bool,
+}
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            region: "us-east-1".into(),
+            path_style: None,
+            access_key_env: "AWS_ACCESS_KEY_ID".into(),
+            secret_key_env: "AWS_SECRET_ACCESS_KEY".into(),
+            session_token_env: "AWS_SESSION_TOKEN".into(),
+            anonymous: false,
+        }
+    }
+}
+impl S3Config {
+    pub fn validate(&self) -> Result<()> {
+        check_http_opt(self.endpoint.as_deref(), "cloud.s3.endpoint")?;
+        let r = &self.region;
+        if r.is_empty() || !r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err(bad_cfg(format!("invalid cloud.s3.region '{r}'")));
+        }
+        for v in [
+            &self.access_key_env,
+            &self.secret_key_env,
+            &self.session_token_env,
+        ] {
+            validate_env_name(v)?;
+        }
+        Ok(())
+    }
+}
+
+/// Google Cloud Storage JSON API endpoint config (env var names only, no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GcsConfig {
+    pub endpoint: Option<String>,
+    pub token_env: String,
+    pub oauth: OAuth2EnvConfig,
+    pub anonymous: bool,
+}
+impl Default for GcsConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            token_env: "MUDROOM_GCS_TOKEN".into(),
+            oauth: Default::default(),
+            anonymous: false,
+        }
+    }
+}
+impl GcsConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_http_opt(self.endpoint.as_deref(), "cloud.gcs.endpoint")?;
+        validate_env_name(&self.token_env)?;
+        self.oauth.validate("cloud.gcs.oauth")
+    }
+}
+
+/// Azure Blob Storage REST endpoint config (env var names only, no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AzureConfig {
+    pub endpoint: Option<String>,
+    pub account_env: String,
+    pub token_env: String,
+    pub sas_env: String,
+    pub account_key_env: String,
+    pub oauth: OAuth2EnvConfig,
+    pub anonymous: bool,
+}
+impl Default for AzureConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            account_env: "AZURE_STORAGE_ACCOUNT".into(),
+            token_env: "MUDROOM_AZURE_TOKEN".into(),
+            sas_env: "AZURE_STORAGE_SAS".into(),
+            account_key_env: "AZURE_STORAGE_KEY".into(),
+            oauth: Default::default(),
+            anonymous: false,
+        }
+    }
+}
+impl AzureConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_http_opt(self.endpoint.as_deref(), "cloud.azure.endpoint")?;
+        for v in [
+            &self.account_env,
+            &self.token_env,
+            &self.sas_env,
+            &self.account_key_env,
+        ] {
+            validate_env_name(v)?;
+        }
+        self.oauth.validate("cloud.azure.oauth")
+    }
+}
+
+/// Shared cloud transport settings and per-provider auth env-var bindings (no raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CloudConfig {
+    /// Multipart/resumable/block upload part size (default 8 MiB; S3 min 5 MiB, GCS 256 KiB step).
+    #[serde(deserialize_with = "de_bytes_usize")]
+    pub part_size: usize,
+    /// Retries for transient HTTP `408`/`429`/`5xx` and retryable network errors (`0..=10`).
+    pub max_retries: u32,
+    pub s3: S3Config,
+    pub gcs: GcsConfig,
+    pub azure: AzureConfig,
+}
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            part_size: DEFAULT_CLOUD_PART_BYTES,
+            max_retries: 2,
+            s3: Default::default(),
+            gcs: Default::default(),
+            azure: Default::default(),
+        }
+    }
+}
+impl CloudConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=MAX_CHUNK_BYTES).contains(&self.part_size) {
+            return Err(bad_cfg("cloud.part_size must be 1..=64MiB"));
+        }
+        if self.max_retries > MAX_CLOUD_RETRIES {
+            return Err(bad_cfg("cloud.max_retries must be 0..=10"));
+        }
+        self.s3.validate()?;
+        self.gcs.validate()?;
+        self.azure.validate()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MudroomConfig {
@@ -344,6 +551,7 @@ pub struct MudroomConfig {
     pub watch: WatchConfigSchema,
     pub transport: TransportConfig,
     pub nas: NasConfig,
+    pub cloud: CloudConfig,
 }
 impl Default for MudroomConfig {
     fn default() -> Self {
@@ -353,6 +561,7 @@ impl Default for MudroomConfig {
             watch: Default::default(),
             transport: Default::default(),
             nas: Default::default(),
+            cloud: Default::default(),
         }
     }
 }
@@ -372,6 +581,7 @@ impl MudroomConfig {
         }
         self.transport.validate()?;
         self.nas.validate()?;
+        self.cloud.validate()?;
         PathTransform::compile(self.transform.clone()).map(|_| ())
     }
 }
