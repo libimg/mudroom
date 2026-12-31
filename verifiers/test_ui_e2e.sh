@@ -612,16 +612,21 @@ def main():
         cdp.fill('[data-testid="loc-name-input"]', "TestCard")
         cdp.fill('[data-testid="loc-uri-input"]', f"file://{card_src}")
         cdp.click('[data-testid="loc-add-btn"]')
-        time.sleep(0.4)
+        cdp.wait_for('[data-testid^="location-row-"]', timeout=8.0)
         cdp.fill('[data-testid="loc-name-input"]', "TestArchive")
         cdp.fill('[data-testid="loc-uri-input"]', f"file://{archive_dst}")
         cdp.click('[data-testid="loc-add-btn"]')
-        time.sleep(0.4)
+        deadline_loc = time.time() + 8.0
+        while time.time() < deadline_loc:
+            if cdp.eval_js("document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= 2"):
+                break
+            time.sleep(0.08)
         cdp.click('[data-testid="loc-probe-all-btn"]')
         time.sleep(0.3)
 
         # Scan TestCard if scan button is rendered
-        cdp.eval_js("document.querySelector('[data-testid^=\"scan-loc-\"]')?.click()")
+        cdp.wait_for('[data-testid^="scan-loc-"]', timeout=8.0)
+        cdp.eval_js("document.querySelector('[data-testid^=\"scan-loc-\"]').click()")
         time.sleep(0.5)
         cdp.snap("02_io_locations_desktop")
 
@@ -630,9 +635,9 @@ def main():
         cdp.wait_for('[data-testid="watcher-name-input"]')
         cdp.fill('[data-testid="watcher-name-input"]', "E2ECardWatcher")
         cdp.click('[data-testid="watcher-add-btn"]')
-        time.sleep(0.4)
+        cdp.wait_for('[data-testid^="watcher-run-"]', timeout=8.0)
         cdp.snap("03_io_watchers_desktop")
-        cdp.eval_js("document.querySelector('[data-testid^=\"watcher-run-\"]')?.click()")
+        cdp.eval_js("document.querySelector('[data-testid^=\"watcher-run-\"]').click()")
         cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
 
         # Ingest subtab -> Plan + Start
