@@ -1373,21 +1373,25 @@ fn cmd_status(
 ) -> Result<()> {
     let target = resolve_library_path(a.path.as_deref().or(cli_lib), Some(cfg));
     if a.verify {
+        let is_sqlite_ext = target
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"));
         if a.from.is_some()
             || target
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            || (!is_sqlite_ext && CatalogFormat::infer_from_path(&target).is_ok())
         {
             return verify_external_path(&target, &a, json);
         }
-        let lib = match LibraryStore::open_existing(&target) {
-            Ok(lib) => lib,
+        let store = match SqliteCatalogStore::open_readonly(&target) {
+            Ok(store) => store,
             Err(_) if CatalogFormat::infer_from_path(&target).is_ok() => {
                 return verify_external_path(&target, &a, json);
             }
             Err(e) => return Err(e.into()),
         };
-        let state = lib.load_state()?;
+        let state = store.load_state()?;
         let validation_error = state.validate().err().map(|e| e.to_string());
         let ok = validation_error.is_none();
         let rep = VerifyReport {

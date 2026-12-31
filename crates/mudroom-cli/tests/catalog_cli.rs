@@ -1893,7 +1893,8 @@ fn cli_lib_r2_dry_run_over200_tag_split_records_and_global_flags() {
     let rec_v: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
     assert_eq!(rec_v, serde_json::json!([]));
 
-    // P2-4: `mud lib --library <snap.mudroom.cat.json> status --verify --json`.
+    // P2-4 & P0-1: `mud lib --library <snap.mudroom.cat.json> status --verify --json`,
+    // `mud lib status --verify <r2.sqlite>`, and read-only `mud lib status --verify <shoot.lrcat>` without `--from`.
     let snap_path = tmp.path().join("verify_snap.mudroom.cat.json");
     mudroom_catalog::CanonicalCatalogSnapshot::new(lib.load_state().unwrap(), None)
         .unwrap()
@@ -1912,6 +1913,48 @@ fn cli_lib_r2_dry_run_over200_tag_split_records_and_global_flags() {
     );
     let sv_v: Value = serde_json::from_slice(&snap_verify.stdout).unwrap();
     assert_eq!(sv_v["ok"], true);
+
+    let lib_verify = Command::new(bin())
+        .args(["lib", "status", "--verify"])
+        .arg(&lib_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        lib_verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lib_verify.stderr)
+    );
+    let lv_v: Value = serde_json::from_slice(&lib_verify.stdout).unwrap();
+    assert_eq!(lv_v["ok"], true);
+    assert_eq!(lv_v["assets"], 216);
+
+    let lr_dir = tmp.path().join("foreign_ro_verify");
+    let foreign_lr = create_min_lrcat(&lr_dir);
+    let lr_before = fs::read(&foreign_lr).unwrap();
+    let lr_verify = Command::new(bin())
+        .args(["lib", "status", "--verify"])
+        .arg(&foreign_lr)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        lr_verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lr_verify.stderr)
+    );
+    let lrv_v: Value = serde_json::from_slice(&lr_verify.stdout).unwrap();
+    assert_eq!(lrv_v["ok"], true);
+    assert_eq!(lrv_v["format"], "lightroom");
+    assert_eq!(
+        fs::read(&foreign_lr).unwrap(),
+        lr_before,
+        "verify must not mutate foreign .lrcat bytes"
+    );
+    assert!(
+        !lr_dir.join("local.sqlite").exists(),
+        "verify must not create sibling local.sqlite next to foreign catalog"
+    );
 
     // P2-5: `mud lib query --list-collections --format json`.
     let lc_out = Command::new(bin())
