@@ -824,13 +824,14 @@ export function renderEditView(ctx) {
     const destIn = /** @type {HTMLInputElement} */ (
       el('input', { type: 'text', placeholder: '/tmp/exported or file:///path/to/dir', 'data-testid': 'edit-export-dest-input' })
     );
+    const savedPreset = (store.workspaceDocs || []).find((d) => d.namespace === 'edit' && d.doc_id === 'export-preset');
     const fmtSel = /** @type {HTMLSelectElement} */ (
       el(
         'select',
         { 'data-testid': 'edit-export-format-select' },
-        el('option', { value: 'jpeg' }, 'JPEG (8-bit sRGB)'),
-        el('option', { value: 'png' }, 'PNG (8-bit sRGB)'),
-        el('option', { value: 'tiff' }, 'TIFF (8-bit sRGB)')
+        el('option', { value: 'jpeg', selected: savedPreset?.payload?.format === 'jpeg' }, 'JPEG (8-bit sRGB)'),
+        el('option', { value: 'png', selected: savedPreset?.payload?.format === 'png' }, 'PNG (8-bit sRGB)'),
+        el('option', { value: 'tiff', selected: savedPreset?.payload?.format === 'tiff' }, 'TIFF (8-bit sRGB)')
       )
     );
     const applyChk = /** @type {HTMLInputElement} */ (
@@ -884,6 +885,7 @@ export function renderEditView(ctx) {
                     dry_run: false,
                   });
                   const count = res.report?.published ?? 0;
+                  bridge.upsertWorkspaceDoc('edit', 'export-preset', { format: fmtSel.value }).catch(() => {});
                   outEl.textContent = `Exported ${plural(count, 'file')} as ${fmtSel.value.toUpperCase()} to ${rawDest}`;
                   w.done(`Exported ${plural(count, 'file')}`, 'ok');
                 } catch (err) {

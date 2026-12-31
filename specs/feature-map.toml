@@ -1101,7 +1101,7 @@ paths = [
 ]
 owner_ref = "crates/mudroom-cli"
 route = "/"
-notes = "Binds 127.0.0.1:7878 by default; resolves web/ before legacy pwa/dist, jails static reads, omits raw secrets, exposes /api/{auth,capabilities,config,doctor,plan,transfers,events,library/*,io/*,catalog/*,edit/*,people/*,settings,media/*}, and streams BackendEvents over GET /api/events SSE."
+notes = "Binds 127.0.0.1:7878 by default; resolves web/ before legacy pwa/dist, jails static reads, omits raw secrets, exposes /api/{auth,capabilities,config,doctor,plan,transfers,events,library/*,io/*,catalog/*,workspace/docs*,edit/*,people/*,settings,media/*}, and streams BackendEvents over GET /api/events SSE."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/ui.rs"]
 l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
@@ -1432,6 +1432,51 @@ notes = "Backend GET/POST /api/library/link-suggestions* (Wave 3A) + CompareView
 l1_unit = ["crates/mudroom-catalog/tests/matching_and_promotion_tests.rs"]
 l2_ui = ["crates/mudroom-cli/tests/ui_web.rs", "verifiers/test_ui_e2e.sh"]
 l3_e2e = ["verifiers/test_ui_e2e.sh"]
+
+[[feature]]
+id = "catalog.workspace_docs"
+title = "Schema-opaque per-document LWW WorkspaceDoc CRDT, SQLite workspace_docs store, and /api/workspace/docs* REST sync"
+surface = "web"
+category = "service"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-core/src/domain.rs",
+  "crates/mudroom-catalog/src/crdt.rs",
+  "crates/mudroom-catalog/src/store.rs",
+  "crates/mudroom-catalog/src/library.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
+  "web/src/views/catalog.js",
+  "web/src/views/edit.js",
+]
+owner_ref = "crates/mudroom-catalog"
+notes = "Syncs saved views & export presets per-doc_id (<= 256 KiB, secret-free) across devices without coupling mudroom-catalog to web/ UI schemas."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/store_and_sync_tests.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs", "verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]
+
+[[feature]]
+id = "ui.conflict_compare"
+title = "Calm zero-modal CompareView conflict resolution (Conflicts N pill, 1 of K stepping, Keep A/B/Both, batch apply) + Edit variant selector"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "web/src/loupe.js",
+  "web/src/views/catalog.js",
+  "web/src/views/edit.js",
+  "crates/mudroom-cli/src/ui_api.rs",
+]
+owner_ref = "web"
+notes = "Extends renderCompareView with synced zoom/pan, left/right POST /api/edit/preview recipe renders, actor+time labels, and Edit -> History -> Compare A / B jump."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/proptest_crdt_edit.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
 id = "catalog.lightroom_universal"
