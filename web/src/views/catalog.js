@@ -81,10 +81,12 @@ export function renderCatalogView(ctx) {
             if (payload.type === 'assets' && Array.isArray(payload.asset_ids)) {
               await bridge.catalogAddTag({ asset_ids: payload.asset_ids, tag: node.path });
               await refreshCatalog();
+              rerender();
               toast(`Tagged ${plural(payload.asset_ids.length, 'photo')} with "${node.label}"`, 'ok');
             } else if (payload.type === 'tag' && payload.path) {
               await bridge.catalogReparentTag({ from_tag: payload.path, new_parent: node.path });
               await refreshCatalog();
+              rerender();
               toast(`Moved "${payload.path}" under "${node.path}"`, 'ok');
             }
           } catch (err) {
@@ -327,6 +329,7 @@ export function renderCatalogView(ctx) {
                 if (payload.type === 'assets' && Array.isArray(payload.asset_ids)) {
                   await bridge.mutateCollectionItems({ action: 'add_items', id: c.id, asset_ids: payload.asset_ids });
                   await refreshCatalog();
+                  rerender();
                   toast(`Added ${plural(payload.asset_ids.length, 'photo')} to "${c.name}"`, 'ok');
                 }
               } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
@@ -562,6 +565,7 @@ export function renderCatalogView(ctx) {
         await bridge.catalogRateFlagLabel({ asset_ids: selectedIds, ...body });
       }
       await refreshCatalog();
+      rerender();
       toast('Updated selection', 'ok');
     } catch (err) {
       toast(/** @type {Error} */ (err).message, 'err');
@@ -608,7 +612,7 @@ export function renderCatalogView(ctx) {
               'div',
               { class: 'row', style: { gap: '4px' } },
               el('button', { type: 'button', class: `btn btn-sm ${active.flag === 'pick' ? 'btn-active' : ''}`, 'data-testid': 'inspector-flag-pick', onClick: () => mutateSelection({ flag: 'pick' }) }, 'Pick'),
-              el('button', { type: 'button', class: `btn btn-sm ${active.flag === 'unflagged' ? 'btn-active' : ''}`, 'data-testid': 'inspector-flag-unflagged', onClick: () => mutateSelection({ flag: 'unflagged' }) }, 'Unflag'),
+              el('button', { type: 'button', class: `btn btn-sm ${!active.flag || active.flag === 'none' || active.flag === 'unflagged' ? 'btn-active' : ''}`, 'data-testid': 'inspector-flag-unflagged', onClick: () => mutateSelection({ flag: 'unflagged' }) }, 'Unflag'),
               el('button', { type: 'button', class: `btn btn-sm ${active.flag === 'reject' ? 'btn-danger' : ''}`, 'data-testid': 'inspector-flag-reject', onClick: () => mutateSelection({ flag: 'reject' }) }, 'Reject')
             ),
             el('div', { class: 'muted' }, 'Color Label'),

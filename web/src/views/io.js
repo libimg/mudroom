@@ -89,23 +89,32 @@ export function renderIoView(ctx) {
 function renderLocationsSubtab(ctx) {
   const { store, bridge, refreshIo, rerender } = ctx;
   const locName = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'SD Card A', 'data-testid': 'loc-name-input' }));
-  const locUri = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'file:///Volumes/EOS_DIGITAL', 'data-testid': 'loc-uri-input' }));
-  const locKind = /** @type {HTMLSelectElement} */ (
-    el(
-      'select',
-      { 'data-testid': 'loc-kind-select' },
-      ...['local_disk', 'removable_card', 'nas_share', 'cloud_bucket', 'http_endpoint'].map((k) =>
-        el('option', { value: k }, k)
-      )
-    )
+  const inferredKindEl = el('div', { class: 'muted mono', style: { paddingTop: '8px' } }, 'Inferred from URI scheme');
+  const locUri = /** @type {HTMLInputElement} */ (
+    el('input', {
+      type: 'text',
+      placeholder: 'file:///Volumes/EOS_DIGITAL',
+      'data-testid': 'loc-uri-input',
+      onInput: () => {
+        const u = locUri.value.trim().toLowerCase();
+        if (u.startsWith('file://')) inferredKindEl.textContent = 'local_disk';
+        else if (u.startsWith('s3://') || u.startsWith('gs://') || u.startsWith('az://')) inferredKindEl.textContent = 'cloud_bucket';
+        else if (u.startsWith('smb://') || u.startsWith('sftp://')) inferredKindEl.textContent = 'nas_share';
+        else if (u.startsWith('http://') || u.startsWith('https://')) inferredKindEl.textContent = 'http_endpoint';
+        else inferredKindEl.textContent = 'Inferred from URI scheme';
+      },
+    })
   );
   const locRole = /** @type {HTMLSelectElement} */ (
     el(
       'select',
       { 'data-testid': 'loc-role-select' },
-      ...['ingest_source', 'primary_archive', 'backup_mirror', 'proxy_cache'].map((r) =>
-        el('option', { value: r }, r)
-      )
+      ...[
+        ['source_only', 'Source Only (Card / Ingest)'],
+        ['working_store', 'Working Store'],
+        ['archive', 'Primary Archive'],
+        ['mirror', 'Backup Mirror'],
+      ].map(([val, lbl]) => el('option', { value: val }, lbl))
     )
   );
 
@@ -152,44 +161,48 @@ function renderLocationsSubtab(ctx) {
       ),
       el(
         'td',
-        { class: 'row' },
+        null,
         el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm',
-            'data-testid': `scan-loc-${loc.id}`,
-            onClick: async () => {
-              try {
-                await bridge.scanLocation({ id: loc.id });
-                await refreshIo();
-                rerender();
-                toast(`Scanned ${loc.name}`, 'ok');
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
+          'div',
+          { class: 'row' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              'data-testid': `scan-loc-${loc.id}`,
+              onClick: async () => {
+                try {
+                  await bridge.scanLocation({ id: loc.id });
+                  await refreshIo();
+                  rerender();
+                  toast(`Scanned ${loc.name}`, 'ok');
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
             },
-          },
-          'Scan'
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm btn-danger',
-            'data-testid': `del-loc-${loc.id}`,
-            onClick: async () => {
-              try {
-                await bridge.deleteLocation(loc.id);
-                await refreshIo();
-                rerender();
-                toast(`Removed ${loc.name}`, 'ok');
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
+            'Scan'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              'data-testid': `del-loc-${loc.id}`,
+              onClick: async () => {
+                try {
+                  await bridge.deleteLocation(loc.id);
+                  await refreshIo();
+                  rerender();
+                  toast(`Removed ${loc.name}`, 'ok');
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
             },
-          },
-          'Delete'
+            'Delete'
+          )
         )
       )
     );
@@ -217,7 +230,7 @@ function renderLocationsSubtab(ctx) {
         'div',
         { class: 'card col' },
         el('div', { class: 'card-title' }, 'Register / Update Location'),
-        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Name', locName), el('label', { class: 'field' }, 'Kind', locKind)),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Name', locName), el('div', { class: 'field' }, 'Kind (Auto)', inferredKindEl)),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'URI', locUri), el('label', { class: 'field' }, 'Role', locRole)),
         el(
           'div',
@@ -233,11 +246,12 @@ function renderLocationsSubtab(ctx) {
                   await bridge.upsertLocation({
                     name: locName.value.trim(),
                     uri: locUri.value.trim(),
-                    role: locRole.value === 'ingest_source' ? 'source_only' : locRole.value,
+                    role: locRole.value,
                     scan: false,
                   });
                   locName.value = '';
                   locUri.value = '';
+                  inferredKindEl.textContent = 'Inferred from URI scheme';
                   await refreshIo();
                   rerender();
                   toast('Location saved', 'ok');
@@ -291,7 +305,6 @@ function renderLocationsSubtab(ctx) {
                 const rep = await bridge.rebindLocations({
                   from_prefix: fromPrefix.value.trim(),
                   to_prefix: toPrefix.value.trim(),
-                  verify: true,
                 });
                 await refreshIo();
                 toast(`Rebound ${rep.locations_updated ?? 0} locations`, 'ok');
@@ -309,10 +322,14 @@ function renderLocationsSubtab(ctx) {
       { class: 'card col' },
       el('div', { class: 'card-title' }, `Registered Locations (${(store.locations || []).length})`),
       el(
-        'table',
-        { class: 'data-table' },
-        el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'URI'), el('th', null, 'Kind / Role'), el('th', null, 'Status'), el('th', null, 'Actions'))),
-        el('tbody', null, ...(locRows.length ? locRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No locations registered yet.'))]))
+        'div',
+        { class: 'table-wrap' },
+        el(
+          'table',
+          { class: 'data-table' },
+          el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'URI'), el('th', null, 'Kind / Role'), el('th', null, 'Status'), el('th', null, 'Actions'))),
+          el('tbody', null, ...(locRows.length ? locRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No locations registered yet.'))]))
+        )
       )
     ),
     el(
@@ -324,7 +341,7 @@ function renderLocationsSubtab(ctx) {
         el('strong', null, `Offline Location Index (${store.indexTotal || indexRows.length})`),
         el(
           'div',
-          { class: 'row' },
+          { class: 'index-toolbar' },
           indexLocFilter,
           indexPrefix,
           indexPresence,
@@ -358,10 +375,14 @@ function renderLocationsSubtab(ctx) {
         )
       ),
       el(
-        'table',
-        { class: 'data-table' },
-        el('thead', null, el('tr', null, el('th', null, 'Location'), el('th', null, 'RelPath'), el('th', null, 'Size'), el('th', null, 'Presence'), el('th', null, 'Asset'))),
-        el('tbody', null, ...(indexRows.length ? indexRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No indexed files yet. Scan a location above.'))]))
+        'div',
+        { class: 'table-wrap' },
+        el(
+          'table',
+          { class: 'data-table' },
+          el('thead', null, el('tr', null, el('th', null, 'Location'), el('th', null, 'RelPath'), el('th', null, 'Size'), el('th', null, 'Presence'), el('th', null, 'Asset'))),
+          el('tbody', null, ...(indexRows.length ? indexRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No indexed files yet. Scan a location above.'))]))
+        )
       )
     )
   );
@@ -404,14 +425,17 @@ function renderWatchersSubtab(ctx) {
       el('td', null, el('span', { class: `badge ${w.enabled ? 'badge-ok' : 'badge-muted'}` }, w.enabled ? 'Enabled' : 'Paused')),
       el(
         'td',
-        { class: 'row' },
+        null,
         el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-sm btn-primary',
-            'data-testid': `watcher-run-${w.id}`,
-            onClick: async () => {
+          'div',
+          { class: 'row' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm btn-primary',
+              'data-testid': `watcher-run-${w.id}`,
+              onClick: async () => {
               try {
                 const res = await bridge.runWatcher(w.id);
                 await refreshIo();
@@ -462,7 +486,8 @@ function renderWatchersSubtab(ctx) {
               }
             },
           },
-          'Delete'
+            'Delete'
+          )
         )
       )
     )
@@ -478,33 +503,37 @@ function renderWatchersSubtab(ctx) {
       el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'Name', wName), el('label', { class: 'field' }, 'Trigger Mode', wTrigger), el('label', { class: 'field' }, 'Filter Mode', wFilter)),
       el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Source Location', wSrcLoc), el('label', { class: 'field' }, 'Destination Location', wDstLoc)),
       el(
-        'button',
-        {
-          type: 'button',
-          class: 'btn btn-primary',
-          'data-testid': 'watcher-add-btn',
-          onClick: async () => {
-            try {
-              await bridge.upsertWatcher({
-                name: wName.value.trim(),
-                enabled: true,
-                sources: [{ location_id: wSrcLoc.value }],
-                dest_location_ids: [wDstLoc.value],
-                trigger_mode: wTrigger.value,
-                filter_mode: wFilter.value,
-                mode: 'copy',
-                emit_initial: true,
-              });
-              wName.value = '';
-              await refreshIo();
-              rerender();
-              toast('Watcher saved', 'ok');
-            } catch (err) {
-              toast(/** @type {Error} */ (err).message, 'err');
-            }
+        'div',
+        { class: 'row' },
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-primary',
+            'data-testid': 'watcher-add-btn',
+            onClick: async () => {
+              try {
+                await bridge.upsertWatcher({
+                  name: wName.value.trim(),
+                  enabled: true,
+                  sources: [{ location_id: wSrcLoc.value }],
+                  dest_location_ids: [wDstLoc.value],
+                  trigger_mode: wTrigger.value,
+                  filter_mode: wFilter.value,
+                  mode: 'copy',
+                  emit_initial: true,
+                });
+                wName.value = '';
+                await refreshIo();
+                rerender();
+                toast('Watcher saved', 'ok');
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
           },
-        },
-        'Save Watcher'
+          'Save Watcher'
+        )
       )
     ),
     el(
@@ -512,10 +541,14 @@ function renderWatchersSubtab(ctx) {
       { class: 'card col' },
       el('div', { class: 'card-title' }, `Persisted Watchers (${(store.watchers || []).length})`),
       el(
-        'table',
-        { class: 'data-table' },
-        el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'Mode'), el('th', null, 'State'), el('th', null, 'Actions'))),
-        el('tbody', null, ...(rows.length ? rows : [el('tr', null, el('td', { colspan: '4', class: 'muted' }, 'No watchers configured.'))]))
+        'div',
+        { class: 'table-wrap' },
+        el(
+          'table',
+          { class: 'data-table' },
+          el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'Mode'), el('th', null, 'State'), el('th', null, 'Actions'))),
+          el('tbody', null, ...(rows.length ? rows : [el('tr', null, el('td', { colspan: '4', class: 'muted' }, 'No watchers configured.'))]))
+        )
       )
     )
   );
@@ -651,8 +684,12 @@ function renderIngestSubtab(ctx) {
       ? el(
           'div',
           { class: 'card col', 'data-testid': 'ingest-plan-card' },
-          el('div', { class: 'card-title' }, `Plan Preview (${(store.latestPlan.rows || []).length} rows)`),
-          el('div', { class: 'muted' }, `Sample=${Boolean(store.latestPlan.is_sample)}`)
+          el(
+            'div',
+            { class: 'card-title' },
+            `Plan Preview (${(store.latestPlan.items || store.latestPlan.rows || []).length} planned, ${(store.latestPlan.skipped || []).length} skipped)`
+          ),
+          el('div', { class: 'muted' }, store.latestPlan.is_sample ? 'Sample preview' : 'Full scan plan')
         )
       : null,
     snap
@@ -783,10 +820,14 @@ function renderReposSubtab(ctx) {
       el('td', null, el('span', { class: `badge ${r.health === 'synced' ? 'badge-ok' : 'badge-warn'}` }, r.health || 'unknown')),
       el(
         'td',
-        { class: 'row' },
-        el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'sync' }); await refreshIo(); toast(`Synced ${r.remote_name}`, 'ok'); } }, 'Sync'),
-        el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'push' }); await refreshIo(); toast(`Pushed ${r.remote_name}`, 'ok'); } }, 'Push'),
-        el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'pull' }); await refreshIo(); toast(`Pulled ${r.remote_name}`, 'ok'); } }, 'Pull')
+        null,
+        el(
+          'div',
+          { class: 'row' },
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'sync' }); await refreshIo(); rerender(); toast(`Synced ${r.remote_name}`, 'ok'); } }, 'Sync'),
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'push' }); await refreshIo(); rerender(); toast(`Pushed ${r.remote_name}`, 'ok'); } }, 'Push'),
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'pull' }); await refreshIo(); rerender(); toast(`Pulled ${r.remote_name}`, 'ok'); } }, 'Pull')
+        )
       )
     )
   );
@@ -804,10 +845,14 @@ function renderReposSubtab(ctx) {
         el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: async () => { await bridge.syncRepos({ direction: 'sync' }); await refreshIo(); toast('Synced all remotes', 'ok'); } }, 'Sync All')
       ),
       el(
-        'table',
-        { class: 'data-table' },
-        el('thead', null, el('tr', null, el('th', null, 'Remote'), el('th', null, 'Role'), el('th', null, 'Ahead/Behind'), el('th', null, 'Health'), el('th', null, 'Actions'))),
-        el('tbody', null, ...(repoRows.length ? repoRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No remotes registered. Add one in Onboarding or Settings -> Library.'))]))
+        'div',
+        { class: 'table-wrap' },
+        el(
+          'table',
+          { class: 'data-table' },
+          el('thead', null, el('tr', null, el('th', null, 'Remote'), el('th', null, 'Role'), el('th', null, 'Ahead/Behind'), el('th', null, 'Health'), el('th', null, 'Actions'))),
+          el('tbody', null, ...(repoRows.length ? repoRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No remotes registered. Add one in Onboarding or Settings -> Library.'))]))
+        )
       )
     ),
     el(
@@ -820,8 +865,7 @@ function renderReposSubtab(ctx) {
         el(
           'div',
           { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cache-prune-btn', onClick: async () => { await bridge.mutateCache({ action: 'prune' }); await refreshIo(); rerender(); toast('Cache pruned', 'ok'); } }, 'Prune Cache'),
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cache-flush-wal-btn', onClick: async () => { await bridge.mutateCache({ action: 'flush_wal' }); await refreshIo(); rerender(); toast('Flushed WAL uploads', 'ok'); } }, 'Flush WAL Queue')
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cache-prune-btn', onClick: async () => { await bridge.mutateCache({ action: 'prune' }); await refreshIo(); rerender(); toast('Cache pruned', 'ok'); } }, 'Prune Cache')
         )
       ),
       cache

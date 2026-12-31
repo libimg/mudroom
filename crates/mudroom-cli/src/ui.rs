@@ -227,20 +227,20 @@ pub(crate) fn resolve_pwa_dir(explicit: Option<&Path>) -> Result<PathBuf> {
         candidates.push(exe_dir.join("../share/mudroom/pwa"));
         candidates.push(exe_dir.join("pwa/dist"));
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("web"));
-    }
     candidates.push(PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../web"
     )));
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("crates/mudroom-ui/pwa/dist"));
+        candidates.push(cwd.join("web"));
     }
     candidates.push(PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../mudroom-ui/pwa/dist"
     )));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("crates/mudroom-ui/pwa/dist"));
+    }
 
     for cand in &candidates {
         if cand.is_dir() && validate_pwa_dir(cand, "default Web/PWA bundle directory").is_ok() {

@@ -429,6 +429,10 @@ pub(crate) fn dispatch_extended_api(
             handle_people_split(req, state);
             None
         }
+        (Method::Post, "/api/people/rename") => {
+            handle_people_rename(req, state);
+            None
+        }
         (Method::Get, "/api/settings") | (Method::Get, "/api/settings/config") => {
             handle_settings_get(req, state);
             None
@@ -1321,26 +1325,6 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                                 &ScanLocationOptions::default(),
                                                 &cfg,
                                             )?;
-                                            let ep = open_source_with(
-                                                &uri,
-                                                &HttpConfig::default(),
-                                                &cfg.cloud,
-                                                &cfg.nas,
-                                            )
-                                            .map_err(|e| CatalogError::Io(e.to_string()))?;
-                                            let listing = ep
-                                                .list(None)
-                                                .map_err(|e| CatalogError::Io(e.to_string()))?;
-                                            let mut paths = Vec::new();
-                                            if let ListingResult::Entries { entries, .. } = listing
-                                            {
-                                                for ent in entries {
-                                                    let p = canon_dir.join(&ent.key);
-                                                    if p.is_file() {
-                                                        paths.push(p);
-                                                    }
-                                                }
-                                            }
                                             let mut cat_state = lib.load_state()?;
                                             let actor = lib.actor_id()?;
                                             let ingest_opts = IngestOptions {
@@ -1350,7 +1334,7 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                             let (evs, rep) = ingest_paths_into_state(
                                                 &mut cat_state,
                                                 &actor,
-                                                &paths,
+                                                std::slice::from_ref(&canon_dir),
                                                 &ingest_opts,
                                             )?;
                                             let events_emitted = if evs.is_empty() {
@@ -5540,6 +5524,68 @@ fn handle_people_merge(mut req: Request, state: &Arc<ServerState>) {
                     PersonId::parse(body.target_person_id.trim()).map_err(|e| e.to_string())?;
                 let ev =
                     merge_persons(cat_state, clock, ms, src, dst).map_err(|e| e.to_string())?;
+                Ok((vec![ev], ()))
+            }) {
+                Ok((cat_state, evs, ())) => {
+                    let overview = summarize_people_and_clusters(&cat_state);
+                    broadcast_sse_event(
+                        state,
+                        BackendEvent::PeopleUpdated {
+                            catalog_id: cat_state.catalog_id.clone(),
+                            events_emitted: evs.len(),
+                        },
+                        &redactor,
+                    );
+                    json_response(
+                        200,
+                        &serde_json::json!({
+                            "catalog_id": cat_state.catalog_id,
+                            "events_emitted": evs.len(),
+                            "overview": overview,
+                        }),
+                    )
+                }
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize)]
+struct PeopleRenameBody {
+    #[serde(default)]
+    path: Option<String>,
+    person_id: String,
+    display_name: String,
+}
+
+fn handle_people_rename(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<PeopleRenameBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
+                let pid = PersonId::parse(body.person_id.trim()).map_err(|e| e.to_string())?;
+                let exists_in_catalog = cat_state.active_people().iter().any(|p| p.id == pid)
+                    || summarize_people_and_clusters(cat_state)
+                        .people
+                        .iter()
+                        .any(|p| p.person.id == pid);
+                if !exists_in_catalog {
+                    return Err(ApiErr::bad(format!("person '{}' not found", pid.as_str())));
+                }
+                let ev = mudroom_catalog::CatalogEvent::new(
+                    clock.tick(ms),
+                    mudroom_catalog::CatalogOp::UpsertPerson {
+                        person_id: pid,
+                        display_name: Some(body.display_name.trim().to_owned()),
+                        cover_region: None,
+                        hidden: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                cat_state.apply_event(&ev).map_err(|e| e.to_string())?;
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {

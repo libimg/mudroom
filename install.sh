@@ -983,15 +983,15 @@ stage_web_with_cache_hash() {
   cp -R "${sww_src}/." "${sww_dst}/" || return 1
   if [ -f "${sww_dst}/sw.js" ]; then
     sww_hash=""
-    if has_cmd sha256sum; then
-      sww_hash="$(LC_ALL=C find "${sww_dst}" -type f | LC_ALL=C sort | xargs sha256sum 2>/dev/null | sha256sum | awk '{print substr($1,1,16)}')"
+    if has_cmd python3; then
+      sww_hash="$(python3 -c 'import hashlib,pathlib,sys; r=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(p.relative_to(r).as_posix().encode("utf-8")+b"\0"+p.read_bytes()) for p in sorted(x for x in r.rglob("*") if x.is_file())]; print(h.hexdigest()[:16])' "${sww_dst}" 2>/dev/null || true)"
+    elif has_cmd sha256sum; then
+      sww_hash="$( (cd "${sww_dst}" && LC_ALL=C find . -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | awk '{print substr($1,1,16)}') 2>/dev/null || true )"
     elif has_cmd shasum; then
-      sww_hash="$(LC_ALL=C find "${sww_dst}" -type f | LC_ALL=C sort | xargs shasum -a 256 2>/dev/null | shasum -a 256 | awk '{print substr($1,1,16)}')"
-    elif has_cmd python3; then
-      sww_hash="$(python3 -c 'import hashlib,pathlib,sys; r=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(p.read_bytes()) for p in sorted(x for x in r.rglob("*") if x.is_file())]; print(h.hexdigest()[:16])' "${sww_dst}" 2>/dev/null || true)"
+      sww_hash="$( (cd "${sww_dst}" && LC_ALL=C find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort | shasum -a 256 | awk '{print substr($1,1,16)}') 2>/dev/null || true )"
     fi
     if [ -n "${sww_hash}" ]; then
-      sed "s/mudroom-web-shell-[A-Za-z0-9_-]*/mudroom-web-shell-${sww_hash}/g" "${sww_dst}/sw.js" > "${sww_dst}/sw.js.tmp" \
+      sed "s/mudroom-web-shell-[A-Za-z0-9_-][A-Za-z0-9_-]*/mudroom-web-shell-${sww_hash}/g" "${sww_dst}/sw.js" > "${sww_dst}/sw.js.tmp" \
         && mv "${sww_dst}/sw.js.tmp" "${sww_dst}/sw.js" || rm -f "${sww_dst}/sw.js.tmp"
     fi
   fi
@@ -1293,7 +1293,8 @@ install_from_head() {
   [ -f "${ifh_built}" ] || die "cargo build succeeded but binary was not found at ${ifh_built}"
 
   stage_and_install_bin "${ifh_built}" "${ifh_install_dir}" "built"
-  if [ -d "${ifh_src_dir}/web" ] \
+  if [ ! -L "${ifh_src_dir}/web" ] \
+    && [ -d "${ifh_src_dir}/web" ] \
     && [ -f "${ifh_src_dir}/web/index.html" ] \
     && [ -f "${ifh_src_dir}/web/src/app.js" ]; then
     ifh_web_stage="${MUD_TMP_DIR}/web-dist"

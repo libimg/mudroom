@@ -1,6 +1,6 @@
 // @ts-check
 import { TransportBridge } from './bridge.js';
-import { el, mount, toast } from './dom.js';
+import { el, mount, plural, toast } from './dom.js';
 import { AppStore } from './state.js';
 
 const bridge = new TransportBridge('');
@@ -87,6 +87,7 @@ async function refreshLibrary() {
 }
 
 async function refreshIo() {
+  if (!store.libraryInitialized) return;
   try {
     const [locs, watchers, repos, cache, cfg] = await Promise.all([
       bridge.listLocations().catch(() => ({ locations: [] })),
@@ -131,10 +132,11 @@ async function refreshCatalog() {
     store.collections = colsRes.collections || [];
     store.links = linksRes.suggestions || linksRes.links || [];
     if (store.activeAssetId && !store.assetDetails[store.activeAssetId]) {
+      const targetId = store.activeAssetId;
       bridge
-        .assetDetail(store.activeAssetId)
+        .assetDetail(targetId)
         .then((det) => {
-          store.assetDetails[store.activeAssetId || ''] = det;
+          store.assetDetails[targetId] = det;
         })
         .catch(() => {});
     }
@@ -158,8 +160,9 @@ async function refreshEdit() {
     const res = await bridge.listEditBatches();
     store.editBatches = res.batches || [];
     if (store.activeAssetId) {
-      const det = await bridge.assetDetail(store.activeAssetId).catch(() => null);
-      if (det) store.assetDetails[store.activeAssetId] = det;
+      const targetId = store.activeAssetId;
+      const det = await bridge.assetDetail(targetId).catch(() => null);
+      if (det) store.assetDetails[targetId] = det;
     }
   } catch {
     // Ignore.
@@ -201,7 +204,7 @@ function renderNav() {
 
   if (pill) {
     pill.textContent = store.libraryInitialized
-      ? `${store.libraryStatus?.assets ?? 0} assets`
+      ? plural(store.libraryStatus?.assets ?? 0, 'asset')
       : 'No Library';
     pill.className = `badge ${store.libraryInitialized ? 'badge-ok' : 'badge-warn'}`;
   }
@@ -272,6 +275,7 @@ function bindGlobalEvents() {
   if (themeBtn) {
     themeBtn.addEventListener('click', () => {
       store.setTheme(store.theme === 'dark' ? 'light' : 'dark');
+      renderApp();
     });
   }
 
@@ -285,7 +289,12 @@ function bindGlobalEvents() {
   bridge.onEvent(({ data }) => {
     if (!data || typeof data !== 'object') return;
     if (data.Planned) {
-      store.latestPlan = { rows: data.Planned.plan?.rows || [], is_sample: data.Planned.is_sample };
+      const plan = data.Planned.plan || {};
+      store.latestPlan = {
+        items: plan.items || [],
+        skipped: plan.skipped || [],
+        is_sample: data.Planned.is_sample,
+      };
       renderApp();
     } else if (data.Progress) {
       store.latestTransfer = data.Progress;
@@ -301,19 +310,24 @@ function bindGlobalEvents() {
   window.addEventListener('resize', updateBreakpoint);
 
   window.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
     const target = /** @type {HTMLElement | null} */ (e.target);
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
       return;
     }
+    const lower = e.key.toLowerCase();
     if (store.view === 'edit') {
       viewModules.edit?.setEditHeldKey?.(e.key, true);
       if (e.key === '\\') {
         store.editOverlays.beforeAfter = !store.editOverlays.beforeAfter;
         renderApp();
-      } else if (e.key.toLowerCase() === 'j') {
+      } else if (lower === 'j') {
         store.editOverlays.clipping = !store.editOverlays.clipping;
         renderApp();
-      } else if (e.key.toLowerCase() === 'f') {
+      } else if (lower === 'r') {
+        store.editOverlays.crop = !store.editOverlays.crop;
+        renderApp();
+      } else if (lower === 'f') {
         store.editOverlays.faces = !store.editOverlays.faces;
         renderApp();
       }
@@ -322,20 +336,48 @@ function bindGlobalEvents() {
     if ((store.view === 'catalog' || (store.view === 'io' && store.ioSubtab === 'cull')) && store.assets.length) {
       const assets = store.assets;
       const idx = Math.max(0, assets.findIndex((a) => a.asset_id === store.activeAssetId));
-      if (e.key === 'ArrowRight') {
+      const advanceIfCull = () => {
+        if (store.view === 'io' && store.ioSubtab === 'cull' && store.cullAutoAdvance) {
+          const next = assets[idx + 1];
+          if (next) store.setSingleSelection(next.asset_id);
+        }
+      };
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         const next = assets[Math.min(assets.length - 1, idx + 1)];
         if (next) { store.setSingleSelection(next.asset_id); renderApp(); }
-      } else if (e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
         const prev = assets[Math.max(0, idx - 1)];
         if (prev) { store.setSingleSelection(prev.asset_id); renderApp(); }
-      } else if (e.key.toLowerCase() === 'e' && store.activeAssetId) {
+      } else if (lower === 'g') {
+        if (store.view === 'catalog') store.catalogSurface = 'grid';
+        renderApp();
+      } else if (e.key === ' ' && store.activeAssetId) {
+        e.preventDefault();
+        if (store.view === 'catalog') store.catalogSurface = 'loupe';
+        renderApp();
+      } else if (lower === 'c' && store.activeAssetId) {
+        if (store.view === 'catalog') store.catalogSurface = 'compare';
+        renderApp();
+      } else if (lower === 'e' && store.activeAssetId) {
         navigateTo('edit');
-      } else if ('012345'.includes(e.key) && store.activeAssetId) {
+      } else if (e.key.length === 1 && '012345'.includes(e.key) && store.activeAssetId) {
         const rating = Number(e.key);
-        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), rating }).then(() => refreshCatalog().then(renderApp));
-      } else if (['p', 'u', 'x'].includes(e.key.toLowerCase()) && store.activeAssetId) {
-        const flag = e.key.toLowerCase() === 'p' ? 'pick' : e.key.toLowerCase() === 'x' ? 'reject' : 'unflagged';
-        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), flag }).then(() => refreshCatalog().then(renderApp));
+        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), rating })
+          .then(() => { advanceIfCull(); return refreshCatalog(); })
+          .then(renderApp)
+          .catch((err) => toast(/** @type {Error} */ (err).message, 'err'));
+      } else if (e.key.length === 1 && '6789'.includes(e.key) && store.activeAssetId) {
+        const map = /** @type {Record<string, string>} */ ({ '6': 'red', '7': 'yellow', '8': 'green', '9': 'blue' });
+        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), color_label: map[e.key] })
+          .then(() => { advanceIfCull(); return refreshCatalog(); })
+          .then(renderApp)
+          .catch((err) => toast(/** @type {Error} */ (err).message, 'err'));
+      } else if (['p', 'u', 'x'].includes(lower) && store.activeAssetId) {
+        const flag = lower === 'p' ? 'pick' : lower === 'x' ? 'reject' : 'unflagged';
+        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), flag })
+          .then(() => { advanceIfCull(); return refreshCatalog(); })
+          .then(renderApp)
+          .catch((err) => toast(/** @type {Error} */ (err).message, 'err'));
       }
     }
   });

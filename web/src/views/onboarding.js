@@ -37,8 +37,27 @@ export function renderOnboardingView(ctx) {
   const mirrorName = /** @type {HTMLInputElement} */ (
     el('input', { type: 'text', placeholder: 'e.g. origin', 'data-testid': 'onboard-mirror-name' })
   );
+  const mirrorKind = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'onboard-mirror-kind' },
+      el('option', { value: 'sqlite_replica' }, 'SQLite Replica (file://)'),
+      el('option', { value: 'postgres_hub' }, 'Postgres Hub (postgres://)'),
+      el('option', { value: 'transport_bundle' }, 'Transport Bundle (s3://, smb://, https://)')
+    )
+  );
   const mirrorUri = /** @type {HTMLInputElement} */ (
-    el('input', { type: 'text', placeholder: 'postgres://hub.local/mudroom or file:///nas/hub', 'data-testid': 'onboard-mirror-uri' })
+    el('input', {
+      type: 'text',
+      placeholder: 'postgres://hub.local/mudroom or file:///nas/hub',
+      'data-testid': 'onboard-mirror-uri',
+      onInput: () => {
+        const u = mirrorUri.value.trim().toLowerCase();
+        if (u.startsWith('postgres://') || u.startsWith('postgresql://')) mirrorKind.value = 'postgres_hub';
+        else if (u.startsWith('file://') || u.startsWith('/')) mirrorKind.value = 'sqlite_replica';
+        else if (u.includes('://')) mirrorKind.value = 'transport_bundle';
+      },
+    })
   );
   const mirrorEnv = /** @type {HTMLInputElement} */ (
     el('input', { type: 'text', placeholder: 'PGPASSWORD (env var name only)', 'data-testid': 'onboard-mirror-env' })
@@ -167,6 +186,7 @@ export function renderOnboardingView(ctx) {
     { class: 'card col' },
     el('h3', { class: 'card-title' }, '2. Connect Remote Mirror / Hub'),
     el('label', { class: 'field' }, 'Remote Name', mirrorName),
+    el('label', { class: 'field' }, 'Mirror Kind', mirrorKind),
     el('label', { class: 'field' }, 'Remote URI', mirrorUri),
     el('label', { class: 'field' }, 'Auth Env Var Name (optional)', mirrorEnv),
     el(
@@ -180,6 +200,7 @@ export function renderOnboardingView(ctx) {
             await bridge.libraryMirror({
               action: 'add',
               name: mirrorName.value.trim() || 'origin',
+              kind: mirrorKind.value,
               uri: mirrorUri.value.trim(),
               auth_env: mirrorEnv.value.trim() || undefined,
               role: 'read_write_mirror',

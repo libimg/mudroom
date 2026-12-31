@@ -72,7 +72,10 @@ export function renderSettingsView(ctx) {
               type: 'button',
               class: 'btn btn-sm',
               'data-testid': 'settings-theme-btn',
-              onClick: () => store.setTheme(store.theme === 'dark' ? 'light' : 'dark'),
+              onClick: () => {
+                store.setTheme(store.theme === 'dark' ? 'light' : 'dark');
+                rerender();
+              },
             }, `Theme: ${store.theme === 'dark' ? 'Darkroom' : 'Light'}`)
           )
         ),
@@ -95,7 +98,9 @@ export function renderSettingsView(ctx) {
                 });
                 store.settings = { ...store.settings, ...res };
                 tomlArea.value = JSON.stringify(res.config || parsedCfg, null, 2);
-                configStatus.textContent = `Saved=${Boolean(res.saved)} (${res.config_path || 'in-memory'})`;
+                configStatus.textContent = res.saved
+                  ? `Saved to ${res.config_path || 'config.toml'}`
+                  : `Validated (${res.config_path || 'in-memory'})`;
                 rerender();
                 toast('Settings validated & saved', 'ok');
               } catch (err) {
@@ -179,10 +184,14 @@ export function renderSettingsView(ctx) {
       { class: 'card col' },
       el('div', { class: 'card-title' }, 'Keyboard Shortcuts Reference'),
       el(
-        'table',
-        { class: 'data-table' },
-        el('thead', null, el('tr', null, el('th', null, 'Shortcut'), el('th', null, 'Action'))),
-        el('tbody', null, ...shortcuts.map(([k, desc]) => el('tr', null, el('td', { class: 'mono' }, k), el('td', null, desc))))
+        'div',
+        { class: 'table-wrap' },
+        el(
+          'table',
+          { class: 'data-table' },
+          el('thead', null, el('tr', null, el('th', null, 'Shortcut'), el('th', null, 'Action'))),
+          el('tbody', null, ...shortcuts.map(([k, desc]) => el('tr', null, el('td', { class: 'mono' }, k), el('td', null, desc))))
+        )
       )
     )
   );

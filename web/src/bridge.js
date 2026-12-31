@@ -36,7 +36,7 @@ export class TransportBridge {
   }
 
   /**
-   * @param {'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'} method
+   * @param {'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'} method
    * @param {string} path
    * @param {any} [body]
    * @returns {Promise<any>}
@@ -287,12 +287,15 @@ export class TransportBridge {
   editCrop(/** @type {any} */ body) { return this.request('POST', '/api/edit/crop', body); }
   editUndoBatch(/** @type {any} */ body) { return this.request('POST', '/api/edit/undo-batch', body); }
   editPreviewJson(/** @type {any} */ body) {
-    return this.request('POST', '/api/edit/preview', { ...body, format: 'json' });
+    return this.request('POST', '/api/edit/preview', { proxy_only: false, ...body, format: 'json' });
   }
   peopleClusters() { return this.request('GET', '/api/people'); }
-  peopleRename(/** @type {any} */ body) { return this.request('POST', '/api/people/clusters/name', body); }
+  peopleNameCluster(/** @type {any} */ body) { return this.request('POST', '/api/people/clusters/name', body); }
   peopleMerge(/** @type {any} */ body) { return this.request('POST', '/api/people/merge', body); }
   peopleSplit(/** @type {any} */ body) { return this.request('POST', '/api/people/split', body); }
+  peopleRename(/** @type {{ person_id: string, display_name: string, path?: string }} */ body) {
+    return this.request('POST', '/api/people/rename', body);
+  }
   peopleDismiss(/** @type {any} */ body) { return this.request('POST', '/api/people/clusters/dismiss', body); }
   peopleRegion(/** @type {any} */ body) { return this.request('POST', '/api/people/regions', body); }
   peopleConfirm(/** @type {any} */ body) { return this.request('POST', '/api/people/confirm', body); }

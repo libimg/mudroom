@@ -260,6 +260,32 @@ class CdpClient:
         self.sock = ws_connect(ws_url)
         self.mid = 1
         self.events = []
+        self.console_errors = []
+        self.network_failures = []
+        self.allow_409 = False
+
+    def _record_event(self, msg):
+        self.events.append(msg)
+        m = msg.get("method", "")
+        p = msg.get("params", {})
+        if m == "Runtime.exceptionThrown":
+            self.console_errors.append(f"JS exception: {json.dumps(p.get('exceptionDetails', {}))}")
+        elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
+            args_txt = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
+            if not (self.allow_409 and "409" in args_txt):
+                self.console_errors.append(f"console.error: {args_txt}")
+        elif m == "Network.responseReceived":
+            resp = p.get("response", {})
+            status = int(resp.get("status", 0))
+            url = str(resp.get("url", ""))
+            if status >= 400:
+                if self.allow_409 and status == 409 and "/api/catalog/tags" in url:
+                    return
+                self.network_failures.append(f"HTTP {status} {url}")
+        elif m == "Network.loadingFailed":
+            err_txt = str(p.get("errorText", "failed"))
+            if not p.get("canceled"):
+                self.network_failures.append(f"Network.loadingFailed: {err_txt}")
 
     def call(self, method: str, params=None):
         mid = self.mid
@@ -271,14 +297,14 @@ class CdpClient:
                 if "error" in msg:
                     raise RuntimeError(f"CDP {method} error: {msg['error']}")
                 return msg.get("result", {})
-            self.events.append(msg)
+            self._record_event(msg)
 
     def drain(self):
         self.sock.settimeout(0.05)
         try:
             while True:
                 msg = json.loads(ws_recv(self.sock))
-                self.events.append(msg)
+                self._record_event(msg)
         except (TimeoutError, socket.timeout, EOFError):
             pass
         finally:
@@ -300,7 +326,8 @@ class CdpClient:
             if found:
                 return
             time.sleep(0.1)
-        raise RuntimeError(f"Timed out waiting for selector: {selector}")
+        toasts = self.eval_js("Array.from(document.querySelectorAll('.toast')).map(e => e.textContent)")
+        raise RuntimeError(f"Timed out waiting for selector: {selector} (toasts={toasts!r}, net={self.network_failures!r}, err={self.console_errors!r})")
 
     def click(self, selector: str):
         self.wait_for(selector)
@@ -549,6 +576,21 @@ def main():
         cdp.wait_for("#app-main", timeout=10.0)
         time.sleep(1.5)
 
+        # Generate a genuine JPEG fixture via Chrome's canvas encoder alongside the PNGs + XMPs.
+        jpg_b64 = cdp.eval_js("""(() => {
+            const c = document.createElement('canvas');
+            c.width = 240; c.height = 160;
+            const x = c.getContext('2d');
+            const g = x.createLinearGradient(0, 0, 240, 160);
+            g.addColorStop(0, '#e07a5f');
+            g.addColorStop(0.5, '#81b29a');
+            g.addColorStop(1, '#3d405b');
+            x.fillStyle = g;
+            x.fillRect(0, 0, 240, 160);
+            return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+        })()""")
+        (import_src / "IMG_006.jpg").write_bytes(base64.b64decode(jpg_b64))
+
         # 1. Verify PWA manifest, installability, SW, and initial transfer payload < 100 KB
         manifest = cdp.call("Page.getAppManifest")
         install_errs = cdp.call("Page.getInstallabilityErrors").get("installabilityErrors", [])
@@ -603,6 +645,12 @@ def main():
                 time.sleep(0.1)
             if "Imported" not in import_txt:
                 raise RuntimeError(f"onboard-import-btn failed: {import_txt!r}")
+            deadline_pill = time.time() + 6.0
+            while time.time() < deadline_pill:
+                pill_txt = cdp.eval_js("document.getElementById('library-pill')?.textContent || ''")
+                if "4 assets" in pill_txt:
+                    break
+                time.sleep(0.1)
             print(f"  ✓ Onboarding: {import_txt}")
         cdp.snap("01_onboarding_desktop")
 
@@ -704,10 +752,20 @@ def main():
             ins[0].value = 'Place|Japan';
             ins[1].value = 'Place|Japan|Kyoto';
         })()""")
-        cdp.click('[data-testid="tag-reparent-btn"]')
-        cdp.wait_for('[data-testid="catalog-error-banner"]', timeout=6.0)
+        cdp.allow_409 = True
+        try:
+            cdp.click('[data-testid="tag-reparent-btn"]')
+            cdp.wait_for('[data-testid="catalog-error-banner"]', timeout=6.0)
+            cdp.drain()
+        finally:
+            cdp.allow_409 = False
         cdp.eval_js("document.querySelector('[data-testid=\"catalog-error-banner\"] button')?.click(); document.querySelector('[data-testid=\"tag-crud-modal\"]')?.closest('.modal-backdrop')?.click();")
         time.sleep(0.25)
+
+        # Verify all rendered grid thumbnails actually loaded (naturalWidth > 0)
+        broken_thumbs = cdp.eval_js("""Array.from(document.querySelectorAll('[data-testid$="-contact-grid"] img')).filter(i => !i.complete || i.naturalWidth === 0).map(i => i.alt)""")
+        if broken_thumbs:
+            raise RuntimeError(f"Broken thumbnails in Catalog grid: {broken_thumbs}")
 
         # Links tab + Loupe + Compare
         cdp.click('[data-testid="catalog-links-tab-btn"]')
@@ -760,6 +818,10 @@ def main():
         time.sleep(0.4)
         cdp.click('[data-testid="edit-reset-btn"]')
         time.sleep(0.2)
+        cdp.eval_js("document.querySelector('.edit-filmstrip')?.offsetHeight")
+        broken_film = cdp.eval_js("""Array.from(document.querySelectorAll('.edit-filmstrip img')).filter(i => !i.complete || i.naturalWidth === 0).map(i => i.alt)""")
+        if broken_film:
+            raise RuntimeError(f"Broken thumbnails in Edit filmstrip: {broken_film}")
         print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply & undo verified")
 
         # 6. People View: toggle + Add Face Box, drag face box over overlay, confirm/split
@@ -784,9 +846,31 @@ def main():
             cdp.wait_for('[data-testid="people-split-btn"]', timeout=6.0)
             cdp.fill('[data-testid="people-split-name"]', "Bob Split")
             cdp.click('[data-testid="people-split-btn"]')
-            time.sleep(0.4)
+            deadline_sp = time.time() + 6.0
+            while time.time() < deadline_sp:
+                if cdp.eval_js("document.body.innerText.includes('Bob Split')"):
+                    break
+                time.sleep(0.1)
+            cdp.wait_for('[data-testid^="person-rename-btn-"]', timeout=6.0)
+            cdp.eval_js("""(() => {
+                const inp = document.querySelector('[data-testid^="person-name-input-"]');
+                const btn = document.querySelector('[data-testid^="person-rename-btn-"]');
+                if (inp && btn) {
+                    inp.value = 'Bob Renamed';
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    btn.click();
+                }
+            })()""")
+            deadline_rn = time.time() + 5.0
+            while time.time() < deadline_rn:
+                if cdp.eval_js("document.body.innerText.includes('Bob Renamed')"):
+                    break
+                time.sleep(0.1)
+            if not cdp.eval_js("document.body.innerText.includes('Bob Renamed')"):
+                toasts = cdp.eval_js("Array.from(document.querySelectorAll('.toast')).map(e => e.textContent)")
+                raise RuntimeError(f"Person rename did not update UI (toasts={toasts!r}, net={cdp.network_failures!r})")
         cdp.snap("09_people_desktop")
-        print("  ✓ People View: face box draw, person creation & split verified")
+        print("  ✓ People View: face box draw, person creation, split & rename verified")
 
         # 7. Settings View: theme toggle + TOML editor + Library migrate dry run
         cdp.click('[data-testid="nav-settings"]')
@@ -812,42 +896,39 @@ def main():
             {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
         )
         time.sleep(0.3)
-        for view_id in ("io", "catalog", "edit", "people", "settings"):
+        for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
             cdp.click(f'#mobile-nav [data-testid="mobile-nav-{view_id}"]')
             time.sleep(0.3)
             cdp.snap(f"11_mobile_{view_id}")
-            overflow = cdp.eval_js("document.documentElement.scrollWidth > window.innerWidth")
+            overflow = cdp.eval_js("""(() => {
+                if (document.documentElement.scrollWidth > window.innerWidth) return 'document';
+                const bad = Array.from(document.querySelectorAll('#app-main, #app-main .card'))
+                    .find(e => e.scrollWidth > e.clientWidth + 1);
+                return bad ? (bad.className || bad.id || 'element') : null;
+            })()""")
             if overflow:
-                raise RuntimeError(f"Horizontal overflow at 390x844 on view={view_id}")
+                raise RuntimeError(f"Horizontal overflow at 390x844 on view={view_id}: {overflow}")
         min_touch = cdp.eval_js(
             "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"
         )
         if min_touch < 44:
             raise RuntimeError(f"Mobile nav touch target {min_touch}px < 44px")
-        print("  ✓ Mobile 390x844: zero horizontal overflow across all views, touch targets >= 44px")
+        print("  ✓ Mobile 390x844: zero horizontal overflow across all 6 views, touch targets >= 44px")
 
-        # 9. Check zero console/runtime errors & collect V8 JS + CSS coverage
+        # 9. Check zero console/runtime/network errors & collect V8 JS + CSS coverage
         cdp.drain()
         js_scripts = {}
         css_sheets = {}
-        bad_errors = []
         for ev in cdp.events:
             m = ev.get("method", "")
             p = ev.get("params", {})
-            if m == "Debugger.scriptParsed" or m == "Runtime.executionContextCreated":
-                pass
-            elif m == "CSS.styleSheetAdded":
+            if m == "CSS.styleSheetAdded":
                 hdr = p.get("header", {})
                 if hdr.get("sourceURL", "").startswith(base_url):
                     css_sheets[hdr["styleSheetId"]] = hdr.get("length", 0)
-            elif m == "Runtime.exceptionThrown":
-                bad_errors.append(f"JS exception: {json.dumps(p.get('exceptionDetails', {}))}")
-            elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
-                args_txt = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
-                if "409" not in args_txt:
-                    bad_errors.append(f"console.error: {args_txt}")
+        bad_errors = cdp.console_errors + cdp.network_failures
         if bad_errors:
-            raise RuntimeError("Browser errors detected:\n  " + "\n  ".join(bad_errors))
+            raise RuntimeError("Browser/network errors detected:\n  " + "\n  ".join(bad_errors))
 
         js_cov = pre_reload_js_cov + cdp.call("Profiler.takePreciseCoverage").get("result", [])
         css_cov = pre_reload_css_cov + cdp.call("CSS.stopRuleUsageTracking").get("ruleUsage", [])
@@ -862,6 +943,7 @@ def main():
             "errors": 0,
             "coverage": cov,
         }
+        print("  E2E JSON:", json.dumps(report))
         if JSON_OUT:
             pathlib.Path(JSON_OUT).parent.mkdir(parents=True, exist_ok=True)
             pathlib.Path(JSON_OUT).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

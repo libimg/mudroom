@@ -55,8 +55,10 @@ export function renderContactSheetGrid(opts) {
       loading: 'lazy',
       decoding: 'async',
     });
+    const fallbackEl = el('div', { class: 'tile-fallback', hidden: true }, 'No preview');
     img.addEventListener('error', () => {
       img.hidden = true;
+      fallbackEl.hidden = false;
     });
 
     const onlineCount = (asset.locations || []).filter((/** @type {any} */ l) => l.present).length;
@@ -110,6 +112,7 @@ export function renderContactSheetGrid(opts) {
         'div',
         { class: 'tile-media' },
         img,
+        fallbackEl,
         el(
           'span',
           {
@@ -118,7 +121,7 @@ export function renderContactSheetGrid(opts) {
           },
           onlineCount > 0 ? 'Online' : 'Offline'
         ),
-        flag !== 'unflagged'
+        flag === 'pick' || flag === 'reject'
           ? el(
               'span',
               {
@@ -302,7 +305,7 @@ export function renderLoupeDetailView(opts) {
             width: `${(rect.w || 0.15) * 100}%`,
             height: `${(rect.h || 0.15) * 100}%`,
           },
-          'data-testid': `face-box-${reg.region_id || 'r'}`,
+          'data-testid': `face-box-${reg.id || reg.region_id || 'r'}`,
         },
         el(
           'div',
@@ -422,6 +425,19 @@ export function renderLoupeDetailView(opts) {
     }
     if (onImagePainted) onImagePainted(canvas, img);
   };
+  img.onerror = () => {
+    canvas.width = 480;
+    canvas.height = 240;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#07090d';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '13px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Preview unavailable for this item', canvas.width / 2, canvas.height / 2);
+    }
+  };
   img.src = imgUrl;
 
   const toolbar = el(
@@ -482,19 +498,33 @@ export function renderLoupeDetailView(opts) {
  */
 export function renderCompareView(opts) {
   const { leftAsset, rightAsset, bridge, leftLabel = 'Reference', rightLabel = 'Candidate', onClose } = opts;
-  const pane = (/** @type {any} */ a, /** @type {string} */ lbl) =>
-    el(
+  const pane = (/** @type {any} */ a, /** @type {string} */ lbl) => {
+    if (!a) {
+      return el(
+        'div',
+        { class: 'card col' },
+        el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono' }, 'None')),
+        el('div', { class: 'muted' }, 'Select a second asset to compare.')
+      );
+    }
+    const cImg = el('img', {
+      src: bridge.mediaUrl('preview', a.asset_id),
+      alt: a.primary_filename || a.asset_id,
+      style: { width: '100%', maxHeight: '340px', objectFit: 'contain', background: '#07090d', borderRadius: '6px' },
+    });
+    const cFb = el('div', { class: 'muted', hidden: true }, 'Preview unavailable');
+    cImg.addEventListener('error', () => {
+      cImg.hidden = true;
+      cFb.hidden = false;
+    });
+    return el(
       'div',
       { class: 'card col' },
-      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono' }, a ? a.primary_filename || a.short_id : 'None')),
-      a
-        ? el('img', {
-            src: bridge.mediaUrl('preview', a.asset_id),
-            alt: a.primary_filename || a.asset_id,
-            style: { width: '100%', maxHeight: '340px', objectFit: 'contain', background: '#07090d', borderRadius: '6px' },
-          })
-        : el('div', { class: 'muted' }, 'Select a second asset to compare.')
+      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono' }, a.primary_filename || a.short_id)),
+      cImg,
+      cFb
     );
+  };
 
   return el(
     'div',

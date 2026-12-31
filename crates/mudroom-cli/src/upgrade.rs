@@ -1193,7 +1193,7 @@ fn copy_dir_regular_files(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn collect_sorted_bundle_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_sorted_bundle_files(cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -1203,12 +1203,11 @@ fn collect_sorted_bundle_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) 
             bail!("refusing symlink inside UI bundle '{}'", path.display());
         }
         if meta.is_dir() {
-            collect_sorted_bundle_files(root, &path, out)?;
+            collect_sorted_bundle_files(&path, out)?;
         } else if meta.is_file() {
             out.push(path);
         }
     }
-    let _ = root;
     Ok(())
 }
 
@@ -1219,7 +1218,7 @@ fn stage_web_bundle_with_cache_hash(src_web: &Path, dst_web: &Path) -> Result<()
         return Ok(());
     }
     let mut files = Vec::new();
-    collect_sorted_bundle_files(dst_web, dst_web, &mut files)?;
+    collect_sorted_bundle_files(dst_web, &mut files)?;
     let mut hasher = Sha256::new();
     for fp in files {
         let rel = fp.strip_prefix(dst_web).unwrap_or(&fp);
@@ -1447,6 +1446,14 @@ fn has_wasm_pwa_toolchain() -> bool {
 
 fn install_head_ui_bundle(src_dir: &Path, install_dir: &Path, json: bool) -> Result<()> {
     let web_src = src_dir.join("web");
+    if let Ok(meta) = fs::symlink_metadata(&web_src)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing symlinked web UI directory '{}'",
+            web_src.display()
+        );
+    }
     if web_src.is_dir() && is_valid_ui_bundle(&web_src, UiBundleKind::Web)? {
         let tmp_web = TempDir::new().context("create temp web UI staging dir")?;
         let staged_web = tmp_web.path().join("web");
@@ -2526,15 +2533,16 @@ mod tests {
         fs::write(src_repo.join("web/src/app.js"), "export const h = 1;\n").unwrap();
         fs::write(
             src_repo.join("web/sw.js"),
-            "const CACHE_NAME = 'mudroom-web-shell-dev';\n",
+            "const CACHE_NAME = 'mudroom-web-shell-dev';\nconst keep = key.startsWith('mudroom-web-shell-');\n",
         )
         .unwrap();
         install_head_ui_bundle(&src_repo, &install_dir, true).unwrap();
         let sw_installed = fs::read_to_string(installed_web.join("sw.js")).unwrap();
         assert!(
             sw_installed.contains("mudroom-web-shell-")
-                && !sw_installed.contains("mudroom-web-shell-dev"),
-            "expected hashed cache name in {sw_installed}"
+                && !sw_installed.contains("mudroom-web-shell-dev")
+                && sw_installed.contains("key.startsWith('mudroom-web-shell-')"),
+            "expected hashed cache name and intact prefix check in {sw_installed}"
         );
     }
 }

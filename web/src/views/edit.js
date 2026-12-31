@@ -124,6 +124,7 @@ export function renderEditView(ctx) {
       const bRes = await bridge.listEditBatches();
       store.editBatches = bRes.batches || [];
       await refreshCatalog();
+      rerender();
       toast(
         dryRun
           ? `Dry run: ${res.plan?.targets?.length ?? 0} targets`
@@ -378,8 +379,14 @@ export function renderEditView(ctx) {
         },
       }, 'Reset')
     ),
-    ...assets.slice(0, 60).map((a) =>
-      el(
+    ...assets.slice(0, 60).map((a) => {
+      const fImg = el('img', { src: bridge.mediaUrl('thumb', a.asset_id), alt: a.primary_filename || a.short_id, loading: 'lazy' });
+      const fFb = el('span', { class: 'muted', style: { fontSize: '10px' }, hidden: true }, 'No preview');
+      fImg.addEventListener('error', () => {
+        fImg.hidden = true;
+        fFb.hidden = false;
+      });
+      return el(
         'div',
         {
           class: `filmstrip-item ${a.asset_id === active?.asset_id ? 'active' : ''}`,
@@ -388,9 +395,10 @@ export function renderEditView(ctx) {
             rerender();
           },
         },
-        el('img', { src: bridge.mediaUrl('thumb', a.asset_id), alt: a.primary_filename || a.short_id, loading: 'lazy' })
-      )
-    )
+        fImg,
+        fFb
+      );
+    })
   );
 
   if (store.breakpoint === 'mobile') {

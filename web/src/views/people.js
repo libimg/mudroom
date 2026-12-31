@@ -1,10 +1,11 @@
 // @ts-check
-import { el, toast } from '../dom.js';
+import { el, plural, toast } from '../dom.js';
 import { renderLoupeDetailView } from '../loupe.js';
 
 let addFaceMode = false;
 /** @type {string | null} */
 let selectedPersonId = null;
+let assignPersonIdDraft = '';
 /** @type {Record<string, any[]>} */
 const localRegions = {};
 
@@ -60,7 +61,7 @@ export function renderPeopleView(ctx) {
         'div',
         { class: 'row-between' },
         el('strong', null, p.person.display_name),
-        el('span', { class: 'badge badge-accent' }, `${p.asset_count} photos · ${p.region_count} faces`)
+        el('span', { class: 'badge badge-accent' }, `${plural(p.asset_count, 'photo')} \u00b7 ${plural(p.region_count, 'face')}`)
       ),
       el(
         'div',
@@ -73,16 +74,19 @@ export function renderPeopleView(ctx) {
             class: 'btn btn-sm',
             'data-testid': `person-rename-btn-${pid}`,
             onClick: async () => {
+              const nextName = renameIn.value.trim();
+              if (!nextName) {
+                toast('Enter a display name', 'warn');
+                return;
+              }
               try {
-                const res = await bridge.peopleRegion({
-                  asset_id: active?.asset_id || '',
-                  region_id: `rename-${pid}`,
-                  rect: { x: 0.4, y: 0.4, w: 0.2, h: 0.2 },
+                const res = await bridge.peopleRename({
                   person_id: pid,
-                  display_name: renameIn.value.trim(),
+                  display_name: nextName,
                 });
                 store.peopleOverview = res.overview || store.peopleOverview;
                 await refreshCatalog();
+                rerender();
                 toast('Person renamed', 'ok');
               } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
             },
@@ -119,13 +123,14 @@ export function renderPeopleView(ctx) {
             'data-testid': `cluster-name-btn-${cid}`,
             onClick: async () => {
               try {
-                const res = await bridge.peopleRename({
+                const res = await bridge.peopleNameCluster({
                   cluster_id: cid,
                   person_id: `p-${String(cid).replace(/[^a-zA-Z0-9_-]/g, '')}`,
                   display_name: nameIn.value.trim(),
                 });
                 store.peopleOverview = res.overview || store.peopleOverview;
                 await refreshCatalog();
+                rerender();
                 toast('Cluster named', 'ok');
               } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
             },
@@ -154,7 +159,17 @@ export function renderPeopleView(ctx) {
   });
 
   const splitNameIn = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Split to new person name...', 'data-testid': 'people-split-name' }));
-  const assignPersonIn = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Person ID (optional for + Add Face)', 'data-testid': 'people-region-person-id' }));
+  const assignPersonIn = /** @type {HTMLInputElement} */ (
+    el('input', {
+      type: 'text',
+      value: assignPersonIdDraft,
+      placeholder: 'Person ID (optional)',
+      'data-testid': 'people-region-person-id',
+      onInput: () => {
+        assignPersonIdDraft = assignPersonIn.value;
+      },
+    })
+  );
 
   const loupeSection = active
     ? el(
@@ -193,7 +208,7 @@ export function renderPeopleView(ctx) {
             try {
               const pid = reg.subject?.Named || assignPersonIn.value.trim() || people[0]?.person?.id;
               if (!pid) throw new Error('Specify or create a person before confirming');
-              const res = await bridge.peopleConfirm({ asset_id: active.asset_id, region_id: reg.region_id, person_id: pid });
+              const res = await bridge.peopleConfirm({ asset_id: active.asset_id, region_id: reg.id || reg.region_id, person_id: pid });
               store.peopleOverview = res.overview || store.peopleOverview;
               const det = await bridge.assetDetail(active.asset_id);
               store.assetDetails[active.asset_id] = det;
@@ -203,7 +218,7 @@ export function renderPeopleView(ctx) {
           },
           onRejectRegion: async (reg) => {
             try {
-              const res = await bridge.peopleReject({ asset_id: active.asset_id, region_id: reg.region_id, reason: 'not-a-face' });
+              const res = await bridge.peopleReject({ asset_id: active.asset_id, region_id: reg.id || reg.region_id, reason: 'not-a-face' });
               store.peopleOverview = res.overview || store.peopleOverview;
               const det = await bridge.assetDetail(active.asset_id);
               store.assetDetails[active.asset_id] = det;
@@ -264,6 +279,7 @@ export function renderPeopleView(ctx) {
                     const res = await bridge.peopleMerge({ source_person_id: mergeSrc.value, target_person_id: mergeDst.value });
                     store.peopleOverview = res.overview || store.peopleOverview;
                     await refreshCatalog();
+                    rerender();
                     toast('Merged people', 'ok');
                   } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
                 },
@@ -286,16 +302,25 @@ export function renderPeopleView(ctx) {
               'data-testid': 'people-split-btn',
               onClick: async () => {
                 if (!active || !faceRegions.length) return;
+                const srcPid =
+                  selectedPersonId ||
+                  (faceRegions[0].subject?.Named ? String(faceRegions[0].subject.Named) : '') ||
+                  people[0]?.person?.id;
+                if (!srcPid) {
+                  toast('Select or create a named person to split from', 'warn');
+                  return;
+                }
                 try {
                   const dname = splitNameIn.value.trim() || 'Split Person';
                   const res = await bridge.peopleSplit({
-                    source_person_id: selectedPersonId || people[0]?.person?.id || 'person-1',
+                    source_person_id: srcPid,
                     target_person_id: `p-split-${Date.now()}`,
                     target_display_name: dname,
-                    regions: [{ asset_id: active.asset_id, region_id: faceRegions[0].region_id }],
+                    regions: [{ asset_id: active.asset_id, region_id: faceRegions[0].id || faceRegions[0].region_id }],
                   });
                   store.peopleOverview = res.overview || store.peopleOverview;
                   await refreshCatalog();
+                  rerender();
                   toast('Split face to new person', 'ok');
                 } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
               },

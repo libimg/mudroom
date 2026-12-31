@@ -438,7 +438,11 @@ git -C "${REMOTE_GIT}" config user.name "Mudroom Test"
 git -C "${REMOTE_GIT}" config user.email "test@example.com"
 printf '[workspace]\nmembers = []\n' > "${REMOTE_GIT}/Cargo.toml"
 printf 'target/\n' > "${REMOTE_GIT}/.gitignore"
-git -C "${REMOTE_GIT}" add Cargo.toml .gitignore
+mkdir -p "${REMOTE_GIT}/web/src"
+printf '<!doctype html><html><body>Mudroom</body></html>\n' > "${REMOTE_GIT}/web/index.html"
+printf 'export const boot = () => {};\n' > "${REMOTE_GIT}/web/src/app.js"
+printf "const CACHE_NAME = 'mudroom-web-shell-dev';\nconst keep = k => k.startsWith('mudroom-web-shell-');\n" > "${REMOTE_GIT}/web/sw.js"
+git -C "${REMOTE_GIT}" add Cargo.toml .gitignore web/index.html web/src/app.js web/sw.js
 git -C "${REMOTE_GIT}" commit -q -m "commit 1"
 COMMIT_1="$(git -C "${REMOTE_GIT}" rev-parse HEAD)"
 
@@ -526,10 +530,14 @@ env -u CARGO_HOME -u RUSTUP_HOME -u CARGO_TARGET_DIR -u MUDROOM_CHANNEL -u MUDRO
   --no-modify-path --skip-deps
 
 [[ "$(git -C "${HEAD_SRC}" rev-parse HEAD)" == "${COMMIT_2}" ]] || fail "--head did not fast-forward to commit 2"
-python3 - "${HEAD_XDG}/mudroom/install.json" "${COMMIT_2}" <<'PY'
-import json, pathlib, sys
+python3 - "${HEAD_XDG}/mudroom/install.json" "${COMMIT_2}" "${HEAD_HOME}/.local/share/mudroom/web/sw.js" <<'PY'
+import json, pathlib, re, sys
 rcpt = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert rcpt["channel"] == "head" and rcpt["commit"] == sys.argv[2], rcpt
+sw_txt = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+assert re.search(r"mudroom-web-shell-[0-9a-f]{16}", sw_txt), sw_txt
+assert "mudroom-web-shell-dev" not in sw_txt, sw_txt
+assert "k.startsWith('mudroom-web-shell-')" in sw_txt, sw_txt
 PY
 pass "local file:// git --head --dry-run, checkout, fast-forward update, and mud upgrade --status --json"
 
