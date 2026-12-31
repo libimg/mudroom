@@ -500,41 +500,53 @@ pub fn encode_linear_frame(
                 )
                 .map_err(|e| CatalogError::Io(format!("encode JPEG: {e}")));
             }
-            if let Some(xmp) = xmp_bytes
-                && xmp.len() + 29 + 2 <= u16::MAX as usize
-            {
-                let rgb_spec = ImageSpec::new(frame.width, frame.height, PixelFormat::RGB8)
-                    .map_err(|e| CatalogError::Io(format!("build RGB8 spec: {e}")))?;
-                let clean_spec =
-                    libimg_codec::apply_metadata_policy(&rgb_spec, metadata_policy, budget)
-                        .map_err(|e| CatalogError::Io(format!("apply metadata policy: {e}")))?;
-                let mut rgb_bytes = Vec::with_capacity(frame.rgba_f32.len() * 3);
-                for px in decoded.data.as_chunks::<4>().0 {
-                    rgb_bytes.extend_from_slice(&px[..3]);
-                }
-                let opts = libimg_codec::jpeg_codec::JpegEncodeOptions {
-                    quality,
-                    ..Default::default()
+            if let Some(xmp) = xmp_bytes {
+                let scrubbed_xmp = if metadata_policy == MetadataPolicy::KeepAll {
+                    Some(xmp.to_vec())
+                } else {
+                    libimg_core::scrub_xmp(xmp, metadata_policy, budget)
+                        .map_err(|e| CatalogError::Io(format!("scrub XMP: {e}")))?
                 };
-                let jpeg = libimg_codec::jpeg_codec::encode_jpeg_with_budget(
-                    &clean_spec,
-                    &rgb_bytes,
-                    opts,
-                    None,
-                    budget,
-                )
-                .map_err(|e| CatalogError::Io(format!("encode JPEG: {e}")))?;
-                if jpeg.starts_with(&[0xFF, 0xD8]) {
-                    const XMP_HDR: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-                    let seg_len = (2 + XMP_HDR.len() + xmp.len()) as u16;
-                    let mut out = Vec::with_capacity(jpeg.len() + 2 + seg_len as usize);
-                    out.extend_from_slice(&jpeg[..2]);
-                    out.extend_from_slice(&[0xFF, 0xE1]);
-                    out.extend_from_slice(&seg_len.to_be_bytes());
-                    out.extend_from_slice(XMP_HDR);
-                    out.extend_from_slice(xmp);
-                    out.extend_from_slice(&jpeg[2..]);
-                    return Ok(out);
+                if scrubbed_xmp
+                    .as_deref()
+                    .is_none_or(|x| x.len() + 29 + 2 <= u16::MAX as usize)
+                {
+                    let rgb_spec = ImageSpec::new(frame.width, frame.height, PixelFormat::RGB8)
+                        .map_err(|e| CatalogError::Io(format!("build RGB8 spec: {e}")))?;
+                    let clean_spec =
+                        libimg_codec::apply_metadata_policy(&rgb_spec, metadata_policy, budget)
+                            .map_err(|e| CatalogError::Io(format!("apply metadata policy: {e}")))?;
+                    let mut rgb_bytes = Vec::with_capacity(frame.rgba_f32.len() * 3);
+                    for px in decoded.data.as_chunks::<4>().0 {
+                        rgb_bytes.extend_from_slice(&px[..3]);
+                    }
+                    let opts = libimg_codec::jpeg_codec::JpegEncodeOptions {
+                        quality,
+                        ..Default::default()
+                    };
+                    let jpeg = libimg_codec::jpeg_codec::encode_jpeg_with_budget(
+                        &clean_spec,
+                        &rgb_bytes,
+                        opts,
+                        None,
+                        budget,
+                    )
+                    .map_err(|e| CatalogError::Io(format!("encode JPEG: {e}")))?;
+                    let Some(ref cx) = scrubbed_xmp else {
+                        return Ok(jpeg);
+                    };
+                    if jpeg.starts_with(&[0xFF, 0xD8]) {
+                        const XMP_HDR: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+                        let seg_len = (2 + XMP_HDR.len() + cx.len()) as u16;
+                        let mut out = Vec::with_capacity(jpeg.len() + 2 + seg_len as usize);
+                        out.extend_from_slice(&jpeg[..2]);
+                        out.extend_from_slice(&[0xFF, 0xE1]);
+                        out.extend_from_slice(&seg_len.to_be_bytes());
+                        out.extend_from_slice(XMP_HDR);
+                        out.extend_from_slice(cx);
+                        out.extend_from_slice(&jpeg[2..]);
+                        return Ok(out);
+                    }
                 }
             }
             encode_format_with_policy_and_xmp(
