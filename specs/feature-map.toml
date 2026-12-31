@@ -1551,7 +1551,7 @@ l3_e2e = ["verifiers/test_ui_e2e.sh"]
 
 [[feature]]
 id = "ui.people_panel"
-title = "People & Face Clustering View (named person strip, cluster strip, SVG bounding-box editor, rename/merge/split/dismiss)"
+title = "People & Face Clustering View (named person strip, cluster strip, face bounding-box editor, rename/merge/split/dismiss)"
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
@@ -1563,7 +1563,7 @@ paths = [
   "web/src/bridge.js",
 ]
 owner_ref = "web"
-notes = "People & Face Clustering UI with SVG normalized face-region overlay, click-drag box creation, cluster naming, merge, split, and dismiss implemented in web/src/views/people.js."
+notes = "People & Face Clustering UI with CSS-positioned normalized face-region overlay, click-drag box creation, cluster naming, merge, split, and dismiss implemented in web/src/views/people.js."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-catalog/tests/people_tests.rs"]
 l2_ui = ["verifiers/test_ui_e2e.sh"]
