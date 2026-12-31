@@ -63,7 +63,8 @@ export function renderSettingsView(ctx) {
         { class: 'grid-2' },
         InstrumentPanel(
           {
-            title: 'Configuration (.mudroom.toml)',
+            title: 'Configuration',
+            subtitle: '.mudroom.toml',
             right: el('button', {
               type: 'button',
               class: 'btn btn-sm',

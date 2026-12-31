@@ -9,17 +9,32 @@ const store = new AppStore();
 /** @type {Record<string, any>} */
 const viewModules = {};
 
+/** @type {Map<string, Promise<void>>} */
+const stylePromises = new Map();
+
 /** @param {string} href */
 function ensureStylesheet(href) {
-  if (document.querySelector(`link[href="${href}"]`)) return Promise.resolve();
-  return new Promise((resolve) => {
+  const cached = stylePromises.get(href);
+  if (cached) return cached;
+  if (document.querySelector(`link[href="${href}"]`)) {
+    const ok = Promise.resolve();
+    stylePromises.set(href, ok);
+    return ok;
+  }
+  const p = new Promise((resolve) => {
     const link = document.createElement('link');
     link.rel = 'stylesheet';
     link.href = href;
     link.onload = () => resolve(undefined);
-    link.onerror = () => resolve(undefined);
+    link.onerror = () => {
+      stylePromises.delete(href);
+      link.remove();
+      resolve(undefined);
+    };
     document.head.appendChild(link);
   });
+  stylePromises.set(href, p);
+  return p;
 }
 
 /** @param {import('./state.js').ViewId} id */

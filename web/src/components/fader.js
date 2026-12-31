@@ -1,11 +1,13 @@
 // @ts-check
 import { el } from '../dom.js';
+import { icon } from '../icons.js';
 
 /**
  * @typedef {{
  *   key: string,
  *   label: string,
  *   short?: string,
+ *   group?: 'wb' | 'tone' | 'presence' | 'crop',
  *   min: number,
  *   max: number,
  *   step: number,
@@ -16,7 +18,40 @@ import { el } from '../dom.js';
  */
 
 /**
- * Precision milled hardware fader (OP-1 Field / Darkroom / Halide aesthetic).
+ * Unified icon+label instrument switcher bar (lazy-loaded with Edit).
+ * @param {{
+ *   items: { id: string, label: string, icon: string, count?: number, testId?: string }[],
+ *   value: string,
+ *   onSelect: (id: string) => void,
+ *   ariaLabel?: string,
+ * }} opts
+ * @returns {HTMLElement}
+ */
+export function ToolTabBar(opts) {
+  const { items, value, onSelect, ariaLabel = 'Tools' } = opts;
+  return el(
+    'div',
+    { class: 'edit-tool-bar', role: 'tablist', 'aria-label': ariaLabel },
+    ...items.map((t) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          class: `edit-tool-btn ${value === t.id ? 'is-active' : ''}`,
+          'aria-selected': value === t.id ? 'true' : 'false',
+          'data-testid': t.testId || undefined,
+          onClick: () => onSelect(t.id),
+        },
+        icon(t.icon, 14),
+        el('span', null, t.count ? `${t.label} ${t.count}` : t.label)
+      )
+    )
+  );
+}
+
+/**
+ * Precision milled hardware fader (Darkroom / Halide aesthetic).
  * Supports 0ms client scrubbing, bipolar center detent fill, spectral color ramps,
  * millimeter ruler ticks, keyboard arrows, and double-click/dot reset.
  * @param {{
@@ -47,8 +82,8 @@ export function HardwareFader(opts) {
 
   const syncVisual = (/** @type {number} */ nextVal) => {
     const curPct = toPct(nextVal);
-    const fillStart = kind === 'bipolar' ? Math.min(originPct, curPct) : 0;
-    const fillEnd = kind === 'bipolar' ? Math.max(originPct, curPct) : curPct;
+    const fillStart = Math.min(originPct, curPct);
+    const fillEnd = Math.max(originPct, curPct);
     wrap.style.setProperty('--cur-pct', `${curPct.toFixed(2)}%`);
     wrap.style.setProperty('--origin-pct', `${originPct.toFixed(2)}%`);
     wrap.style.setProperty('--fill-start', `${fillStart.toFixed(2)}%`);
@@ -58,7 +93,17 @@ export function HardwareFader(opts) {
     valSpan.textContent = fmt(nextVal);
   };
 
-  const range = /** @type {HTMLInputElement} */ (
+  /** @type {HTMLInputElement} */
+  let range;
+  const triggerReset = () => {
+    range.value = String(defVal);
+    syncVisual(defVal);
+    onInput(defVal);
+    if (onReset) onReset(defVal);
+    else if (onChange) onChange();
+  };
+
+  range = /** @type {HTMLInputElement} */ (
     el('input', {
       type: 'range',
       class: 'pro-slider-input',
@@ -76,23 +121,9 @@ export function HardwareFader(opts) {
       onChange: () => {
         if (onChange) onChange();
       },
-      onDblClick: () => {
-        range.value = String(defVal);
-        syncVisual(defVal);
-        onInput(defVal);
-        if (onReset) onReset(defVal);
-        else if (onChange) onChange();
-      },
+      onDblClick: triggerReset,
     })
   );
-
-  const triggerReset = () => {
-    range.value = String(defVal);
-    syncVisual(defVal);
-    onInput(defVal);
-    if (onReset) onReset(defVal);
-    else if (onChange) onChange();
-  };
 
   const resetDot = el('button', {
     type: 'button',
@@ -109,11 +140,11 @@ export function HardwareFader(opts) {
     valSpan
   );
 
+  const isRamp = kind === 'temp' || kind === 'tint' || kind === 'sat';
   const track = el(
     'div',
     { class: 'pro-slider-track' },
-    kind === 'temp' || kind === 'tint' || kind === 'sat' ? el('div', { class: 'pro-slider-ramp' }) : null,
-    el('div', { class: 'pro-slider-fill' }),
+    isRamp ? el('div', { class: 'pro-slider-ramp' }) : el('div', { class: 'pro-slider-fill' }),
     min < defVal && defVal < max ? el('div', { class: 'pro-slider-origin' }) : null,
     el('div', { class: 'pro-slider-thumb' })
   );

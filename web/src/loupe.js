@@ -259,6 +259,7 @@ export function drawRgbHistogram(canvas, source, serverBins = null) {
  *   beforeAfter?: boolean,
  *   showClipping?: boolean,
  *   showCrop?: boolean,
+ *   cropAspect?: string,
  *   showFaces?: boolean,
  *   addFaceMode?: boolean,
  *   delta?: any,
@@ -284,6 +285,7 @@ export function renderLoupeDetailView(opts) {
     beforeAfter = false,
     showClipping = false,
     showCrop = false,
+    cropAspect = 'free',
     showFaces = true,
     addFaceMode = false,
     delta = null,
@@ -448,20 +450,50 @@ export function renderLoupeDetailView(opts) {
         ctx.strokeRect(4, 4, cw - 8, ch - 8);
       }
       if (showCrop) {
+        let gx = 0;
+        let gy = 0;
+        let gw = cw;
+        let gh = ch;
+        const parts = cropAspect && cropAspect !== 'free' ? cropAspect.split(':').map(Number) : [];
+        if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+          const targetR = parts[0] / parts[1];
+          const curR = cw / Math.max(1, ch);
+          if (curR > targetR) {
+            gw = Math.round(ch * targetR);
+            gx = Math.round((cw - gw) / 2);
+          } else {
+            gh = Math.round(cw / targetR);
+            gy = Math.round((ch - gh) / 2);
+          }
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+          if (gx > 0) {
+            ctx.fillRect(0, 0, gx, ch);
+            ctx.fillRect(gx + gw, 0, cw - gx - gw, ch);
+          }
+          if (gy > 0) {
+            ctx.fillRect(0, 0, cw, gy);
+            ctx.fillRect(0, gy + gh, cw, ch - gy - gh);
+          }
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.82)';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(gx + 0.5, gy + 0.5, gw - 1, gh - 1);
+        }
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
         ctx.lineWidth = 1;
         for (const frac of [1 / 3, 2 / 3]) {
           ctx.beginPath();
-          ctx.moveTo(cw * frac, 0);
-          ctx.lineTo(cw * frac, ch);
+          ctx.moveTo(gx + gw * frac, gy);
+          ctx.lineTo(gx + gw * frac, gy + gh);
           ctx.stroke();
           ctx.beginPath();
-          ctx.moveTo(0, ch * frac);
-          ctx.lineTo(cw, ch * frac);
+          ctx.moveTo(gx, gy + gh * frac);
+          ctx.lineTo(gx + gw, gy + gh * frac);
           ctx.stroke();
         }
       }
     }
+    canvas.style.filter = '';
+    canvas.style.transform = '';
     if (onImagePainted) onImagePainted(canvas, img);
   };
   img.onerror = () => {
@@ -510,10 +542,14 @@ export function renderLoupeDetailView(opts) {
       ),
       onClose
         ? el(
-            'button',
-            { type: 'button', class: 'hud-pill hud-btn', title: 'Back to contact sheet (G)', onClick: onClose },
-            icon('grid', 13),
-            el('span', null, 'Grid')
+            'div',
+            { class: 'hud-pill hud-seg' },
+            el(
+              'button',
+              { type: 'button', class: 'hud-btn', title: 'Back to contact sheet (G)', onClick: onClose },
+              icon('grid', 13),
+              el('span', null, 'Grid')
+            )
           )
         : null
     )
@@ -628,7 +664,7 @@ export function renderCompareView(opts) {
     { class: 'compare-shell col', 'data-testid': 'compare-view' },
     el(
       'div',
-      { class: 'loupe-bar' },
+      { class: 'stage-bar row-between' },
       el('strong', null, '2-Up Compare'),
       onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, icon('grid', 13), el('span', null, 'Grid')) : null
     ),

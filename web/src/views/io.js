@@ -170,11 +170,7 @@ function renderLocationsSubtab(ctx) {
       el(
         'td',
         null,
-        el(
-          'span',
-          { class: `status-chip ${reach === 'online' ? 'status-ok' : 'status-warn'}` },
-          reach
-        ),
+        StatusBadge({ text: reach, tone: reach === 'online' ? 'ok' : 'warn' }),
         el('div', { class: 'muted num', style: { fontSize: '11px' } }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
       ),
       el(
@@ -444,7 +440,7 @@ function renderWatchersSubtab(ctx) {
       { 'data-testid': `watcher-row-${w.id}` },
       el('td', null, el('strong', null, w.name), el('div', { class: 'muted mono' }, w.id)),
       el('td', null, `${w.trigger_mode} / ${w.filter_mode}`),
-      el('td', null, el('span', { class: `status-chip ${w.enabled ? 'status-ok' : 'status-muted'}` }, w.enabled ? 'Enabled' : 'Paused')),
+      el('td', null, StatusBadge({ text: w.enabled ? 'Enabled' : 'Paused', tone: w.enabled ? 'ok' : 'muted' })),
       el(
         'td',
         null,
@@ -883,7 +879,7 @@ function renderReposSubtab(ctx) {
       el('td', null, el('strong', null, r.remote_name), el('div', { class: 'muted mono' }, r.redacted_uri)),
       el('td', null, r.role),
       el('td', null, `+${r.ahead_events ?? 0} / -${r.behind_events ?? 0}`),
-      el('td', null, el('span', { class: `status-chip ${r.health === 'synced' ? 'status-ok' : 'status-warn'}` }, r.health || 'unknown')),
+      el('td', null, StatusBadge({ text: r.health || 'unknown', tone: r.health === 'synced' ? 'ok' : 'warn' })),
       el(
         'td',
         null,

@@ -104,39 +104,6 @@ export function StatusBadge(opts) {
 }
 
 /**
- * Unified icon+label instrument switcher bar.
- * @param {{
- *   items: { id: string, label: string, icon: string, count?: number, testId?: string }[],
- *   value: string,
- *   onSelect: (id: string) => void,
- *   ariaLabel?: string,
- * }} opts
- * @returns {HTMLElement}
- */
-export function ToolTabBar(opts) {
-  const { items, value, onSelect, ariaLabel = 'Tools' } = opts;
-  return el(
-    'div',
-    { class: 'edit-tool-bar', role: 'tablist', 'aria-label': ariaLabel },
-    ...items.map((t) =>
-      el(
-        'button',
-        {
-          type: 'button',
-          role: 'tab',
-          class: `edit-tool-btn ${value === t.id ? 'is-active' : ''}`,
-          'aria-selected': value === t.id ? 'true' : 'false',
-          'data-testid': t.testId || undefined,
-          onClick: () => onSelect(t.id),
-        },
-        icon(t.icon, 14),
-        el('span', null, t.count ? `${t.label} (${t.count})` : t.label)
-      )
-    )
-  );
-}
-
-/**
  * Unified labeled field row.
  * @param {string} label
  * @param {HTMLElement} control

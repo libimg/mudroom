@@ -2,8 +2,8 @@
 import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
 import { INITIAL_EDIT_DELTA } from '../state.js';
-import { FieldRow, SegmentedBar, StatusBadge, ToolTabBar } from '../components/index.js';
-import { HardwareFader } from '../components/fader.js';
+import { FieldRow, SegmentedBar, StatusBadge } from '../components/index.js';
+import { HardwareFader, ToolTabBar } from '../components/fader.js';
 import { drawRgbHistogram, renderLoupeDetailView } from '../loupe.js';
 
 /** @type {string | null} */
@@ -12,10 +12,10 @@ let activePreviewAssetId = null;
 let activePreviewUrl = null;
 /** @type {number[] | null} */
 let activeServerHistogram = null;
-/** @type {{ ev_delta: number, contrast: number, saturation: number }} */
-let bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
-/** @type {{ ev_delta: number, contrast: number, saturation: number }} */
-let serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
+/** @type {{ ev_delta: number, contrast: number, saturation: number, rotation_deg: number }} */
+let bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
+/** @type {{ ev_delta: number, contrast: number, saturation: number, rotation_deg: number }} */
+let serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
 /** @type {string | null} */
 let heldSpeedKey = null;
 /** @type {string | null} */
@@ -45,20 +45,7 @@ const fmtKelvin = (v) => `${Math.round(v)}K`;
 /** @param {number} v */
 const fmtDeg = (v) => `${v > 0.05 ? '+' : ''}${v.toFixed(1)}°`;
 
-/**
- * @typedef {{
- *   key: string,
- *   label: string,
- *   short: string,
- *   group: 'wb' | 'tone' | 'presence' | 'crop',
- *   min: number,
- *   max: number,
- *   step: number,
- *   defVal: number,
- *   kind: 'bipolar' | 'temp' | 'tint' | 'sat',
- *   fmt: (v: number) => string,
- * }} ParamSpec
- */
+/** @typedef {import('../components/fader.js').FaderSpec} ParamSpec */
 
 /** @type {ParamSpec[]} */
 const ADJUST_PARAMS = [
@@ -90,11 +77,11 @@ const ANGLE_PARAM = {
 };
 
 const LOOK_PRESETS = [
-  { id: 'natural-p3', name: 'Natural', colors: ['#788392', '#b8b2a6', '#d9d3c7'] },
-  { id: 'portra-warm', name: 'Portra Warm', colors: ['#c88d65', '#e4c29f', '#6d7b6b'] },
-  { id: 'cinestill-cool', name: 'Cinestill', colors: ['#3c6e91', '#7ea8be', '#d27c68'] },
-  { id: 'fuji-classic', name: 'Fuji Chrome', colors: ['#3d7c68', '#9ab498', '#c69e74'] },
-  { id: 'tri-x-mono', name: 'Tri-X Mono', colors: ['#262628', '#7d7d82', '#dcdce0'] },
+  { id: 'natural-p3', name: 'Natural', colors: ['#788392', '#b8b2a6', '#d9d3c7'], delta: { wb_temp_k: 5500, wb_tint: 0, contrast: 0, clarity: 0, vibrance: 0, saturation: 0 } },
+  { id: 'portra-warm', name: 'Portra Warm', colors: ['#c88d65', '#e4c29f', '#6d7b6b'], delta: { wb_temp_k: 5850, wb_tint: 4, contrast: 6, clarity: -4, vibrance: 10, saturation: 0 } },
+  { id: 'cinestill-cool', name: 'Cinestill', colors: ['#3c6e91', '#7ea8be', '#d27c68'], delta: { wb_temp_k: 4950, wb_tint: -5, contrast: 12, clarity: 6, vibrance: 8, saturation: -4 } },
+  { id: 'fuji-classic', name: 'Fuji Chrome', colors: ['#3d7c68', '#9ab498', '#c69e74'], delta: { wb_temp_k: 5400, wb_tint: -6, contrast: 10, clarity: 4, vibrance: 12, saturation: -6 } },
+  { id: 'tri-x-mono', name: 'Tri-X Mono', colors: ['#262628', '#7d7d82', '#dcdce0'], delta: { wb_temp_k: 5500, wb_tint: 0, contrast: 22, clarity: 16, vibrance: 0, saturation: -100 } },
 ];
 
 /**
@@ -125,8 +112,9 @@ export function renderEditView(ctx) {
       ev_delta: Number(store.editDelta.ev_delta || 0),
       contrast: Number(store.editDelta.contrast || 0),
       saturation: Number(store.editDelta.saturation || 0),
+      rotation_deg: Number(store.editDelta.rotation_deg || 0),
     };
-    serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
+    serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
   }
 
   const histCanvas = /** @type {HTMLCanvasElement} */ (
@@ -139,6 +127,7 @@ export function renderEditView(ctx) {
       ev_delta: Number(store.editDelta.ev_delta || 0),
       contrast: Number(store.editDelta.contrast || 0),
       saturation: Number(store.editDelta.saturation || 0),
+      rotation_deg: Number(store.editDelta.rotation_deg || 0),
     };
     const w = showWorking ? beginWorking('Rendering Display-P3 preview...') : null;
     try {
@@ -185,8 +174,8 @@ export function renderEditView(ctx) {
     } else {
       canvas.style.filter = `brightness(${bright.toFixed(2)}) contrast(${cont.toFixed(2)}) saturate(${sat.toFixed(2)})`;
     }
-    const rot = Number(store.editDelta.rotation_deg || 0);
-    canvas.style.transform = Math.abs(rot) > 0.05 ? `rotate(${rot.toFixed(1)}deg)` : '';
+    const relRot = Number(store.editDelta.rotation_deg || 0) - base.rotation_deg;
+    canvas.style.transform = Math.abs(relRot) > 0.05 ? `rotate(${relRot.toFixed(1)}deg)` : '';
   };
 
   /**
@@ -340,73 +329,42 @@ export function renderEditView(ctx) {
     svg.appendChild(dot2);
 
     const updateCurveSvg = (/** @type {number} */ sY, /** @type {number} */ hY) => {
-      const p1x = 55;
-      const p1y = (1 - sY) * 132;
-      const p2x = 165;
-      const p2y = (1 - hY) * 132;
-      const d = `M 0 132 C 26 132, 34 ${p1y.toFixed(1)}, ${p1x} ${p1y.toFixed(1)} S 140 ${p2y.toFixed(1)}, ${p2x} ${p2y.toFixed(1)} S 198 0, 220 0`;
+      const k = /** @type {[number, number][]} */ ([
+        [0, 132],
+        [55, (1 - sY) * 132],
+        [165, (1 - hY) * 132],
+        [220, 0],
+      ]);
+      const clampY = (/** @type {number} */ y) => Math.max(0, Math.min(132, y));
+      let d = `M ${k[0][0]} ${k[0][1].toFixed(1)}`;
+      for (let i = 0; i < k.length - 1; i++) {
+        const p0 = i > 0 ? k[i - 1] : [2 * k[0][0] - k[1][0], 2 * k[0][1] - k[1][1]];
+        const p1 = k[i];
+        const p2 = k[i + 1];
+        const p3 = i + 2 < k.length ? k[i + 2] : [2 * k[3][0] - k[2][0], 2 * k[3][1] - k[2][1]];
+        const c1x = p1[0] + (p2[0] - p0[0]) / 6;
+        const c1y = clampY(p1[1] + (p2[1] - p0[1]) / 6);
+        const c2x = p2[0] - (p3[0] - p1[0]) / 6;
+        const c2y = clampY(p2[1] - (p3[1] - p1[1]) / 6);
+        d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2[0]} ${p2[1].toFixed(1)}`;
+      }
       curvePath.setAttribute('d', d);
       areaPath.setAttribute('d', `${d} L 220 132 Z`);
-      dot1.setAttribute('cx', String(p1x)); dot1.setAttribute('cy', p1y.toFixed(1));
-      dot2.setAttribute('cx', String(p2x)); dot2.setAttribute('cy', p2y.toFixed(1));
+      dot1.setAttribute('cx', String(k[1][0])); dot1.setAttribute('cy', k[1][1].toFixed(1));
+      dot2.setAttribute('cx', String(k[2][0])); dot2.setAttribute('cy', k[2][1].toFixed(1));
     };
     updateCurveSvg(curveMidY, curveHiY);
 
     let sVal = curveMidY;
     let hVal = curveHiY;
-    const makeCurveSlider = (/** @type {string} */ lbl, /** @type {number} */ cur, /** @type {number} */ min, /** @type {number} */ max, /** @type {number} */ def, /** @type {(v: number) => void} */ onV) => {
-      const valEl = el('span', { class: 'pro-slider-val mono' }, cur.toFixed(2));
-      const wrap = el('div', { class: 'pro-slider', 'data-kind': 'bipolar', 'data-modified': Math.abs(cur - def) > 0.005 ? 'true' : 'false' });
-      const sync = (/** @type {number} */ v) => {
-        const span = max - min;
-        const pct = ((v - min) / span) * 100;
-        const oPct = ((def - min) / span) * 100;
-        wrap.style.setProperty('--cur-pct', `${pct.toFixed(2)}%`);
-        wrap.style.setProperty('--origin-pct', `${oPct.toFixed(2)}%`);
-        wrap.style.setProperty('--fill-start', `${Math.min(oPct, pct).toFixed(2)}%`);
-        wrap.style.setProperty('--fill-end', `${Math.max(oPct, pct).toFixed(2)}%`);
-        wrap.dataset.modified = Math.abs(v - def) > 0.005 ? 'true' : 'false';
-        valEl.textContent = v.toFixed(2);
-      };
-      const inp = /** @type {HTMLInputElement} */ (el('input', {
-        type: 'range',
-        class: 'pro-slider-input',
-        min: String(min),
-        max: String(max),
-        step: '0.01',
-        value: String(cur),
-        'aria-label': lbl,
-        onInput: (/** @type {Event} */ e) => {
-          const v = Number(/** @type {HTMLInputElement} */ (e.target).value);
-          onV(v);
-          sync(v);
-          store.editDelta.tone_curve = [
-            { x: 0, y: 0 },
-            { x: 0.25, y: sVal },
-            { x: 0.75, y: hVal },
-            { x: 1, y: 1 },
-          ];
-          updateCurveSvg(sVal, hVal);
-        },
-        onChange: () => fetchPreview(false),
-        onDblClick: () => {
-          onV(def);
-          inp.value = String(def);
-          sync(def);
-          store.editDelta.tone_curve = [
-            { x: 0, y: 0 },
-            { x: 0.25, y: sVal },
-            { x: 0.75, y: hVal },
-            { x: 1, y: 1 },
-          ];
-          updateCurveSvg(sVal, hVal);
-          fetchPreview(false);
-        },
-      }));
-      sync(cur);
-      wrap.appendChild(el('div', { class: 'pro-slider-head' }, el('span', { class: 'pro-slider-label' }, lbl), valEl));
-      wrap.appendChild(el('div', { class: 'pro-slider-track-wrap' }, el('div', { class: 'pro-slider-track' }, el('div', { class: 'pro-slider-fill' }), el('div', { class: 'pro-slider-origin' }), el('div', { class: 'pro-slider-thumb' })), inp));
-      return wrap;
+    const syncCurve = () => {
+      store.editDelta.tone_curve = [
+        { x: 0, y: 0 },
+        { x: 0.25, y: sVal },
+        { x: 0.75, y: hVal },
+        { x: 1, y: 1 },
+      ];
+      updateCurveSvg(sVal, hVal);
     };
 
     return el(
@@ -414,8 +372,22 @@ export function renderEditView(ctx) {
       { class: 'tool-panel col', 'data-testid': 'edit-card-curve' },
       el('div', { class: 'tool-subhead' }, el('span', null, 'Parametric Tone Curve'), el('span', { class: 'muted mono' }, 'RGB')),
       svg,
-      makeCurveSlider('Shadow Lift', curveMidY, 0.05, 0.6, 0.25, (v) => { sVal = v; }),
-      makeCurveSlider('Highlight Lift', curveHiY, 0.4, 0.95, 0.75, (v) => { hVal = v; })
+      HardwareFader({
+        spec: { key: 'curve_shadow', label: 'Shadow Lift', min: 0.05, max: 0.6, step: 0.01, defVal: 0.25, kind: 'bipolar', fmt: (v) => v.toFixed(2) },
+        value: curveMidY,
+        testId: 'edit-slider-curve_shadow',
+        onInput: (v) => { sVal = v; syncCurve(); },
+        onChange: () => fetchPreview(false),
+        onReset: (v) => { sVal = v; syncCurve(); fetchPreview(false); },
+      }),
+      HardwareFader({
+        spec: { key: 'curve_highlight', label: 'Highlight Lift', min: 0.4, max: 0.95, step: 0.01, defVal: 0.75, kind: 'bipolar', fmt: (v) => v.toFixed(2) },
+        value: curveHiY,
+        testId: 'edit-slider-curve_highlight',
+        onInput: (v) => { hVal = v; syncCurve(); },
+        onChange: () => fetchPreview(false),
+        onReset: (v) => { hVal = v; syncCurve(); fetchPreview(false); },
+      })
     );
   };
 
@@ -451,11 +423,14 @@ export function renderEditView(ctx) {
               if (!active) return;
               const w = beginWorking('Applying crop & angle...', /** @type {HTMLElement} */ (ev.currentTarget));
               try {
+                const aspParts = selectedAspect !== 'free' ? selectedAspect.split(':').map(Number) : [];
+                const aspect = aspParts.length === 2 && aspParts[0] > 0 && aspParts[1] > 0 ? /** @type {[number, number]} */ (aspParts) : undefined;
                 await bridge.editCrop({
                   asset_id: active.asset_id,
                   variant: store.editVariant || 'master',
                   rotation_deg: Number(store.editDelta.rotation_deg || 0),
                   auto_crop: true,
+                  aspect,
                 });
                 const bRes = await bridge.listEditBatches();
                 store.editBatches = bRes.batches || [];
@@ -497,7 +472,10 @@ export function renderEditView(ctx) {
               onClick: () => {
                 lookPresetId = p.id;
                 lookInput.value = p.id;
+                Object.assign(store.editDelta, p.delta);
                 rerender();
+                previewClientFilter();
+                fetchPreview(false);
               },
             },
             el(
@@ -527,6 +505,7 @@ export function renderEditView(ctx) {
                   hero_asset_id: active.asset_id,
                   asset_ids: targetIds,
                   variant: store.editVariant || 'master',
+                  look_profile_id: lookPresetId.trim() || undefined,
                   smooth_bursts: true,
                 });
                 const bRes = await bridge.listEditBatches();
@@ -591,6 +570,7 @@ export function renderEditView(ctx) {
         beforeAfter: store.editOverlays.beforeAfter,
         showClipping: store.editOverlays.clipping,
         showCrop: store.editOverlays.crop,
+        cropAspect: selectedAspect,
         showFaces: store.editOverlays.faces,
         speedHudText,
         faceRegions: store.assetDetails[active.asset_id]?.face_regions || [],
@@ -600,7 +580,7 @@ export function renderEditView(ctx) {
         },
         onImagePainted: (_canvas, img) => {
           if (store.editOverlays.beforeAfter) {
-            bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
+            bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
           } else if (activePreviewUrl) {
             bakedCanvasDelta = { ...serverPreviewDelta };
           } else {
@@ -608,6 +588,7 @@ export function renderEditView(ctx) {
               ev_delta: Number(store.editDelta.ev_delta || 0),
               contrast: Number(store.editDelta.contrast || 0),
               saturation: Number(store.editDelta.saturation || 0),
+              rotation_deg: Number(store.editDelta.rotation_deg || 0),
             };
           }
           drawRgbHistogram(histCanvas, img, activeServerHistogram);
@@ -650,8 +631,8 @@ export function renderEditView(ctx) {
         onClick: () => {
           store.editDelta = { ...INITIAL_EDIT_DELTA };
           activePreviewUrl = null;
-          serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
-          bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
+          serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
+          bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
           rerender();
         },
       }, icon('reset', 12), el('span', null, 'Reset'))
@@ -684,41 +665,6 @@ export function renderEditView(ctx) {
     makeActionButtons(false),
     el('div', { class: 'filmstrip-sep', 'aria-hidden': 'true' }),
     ...filmstripItems
-  );
-
-  // Desktop Darkroom Tool Switcher
-  const DESKTOP_TOOLS = [
-    { id: 'light', label: 'Light', icon: 'edit', testId: 'edit-tool-light' },
-    { id: 'curve', label: 'Curve', icon: 'curve', testId: 'edit-tool-curve' },
-    { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
-    { id: 'looks', label: 'Looks', icon: 'sparkles', testId: 'edit-tool-looks' },
-    { id: 'history', label: 'History', icon: 'undo', count: batches.length, testId: 'edit-tool-history' },
-  ];
-
-  const renderDesktopToolBody = () => {
-    if (desktopEditTool === 'curve') return renderCurvePanel();
-    if (desktopEditTool === 'crop') return renderCropPanel();
-    if (desktopEditTool === 'looks') return renderLooksPanel();
-    if (desktopEditTool === 'history') return renderHistoryPanel();
-    return renderLightPanel();
-  };
-
-  const inspectorPanel = el(
-    'aside',
-    { class: 'edit-panel studio-rail studio-rail-end' },
-    el(
-      'div',
-      { class: 'rail-section col', style: { gap: '8px' } },
-      el('div', { class: 'rail-header' }, el('span', { class: 'rail-title' }, 'Histogram'), el('span', { class: 'muted mono', style: { fontSize: '10.5px' } }, 'Display-P3')),
-      histCanvas
-    ),
-    ToolTabBar({
-      items: DESKTOP_TOOLS,
-      value: desktopEditTool,
-      ariaLabel: 'Darkroom tools',
-      onSelect: (id) => { desktopEditTool = id; rerender(); },
-    }),
-    el('div', { class: 'edit-tool-scroll' }, renderDesktopToolBody())
   );
 
   // Mobile Lightroom / Darkroom iOS Deck
@@ -793,6 +739,41 @@ export function renderEditView(ctx) {
       el('div', { class: 'mobile-edit-deck' }, mobileDrawer)
     );
   }
+
+  // Desktop Darkroom Tool Switcher
+  const DESKTOP_TOOLS = [
+    { id: 'light', label: 'Light', icon: 'edit', testId: 'edit-tool-light' },
+    { id: 'curve', label: 'Curve', icon: 'curve', testId: 'edit-tool-curve' },
+    { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
+    { id: 'looks', label: 'Looks', icon: 'sparkles', testId: 'edit-tool-looks' },
+    { id: 'history', label: 'History', icon: 'undo', count: batches.length, testId: 'edit-tool-history' },
+  ];
+
+  const renderDesktopToolBody = () => {
+    if (desktopEditTool === 'curve') return renderCurvePanel();
+    if (desktopEditTool === 'crop') return renderCropPanel();
+    if (desktopEditTool === 'looks') return renderLooksPanel();
+    if (desktopEditTool === 'history') return renderHistoryPanel();
+    return renderLightPanel();
+  };
+
+  const inspectorPanel = el(
+    'aside',
+    { class: 'edit-panel studio-rail studio-rail-end' },
+    el(
+      'div',
+      { class: 'rail-section col', style: { gap: '8px' } },
+      el('div', { class: 'rail-header' }, el('span', { class: 'rail-title' }, 'Histogram'), el('span', { class: 'muted mono', style: { fontSize: '10.5px' } }, 'Display-P3')),
+      histCanvas
+    ),
+    ToolTabBar({
+      items: DESKTOP_TOOLS,
+      value: desktopEditTool,
+      ariaLabel: 'Darkroom tools',
+      onSelect: (id) => { desktopEditTool = id; rerender(); },
+    }),
+    el('div', { class: 'edit-tool-scroll' }, renderDesktopToolBody())
+  );
 
   return el(
     'div',
