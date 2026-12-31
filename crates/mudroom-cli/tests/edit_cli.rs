@@ -234,24 +234,17 @@ fn cli_edit_people_and_publish_end_to_end() {
     let redo_v: Value = serde_json::from_slice(&redo.stdout).unwrap();
     assert_eq!(redo_v["restored_variants"], 2);
 
-    // 4. `mud catalog people {add-region, list, sync-xmp}`
+    // 4. `mud lib query --person` (add-region, --list-people, sync-xmp)
     let add_reg = Command::new(bin())
         .args([
-            "catalog",
-            "people",
-            "add-region",
-            "--catalog",
+            "lib",
+            "query",
+            "--library",
             lib_path.to_str().unwrap(),
-            "--asset",
+            "--assets",
             &a_id.to_hex(),
-            "--region-id",
-            "r1",
-            "--rect",
-            "0.1,0.2,0.3,0.4",
-            "--person-id",
-            "alice",
-            "--display-name",
-            "Alice",
+            "--person",
+            "add-region:r1@0.1,0.2,0.3,0.4:alice:Alice",
             "--json",
         ])
         .output()
@@ -264,11 +257,11 @@ fn cli_edit_people_and_publish_end_to_end() {
 
     let ppl_list = Command::new(bin())
         .args([
-            "catalog",
-            "people",
-            "list",
-            "--catalog",
+            "lib",
+            "query",
+            "--library",
             lib_path.to_str().unwrap(),
+            "--list-people",
             "--json",
         ])
         .output()
@@ -279,15 +272,14 @@ fn cli_edit_people_and_publish_end_to_end() {
 
     let sync_xmp = Command::new(bin())
         .args([
-            "catalog",
-            "people",
-            "sync-xmp",
-            "--catalog",
+            "lib",
+            "query",
+            "--library",
             lib_path.to_str().unwrap(),
-            "--asset",
+            "--assets",
             &a_id.to_hex(),
-            "--xmp-path",
-            xmp_path.to_str().unwrap(),
+            "--person",
+            &format!("sync-xmp:{}", xmp_path.display()),
             "--json",
         ])
         .output()
@@ -299,14 +291,15 @@ fn cli_edit_people_and_publish_end_to_end() {
             .contains("mwg-rs:Regions")
     );
 
-    // 5. `mud catalog publish` (run 1 publishes 2, run 2 skips 2 unchanged)
+    // 5. `mud lib export` (run 1 exports 2, run 2 skips 2 unchanged)
     let dest_uri = format!("file://{}", out_dir.display());
     let pub1 = Command::new(bin())
         .args([
-            "catalog",
-            "publish",
+            "lib",
+            "export",
+            "--to",
             &dest_uri,
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--format",
             "png",
@@ -324,10 +317,11 @@ fn cli_edit_people_and_publish_end_to_end() {
 
     let pub2 = Command::new(bin())
         .args([
-            "catalog",
-            "publish",
+            "lib",
+            "export",
+            "--to",
             &dest_uri,
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--format",
             "png",
@@ -431,10 +425,11 @@ fn cli_edit_people_and_publish_end_to_end() {
     let strip_uri = format!("file://{}", strip_dir.display());
     let strip_pub = Command::new(bin())
         .args([
-            "catalog",
-            "publish",
+            "lib",
+            "export",
+            "--to",
             &strip_uri,
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--format",
             "png",

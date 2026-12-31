@@ -49,9 +49,9 @@ use mudroom_ui_core::{
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
-use crate::catalog::MudroomIoPublishDest;
 use crate::doctor::Redactor;
 use crate::edit::CatalogTarget;
+use crate::library::MudroomIoPublishDest;
 use crate::ui::{
     MAX_JSON_BODY_BYTES, ServerState, broadcast_sse_event, build_catalog_redactor,
     decode_url_segment, error_json, json_response, parse_query_params, read_json_body,

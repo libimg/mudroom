@@ -1148,13 +1148,14 @@ fn cli_io_grammar_aliases_global_json_and_flat_removal() {
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .collect();
-    for cmd in ["io", "catalog", "ui", "doctor", "upgrade"] {
+    for cmd in ["io", "lib", "edit", "ui", "doctor", "upgrade"] {
         assert!(
             first_tokens.contains(&cmd),
             "top-level --help missing `{cmd}` in:\n{commands_section}"
         );
     }
     for removed in [
+        "catalog",
         "plan",
         "copy",
         "move",
@@ -1166,6 +1167,70 @@ fn cli_io_grammar_aliases_global_json_and_flat_removal() {
         assert!(
             !first_tokens.contains(&removed),
             "removed flat command `{removed}` still in top-level --help:\n{commands_section}"
+        );
+    }
+    assert_eq!(
+        mudroom_bin()
+            .args(["catalog", "--help"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2),
+        "retired `mud catalog` must fail with exit code 2"
+    );
+    assert_eq!(
+        mudroom_bin()
+            .args(["edit", "export", "--help"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2),
+        "retired `mud edit export` must fail with exit code 2"
+    );
+
+    let lib_help = mudroom_bin().args(["lib", "--help"]).output().unwrap();
+    assert!(lib_help.status.success());
+    let lib_text = String::from_utf8_lossy(&lib_help.stdout);
+    let lib_commands = lib_text
+        .split("Commands:")
+        .nth(1)
+        .expect("Commands section in lib --help")
+        .split("Options:")
+        .next()
+        .unwrap();
+    let lib_tokens: Vec<&str> = lib_commands
+        .lines()
+        .filter_map(|l| {
+            let trimmed = l.trim_start();
+            if l.starts_with("  ") && !l.starts_with("   ") {
+                trimmed.split_whitespace().next()
+            } else {
+                None
+            }
+        })
+        .filter(|t| *t != "help")
+        .collect();
+    assert_eq!(
+        lib_tokens,
+        vec![
+            "init", "status", "remote", "sync", "import", "export", "convert", "query"
+        ],
+        "mud lib must expose strictly the 8 minimal subcommands"
+    );
+    for retired in [
+        "clone", "push", "pull", "merge", "gc", "publish", "open", "migrate", "split",
+    ] {
+        assert_eq!(
+            mudroom_bin()
+                .args(["lib", retired, "--help"])
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2),
+            "retired `mud lib {retired}` must fail with exit code 2"
         );
     }
 

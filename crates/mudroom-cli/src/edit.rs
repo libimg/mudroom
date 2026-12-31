@@ -1,4 +1,4 @@
-//! Bulk non-destructive editing CLI (`mud edit {apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage, export}`)
+//! Bulk non-destructive editing CLI (`mud edit {apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage}`)
 //! implementing `specs/edit.md` §5.
 
 use std::{
@@ -66,8 +66,6 @@ pub(crate) enum EditCmd {
     UndoBatch(UndoBatchArgs),
     /// Inspect outlier / clamped items recorded by a bulk edit batch.
     Triage(TriageArgs),
-    /// Render and export edited assets to JPEG, PNG, or TIFF using the catalog publish pipeline.
-    Export(Box<crate::catalog::PublishArgs>),
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -108,8 +106,13 @@ impl From<ConflictPolicyArg> for ConflictPolicy {
 
 #[derive(Args, Clone, Default)]
 pub(crate) struct TargetArgs {
-    /// Target catalog checkout directory, SQLite Library (.db), or .mudroom.cat.json (defaults to local SQLite Library).
-    #[arg(long)]
+    /// Target SQLite Library (.sqlite/.db) or canonical .mudroom.cat.json (defaults to local SQLite Library).
+    #[arg(
+        long = "library",
+        visible_alias = "lib",
+        alias = "catalog",
+        value_name = "PATH"
+    )]
     pub catalog: Option<PathBuf>,
     /// Unified Search DSL query selecting target assets.
     #[arg(long)]
@@ -414,8 +417,13 @@ pub(crate) enum VariantsCmd {
 pub(crate) struct UndoBatchArgs {
     /// Batch ID to revert.
     pub batch_id: String,
-    /// Target catalog checkout directory, SQLite Library (.db), or .mudroom.cat.json.
-    #[arg(long)]
+    /// Target SQLite Library (.sqlite/.db) or canonical .mudroom.cat.json.
+    #[arg(
+        long = "library",
+        visible_alias = "lib",
+        alias = "catalog",
+        value_name = "PATH"
+    )]
     pub catalog: Option<PathBuf>,
     /// Conflict resolution policy if touched variants were modified later.
     #[arg(long, value_enum, default_value = "abort")]
@@ -429,8 +437,13 @@ pub(crate) struct UndoBatchArgs {
 pub(crate) struct TriageArgs {
     /// Batch ID to inspect.
     pub batch_id: String,
-    /// Target catalog checkout directory, SQLite Library (.db), or .mudroom.cat.json.
-    #[arg(long)]
+    /// Target SQLite Library (.sqlite/.db) or canonical .mudroom.cat.json.
+    #[arg(
+        long = "library",
+        visible_alias = "lib",
+        alias = "catalog",
+        value_name = "PATH"
+    )]
     pub catalog: Option<PathBuf>,
 }
 
@@ -709,7 +722,6 @@ pub(crate) fn cmd_edit(args: EditArgs, json: bool) -> Result<()> {
         EditCmd::Variants(a) => cmd_edit_variants(a, json, ndjson),
         EditCmd::UndoBatch(a) => cmd_edit_undo_batch(a, json, ndjson),
         EditCmd::Triage(a) => cmd_edit_triage(a, json, ndjson),
-        EditCmd::Export(a) => crate::catalog::cmd_publish(*a, json),
     }
 }
 

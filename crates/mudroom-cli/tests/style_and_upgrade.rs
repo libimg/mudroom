@@ -86,7 +86,7 @@ fn style_precedence_and_grouped_help_headings() {
     assert!(stdout.contains("Maintenance & Diagnostics:"), "{stdout}");
     assert!(stdout.contains("Examples:"), "{stdout}");
     assert!(stdout.contains("https://suo.is/mud"), "{stdout}");
-    for sub in ["io", "catalog", "ui", "doctor", "upgrade"] {
+    for sub in ["io", "lib", "edit", "ui", "doctor", "upgrade"] {
         assert!(
             stdout.contains(&format!("  {sub}")),
             "missing `{sub}`:\n{stdout}"
@@ -94,7 +94,7 @@ fn style_precedence_and_grouped_help_headings() {
     }
 
     // Subcommands include Examples in --help.
-    for sub in ["io", "catalog", "doctor", "ui", "upgrade"] {
+    for sub in ["io", "lib", "edit", "doctor", "ui", "upgrade"] {
         let sub_help = mud_bin().args([sub, "--help"]).output().unwrap();
         assert!(sub_help.status.success(), "`{sub} --help` failed");
         let text = String::from_utf8_lossy(&sub_help.stdout);

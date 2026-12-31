@@ -50,11 +50,11 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     let cat_init = tmp.path().join("empty.mudroom.cat.json");
     let lrcat = create_min_lrcat(tmp.path());
 
-    // 1. `mud catalog init`
+    // 1. `mud lib init` (canonical .mudroom.cat.json)
     let out = Command::new(bin())
-        .args(["catalog", "init"])
+        .args(["lib", "init"])
         .arg(&cat_init)
-        .args(["--catalog-id", "cli-test", "--json"])
+        .args(["--id", "cli-test", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -66,11 +66,11 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     assert_eq!(v["catalog_id"], "cli-test");
     assert_eq!(v["schema_version"], 1);
 
-    // 2. Lock check on `inspect` + `--ignore-locks`
+    // 2. Lock check on `convert --inspect` + `--ignore-locks`
     let lock = tmp.path().join("shoot.lrcat-lock");
     fs::write(&lock, b"locked").unwrap();
     let blocked = Command::new(bin())
-        .args(["catalog", "inspect"])
+        .args(["lib", "convert", "--inspect"])
         .arg(&lrcat)
         .arg("--json")
         .output()
@@ -78,7 +78,7 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     assert!(!blocked.status.success());
 
     let unlocked = Command::new(bin())
-        .args(["catalog", "inspect"])
+        .args(["lib", "convert"])
         .arg(&lrcat)
         .args(["--ignore-locks", "--json"])
         .output()
@@ -93,10 +93,10 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     assert_eq!(insp["format"], "lightroom");
     fs::remove_file(&lock).unwrap();
 
-    // 3. `mud catalog convert` dry-run + live star conversions (Lightroom -> Canonical -> Capture One -> XMP)
+    // 3. `mud lib convert` dry-run + live star conversions (Lightroom -> Canonical -> Capture One -> XMP)
     let c1_dir = tmp.path().join("c1_xmp");
     let dry = Command::new(bin())
-        .args(["catalog", "convert"])
+        .args(["lib", "convert"])
         .arg(&lrcat)
         .arg(&c1_dir)
         .args([
@@ -127,7 +127,7 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
 
     let canon_path = tmp.path().join("converted.mudroom.cat.json");
     let conv_canon = Command::new(bin())
-        .args(["catalog", "convert"])
+        .args(["lib", "convert"])
         .arg(&lrcat)
         .arg(&canon_path)
         .arg("--json")
@@ -142,7 +142,7 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
 
     let c1_db = tmp.path().join("exported.cocatalogdb");
     let conv_c1 = Command::new(bin())
-        .args(["catalog", "convert"])
+        .args(["lib", "convert"])
         .arg(&canon_path)
         .arg(&c1_db)
         .args(["--allow-db-copy-write", "--json"])
@@ -155,11 +155,12 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     );
     assert!(c1_db.is_file());
 
-    // 4. `mud catalog merge` & `mud catalog verify`
+    // 4. `mud lib sync --from` & `mud lib status --verify`
     let merged = tmp.path().join("merged.mudroom.cat.json");
     let merge_out = Command::new(bin())
-        .args(["catalog", "merge"])
+        .args(["lib", "sync", "--from"])
         .arg(&cat_init)
+        .arg("--from")
         .arg(&canon_path)
         .arg("--out")
         .arg(&merged)
@@ -175,7 +176,7 @@ fn cli_catalog_init_inspect_convert_merge_verify_and_lock_safety() {
     assert_eq!(merge_json["assets"], 1);
 
     let verify_out = Command::new(bin())
-        .args(["catalog", "verify"])
+        .args(["lib", "status", "--verify"])
         .arg(&merged)
         .args(["--strict", "--json"])
         .output()
@@ -220,7 +221,7 @@ fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
     // Seed Canonical JSON from XMP
     let canon_seed = tmp.path().join("seed.mudroom.cat.json");
     let seed_out = Command::new(bin())
-        .args(["catalog", "convert"])
+        .args(["lib", "convert"])
         .arg(&media_dir)
         .arg(&canon_seed)
         .args(["--from", "xmp", "--to", "canonical", "--json"])
@@ -249,7 +250,7 @@ fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
         (&ap_dir, "apple-photos", vec![]),
     ] {
         let mut cmd = Command::new(bin());
-        cmd.args(["catalog", "convert"])
+        cmd.args(["lib", "convert"])
             .arg(&canon_seed)
             .arg(dst)
             .args(["--from", "canonical", "--to", to_fmt, "--json"]);
@@ -279,7 +280,7 @@ fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
     .enumerate()
     {
         let insp = Command::new(bin())
-            .args(["catalog", "inspect"])
+            .args(["lib", "convert", "--inspect"])
             .arg(src)
             .args(["--from", from_fmt, "--json"])
             .output()
@@ -293,7 +294,7 @@ fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
         assert_eq!(insp_v["assets"], 1);
 
         let ver = Command::new(bin())
-            .args(["catalog", "verify"])
+            .args(["lib", "status", "--verify"])
             .arg(src)
             .args(["--from", from_fmt, "--json"])
             .output()
@@ -308,7 +309,7 @@ fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
 
         let back_canon = tmp.path().join(format!("back_{idx}.mudroom.cat.json"));
         let conv_back = Command::new(bin())
-            .args(["catalog", "convert"])
+            .args(["lib", "convert"])
             .arg(src)
             .arg(&back_canon)
             .args(["--from", from_fmt, "--to", "canonical", "--json"])
@@ -326,7 +327,7 @@ fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
     // Cross-ecosystem CLI conversion: darktable library.db (inferred) -> digikam4.db (inferred)
     let dt_to_dk = tmp.path().join("cross").join("digikam4.db");
     let cross = Command::new(bin())
-        .args(["catalog", "convert"])
+        .args(["lib", "convert"])
         .arg(&dt_db)
         .arg(&dt_to_dk)
         .args(["--allow-db-copy-write", "--json"])
@@ -405,10 +406,10 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
     seed_lib.append_events(&seed_events).unwrap();
     push_to_remote(&seed_lib, &hub_remote, &MudroomConfig::default()).unwrap();
 
-    // 1. `mud lib clone file://...`
+    // 1. `mud lib init file://...`
     let local_db = tmp.path().join("field/library.sqlite");
     let co_out = Command::new(bin())
-        .args(["lib", "clone", hub_uri.as_str()])
+        .args(["lib", "init", hub_uri.as_str()])
         .arg(&local_db)
         .args(["--actor", "field-cli", "--json"])
         .output()
@@ -421,9 +422,9 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
     let co_json: Value = serde_json::from_slice(&co_out.stdout).unwrap();
     assert_eq!(co_json["local_assets"], 1);
 
-    // 2. `mud catalog search` before & after deleting library.sqlite + `mud lib pull --rebuild`
+    // 2. `mud lib query` before & after deleting library.sqlite + `mud lib sync --pull --rebuild`
     let search_before = Command::new(bin())
-        .args(["catalog", "search", "Kyoto", "--catalog"])
+        .args(["lib", "query", "Kyoto", "--library"])
         .arg(&local_db)
         .arg("--json")
         .output()
@@ -439,7 +440,7 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
 
     fs::remove_file(&local_db).unwrap();
     let rebuild_out = Command::new(bin())
-        .args(["lib", "pull", "--library"])
+        .args(["lib", "sync", "--pull", "--library"])
         .arg(&local_db)
         .args(["--rebuild", "--json"])
         .output()
@@ -451,7 +452,7 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
     );
 
     let search_after = Command::new(bin())
-        .args(["catalog", "search", "Kyoto", "--catalog"])
+        .args(["lib", "query", "Kyoto", "--library"])
         .arg(&local_db)
         .arg("--json")
         .output()
@@ -514,7 +515,7 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
     let fail_hub = Command::new(bin())
         .args([
             "lib",
-            "clone",
+            "init",
             "https://alice:CliUriSecret99@127.0.0.1:1/mudroom",
         ])
         .arg(tmp.path().join("hub-fail/library.sqlite"))
@@ -534,7 +535,7 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
     let fail_query_hub = Command::new(bin())
         .args([
             "lib",
-            "clone",
+            "init",
             "https://alice@bad host/mudroom?password=CliQuerySecret99",
         ])
         .arg(tmp.path().join("hub-query-fail/library.sqlite"))
@@ -558,9 +559,9 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
 
     // 5. P1.6: Hierarchical pipe-delimited tag search on --hub file://...
     let hub_tag_search = Command::new(bin())
-        .args(["catalog", "search", "Trip|Japan|Kyoto", "--hub"])
+        .args(["lib", "query", "Trip|Japan|Kyoto", "--hub"])
         .arg(hub_uri.as_str())
-        .args(["--catalog-id", "cli-sync-shoot", "--json"])
+        .args(["--id", "cli-sync-shoot", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -574,7 +575,7 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
 
     // 6. P2.1: Negative --min-rating -1 accepted; out-of-range --min-rating 9 rejected
     let neg_rating = Command::new(bin())
-        .args(["catalog", "search", "", "--catalog"])
+        .args(["lib", "query", "", "--library"])
         .arg(&local_db)
         .args(["--min-rating", "-1", "--json"])
         .output()
@@ -585,16 +586,16 @@ fn cli_catalog_search_lib_sync_and_secret_redaction() {
         String::from_utf8_lossy(&neg_rating.stderr)
     );
     let bad_rating = Command::new(bin())
-        .args(["catalog", "search", "", "--catalog"])
+        .args(["lib", "query", "", "--library"])
         .arg(&local_db)
         .args(["--min-rating", "9", "--json"])
         .output()
         .unwrap();
     assert!(!bad_rating.status.success());
 
-    // 7. P3.1: --cache-db existing.db --rebuild without --catalog/--hub reports clear error
+    // 7. P3.1: --cache-db existing.db --rebuild without --library/--hub reports clear error
     let rebuild_err = Command::new(bin())
-        .args(["catalog", "search", "Kyoto", "--cache-db"])
+        .args(["lib", "query", "Kyoto", "--cache-db"])
         .arg(&local_db)
         .args(["--rebuild", "--json"])
         .output()
@@ -627,8 +628,9 @@ fn cli_lib_init_merge_sync_and_respects_force() {
     );
 
     let merged = Command::new(bin())
-        .args(["lib", "merge", "--library"])
+        .args(["lib", "sync", "--library"])
         .arg(&seeded_db)
+        .arg("--from")
         .arg(&lrcat)
         .arg("--json")
         .output()
@@ -791,7 +793,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
 
     let co_dir = tmp.path().join("dsl-lib/library.sqlite");
     let co = Command::new(bin())
-        .args(["lib", "clone", hub_uri.as_str()])
+        .args(["lib", "init", hub_uri.as_str()])
         .arg(&co_dir)
         .arg("--json")
         .output()
@@ -805,10 +807,10 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     // DSL geo + rating query with --sort, --desc, --explain
     let search = Command::new(bin())
         .args([
-            "catalog",
-            "search",
+            "lib",
+            "query",
             "rating:>=4 near:35.0116,135.7681:10km",
-            "--catalog",
+            "--library",
         ])
         .arg(&co_dir)
         .args(["--sort", "captured", "--desc", "--explain", "--json"])
@@ -832,7 +834,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
 
     // Malformed DSL produces actionable error with column & caret
     let bad = Command::new(bin())
-        .args(["catalog", "search", "title:\"unclosed", "--catalog"])
+        .args(["lib", "query", "title:\"unclosed", "--library"])
         .arg(&co_dir)
         .output()
         .unwrap();
@@ -846,11 +848,11 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     // --raw-text allows searching literal unmatched-quote / DSL-like tokens safely
     let raw_ok = Command::new(bin())
         .args([
-            "catalog",
-            "search",
+            "lib",
+            "query",
             "title:\"unclosed",
             "--raw-text",
-            "--catalog",
+            "--library",
         ])
         .arg(&co_dir)
         .arg("--json")
@@ -862,9 +864,9 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
         String::from_utf8_lossy(&raw_ok.stderr)
     );
 
-    // --save-smart persists CollectionKind::Smart onto the writable checkout
+    // --save-smart persists CollectionKind::Smart onto the writable Library
     let save_smart = Command::new(bin())
-        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .args(["lib", "query", "rating:>=4", "--library"])
         .arg(&co_dir)
         .args(["--save-smart", "Top Picks", "--json"])
         .output()
@@ -877,19 +879,16 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     let ss_v: Value = serde_json::from_slice(&save_smart.stdout).unwrap();
     assert_eq!(ss_v["saved_smart_collection"], "smart-top-picks");
 
-    // `mud catalog tag` auto -> list -> confirm -> set(number) -> reject -> remove + search integration
+    // `mud lib query --tag` auto -> list -> confirm -> set(number) -> reject -> remove + search integration
     let pfx1 = &aid1.to_hex()[..12];
     let tag_auto = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
         .args([
-            "auto",
-            "--asset",
+            "--assets",
             pfx1,
-            "--key",
-            "semantic.scene",
-            "--value",
-            "sunset",
+            "--tag",
+            "auto:semantic.scene=sunset",
             "--model",
             "siglip2",
             "--confidence",
@@ -905,10 +904,15 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     );
 
     let tag_set_iso = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
         .args([
-            "set", "--asset", pfx1, "--key", "exif.iso", "--value", "1600", "--kind", "number",
+            "--assets",
+            pfx1,
+            "--tag",
+            "+exif.iso=1600",
+            "--tag-kind",
+            "number",
             "--json",
         ])
         .output()
@@ -920,14 +924,13 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     );
 
     let tag_confirm = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
         .args([
-            "confirm",
-            "--asset",
+            "--assets",
             pfx1,
-            "--key",
-            "semantic.scene",
+            "--tag",
+            "confirm:semantic.scene",
             "--json",
         ])
         .output()
@@ -939,9 +942,16 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     );
 
     let tag_list = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
-        .args(["list", "--asset", pfx1, "--source", "human", "--json"])
+        .args([
+            "--assets",
+            pfx1,
+            "--list-tags",
+            "--tag-source",
+            "human",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -962,10 +972,10 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     // Immediate search reflects newly tagged exif.iso=1600 and confirmed semantic.scene
     let iso_search = Command::new(bin())
         .args([
-            "catalog",
-            "search",
+            "lib",
+            "query",
             "iso:1600 semantic.scene:sunset@human",
-            "--catalog",
+            "--library",
         ])
         .arg(&co_dir)
         .arg("--json")
@@ -982,14 +992,13 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
 
     // Reject & remove round-trip
     let tag_reject = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
         .args([
-            "reject",
-            "--asset",
+            "--assets",
             pfx1,
-            "--key",
-            "semantic.scene",
+            "--tag",
+            "reject:semantic.scene",
             "--reason",
             "dismissed",
             "--json",
@@ -999,16 +1008,9 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     assert!(tag_reject.status.success());
 
     let tag_remove = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
-        .args([
-            "remove",
-            "--asset",
-            pfx1,
-            "--key",
-            "semantic.scene",
-            "--json",
-        ])
+        .args(["--assets", pfx1, "--tag", "-semantic.scene", "--json"])
         .output()
         .unwrap();
     assert!(tag_remove.status.success());
@@ -1036,13 +1038,13 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     push_to_remote(&hub, &hub_remote, &MudroomConfig::default()).unwrap();
     let co_paths = tmp.path().join("dsl-paths/library.sqlite");
     let co_p = Command::new(bin())
-        .args(["lib", "clone", hub_uri.as_str()])
+        .args(["lib", "init", hub_uri.as_str()])
         .arg(&co_paths)
         .output()
         .unwrap();
     assert!(co_p.status.success());
     let paths_out = Command::new(bin())
-        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .args(["lib", "query", "rating:>=4", "--library"])
         .arg(&co_paths)
         .args(["--format", "paths"])
         .output()
@@ -1052,21 +1054,18 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     assert_eq!(paths_stdout.trim(), "file:///nas/kyoto/DSCF0001.RAF");
 
     // R1 regression checks:
-    // 1. --version alias + negative value (--value -1.5) + confirm without --value
+    // 1. --version alias + negative value (-1.5) + confirm without value
     let tag_ev = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
         .args([
-            "auto",
-            "--asset",
+            "--assets",
             pfx1,
-            "--key",
-            "custom.ExposureBias",
-            "--value",
-            "-1.5",
-            "--kind",
+            "--tag",
+            "auto:custom.ExposureBias=-1.5",
+            "--tag-kind",
             "number",
-            "--unit",
+            "--tag-unit",
             "ev",
             "--model",
             "exif-pass",
@@ -1084,29 +1083,35 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
         String::from_utf8_lossy(&tag_ev.stderr)
     );
     let confirm_no_val = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
         .args([
-            "confirm",
-            "--asset",
+            "--assets",
             pfx1,
-            "--key",
-            "custom|ExposureBias",
+            "--tag",
+            "confirm:custom|ExposureBias",
             "--json",
         ])
         .output()
         .unwrap();
     assert!(
         confirm_no_val.status.success(),
-        "confirm without --value failed: {}",
+        "confirm without value failed: {}",
         String::from_utf8_lossy(&confirm_no_val.stderr)
     );
 
-    // 2. tag list --source human excludes canonical-only tags; --source canonical shows them
+    // 2. --list-tags --tag-source human excludes canonical-only tags
     let human_only = Command::new(bin())
-        .args(["catalog", "tag"])
+        .args(["lib", "query", "--library"])
         .arg(&co_dir)
-        .args(["list", "--asset", pfx1, "--source", "human", "--json"])
+        .args([
+            "--assets",
+            pfx1,
+            "--list-tags",
+            "--tag-source",
+            "human",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(human_only.status.success());
@@ -1130,7 +1135,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
 
     // 3. --explain table output includes explain_ast and explain_predicate
     let explain_tbl = Command::new(bin())
-        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .args(["lib", "query", "rating:>=4", "--library"])
         .arg(&co_dir)
         .args(["--explain", "--format", "table"])
         .output()
@@ -1167,7 +1172,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
         .unwrap();
     assert!(co_sync.status.success());
     let bad_save = Command::new(bin())
-        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .args(["lib", "query", "rating:>=4", "--library"])
         .arg(&co_dir)
         .args(["--save-smart", "Static Album"])
         .output()
@@ -1183,7 +1188,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
         mudroom_catalog::CanonicalCatalogSnapshot::new(hub.load_state().unwrap(), None).unwrap();
     snap.write_to_file(&snap_file).unwrap();
     let snap_save = Command::new(bin())
-        .args(["catalog", "search", "rating:>=4", "--catalog"])
+        .args(["lib", "query", "rating:>=4", "--library"])
         .arg(&snap_file)
         .args(["--save-smart", "Top Picks", "--json"])
         .output()
@@ -1278,9 +1283,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     fs::write(&preview_file, &tiff_b).unwrap();
     let id_a = AssetId(blake3::hash(&tiff_a));
 
-    // 2. Dry-run ingest does not mutate checkout
+    // 2. Dry-run import does not mutate library
     let dry = Command::new(bin())
-        .args(["catalog", "ingest"])
+        .args(["lib", "import", "--library"])
         .arg(&co_dir)
         .arg(&orig_file)
         .args(["--root"])
@@ -1298,9 +1303,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     let lib_after_dry = LibraryStore::open_existing(&co_dir).unwrap();
     assert_eq!(lib_after_dry.load_state().unwrap().active_assets().len(), 0);
 
-    // 3. Live ingest original
+    // 3. Live import original
     let live = Command::new(bin())
-        .args(["catalog", "ingest"])
+        .args(["lib", "import", "--library"])
         .arg(&co_dir)
         .arg(&orig_file)
         .args(["--root"])
@@ -1316,9 +1321,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     let live_v: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
     assert_eq!(live_v["assets_created"], 1);
 
-    // 4. Ingest perceptually matching smart-preview -> Tier 2 auto-links onto id_a
+    // 4. Import perceptually matching smart-preview -> Tier 2 auto-links onto id_a
     let prev = Command::new(bin())
-        .args(["catalog", "ingest"])
+        .args(["lib", "import", "--library"])
         .arg(&co_dir)
         .arg(&preview_file)
         .args(["--root"])
@@ -1389,9 +1394,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
         .write_to_file(&canon_file)
         .unwrap();
 
-    // `mud catalog promote`
+    // `mud lib import --promote`
     let prom = Command::new(bin())
-        .args(["catalog", "promote"])
+        .args(["lib", "import", "--promote", "--library"])
         .arg(&canon_file)
         .args([
             "--from",
@@ -1411,9 +1416,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     assert_eq!(prom_v["from_id"], surr_id.to_hex());
     assert_eq!(prom_v["to_id"], target_id.to_hex());
 
-    // `mud catalog relink --replace-missing`
+    // `mud lib import --relink --replace-missing`
     let relink = Command::new(bin())
-        .args(["catalog", "relink"])
+        .args(["lib", "import", "--relink", "--library"])
         .arg(&canon_file)
         .arg(&media_dir)
         .args(["--replace-missing", "--json"])
@@ -1427,11 +1432,11 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     let relink_v: serde_json::Value = serde_json::from_slice(&relink.stdout).unwrap();
     assert_eq!(relink_v["relinked_locations"], 1);
 
-    // `mud catalog link list --status all`
+    // `mud lib import --list-links --link-status all`
     let link_list = Command::new(bin())
-        .args(["catalog", "link"])
+        .args(["lib", "import", "--list-links", "--library"])
         .arg(&canon_file)
-        .args(["list", "--status", "all", "--json"])
+        .args(["--link-status", "all", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -1442,9 +1447,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     let link_v: serde_json::Value = serde_json::from_slice(&link_list.stdout).unwrap();
     assert_eq!(link_v["total"], 0);
 
-    // 6. Test `mud catalog link confirm` / `reject` + `--max-hamming` bounds validation
+    // 6. Test `mud lib import --confirm-link` + `--max-hamming` bounds validation
     let bad_ham = Command::new(bin())
-        .args(["catalog", "ingest"])
+        .args(["lib", "import", "--library"])
         .arg(&canon_file)
         .arg(&media_dir)
         .args(["--max-hamming", "65"])
@@ -1509,9 +1514,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
         .unwrap();
 
     let conf_out = Command::new(bin())
-        .args(["catalog", "link"])
+        .args(["lib", "import", "--library"])
         .arg(&link_cat)
-        .args(["confirm", &sid_confirm, "--json"])
+        .args(["--confirm-link", &sid_confirm, "--json"])
         .output()
         .unwrap();
     assert!(
@@ -1522,7 +1527,7 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     let conf_v: serde_json::Value = serde_json::from_slice(&conf_out.stdout).unwrap();
     assert_eq!(conf_v["status"], "confirmed");
 
-    // 7. Relative-path CLI ingest (`./rel_media`) discovers paired `.xmp` sidecar & DocumentID (P1.6)
+    // 7. Relative-path CLI import (`./rel_media`) discovers paired `.xmp` sidecar & DocumentID (P1.6)
     let rel_root = tmp.path().join("rel_cli_media");
     fs::create_dir_all(&rel_root).unwrap();
     let rel_img = rel_root.join("REL_001.png");
@@ -1550,8 +1555,9 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     let rel_ing = Command::new(bin())
         .current_dir(tmp.path())
         .args([
-            "catalog",
-            "ingest",
+            "lib",
+            "import",
+            "--library",
             "./rel_cat.mudroom.cat.json",
             "./rel_cli_media",
             "--json",
@@ -1571,7 +1577,7 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
         Some("uuid:cli-rel-doc")
     );
 
-    // 8. `--previews` CLI flag (`all` | `smart` | `standard` | `none`) on `convert` & `inspect`
+    // 8. `--previews` CLI flag (`all` | `smart` | `standard` | `none`) on `convert` & `convert --inspect`
     let lr_prev_dir = tmp.path().join("cli_lr_previews");
     let lr_cat_file = create_min_lrcat(&lr_prev_dir);
     let seeded_lr = LightroomAdapter
@@ -1611,7 +1617,7 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     ] {
         let out_cat = tmp.path().join(format!("cli_prev_{mode}.mudroom.cat.json"));
         let conv = Command::new(bin())
-            .args(["catalog", "convert"])
+            .args(["lib", "convert"])
             .arg(&lr_cat_file)
             .arg(&out_cat)
             .args(["--previews", mode, "--json"])
@@ -1639,10 +1645,35 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     }
 
     let insp = Command::new(bin())
-        .args(["catalog", "inspect"])
+        .args(["lib", "convert", "--inspect"])
         .arg(&lr_cat_file)
         .args(["--previews", "standard", "--json"])
         .output()
         .unwrap();
     assert!(insp.status.success());
+
+    // 9. Query-scoped metadata mutations (`--rate`, `--flag`, `--color`)
+    let mut_out = Command::new(bin())
+        .args(["lib", "query", "rating:>=0", "--library"])
+        .arg(&rel_cat)
+        .args([
+            "--rate", "4", "--flag", "pick", "--color", "green", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mut_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mut_out.stderr)
+    );
+    let mut_v: serde_json::Value = serde_json::from_slice(&mut_out.stdout).unwrap();
+    assert_eq!(mut_v["matched_assets"], 1);
+    let rel_after = mudroom_catalog::CanonicalCatalogSnapshot::read_from_file(&rel_cat).unwrap();
+    let a_after = &rel_after.state.active_assets()[0];
+    assert_eq!(a_after.metadata.rating.as_i8(), 4);
+    assert_eq!(a_after.metadata.flag, mudroom_catalog::Flag::Pick);
+    assert_eq!(
+        a_after.metadata.color_label.as_ref().map(|c| c.as_str()),
+        Some("green")
+    );
 }

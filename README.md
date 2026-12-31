@@ -46,9 +46,12 @@ and `--head` (or run `mud upgrade` anytime).
 
 -   `mud io` — plan, copy (`cp`), move (`mv`), watch, probe (`preview-remote`),
     inspect (`status`), and benchmark (`bench`) media I/O.
--   `mud catalog` — inspect, init, convert, merge, verify, search, tag,
-    checkout, and sync catalogs across Lightroom, Capture One, darktable,
-    digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
+-   `mud lib` — unified 8-subcommand library lifecycle (`init`, `status`,
+    `remote`, `sync`, `import`, `export`, `convert`, `query`) across
+    Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos,
+    XMP, and Canonical.
+-   `mud edit` — apply, adjust, inspect, undo/redo, batch, and copy non-destructive
+    edits and styles.
 -   `mud ui` — launch the bundled default set of views (native `wgpu` desktop
     workbench or `--web` HTTP/SSE PWA server).
 
@@ -67,13 +70,13 @@ mud io plan file:///path/to/card file:///path/to/archive --template "{yyyy}/{mm}
 mud io copy file:///path/to/card file:///path/to/nvme file:///path/to/backup --db ./mudroom.db
 mud io watch file:///path/to/drop file:///path/to/archive --quiescence-ms 500
 
-# Convert and search catalogs across ecosystems
-mud catalog inspect ./shoot.lrcat --ignore-locks
-mud catalog convert ./shoot.lrcat ./out --to capture-one --dry-run
-mud catalog search "rating:>=4 flag:pick" --catalog ./checkout
+# Convert, query, and export libraries across ecosystems
+mud lib convert ./shoot.lrcat --inspect --ignore-locks
+mud lib convert ./shoot.lrcat ./out --to capture-one --dry-run
+mud lib query "rating:>=4 flag:pick" --library ./library.sqlite
 
 # Launch the GPU workbench or web PWA, validate config, and self-update
-mud ui --catalog ./checkout
+mud ui --library ./library.sqlite
 mud ui --web --open
 mud doctor --json
 mud upgrade --check

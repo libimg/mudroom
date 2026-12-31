@@ -18,7 +18,7 @@ updated: 2026-12-31
   - `crates/mudroom-io/src/journal.rs` (`SeenStore`) & `crates/mudroom-io/src/engine.rs` (`TransportEngine`, `TransferRequest`, `BatchTransferRequest`)
   - `crates/mudroom-catalog/src/model.rs` (`LocationKey`, `LocationBinding`, `ActorId`), `crates/mudroom-catalog/src/crdt.rs` (`HlcTimestamp`, `HlcClock`, `CatalogOp`, `CatalogEvent`, `CatalogState`), `crates/mudroom-catalog/src/store.rs` (`SqliteCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, `sync`, `sync_with_events`)
   - `crates/mudroom-ui-core/src/state.rs` (`UiState`, `RouteBuilderState`), `crates/mudroom-ui-core/src/plan.rs` (`PlanPreview`), `crates/mudroom-ui-core/src/backend.rs` (`TransportUiBackend`, `TransferSnapshot`, `PoolTelemetry`), `crates/mudroom-ui-core/src/layout.rs` (`UiMode`)
-  - `crates/mudroom-cli/src/io.rs` (`mud io`) & `crates/mudroom-cli/src/catalog.rs` (`mud catalog`)
+  - `crates/mudroom-cli/src/io.rs` (`mud io`) & `crates/mudroom-cli/src/library.rs` (`mud lib`)
 
 ---
 
@@ -458,13 +458,13 @@ All panels obey `MudroomPalette` semantic tokens (`Online`/`Synced`, `Offline`, 
 
 ### 8.2 CLI & `RemoteHttpBackend` (PWA) Parity
 
-| Capability | CLI (`mud io` / `mud catalog`) | HTTP/SSE PWA Backend (`mud ui --web`) |
+| Capability | CLI (`mud io` / `mud lib`) | HTTP/SSE PWA Backend (`mud ui --web`) |
 |---|---|---|
 | **Locations CRUD & Index** | `mud io locations {list, add, show, update, remove, probe, scan, tree, where <asset>}` (`--json` / `--agent`) | `GET /api/library/locations`, `POST /api/library/locations/{register,probe,scan,rebind}`, `DELETE /api/library/locations/:id`, `GET /api/io/index` |
-| **Multi-Repo Sync & Cache** | `mud catalog repo {list, add, update, remove, status}`, `mud catalog sync [--all \| --repo <name>]`, `mud io cache {status, prune, pin, evict}` | `GET /api/io/repo/status`, `POST /api/io/repo/{sync,remotes}`, `DELETE /api/io/repo/remotes/:name`, `POST /api/catalog/sync`, `GET /api/io/cache/status`, `POST /api/io/cache/prune` + SSE events on `/api/events` |
+| **Multi-Repo Sync & Cache** | `mud lib remote {ls, add, rm}`, `mud lib sync [--all \| <remote>] [--push \| --pull \| --compact]`, `mud io cache {status, prune, pin, evict}` | `GET /api/io/repo/status`, `POST /api/io/repo/{sync,remotes}`, `DELETE /api/io/repo/remotes/:name`, `POST /api/catalog/sync`, `GET /api/io/cache/status`, `POST /api/io/cache/prune` + SSE events on `/api/events` |
 | **Watchers CRUD** | `mud io watchers {list, add, show, update, pause, resume, run-once, remove}` (keeping `mud io watch <src> <dests...>` one-shot mode unambiguous) | `GET/POST /api/io/watchers`, `POST /api/io/watchers/:id/{enable,disable,run-once}`, `DELETE /api/io/watchers/:id` |
 | **Ingest Composer (`M -> N` + Dedup)** | `mud io {plan, copy, move, status}` (upgrading `1 -> N` to `--from <loc_or_uri>... --to <loc_or_uri>...` with `--dedup` & `--queue-filter`) | `POST /api/plan`, `POST /api/transfers` (`M -> N` `sources` + `destinations`), `POST /api/transfers/:id/cancel` + SSE on `/api/events` |
-| **I/O Culling, Filter Queue & Lazy Preview** | `mud io preview-remote <url>` / `mud catalog tag` + `--agent` cull telemetry manifest (`libimg.probe@v1`) | `GET /api/media/{thumb,preview,full,detail}/:id` (with `frame_epoch` cancellation), `GET /api/io/cull/sessions`, `POST /api/io/cull/{decide,commit}` |
+| **I/O Culling, Filter Queue & Lazy Preview** | `mud io preview-remote <url>` / `mud lib query --tag` + `--agent` cull telemetry manifest (`libimg.probe@v1`) | `GET /api/media/{thumb,preview,full,detail}/:id` (with `frame_epoch` cancellation), `GET /api/io/cull/sessions`, `POST /api/io/cull/{decide,commit}` |
 
 All HTTP endpoints enforce bearer auth (`HttpOnly; SameSite=Strict; Path=/api` cookie or `Authorization` header), `Redactor` credential scrubbing (`redact_uri_credentials` / `scrub_uri_userinfo_password`), traversal jailing (`RelPath`), and fail-closed offline behavior for destructive actions in PWA mode.
 

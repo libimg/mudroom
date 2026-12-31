@@ -121,9 +121,8 @@ evaluator over `Asset` either stays in `mudroom-core` or requires splitting
 | Presence / missing | `has:gps`, `has:location`, `has:title`, `has:camera`, `missing:gps`, `endpoint:s3://` | Structural attribute checks (`HasPresentLocation`, `EndpointPrefix`, `HasField`) |
 | Boolean logic | `A B`, `A OR B`, `-C`, `NOT C`, `(A OR B) -C` | `And`, `Or`, `Not` (`AND` binds tighter than `OR`; whitespace = implicit `AND`) |
 
-CLI surfaces (`crates/mudroom-cli/src/catalog.rs`):
-- `mud catalog search` accepts the unified DSL query plus facet overrides, `--explain` (printing parsed AST, `SmartPredicate`, SQL, and redacted bound parameters), `--save-smart <name>` (refusing to overwrite non-smart collections), `--sort`, and `--format`.
-- `mud catalog tag` exposes `list` (`--source human|auto|rejected|canonical`), `set`, `auto`, `confirm` (`--value` optional; promotes an active tag when omitted), `reject`, and `remove`.
+CLI surfaces (`crates/mudroom-cli/src/library.rs`):
+- `mud lib query` accepts the unified DSL query plus facet overrides, `--explain` (printing parsed AST, `SmartPredicate`, SQL, and redacted bound parameters), `--save-smart <name>` (refusing to overwrite non-smart collections), `--sort`, `--format`, query-scoped mutations (`--rate`, `--flag`, `--color`, `--tag`, `--collection`, `--people`), and `--list-tags` (`--tag-source human|auto|rejected|canonical`).
 
 ### 3.2 Canonical Shorthand Aliases
 

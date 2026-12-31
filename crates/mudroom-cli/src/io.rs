@@ -133,10 +133,10 @@ pub(crate) struct Common {
     cfg: ConfigArgs,
     #[arg(long)]
     db: Option<PathBuf>,
-    /// Unified SQLite Library path for `io <-> catalog` ingest reconciliation.
+    /// Unified SQLite Library path for asset ingest reconciliation.
     #[arg(long, value_name = "PATH")]
     library: Option<PathBuf>,
-    /// Disable automatic `io <-> catalog` Library reconciliation.
+    /// Disable automatic SQLite Library ingest reconciliation.
     #[arg(long, conflicts_with = "library")]
     no_library: bool,
     #[arg(long)]
@@ -991,7 +991,7 @@ enum LocationsCmd {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
-    /// Rebind a Location URI prefix and/or OS volume UUID across registry and catalog bindings.
+    /// Rebind a Location URI prefix and/or OS volume UUID across registry and library bindings.
     Rebind {
         from_prefix: String,
         to_prefix: String,

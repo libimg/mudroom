@@ -607,8 +607,8 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
-id = "cli.library"
-title = "mud lib (`library`) SQLite onboarding, remote sync/push/pull/clone/gc, migrate, merge, and split lifecycle"
+id = "cli.lib"
+title = "mud lib (`library`) unified 8-subcommand lifecycle: init, status, remote, sync, import, export, convert, query"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -619,17 +619,17 @@ owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/library_cli.rs"]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-cli/tests/library_cli.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/library_cli.rs", "crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
-id = "cli.catalog"
-title = "mud catalog inspect, init, convert, merge, verify, search, tag, collection, ingest, relink, people, and publish"
+id = "cli.lib.convert"
+title = "mud lib {init, status, sync, convert} ecosystem inspection, conversion, merge, and verification"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-cli/src/catalog.rs", "crates/mudroom-cli/src/main.rs"]
+paths = ["crates/mudroom-cli/src/library.rs", "crates/mudroom-cli/src/main.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs"]
@@ -637,14 +637,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
-id = "cli.catalog.tag"
-title = "mud catalog tag {list, set, auto, confirm, reject, remove} typed-tag and provenance CLI"
+id = "cli.lib.query"
+title = "mud lib query DSL search, smart collections, typed tags, collections, and people queries/mutations"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-cli/src/catalog.rs"]
+paths = ["crates/mudroom-cli/src/library.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs"]
@@ -652,14 +652,14 @@ l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
-id = "cli.catalog.matching"
-title = "mud catalog {ingest, relink, link, promote} cross-ingest matching and surrogate promotion CLI"
+id = "cli.lib.import"
+title = "mud lib import cross-ingest 3-tier matching, relink, link triage, and surrogate promotion CLI"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-cli/src/catalog.rs", "crates/mudroom-catalog/src/matching.rs"]
+paths = ["crates/mudroom-cli/src/library.rs", "crates/mudroom-catalog/src/matching.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/catalog_cli.rs", "crates/mudroom-catalog/tests/matching_and_promotion_tests.rs"]
@@ -1166,7 +1166,7 @@ l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
 id = "catalog.publish"
-title = "Publish from Catalog View (arbitrary groups -> Filesystem/NAS, gdrive/Cloud, Google Photos, Apple Photos, Flickr, extensible adapters)"
+title = "Export/Publish from Library (`mud lib export` & UI -> Filesystem/NAS, gdrive/Cloud, Google Photos, Apple Photos, Flickr, extensible adapters)"
 surface = "web"
 category = "workflow"
 tier = "core_keep"
@@ -1178,7 +1178,7 @@ paths = [
   "crates/mudroom-ui/src/catalog_panel.rs",
   "crates/mudroom-catalog/src/apple_photos.rs",
   "crates/mudroom-catalog/src/publish.rs",
-  "crates/mudroom-cli/src/catalog.rs",
+  "crates/mudroom-cli/src/library.rs",
   "crates/mudroom-core/src/schema.rs",
 ]
 owner_ref = "crates/mudroom-ui"
@@ -1192,7 +1192,7 @@ l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 [[feature]]
 id = "library.sqlite_store"
-title = "Unified SQLite Library (`library.sqlite` + isolated `local.sqlite`), onboarding, and `mud lib` {init, status, open, remote, clone, push, pull, sync, gc, migrate, merge, split}"
+title = "Unified SQLite Library (`library.sqlite` + isolated `local.sqlite`), onboarding, and `mud lib` {init, status, remote, sync, import, export, convert, query}"
 surface = "sdk"
 category = "service"
 tier = "core_keep"

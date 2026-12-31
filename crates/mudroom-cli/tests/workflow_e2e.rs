@@ -316,7 +316,7 @@ fn cli_five_step_personal_workflow_end_to_end() {
     // Step 0: Import realistic .lrcat + Smart Previews.lrdata + Previews.lrdata (`--previews all`)
     // -------------------------------------------------------------------------
     let conv_v = run_mud(&[
-        "catalog",
+        "lib",
         "convert",
         lrcat.to_str().unwrap(),
         canon_path.to_str().unwrap(),
@@ -369,19 +369,13 @@ fn cli_five_step_personal_workflow_end_to_end() {
         "expected LrSelects collection imported from .lrcat"
     );
 
-    run_mud(&[
-        "library",
-        "init",
-        lib_s,
-        "--catalog-id",
-        "personal-workflow",
-        "--json",
-    ]);
+    run_mud(&["lib", "init", lib_s, "--id", "personal-workflow", "--json"]);
     let merge_v = run_mud(&[
-        "library",
-        "merge",
+        "lib",
+        "sync",
         "--library",
         lib_s,
+        "--from",
         canon_path.to_str().unwrap(),
         "--json",
     ]);
@@ -389,7 +383,7 @@ fn cli_five_step_personal_workflow_end_to_end() {
     assert!(merge_v["collections_after"].as_u64().unwrap() >= 1);
 
     // -------------------------------------------------------------------------
-    // Step 1: Ingest photos (`mud io copy` + `mud catalog ingest`)
+    // Step 1: Ingest photos (`mud io copy` + `mud lib import`)
     // -------------------------------------------------------------------------
     let copy_v = run_mud(&[
         "io",
@@ -407,8 +401,9 @@ fn cli_five_step_personal_workflow_end_to_end() {
     );
 
     let ing_v = run_mud(&[
-        "catalog",
-        "ingest",
+        "lib",
+        "import",
+        "--library",
         lib_s,
         extra_ingest_dir.to_str().unwrap(),
         "--json",
@@ -585,61 +580,61 @@ fn cli_five_step_personal_workflow_end_to_end() {
     assert_eq!(hash_file(&dest_b.join("PHOTO_B1.png")).unwrap().0, b1_hash);
 
     // -------------------------------------------------------------------------
-    // Step 3: Add ingested/synced photos to a catalog collection
+    // Step 3: Add ingested/synced photos to a library collection
     // -------------------------------------------------------------------------
     let col_create = run_mud(&[
-        "catalog",
-        "collection",
-        "create",
-        "Workflow Selects",
-        "--catalog",
+        "lib",
+        "query",
+        "--collection",
+        "=Workflow Selects",
+        "--library",
         lib_s,
         "--json",
     ]);
-    assert_eq!(col_create["name"], "Workflow Selects");
+    assert_eq!(col_create["events_emitted"], 1);
 
     let assets_arg = format!("{},{}", a1_hash.to_hex(), b1_hash.to_hex());
     let col_add = run_mud(&[
-        "catalog",
-        "collection",
-        "add",
-        "Workflow Selects",
+        "lib",
+        "query",
+        "--collection",
+        "+Workflow Selects",
         "--assets",
         &assets_arg,
-        "--catalog",
+        "--library",
         lib_s,
         "--json",
     ]);
-    assert_eq!(col_add["count"], 2);
+    assert_eq!(col_add["matched_assets"], 2);
 
-    // Exercise `collection add`, `collection remove`, `collection list`, and smart-collection rejection
+    // Exercise `--collection +Name`, `--collection -Name`, `--list-collections`, and smart-collection rejection
     run_mud(&[
-        "catalog",
-        "collection",
-        "add",
-        "Workflow Selects",
+        "lib",
+        "query",
+        "--collection",
+        "+Workflow Selects",
         "--assets",
         &extra_hash.to_hex(),
-        "--catalog",
+        "--library",
         lib_s,
         "--json",
     ]);
     run_mud(&[
-        "catalog",
-        "collection",
-        "remove",
-        "Workflow Selects",
+        "lib",
+        "query",
+        "--collection",
+        "-Workflow Selects",
         "--assets",
         &extra_hash.to_hex(),
-        "--catalog",
+        "--library",
         lib_s,
         "--json",
     ]);
     let col_list = run_mud(&[
-        "catalog",
-        "collection",
-        "list",
-        "--catalog",
+        "lib",
+        "query",
+        "--list-collections",
+        "--library",
         lib_s,
         "--json",
     ]);
@@ -652,25 +647,24 @@ fn cli_five_step_personal_workflow_end_to_end() {
     assert_eq!(wf_row["item_count"], 2);
 
     run_mud(&[
-        "catalog",
-        "collection",
-        "create",
-        "FiveStars",
-        "--query",
+        "lib",
+        "query",
         "rating:>=5",
-        "--catalog",
+        "--save-smart",
+        "FiveStars",
+        "--library",
         lib_s,
         "--json",
     ]);
     let bad_smart_add = Command::new(bin())
         .args([
-            "catalog",
-            "collection",
-            "add",
-            "FiveStars",
+            "lib",
+            "query",
+            "--collection",
+            "+FiveStars",
             "--assets",
             &a1_hash.to_hex(),
-            "--catalog",
+            "--library",
             lib_s,
             "--json",
         ])
@@ -679,12 +673,12 @@ fn cli_five_step_personal_workflow_end_to_end() {
     assert!(!bad_smart_add.status.success());
 
     let col_search = run_mud(&[
-        "catalog",
-        "search",
+        "lib",
+        "query",
         "",
-        "--collection",
+        "--in-collection",
         "Workflow Selects",
-        "--catalog",
+        "--library",
         lib_s,
         "--json",
     ]);
@@ -693,10 +687,11 @@ fn cli_five_step_personal_workflow_end_to_end() {
     // Export unedited baseline PNG before applying edits
     let base_out = tmp.path().join("export_baseline");
     let base_exp = run_mud(&[
-        "edit",
+        "lib",
         "export",
+        "--to",
         base_out.to_str().unwrap(),
-        "--catalog",
+        "--library",
         lib_s,
         "--assets",
         &a1_hash.to_hex(),
@@ -762,17 +757,18 @@ fn cli_five_step_personal_workflow_end_to_end() {
     assert_eq!(delta["tone_curve"].as_array().unwrap().len(), 4);
 
     // -------------------------------------------------------------------------
-    // Step 5: Export edited files (`mud edit export`) in PNG, JPEG, and TIFF + decoded pixel diff
+    // Step 5: Export edited files (`mud lib export`) in PNG, JPEG, and TIFF + decoded pixel diff
     // -------------------------------------------------------------------------
     let out_png = tmp.path().join("export_png");
     let out_jpg = tmp.path().join("export_jpg");
     let out_tif = tmp.path().join("export_tif");
 
     let exp_png = run_mud(&[
-        "edit",
+        "lib",
         "export",
+        "--to",
         out_png.to_str().unwrap(),
-        "--catalog",
+        "--library",
         lib_s,
         "--collection",
         "Workflow Selects",
@@ -784,10 +780,11 @@ fn cli_five_step_personal_workflow_end_to_end() {
     assert_eq!(exp_png["published"], 2);
 
     let exp_jpg = run_mud(&[
-        "edit",
+        "lib",
         "export",
+        "--to",
         out_jpg.to_str().unwrap(),
-        "--catalog",
+        "--library",
         lib_s,
         "--collection",
         "Workflow Selects",
@@ -801,10 +798,11 @@ fn cli_five_step_personal_workflow_end_to_end() {
     assert_eq!(exp_jpg["published"], 2);
 
     let exp_tif = run_mud(&[
-        "edit",
+        "lib",
         "export",
+        "--to",
         out_tif.to_str().unwrap(),
-        "--catalog",
+        "--library",
         lib_s,
         "--collection",
         "Workflow Selects",

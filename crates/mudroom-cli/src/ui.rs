@@ -37,7 +37,7 @@ const MAX_HTTP_WORKERS: usize = 16;
 const UI_EXAMPLES: &str = "\
 Examples:
   mud ui
-  mud ui --catalog /path/to/catalog
+  mud ui --library /path/to/library.sqlite
   mud ui --web --open
   mud ui --web --bind 0.0.0.0 --allow-remote --auth-token-env MUDROOM_UI_TOKEN";
 
@@ -65,8 +65,13 @@ pub(crate) struct UiArgs {
     /// Optional env var holding a bearer token required on `/api/*` requests.
     #[arg(long)]
     pub auth_token_env: Option<String>,
-    /// Optional catalog file, directory, or checkout to pre-open in Catalog mode.
-    #[arg(long)]
+    /// Optional SQLite Library file or directory to pre-open.
+    #[arg(
+        long = "library",
+        visible_alias = "lib",
+        alias = "catalog",
+        value_name = "PATH"
+    )]
     pub catalog: Option<PathBuf>,
     #[command(flatten)]
     pub cfg: ConfigArgs,

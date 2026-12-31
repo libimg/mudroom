@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-mod catalog;
 mod config;
 mod doctor;
 mod edit;
@@ -23,10 +22,12 @@ use mudroom_io::*;
 const ROOT_EXAMPLES: &str = "\
 Examples:
   mud io plan file:///card file:///archive --template \"{yyyy}/{mm}/{stem}.{ext_lower}\"
-  mud io copy file:///card file:///nvme file:///backup --db ./mudroom.db
-  mud catalog search \"rating:>=4 flag:pick\" --catalog ./checkout
-  mud doctor --json
+  mud io copy file:///card file:///nvme file:///backup
+  mud lib init
+  mud lib query \"rating:>=4 flag:pick\"
+  mud edit apply --query \"tag:Wedding\" --ev-rel +0.35 --dry-run
   mud ui --web --open
+  mud doctor --json
   mud upgrade --release
 
 Install / update:
@@ -41,7 +42,7 @@ pub(crate) const CLI_VERSION: &str = match option_env!("MUDROOM_RELEASE_VERSION"
 #[command(
     name = "mud",
     version = CLI_VERSION,
-    about = "Fast, local-first photo ingest, catalog sync, and GPU UI over libimg",
+    about = "Fast, local-first photo ingest, library sync, non-destructive edit, and GPU UI over libimg",
     help_template = "{name} {version} - {about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}",
     after_help = ROOT_EXAMPLES
 )]
@@ -61,14 +62,11 @@ enum Cmd {
     /// Plan, copy, move, watch, probe, inspect status, and benchmark media transport I/O.
     #[command(display_order = 10)]
     Io(Box<io::IoArgs>),
-    /// Initialize, inspect, sync, push, pull, clone, gc, migrate, merge, and split distributed SQLite Libraries.
+    /// Initialize, check status, manage remotes, sync, import, export, convert, and query Libraries.
     #[command(name = "lib", visible_alias = "library", display_order = 15)]
-    Library(library::LibraryArgs),
-    /// Inspect, initialize, convert, merge, verify, and search photo catalogs across Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
+    Lib(Box<library::LibraryArgs>),
+    /// Non-destructive bulk image editing (apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage).
     #[command(display_order = 20)]
-    Catalog(catalog::CatalogArgs),
-    /// Non-destructive bulk editing (apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage).
-    #[command(display_order = 25)]
     Edit(Box<edit::EditArgs>),
     /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
     #[command(display_order = 30)]
@@ -378,8 +376,7 @@ fn main() -> ExitCode {
 
     let res = match cli.cmd {
         Cmd::Io(a) => io::cmd_io(*a, json),
-        Cmd::Library(a) => library::cmd_library(a, json),
-        Cmd::Catalog(a) => catalog::cmd_catalog(a, json),
+        Cmd::Lib(a) => library::cmd_library(*a, json),
         Cmd::Edit(a) => edit::cmd_edit(*a, json),
         Cmd::Ui(a) => ui::cmd_ui(a, json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, json),

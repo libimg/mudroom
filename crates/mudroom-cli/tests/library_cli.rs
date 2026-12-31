@@ -90,21 +90,21 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     );
     drop(lib);
 
-    // 4. `mud library split --mode checkout-slice` -> field edit -> `mud library merge` roundtrip.
+    // 4. `mud lib sync --split-mode checkout-slice` -> field edit -> `mud lib sync --from` roundtrip.
     let slice_path = tmp.path().join("field.sqlite");
     let split = Command::new(bin())
         .args([
-            "library",
-            "split",
+            "lib",
+            "sync",
             "--library",
             lib_default.to_str().unwrap(),
-            "--query",
+            "--split-query",
             "loc:A.DNG",
-            "--out",
+            "--split-out",
             slice_path.to_str().unwrap(),
-            "--mode",
+            "--split-mode",
             "checkout-slice",
-            "--actor",
+            "--split-actor",
             "field-laptop",
             "--json",
         ])
@@ -135,8 +135,9 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
 
     let merge = Command::new(bin())
         .args([
-            "library",
-            "merge",
+            "lib",
+            "sync",
+            "--from",
             slice_path.to_str().unwrap(),
             "--library",
             lib_default.to_str().unwrap(),
@@ -168,15 +169,15 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
         5
     );
 
-    // 5. `mud library migrate --rebind-prefix` + `mud library mirror add/sync`.
+    // 5. `mud lib sync --rebind-prefix` + `mud lib remote add` / `sync`.
     let dst1_new = tmp.path().join("nvme_relocated");
     fs::rename(&dst1, &dst1_new).unwrap();
     let from_uri = format!("file://{}", dst1.display());
     let to_uri = format!("file://{}", dst1_new.display());
     let mig = Command::new(bin())
         .args([
-            "library",
-            "migrate",
+            "lib",
+            "sync",
             "--library",
             lib_default.to_str().unwrap(),
             "--rebind-prefix",
@@ -271,7 +272,8 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     let push_op = Command::new(bin())
         .args([
             "lib",
-            "push",
+            "sync",
+            "--push",
             "cloud",
             "--library",
             lib_default.to_str().unwrap(),
@@ -288,7 +290,7 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     let clone_op = Command::new(bin())
         .args([
             "lib",
-            "clone",
+            "init",
             &format!("file://{}", op_remote_dir.display()),
             cloned_path.to_str().unwrap(),
             "--actor",
@@ -307,7 +309,8 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     let gc_op = Command::new(bin())
         .args([
             "lib",
-            "gc",
+            "sync",
+            "--compact",
             "cloud",
             "--grace-secs",
             "0",
@@ -325,11 +328,11 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     let gc_v: Value = serde_json::from_slice(&gc_op.stdout).unwrap();
     assert!(gc_v["shards_written"].as_u64().unwrap() >= 1);
 
-    // 6. Error secret scrubbing across `mud catalog` & `mud library`.
+    // 6. Error secret scrubbing across `mud lib query` & `mud lib sync`.
     let leaked_err = Command::new(bin())
         .args([
-            "catalog",
-            "search",
+            "lib",
+            "query",
             "rating:>=1",
             "--hub",
             "https://alice:TopSecretCli99@127.0.0.1:1/mudroom",
@@ -473,11 +476,13 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
         .assets;
     let multi_dry = Command::new(bin())
         .args([
-            "library",
-            "merge",
+            "lib",
+            "sync",
             "--library",
             lib_default.to_str().unwrap(),
+            "--from",
             s1.to_str().unwrap(),
+            "--from",
             s2.to_str().unwrap(),
             "--dry-run",
             "--json",

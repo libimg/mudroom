@@ -2128,11 +2128,27 @@ pub fn validate_workspace_doc_secret_free(raw: &str) -> Result<()> {
     }
     for (idx, _) in lower.match_indices("bearer ") {
         let prefix = &lower[..idx];
-        let in_auth_ctx = prefix.trim_end().ends_with("authorization:")
-            || prefix.trim_end().ends_with("\"authorization\":")
-            || prefix.trim_end().ends_with("\"authorization\": \"")
-            || prefix.trim_end().ends_with("authorization: ");
-        let after = &raw[idx + "bearer ".len()..];
+        let trimmed = prefix.trim_end();
+        let before_val_quote = trimmed.trim_end_matches(['"', '\'']).trim_end();
+        let in_auth_ctx = before_val_quote
+            .strip_suffix(':')
+            .map(str::trim_end)
+            .is_some_and(|key| {
+                let k = key.trim_end_matches(['"', '\'']);
+                k.ends_with("authorization")
+                    && k[..k.len() - "authorization".len()]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            });
+        let after = raw[idx + "bearer ".len()..].trim_start();
+        let is_redacted = after
+            .get(.."[REDACTED]".len())
+            .is_some_and(|p| p.eq_ignore_ascii_case("[REDACTED]"))
+            && after["[REDACTED]".len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'));
         let tok = after
             .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
             .next()
@@ -2141,10 +2157,7 @@ pub fn validate_workspace_doc_secret_free(raw: &str) -> Result<()> {
             && tok.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
             });
-        if !tok.is_empty()
-            && !tok.eq_ignore_ascii_case("[REDACTED]")
-            && (in_auth_ctx || looks_like_token)
-        {
+        if !tok.is_empty() && !is_redacted && (in_auth_ctx || looks_like_token) {
             return Err(TransferError::InvalidConfig(
                 "workspace_doc payload must not contain bearer tokens".into(),
             ));

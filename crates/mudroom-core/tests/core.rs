@@ -1189,3 +1189,28 @@ fn gdrive_and_dropbox_uri_and_config_validation() {
         );
     }
 }
+
+#[test]
+fn validate_workspace_doc_secret_free_checks_auth_contexts() {
+    for bad in [
+        r#"{"Authorization": "Bearer short1"}"#,
+        r#"{"authorization":"Bearer short2"}"#,
+        r#"{"authorization" : "Bearer short3"}"#,
+        "Authorization: Bearer abc",
+    ] {
+        assert!(
+            validate_workspace_doc_secret_free(bad).is_err(),
+            "expected bearer rejection for {bad}"
+        );
+    }
+    for ok in [
+        r#"{"Authorization": "Bearer [REDACTED]"}"#,
+        r#"{"note": "bearer of good news"}"#,
+        r#"{"my_authorization": "bearer short"}"#,
+    ] {
+        assert!(
+            validate_workspace_doc_secret_free(ok).is_ok(),
+            "unexpected rejection for {ok}"
+        );
+    }
+}

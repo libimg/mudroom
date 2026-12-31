@@ -14,7 +14,7 @@ updated: 2026-12-31
   - `crates/mudroom-catalog/src/library.rs` (`LibraryStore`, `LibraryStatus`, `MigrateTarget`, `MirrorDirection`, `SplitMode`, `open_remote_hub`)
   - `crates/mudroom-catalog/src/crdt.rs` (`CatalogState`, `CanonicalCatalogSnapshot`, `CatalogEvent`, `CatalogOp`, `HlcTimestamp`, `HlcClock`, `encode_events_ndjson`, `decode_events_ndjson`, `read_actor_shards`, `write_actor_shard`)
   - `crates/mudroom-catalog/src/model.rs` (`Asset`, `LocationBinding`, `LocationKey`, `TagPath`, `TagKey`, `TagValue`, `Collection`, `CollectionKind`, `Variant`, `EditDelta`, `ActorId`)
-  - `crates/mudroom-cli/src/library.rs` (`mud library` — transitioning to `mud store`), `crates/mudroom-cli/src/catalog.rs` (`mud catalog {init, inspect, convert, merge, verify, search, tag, checkout, sync}`), `crates/mudroom-cli/src/config.rs` (`ConfigSource`, XDG discovery), `crates/mudroom-cli/src/upgrade.rs` (`XDG_DATA_HOME` resolution)
+  - `crates/mudroom-cli/src/library.rs` (`mud lib {init, status, remote, sync, import, export, convert, query}`), `crates/mudroom-cli/src/config.rs` (`ConfigSource`, XDG discovery), `crates/mudroom-cli/src/upgrade.rs` (`XDG_DATA_HOME` resolution)
 
 ---
 

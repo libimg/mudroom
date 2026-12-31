@@ -1419,12 +1419,12 @@ def main():
         # Spawn 2 concurrent clones pushing conflicting EditRecipes (creates 3-head conflict on IMG_005 + batch conflict on IMG_003)
         rep_b = tmp_root / "rep_b.sqlite"
         rep_c = tmp_root / "rep_c.sqlite"
-        subprocess.run([MUD_BIN, "lib", "clone", f"file://{conflict_hub}", str(rep_b), "--actor", "actor-b"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        subprocess.run([MUD_BIN, "lib", "clone", f"file://{conflict_hub}", str(rep_c), "--actor", "actor-c"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        subprocess.run([MUD_BIN, "edit", "apply", "--catalog", str(rep_b), "--query", "IMG_005 OR IMG_003", "--ev", "1.45", "--contrast", "40", "-y"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        subprocess.run([MUD_BIN, "lib", "--library", str(rep_b), "push", "origin"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        subprocess.run([MUD_BIN, "edit", "apply", "--catalog", str(rep_c), "--query", "IMG_005", "--ev", "-1.1", "--wb-temp", "3600", "-y"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        subprocess.run([MUD_BIN, "lib", "--library", str(rep_c), "push", "origin"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "lib", "init", f"file://{conflict_hub}", str(rep_b), "--actor", "actor-b"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "lib", "init", f"file://{conflict_hub}", str(rep_c), "--actor", "actor-c"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "edit", "apply", "--library", str(rep_b), "--query", "IMG_005 OR IMG_003", "--ev", "1.45", "--contrast", "40", "-y"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "lib", "--library", str(rep_b), "sync", "--push", "origin"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "edit", "apply", "--library", str(rep_c), "--query", "IMG_005", "--ev", "-1.1", "--wb-temp", "3600", "-y"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "lib", "--library", str(rep_c), "sync", "--push", "origin"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
         # Sync via I/O -> Repos & Sync (must complete silently with zero modals)
         cdp.click('[data-testid="nav-io"]')

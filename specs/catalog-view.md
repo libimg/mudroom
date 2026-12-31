@@ -18,7 +18,7 @@ updated: 2026-12-31
   - `crates/mudroom-catalog/src/store.rs` (`SqliteCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, `CatalogSearchQuery`)
   - `crates/mudroom-ui-core/src/catalog.rs` (`CatalogUiState`, `CatalogAssetRow`, `CatalogFacets`, `CatalogFacetEntry`, `CatalogCheckoutUiStatus`)
   - `crates/mudroom-ui/src/catalog_panel.rs`, `crates/mudroom-ui/src/app.rs`, `crates/mudroom-ui/src/theme.rs`
-  - `crates/mudroom-cli/src/catalog.rs` (`mud catalog`), `crates/mudroom-cli/src/io.rs` (`mud io`), & `crates/mudroom-cli/src/ui.rs` (`/api/catalog/*`)
+  - `crates/mudroom-cli/src/library.rs` (`mud lib`), `crates/mudroom-cli/src/io.rs` (`mud io`), & `crates/mudroom-cli/src/ui.rs` (`/api/catalog/*`)
 
 ---
 
@@ -383,15 +383,15 @@ To preserve strict `mudroom-catalog` vs. View separation, `mudroom-catalog` stor
 
 ## 9. CLI & `RemoteHttpBackend` (PWA) Parity & Security
 
-| Capability | CLI (`mud catalog`) | HTTP/SSE PWA Backend (`mud ui --web`) |
+| Capability | CLI (`mud lib`) | HTTP/SSE PWA Backend (`mud ui --web`) |
 | :--- | :--- | :--- |
-| **Search & Facets** | `mud catalog search <CATALOG> --query "<DSL>" --json` | `POST /api/catalog/search`, `POST /api/catalog/facets` (returns hierarchical tree counts + `auto_pending_count`) |
-| **Tag & Hierarchy CRUD** | `mud catalog tag ...` (`[planned]` `mud catalog tag {rename, move, merge, delete-subtree}` atomic batch ops) | `[planned]` `POST /api/catalog/tags/batch` (assign, remove, provenance confirm/reject, atomic rename/re-parent/merge/delete with cycle & collision checks) |
-| **Collections CRUD (Static / Smart / Set)** | `[planned]` `mud catalog collection {list, create, update, delete, add-items, remove-items, reorder}` | `[planned]` `GET/POST/PATCH/DELETE /api/catalog/collections`, `POST /api/catalog/collections/{id}/items` |
-| **Publish from `Catalog` View** | `[planned]` `mud catalog publish <CATALOG> (--query "<DSL>" \| --collection <ID> \| --tag <PATH> \| --assets <IDS>) --target <URI> [--preset <NAME>] [--retract-removed] [--allow-proxy-fallback] [--force] [--dry-run]` (aligns with `mud io publish`) | `[planned]` `POST /api/catalog/publish/plan` (incremental + `PublishOffline` diff), `POST /api/catalog/publish/run` (render + `mudroom-io` WAL upload, progress via `/api/events` SSE), `GET /api/catalog/publish/records` |
+| **Search & Facets** | `mud lib query "<DSL>" --library <LIBRARY> --json` | `POST /api/catalog/search`, `POST /api/catalog/facets` (returns hierarchical tree counts + `auto_pending_count`) |
+| **Tag & Hierarchy CRUD** | `mud lib query ... --tag ...` / `--list-tags` | `[planned]` `POST /api/catalog/tags/batch` (assign, remove, provenance confirm/reject, atomic rename/re-parent/merge/delete with cycle & collision checks) |
+| **Collections CRUD (Static / Smart / Set)** | `mud lib query ... --collection ...` / `--save-smart` | `[planned]` `GET/POST/PATCH/DELETE /api/catalog/collections`, `POST /api/catalog/collections/{id}/items` |
+| **Export / Publish from `Catalog` View** | `mud lib export <QUERY> --to <DST> [--library <LIBRARY>] [--preset <NAME>] [--retract-removed] [--allow-proxy-fallback] [--force] [--dry-run]` | `[planned]` `POST /api/catalog/publish/plan` (incremental + `PublishOffline` diff), `POST /api/catalog/publish/run` (render + `mudroom-io` WAL upload, progress via `/api/events` SSE), `GET /api/catalog/publish/records` |
 | **Shared Previews & Lazy Escalation** | `mud io preview-remote <url>` / `libimg.probe@v1` | `[planned]` `GET /api/io/preview?asset_id=...&tier=embedded\|512\|2048\|roi` (shared with `I/O -> Cull` & `Edit`; `frame_epoch` cancellation headers) |
-| **People & `LinkSuggestion` Triage** | `mud catalog link {list, confirm, reject}` (landed); `[planned]` `mud catalog people ...` (`people-search.md`) | `[planned]` `GET /api/catalog/links`, `POST /api/catalog/links/{id}/{confirm,reject}`, `POST /api/catalog/people/cluster` |
-| **Open, Sync & 8-Format Convert** | `mud catalog {inspect, init, convert, merge, verify, checkout, sync}` | `GET /api/catalog/config`, `POST /api/catalog/{open,convert,sync}` |
+| **People & `LinkSuggestion` Triage** | `mud lib import --list-links` / `--confirm-link` / `--reject-link`, `mud lib query --people` | `[planned]` `GET /api/catalog/links`, `POST /api/catalog/links/{id}/{confirm,reject}`, `POST /api/catalog/people/cluster` |
+| **Init, Sync & 8-Format Convert** | `mud lib {init, status, remote, sync, convert}` | `GET /api/catalog/config`, `POST /api/catalog/{open,convert,sync}` |
 
 All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=/api`), `Redactor` secret scrubbing (`crates/mudroom-cli/src/ui.rs`), `RelPath` traversal jailing, and fail-closed offline behavior for destructive deletes/merges in PWA mode (`specs/ui-platforms.md` §3.4–3.5).
 
