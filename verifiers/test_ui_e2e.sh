@@ -85,8 +85,21 @@ fi
 
 if [ -z "$MUD_BIN" ]; then
   source "$SCRIPT_DIR/_cargo_env.sh"
-  cargo build --manifest-path "$ROOT/Cargo.toml" -p mudroom-cli --bin mud >/dev/null
-  MUD_BIN="$(cargo_target_dir)/debug/mud"
+  MUD_BIN="$(
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p mudroom-cli --bin mud --message-format=json \
+    | python3 -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "mud":
+        exe = m.get("executable") or ""
+print(exe)
+'
+  )"
 fi
 
 if [ ! -x "$MUD_BIN" ]; then
