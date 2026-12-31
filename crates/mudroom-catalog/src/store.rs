@@ -7,7 +7,7 @@ use std::{
 };
 
 pub use mudroom_core::redact_uri_credentials;
-use mudroom_core::{AssetId, EndpointUri, LocationId, parse_timestamp_utc_ms};
+use mudroom_core::{AssetId, EndpointUri, LocationId, WorkspaceDocKey, parse_timestamp_utc_ms};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, functions::FunctionFlags,
     params, types::Value,
@@ -18,7 +18,7 @@ pub use crate::model::tokenize_search_text;
 use crate::{
     crdt::{
         AssetCrdt, CatalogEvent, CatalogOp, CatalogState, CollectionCrdt, HlcTimestamp,
-        LinkSuggestionCrdt, LocationDefCrdt, LwwRegister, PersonCrdt, PublishKey,
+        LinkSuggestionCrdt, LocationDefCrdt, LwwRegister, PersonCrdt, PublishKey, WorkspaceDocCrdt,
     },
     error::{CatalogError, Result},
     model::{
@@ -29,7 +29,7 @@ use crate::{
     },
 };
 
-const STORE_SCHEMA_VERSION: &str = "5";
+const STORE_SCHEMA_VERSION: &str = "6";
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 10_000;
 
@@ -178,6 +178,17 @@ CREATE TABLE IF NOT EXISTS link_suggestions (
     suggestion_crdt_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_link_suggestions_status ON link_suggestions (status);
+CREATE TABLE IF NOT EXISTS workspace_docs (
+    namespace TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    doc_crdt_json TEXT NOT NULL,
+    PRIMARY KEY (namespace, doc_id)
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_docs_ns ON workspace_docs (namespace, active);
 CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(
     asset_id UNINDEXED,
     asset_hex,
@@ -453,7 +464,12 @@ impl SqliteCatalogStore {
             )
             .optional()?;
         match cur.as_deref() {
-            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") | Some("3") | Some("4") => {}
+            Some(STORE_SCHEMA_VERSION)
+            | Some("1")
+            | Some("2")
+            | Some("3")
+            | Some("4")
+            | Some("5") => {}
             Some(other) => {
                 return Err(CatalogError::Storage(format!(
                     "unsupported catalog cache schema_version '{other}' (expected {STORE_SCHEMA_VERSION})"
@@ -537,6 +553,12 @@ impl SqliteCatalogStore {
                     [STORE_SCHEMA_VERSION],
                 )?;
                 tx.commit()?;
+            }
+            Some("5") => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('schema_version', ?1)",
+                    [STORE_SCHEMA_VERSION],
+                )?;
             }
             Some(STORE_SCHEMA_VERSION) => {}
             Some(other) => {
@@ -1042,6 +1064,8 @@ pub(crate) fn op_kind_name(op: &CatalogOp) -> &'static str {
         CatalogOp::DismissCluster { .. } => "dismiss_cluster",
         CatalogOp::RecordPublish { .. } => "record_publish",
         CatalogOp::RetractPublish { .. } => "retract_publish",
+        CatalogOp::UpsertWorkspaceDoc { .. } => "upsert_workspace_doc",
+        CatalogOp::RemoveWorkspaceDoc { .. } => "remove_workspace_doc",
     }
 }
 
@@ -1262,6 +1286,35 @@ fn load_state_tx(conn: &Connection) -> Result<CatalogState> {
             let lid = LocationId::parse(&lid_str)?;
             let crdt: LocationDefCrdt = serde_json::from_str(&json)?;
             state.locations.insert(lid, crdt);
+        }
+    }
+
+    let has_workspace_docs: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_docs'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_workspace_docs {
+        let mut stmt =
+            conn.prepare("SELECT namespace, doc_id, doc_crdt_json FROM workspace_docs")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (ns, doc_id, json) = row?;
+            let key = WorkspaceDocKey {
+                namespace: ns,
+                doc_id,
+            };
+            let crdt: WorkspaceDocCrdt = serde_json::from_str(&json)?;
+            state.workspace_docs.insert(key, crdt);
         }
     }
 
@@ -1489,6 +1542,47 @@ fn load_location_defs_tx(conn: &Connection) -> Result<BTreeMap<LocationId, Locat
         }
     }
     Ok(defs)
+}
+
+fn upsert_workspace_doc_tx(
+    conn: &Connection,
+    key: &WorkspaceDocKey,
+    crdt: &WorkspaceDocCrdt,
+) -> Result<()> {
+    let json = serde_json::to_string(crdt)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO workspace_docs \
+         (namespace, doc_id, active, schema_version, payload_json, updated_at_ms, doc_crdt_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    if let Some((doc, updated_at_ms)) = crdt.resolve(key) {
+        stmt.execute(params![
+            doc.namespace,
+            doc.doc_id,
+            1i64,
+            i64::from(doc.schema_version),
+            doc.payload_json,
+            updated_at_ms,
+            json,
+        ])?;
+    } else {
+        let updated_at_ms = crdt
+            .active
+            .as_ref()
+            .map(|r| r.ts.wall_ms)
+            .or_else(|| crdt.doc.as_ref().map(|r| r.ts.wall_ms))
+            .unwrap_or(0);
+        stmt.execute(params![
+            key.namespace,
+            key.doc_id,
+            0i64,
+            1i64,
+            "{}",
+            updated_at_ms,
+            json,
+        ])?;
+    }
+    Ok(())
 }
 
 fn upsert_single_asset_tx(
@@ -1811,6 +1905,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     let mut collection_meta_ops: BTreeSet<CollectionId> = BTreeSet::new();
     let mut collection_item_assets: HashSet<AssetId> = HashSet::new();
     let mut location_ids: BTreeSet<LocationId> = BTreeSet::new();
+    let mut workspace_doc_keys: BTreeSet<WorkspaceDocKey> = BTreeSet::new();
     let mut suggestion_ids: BTreeSet<String> = BTreeSet::new();
     let mut actors: BTreeSet<ActorId> = BTreeSet::new();
     let mut promote_pairs: Vec<(AssetId, AssetId)> = Vec::new();
@@ -1924,6 +2019,15 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
             CatalogOp::RetractPublish { asset_id, .. } => {
                 needs_ext = true;
                 raw_assets.insert(*asset_id);
+            }
+            CatalogOp::UpsertWorkspaceDoc {
+                namespace, doc_id, ..
+            }
+            | CatalogOp::RemoveWorkspaceDoc { namespace, doc_id } => {
+                workspace_doc_keys.insert(WorkspaceDocKey {
+                    namespace: namespace.clone(),
+                    doc_id: doc_id.clone(),
+                });
             }
         }
     }
@@ -2089,6 +2193,21 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
         }
     }
 
+    if !workspace_doc_keys.is_empty() {
+        let mut wd_stmt = conn.prepare_cached(
+            "SELECT doc_crdt_json FROM workspace_docs WHERE namespace = ?1 AND doc_id = ?2",
+        )?;
+        for wk in &workspace_doc_keys {
+            if let Some(json) = wd_stmt
+                .query_row(params![wk.namespace, wk.doc_id], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let crdt: WorkspaceDocCrdt = serde_json::from_str(&json)?;
+                sparse.workspace_docs.insert(wk.clone(), crdt);
+            }
+        }
+    }
+
     if (needs_ext || has_upsert_variant)
         && let Some(raw) = conn
             .query_row(
@@ -2133,6 +2252,9 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
         if prev_sig != new_sig {
             changed_projection_lids.push(lid.clone());
         }
+    }
+    for (wk, wd_crdt) in &sparse.workspace_docs {
+        upsert_workspace_doc_tx(conn, wk, wd_crdt)?;
     }
     if !changed_projection_lids.is_empty() {
         let mut rep_asset_stmt = conn.prepare_cached(
@@ -2396,6 +2518,23 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
                     dirty_assets.insert(AssetKey::from_hex(&r?)?);
                 }
             }
+        }
+    }
+    if !incoming.workspace_docs.is_empty() {
+        let mut wd_stmt = conn.prepare_cached(
+            "SELECT doc_crdt_json FROM workspace_docs WHERE namespace = ?1 AND doc_id = ?2",
+        )?;
+        for (wk, other_wd) in &incoming.workspace_docs {
+            let mut merged = other_wd.clone();
+            if let Some(json) = wd_stmt
+                .query_row(params![wk.namespace, wk.doc_id], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let mut cur: WorkspaceDocCrdt = serde_json::from_str(&json)?;
+                cur.merge(other_wd);
+                merged = cur;
+            }
+            upsert_workspace_doc_tx(conn, wk, &merged)?;
         }
     }
     let loc_defs = load_location_defs_tx(conn)?;
@@ -2707,6 +2846,7 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
     conn.execute("DELETE FROM asset_replicas", [])?;
     conn.execute("DELETE FROM locations", [])?;
     conn.execute("DELETE FROM location_defs", [])?;
+    conn.execute("DELETE FROM workspace_docs", [])?;
     conn.execute("DELETE FROM assets", [])?;
     conn.execute("DELETE FROM asset_aliases", [])?;
     conn.execute("DELETE FROM link_suggestions", [])?;
@@ -2714,6 +2854,9 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
 
     for (lid, loc_crdt) in &state.locations {
         upsert_location_def_tx(conn, lid, loc_crdt)?;
+    }
+    for (wk, wd_crdt) in &state.workspace_docs {
+        upsert_workspace_doc_tx(conn, wk, wd_crdt)?;
     }
     let loc_defs = state.active_location_defs();
 

@@ -50,6 +50,8 @@ export class AppStore {
     /** @type {any[]} */
     this.locations = [];
     /** @type {any[]} */
+    this.locationDefs = [];
+    /** @type {any[]} */
     this.indexEntries = [];
     this.indexTotal = 0;
     /** @type {any[]} */
@@ -83,6 +85,10 @@ export class AppStore {
     this.collections = [];
     /** @type {any[]} */
     this.links = [];
+    /** @type {any[]} */
+    this.conflicts = [];
+    /** @type {any[]} */
+    this.workspaceDocs = [];
     this.searchQuery = '';
     this.selectedTag = '';
     this.selectedCollection = '';
@@ -92,7 +98,7 @@ export class AppStore {
     this.activeAssetId = null;
     /** @type {Record<string, any>} */
     this.assetDetails = {};
-    this.catalogSurface = /** @type {'grid' | 'loupe' | 'compare' | 'links'} */ ('grid');
+    this.catalogSurface = /** @type {'grid' | 'loupe' | 'compare' | 'links' | 'conflicts'} */ ('grid');
 
     // Edit
     this.editDelta = /** @type {any} */ ({ ...INITIAL_EDIT_DELTA });

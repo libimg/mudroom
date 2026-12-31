@@ -28,13 +28,14 @@ use mudroom_catalog::{
     PersonId, Rating, RegionId, RegionKind, RegionRect, RegionSplit, RegionSubject, RejectReason,
     SidecarNaming, SmartPredicate, SplitMode, TagCollisionPolicy, TagPath, TagProvenance, Variant,
     VariantId, VariantRef, import_with_format, ingest_paths_into_state, resolve_library_path,
-    sanitize_publish_uri, sidecar_rel_path,
+    sanitize_publish_uri, sidecar_rel_path, validate_workspace_doc_fields,
 };
 use mudroom_core::{
     AssetId, EndpointUri, IngestFilterMode, LocationDef, LocationId, LocationKind, LocationRecord,
     LocationUsageRole, MudroomConfig, PathTransform, PathTransformConfig, ReachabilityState,
     RepoBackendKind, RepoRemote, RepoRole, ResourcePreset, TransferMode, WatcherId, WatcherSpec,
-    WatcherTriggerMode, normalize_location_uri_prefix, parse_query, redact_uri_credentials,
+    WatcherTriggerMode, WorkspaceDoc, normalize_location_uri_prefix, parse_query,
+    redact_uri_credentials,
 };
 use mudroom_io::{
     BatchTransferRequest, HttpConfig, ListingResult, TransportEngine, WatcherDestInput,
@@ -272,6 +273,31 @@ pub(crate) fn dispatch_extended_api(
         }
         (Method::Delete, p) if p.starts_with("/api/library/locations/") => {
             handle_library_locations_delete(req, state, p, raw_url);
+            None
+        }
+        (Method::Get, "/api/workspace/docs") | (Method::Get, "/api/library/workspace-docs") => {
+            handle_workspace_docs_list(req, state, raw_url);
+            None
+        }
+        (Method::Get, p)
+            if p.starts_with("/api/workspace/docs/")
+                || p.starts_with("/api/library/workspace-docs/") =>
+        {
+            handle_workspace_doc_get(req, state, p, raw_url);
+            None
+        }
+        (Method::Put, p)
+            if p.starts_with("/api/workspace/docs/")
+                || p.starts_with("/api/library/workspace-docs/") =>
+        {
+            handle_workspace_doc_put(req, state, p);
+            None
+        }
+        (Method::Delete, p)
+            if p.starts_with("/api/workspace/docs/")
+                || p.starts_with("/api/library/workspace-docs/") =>
+        {
+            handle_workspace_doc_delete(req, state, p, raw_url);
             None
         }
         (Method::Get, "/api/io/index") => {
@@ -1569,14 +1595,35 @@ fn handle_library_location_defs_upsert(mut req: Request, state: &Arc<ServerState
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             match open_active_library(state, body.path.as_deref()) {
-                Ok((_, lib)) => match lib.upsert_location_def(body.def.clone()) {
-                    Ok(_) => json_response(
-                        200,
-                        &serde_json::json!({
-                            "location_id": body.def.location_id,
-                            "events_emitted": 1,
-                        }),
-                    ),
+                Ok((target, lib)) => match lib.upsert_location_def(body.def.clone()) {
+                    Ok(_) => {
+                        refresh_catalog_from_library(state, &target, &lib);
+                        broadcast_sse_event(
+                            state,
+                            BackendEvent::IoStateUpdated {
+                                scope: "locations".to_owned(),
+                            },
+                            &redactor,
+                        );
+                        if let Ok(cid) = lib.catalog_id() {
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::CatalogMutated {
+                                    catalog_id: cid,
+                                    batch_id: None,
+                                    events_emitted: 1,
+                                },
+                                &redactor,
+                            );
+                        }
+                        json_response(
+                            200,
+                            &serde_json::json!({
+                                "location_id": body.def.location_id,
+                                "events_emitted": 1,
+                            }),
+                        )
+                    }
                     Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                 },
                 Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
@@ -1616,7 +1663,7 @@ fn handle_library_locations_alias(mut req: Request, state: &Arc<ServerState>) {
                 LocationId::parse(body.location_id.trim()),
                 open_active_library(state, body.path.as_deref()),
             ) {
-                (Ok(loc_id), Ok((_, lib))) => {
+                (Ok(loc_id), Ok((target, lib))) => {
                     match lib.bind_local_location_alias(
                         &loc_id,
                         body.uri.trim(),
@@ -1633,6 +1680,14 @@ fn handle_library_locations_alias(mut req: Request, state: &Arc<ServerState>) {
                                     .location_aliases
                                     .insert(loc_id.clone(), rec.redacted_uri.clone());
                             }
+                            refresh_catalog_from_library(state, &target, &lib);
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::IoStateUpdated {
+                                    scope: "locations".to_owned(),
+                                },
+                                &redactor,
+                            );
                             rec.redacted_uri = scrub_catalog_str(&redactor, &rec.redacted_uri);
                             json_response(
                                 200,
@@ -1871,6 +1926,228 @@ fn handle_library_locations_delete(
         },
         (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn parse_workspace_doc_route(path: &str) -> std::result::Result<(String, String), ApiErr> {
+    let rest = path
+        .strip_prefix("/api/workspace/docs/")
+        .or_else(|| path.strip_prefix("/api/library/workspace-docs/"))
+        .unwrap_or("");
+    let Some((raw_ns, raw_id)) = rest.split_once('/') else {
+        return Err(ApiErr::bad(
+            "expected /api/workspace/docs/:namespace/:doc_id",
+        ));
+    };
+    if raw_id.contains('/') {
+        return Err(ApiErr::bad(
+            "workspace doc path must have exactly two segments (:namespace/:doc_id)",
+        ));
+    }
+    Ok((decode_url_segment(raw_ns), decode_url_segment(raw_id)))
+}
+
+fn workspace_doc_to_json(doc: &WorkspaceDoc, updated_at_ms: i64) -> serde_json::Value {
+    let payload: serde_json::Value =
+        serde_json::from_str(&doc.payload_json).unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "namespace": doc.namespace,
+        "doc_id": doc.doc_id,
+        "schema_version": doc.schema_version,
+        "payload_json": doc.payload_json,
+        "payload": payload,
+        "updated_at_ms": updated_at_ms,
+    })
+}
+
+fn handle_workspace_docs_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let ns_filter = params
+        .get("namespace")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+        Ok((target, lib)) => match lib.list_workspace_docs(ns_filter) {
+            Ok(docs) => {
+                let rows: Vec<serde_json::Value> = docs
+                    .iter()
+                    .map(|(doc, ts)| workspace_doc_to_json(doc, *ts))
+                    .collect();
+                json_response(
+                    200,
+                    &serde_json::json!({
+                        "library_path": scrub_catalog_str(&redactor, &target.display().to_string()),
+                        "count": rows.len(),
+                        "docs": rows,
+                    }),
+                )
+            }
+            Err(e) => api_error_response(e, &redactor),
+        },
+        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn handle_workspace_doc_get(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let (ns, doc_id) = match parse_workspace_doc_route(path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = req.respond(api_error_response(e, &redactor));
+            return;
+        }
+    };
+    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+        Ok((_, lib)) => match lib.get_workspace_doc(&ns, &doc_id) {
+            Ok(Some((doc, ts))) => json_response(200, &workspace_doc_to_json(&doc, ts)),
+            Ok(None) => api_error_response(
+                ApiErr::not_found(format!("workspace doc '{ns}/{doc_id}' not found")),
+                &redactor,
+            ),
+            Err(e) => api_error_response(e, &redactor),
+        },
+        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
+const fn default_workspace_doc_schema_version() -> u32 {
+    1
+}
+
+#[derive(Deserialize)]
+struct WorkspaceDocUpsertBody {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default = "default_workspace_doc_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    payload_json: Option<String>,
+    #[serde(default)]
+    payload: Option<serde_json::Value>,
+}
+
+fn handle_workspace_doc_put(mut req: Request, state: &Arc<ServerState>, path: &str) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let (ns, doc_id) = match parse_workspace_doc_route(path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = req.respond(api_error_response(e, &redactor));
+            return;
+        }
+    };
+    let body = match read_json_body::<WorkspaceDocUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(b) => b,
+        Err((code, e)) => {
+            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &e)));
+            return;
+        }
+    };
+    let payload_json = match (body.payload_json, body.payload) {
+        (Some(raw), _) => raw,
+        (None, Some(val)) => match serde_json::to_string(&val) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = req.respond(error_json(
+                    400,
+                    scrub_catalog_str(&redactor, &e.to_string()),
+                ));
+                return;
+            }
+        },
+        (None, None) => {
+            let _ = req.respond(error_json(
+                400,
+                "payload_json or payload is required".to_owned(),
+            ));
+            return;
+        }
+    };
+    if let Err(e) = validate_workspace_doc_fields(&ns, &doc_id, body.schema_version, &payload_json)
+    {
+        let _ = req.respond(api_error_response(e, &redactor));
+        return;
+    }
+
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let resp = match open_active_library(state, body.path.as_deref()) {
+        Ok((target, lib)) => match lib.upsert_workspace_doc(WorkspaceDoc {
+            namespace: ns.clone(),
+            doc_id: doc_id.clone(),
+            schema_version: body.schema_version,
+            payload_json,
+        }) {
+            Ok(_) => {
+                refresh_catalog_from_library(state, &target, &lib);
+                broadcast_sse_event(
+                    state,
+                    BackendEvent::LibraryUpdated {
+                        library_path: target.display().to_string(),
+                    },
+                    &redactor,
+                );
+                json_response(
+                    200,
+                    &serde_json::json!({
+                        "namespace": ns,
+                        "doc_id": doc_id,
+                        "schema_version": body.schema_version,
+                        "events_emitted": 1,
+                    }),
+                )
+            }
+            Err(e) => api_error_response(e, &redactor),
+        },
+        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn handle_workspace_doc_delete(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let (ns, doc_id) = match parse_workspace_doc_route(path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = req.respond(api_error_response(e, &redactor));
+            return;
+        }
+    };
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+        Ok((target, lib)) => match lib.remove_workspace_doc(&ns, &doc_id) {
+            Ok(_) => {
+                refresh_catalog_from_library(state, &target, &lib);
+                broadcast_sse_event(
+                    state,
+                    BackendEvent::LibraryUpdated {
+                        library_path: target.display().to_string(),
+                    },
+                    &redactor,
+                );
+                json_response(
+                    200,
+                    &serde_json::json!({
+                        "namespace": ns,
+                        "doc_id": doc_id,
+                        "removed": true,
+                        "events_emitted": 1,
+                    }),
+                )
+            }
+            Err(e) => api_error_response(e, &redactor),
+        },
+        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
     };
     let _ = req.respond(resp);
 }

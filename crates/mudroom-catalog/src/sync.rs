@@ -9,7 +9,8 @@ use std::{
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use mudroom_core::{
     AssetId, CollisionPolicy, EndpointScheme, EndpointUri, LocationId, MudroomConfig, RelPath,
-    RepoRemote, RepoRole, RepoSyncStatus, SyncHealth, TransferError, redact_uri_credentials,
+    RepoRemote, RepoRole, RepoSyncStatus, SyncHealth, TransferError, WorkspaceDocKey,
+    redact_uri_credentials,
 };
 use mudroom_io::{
     DestEndpoint, HttpConfig, ListingResult, SourceEndpoint, open_dest_with, open_source_with,
@@ -21,7 +22,7 @@ use crate::{
     crdt::{
         AssetCrdt, CatalogEvent, CatalogState, CollectionCrdt, DEFAULT_MAX_NDJSON_BYTES,
         DEFAULT_MAX_SNAPSHOT_BYTES, HlcTimestamp, LinkSuggestionCrdt, LocationDefCrdt, LwwRegister,
-        decode_events_ndjson, encode_events_ndjson,
+        WorkspaceDocCrdt, decode_events_ndjson, encode_events_ndjson,
     },
     error::{CatalogError, Result},
     library::{LibraryInitOptions, LibraryStore},
@@ -106,6 +107,10 @@ enum GlobalLine {
     LinkSuggestion {
         id: String,
         crdt: Box<LinkSuggestionCrdt>,
+    },
+    WorkspaceDoc {
+        key: WorkspaceDocKey,
+        crdt: Box<WorkspaceDocCrdt>,
     },
     Ext {
         ext: Box<CatalogStateExt>,
@@ -460,6 +465,9 @@ fn fetch_latest_checkpoint(
                 GlobalLine::LinkSuggestion { id, crdt } => {
                     state.link_suggestions.insert(id, *crdt);
                 }
+                GlobalLine::WorkspaceDoc { key, crdt } => {
+                    state.workspace_docs.insert(key, *crdt);
+                }
                 GlobalLine::Ext { ext } => {
                     ext.apply_to(&mut state);
                 }
@@ -540,6 +548,7 @@ fn write_checkpoint(
     let mut g_lines = Vec::with_capacity(
         ckpt_state.collections.len()
             + ckpt_state.locations.len()
+            + ckpt_state.workspace_docs.len()
             + ckpt_state.aliases.len()
             + ckpt_state.link_suggestions.len()
             + 1,
@@ -553,6 +562,12 @@ fn write_checkpoint(
     for (id, crdt) in &ckpt_state.locations {
         g_lines.push(serde_json::to_string(&GlobalLine::LocationDef {
             id: id.clone(),
+            crdt: Box::new(crdt.clone()),
+        })?);
+    }
+    for (key, crdt) in &ckpt_state.workspace_docs {
+        g_lines.push(serde_json::to_string(&GlobalLine::WorkspaceDoc {
+            key: key.clone(),
             crdt: Box::new(crdt.clone()),
         })?);
     }
@@ -797,6 +812,7 @@ pub fn push_to_remote(
             let has_state = !state.assets.is_empty()
                 || !state.collections.is_empty()
                 || !state.locations.is_empty()
+                || !state.workspace_docs.is_empty()
                 || !state.people.is_empty()
                 || !state.aliases.is_empty()
                 || !state.link_suggestions.is_empty()

@@ -54,7 +54,7 @@ async function loadViewModule(id) {
 
 /** @type {{ id: import('./state.js').ViewId, label: string, icon: string, title: string }[]} */
 const VIEWS = [
-  { id: 'onboarding', label: 'Library', icon: 'library', title: 'Centralized Library store, local cache, remotes & catalog import' },
+  { id: 'onboarding', label: 'Library', icon: 'library', title: 'Centralized Library, local cache, remotes & catalog import' },
   { id: 'io', label: 'I/O', icon: 'io', title: 'Locations, watchers, M->N ingest, culling & remote sync' },
   { id: 'catalog', label: 'Catalog', icon: 'catalog', title: 'Tag hierarchy & contact sheet for organizing photos' },
   { id: 'edit', label: 'Edit', icon: 'edit', title: 'Non-destructive Display-P3 darkroom edits' },
@@ -126,14 +126,16 @@ async function refreshLibrary() {
 async function refreshIo() {
   if (!store.libraryInitialized) return;
   try {
-    const [locs, watchers, repos, cache, cfg] = await Promise.all([
+    const [locs, defs, watchers, repos, cache, cfg] = await Promise.all([
       bridge.listLocations().catch(() => ({ locations: [] })),
+      bridge.listLocationDefs().catch(() => ({ location_defs: [] })),
       bridge.listWatchers().catch(() => ({ watchers: [] })),
       bridge.getReposSync().catch(() => ({ remotes: [], sync_statuses: [] })),
       bridge.getCache().catch(() => null),
       bridge.getConfig().catch(() => null),
     ]);
     store.locations = locs.locations || [];
+    store.locationDefs = defs.location_defs || [];
     store.watchers = watchers.watchers || [];
     store.repos = repos.sync_statuses || repos.remotes || [];
     store.repoRecords = repos.remotes || repos.records || [];
@@ -147,7 +149,7 @@ async function refreshIo() {
 async function refreshCatalog() {
   if (!store.libraryInitialized) return;
   try {
-    const [searchRes, tagsRes, colsRes, linksRes] = await Promise.all([
+    const [searchRes, tagsRes, colsRes, linksRes, confRes, docsRes] = await Promise.all([
       bridge
         .catalogSearch({
           catalog_path: store.libraryPath || '',
@@ -160,6 +162,8 @@ async function refreshCatalog() {
       bridge.catalogTags().catch(() => ({ nodes: [] })),
       bridge.listCollections().catch(() => ({ collections: [] })),
       bridge.listLinks().catch(() => ({ suggestions: [] })),
+      bridge.listConflicts().catch(() => ({ conflicts: [] })),
+      bridge.listWorkspaceDocs('catalog').catch(() => ({ docs: [] })),
     ]);
     if (searchRes) {
       store.assets = searchRes.hits || [];
@@ -168,6 +172,8 @@ async function refreshCatalog() {
     store.tagTree = tagsRes.nodes || tagsRes.tree || [];
     store.collections = colsRes.collections || [];
     store.links = linksRes.suggestions || linksRes.links || [];
+    store.conflicts = confRes.conflicts || [];
+    store.workspaceDocs = docsRes.docs || [];
     if (store.activeAssetId && !store.assetDetails[store.activeAssetId]) {
       const targetId = store.activeAssetId;
       bridge
@@ -194,8 +200,12 @@ async function refreshPeople() {
 async function refreshEdit() {
   if (!store.libraryInitialized) return;
   try {
-    const res = await bridge.listEditBatches();
+    const [res, confRes] = await Promise.all([
+      bridge.listEditBatches(),
+      bridge.listConflicts().catch(() => ({ conflicts: [] })),
+    ]);
     store.editBatches = res.batches || [];
+    store.conflicts = confRes.conflicts || [];
     if (store.activeAssetId) {
       const targetId = store.activeAssetId;
       const det = await bridge.assetDetail(targetId).catch(() => null);
@@ -254,7 +264,7 @@ function renderNav() {
     pill.className = `status-chip ${store.libraryInitialized ? 'status-ok' : 'status-warn'}`;
     pill.title = store.libraryPath
       ? `Local Library cache: ${store.libraryPath}`
-      : 'Centralized Library store not initialized locally';
+      : 'Centralized Library not initialized locally';
   }
 
   const makePrimaryButtons = () =>
@@ -305,6 +315,11 @@ function renderApp() {
     store.setSingleSelection(assetId);
     navigateTo('edit');
   };
+  const openConflictCompare = (/** @type {string} */ assetId) => {
+    if (assetId) store.setSingleSelection(assetId);
+    store.catalogSurface = 'conflicts';
+    navigateTo('catalog');
+  };
 
   const mod = viewModules[store.view];
   if (!mod) {
@@ -321,7 +336,7 @@ function renderApp() {
   } else if (store.view === 'catalog') {
     viewNode = mod.renderCatalogView({ store, bridge, refreshCatalog, rerender: renderApp, onOpenEdit: openEdit });
   } else if (store.view === 'edit') {
-    viewNode = mod.renderEditView({ store, bridge, refreshCatalog, rerender: renderApp });
+    viewNode = mod.renderEditView({ store, bridge, refreshCatalog, rerender: renderApp, onOpenConflictCompare: openConflictCompare });
   } else if (store.view === 'people') {
     viewNode = mod.renderPeopleView({ store, bridge, refreshPeople, refreshCatalog, rerender: renderApp });
   } else {
@@ -370,6 +385,8 @@ function bindGlobalEvents() {
     } else if (data.Finished) {
       store.latestTransfer = data.Finished.snapshot;
       renderApp();
+    } else if (data.IoStateUpdated) {
+      refreshIo().then(() => renderApp());
     } else if (data.CatalogMutated || data.EditApplied || data.PeopleUpdated || data.LibraryUpdated) {
       refreshCatalog().then(() => renderApp());
     }

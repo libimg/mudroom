@@ -13,9 +13,9 @@ use mudroom_core::{
     AssetId, CommittedTransfer, EndpointScheme, EndpointUri, IndexedFileRecord, LocationDef,
     LocationId, LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
     ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth,
-    TransferError, TransferMode, WatcherId, WatcherSpec, normalize_location_uri_prefix,
-    normalize_volume_identity, parse_query, redact_uri_credentials, resolve_library_path_pure,
-    upsert_location_alias_toml, uri_has_inline_password,
+    TransferError, TransferMode, WatcherId, WatcherSpec, WorkspaceDoc, WorkspaceDocKey,
+    normalize_location_uri_prefix, normalize_volume_identity, parse_query, redact_uri_credentials,
+    resolve_library_path_pure, upsert_location_alias_toml, uri_has_inline_password,
 };
 use mudroom_io::{
     HttpConfig, ListingResult, ReadThroughMediaCache, SeenStore, TransferCommitObserver,
@@ -28,7 +28,10 @@ pub use crate::crdt::deterministic_conflict_variant_id;
 use crate::{
     adapter::{CatalogFormat, ImportOptions, import_with_format},
     common::{hash_file_blake3, make_event, now_unix_ms},
-    crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp},
+    crdt::{
+        CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp,
+        validate_workspace_doc_fields,
+    },
     error::{CatalogError, Result, write_atomic},
     matching::{
         IngestActionKind, MatchOptions, MatchOutcome, ProbedMediaFile,
@@ -1783,6 +1786,181 @@ impl LibraryStore {
         )?;
         self.append_events(&events)?;
         Ok(events)
+    }
+
+    /// Lists all active synced schema-opaque [`WorkspaceDoc`]s (optionally filtered by `namespace`)
+    /// along with each document's LWW `updated_at_ms` timestamp.
+    pub fn list_workspace_docs(&self, namespace: Option<&str>) -> Result<Vec<(WorkspaceDoc, i64)>> {
+        if let Some(ns) = namespace {
+            let _ = mudroom_core::validate_workspace_doc_part("workspace_doc.namespace", ns, true)
+                .map_err(|e| {
+                    CatalogError::invalid_field("workspace_doc.namespace", e.to_string())
+                })?;
+        }
+        let conn = self.catalog.shared_conn();
+        let guard = conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_table: bool = guard
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_docs'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_table {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if let Some(ns) = namespace {
+            let mut stmt = guard.prepare(
+                "SELECT namespace, doc_id, schema_version, payload_json, updated_at_ms \
+                 FROM workspace_docs WHERE active = 1 AND namespace = ?1 ORDER BY doc_id ASC",
+            )?;
+            let rows = stmt.query_map([ns], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (ns_v, doc_id, sv, payload_json, updated_at_ms) = row?;
+                out.push((
+                    WorkspaceDoc {
+                        namespace: ns_v,
+                        doc_id,
+                        schema_version: u32::try_from(sv).unwrap_or(1),
+                        payload_json,
+                    },
+                    updated_at_ms,
+                ));
+            }
+        } else {
+            let mut stmt = guard.prepare(
+                "SELECT namespace, doc_id, schema_version, payload_json, updated_at_ms \
+                 FROM workspace_docs WHERE active = 1 ORDER BY namespace ASC, doc_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (ns_v, doc_id, sv, payload_json, updated_at_ms) = row?;
+                out.push((
+                    WorkspaceDoc {
+                        namespace: ns_v,
+                        doc_id,
+                        schema_version: u32::try_from(sv).unwrap_or(1),
+                        payload_json,
+                    },
+                    updated_at_ms,
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads a single active [`WorkspaceDoc`] by `(namespace, doc_id)`.
+    pub fn get_workspace_doc(
+        &self,
+        namespace: &str,
+        doc_id: &str,
+    ) -> Result<Option<(WorkspaceDoc, i64)>> {
+        WorkspaceDocKey::new(namespace, doc_id)
+            .map_err(|e| CatalogError::invalid_field("workspace_doc", e.to_string()))?;
+        let conn = self.catalog.shared_conn();
+        let guard = conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_table: bool = guard
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_docs'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_table {
+            return Ok(None);
+        }
+        let row = guard
+            .query_row(
+                "SELECT schema_version, payload_json, updated_at_ms \
+                 FROM workspace_docs WHERE active = 1 AND namespace = ?1 AND doc_id = ?2",
+                params![namespace, doc_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(sv, payload_json, updated_at_ms)| {
+            (
+                WorkspaceDoc {
+                    namespace: namespace.to_owned(),
+                    doc_id: doc_id.to_owned(),
+                    schema_version: u32::try_from(sv).unwrap_or(1),
+                    payload_json,
+                },
+                updated_at_ms,
+            )
+        }))
+    }
+
+    /// Upserts a synced schema-opaque [`WorkspaceDoc`] (`<= 256 KiB`, valid JSON, secret-free).
+    pub fn upsert_workspace_doc(&self, doc: WorkspaceDoc) -> Result<CatalogEvent> {
+        validate_workspace_doc_fields(
+            &doc.namespace,
+            &doc.doc_id,
+            doc.schema_version,
+            &doc.payload_json,
+        )?;
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let ev = make_event(
+            &mut clock,
+            now_ms,
+            CatalogOp::UpsertWorkspaceDoc {
+                namespace: doc.namespace,
+                doc_id: doc.doc_id,
+                schema_version: doc.schema_version,
+                payload_json: doc.payload_json,
+            },
+        )?;
+        self.append_events(std::slice::from_ref(&ev))?;
+        Ok(ev)
+    }
+
+    /// Tombstones a synced [`WorkspaceDoc`] by `(namespace, doc_id)`.
+    pub fn remove_workspace_doc(&self, namespace: &str, doc_id: &str) -> Result<CatalogEvent> {
+        WorkspaceDocKey::new(namespace, doc_id)
+            .map_err(|e| CatalogError::invalid_field("workspace_doc", e.to_string()))?;
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let ev = make_event(
+            &mut clock,
+            now_ms,
+            CatalogOp::RemoveWorkspaceDoc {
+                namespace: namespace.to_owned(),
+                doc_id: doc_id.to_owned(),
+            },
+        )?;
+        self.append_events(std::slice::from_ref(&ev))?;
+        Ok(ev)
     }
 
     /// Updates the local device mount URI for `location_id` in `local.sqlite` (and optionally

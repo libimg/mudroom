@@ -2075,3 +2075,178 @@ pub struct MultiSourceTransferPlan {
     pub skipped: Vec<PlannedSkip>,
     pub total_known_bytes: u64,
 }
+
+/// Maximum UTF-8 byte length of a synced [`WorkspaceDoc::payload_json`] (`256 KiB`).
+pub const MAX_WORKSPACE_DOC_BYTES: usize = 256 * 1024;
+
+const fn default_workspace_doc_schema_version() -> u32 {
+    1
+}
+
+/// Validates a `WorkspaceDoc` namespace or document ID (`1..=128` bytes, no path traversal or control chars).
+pub fn validate_workspace_doc_part(field: &str, raw: &str, is_namespace: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed != raw {
+        return Err(TransferError::InvalidConfig(format!(
+            "{field} must not have leading or trailing whitespace"
+        )));
+    }
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(TransferError::InvalidConfig(format!(
+            "{field} must be 1..=128 bytes"
+        )));
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(TransferError::InvalidConfig(format!(
+            "{field} contains forbidden path or control characters"
+        )));
+    }
+    if is_namespace
+        && !trimmed.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    {
+        return Err(TransferError::InvalidConfig(format!(
+            "{field} must use lowercase ASCII [a-z0-9._-]"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Rejects embedded URI credentials, secret query parameters, private keys, or bearer tokens
+/// inside an opaque `WorkspaceDoc` JSON string without coupling to UI schemas.
+pub fn validate_workspace_doc_secret_free(raw: &str) -> Result<()> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return Err(TransferError::InvalidConfig(
+            "workspace_doc payload must not contain private keys".into(),
+        ));
+    }
+    if lower.contains("authorization: bearer ")
+        || lower.contains("\"bearer ")
+        || lower.contains(" bearer ")
+    {
+        for idx_pair in lower.match_indices("bearer ") {
+            let after = &raw[idx_pair.0 + "bearer ".len()..];
+            let tok = after
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+                .next()
+                .unwrap_or("");
+            if !tok.is_empty() && !tok.eq_ignore_ascii_case("[REDACTED]") {
+                return Err(TransferError::InvalidConfig(
+                    "workspace_doc payload must not contain bearer tokens".into(),
+                ));
+            }
+        }
+    }
+    for token in raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '{' | '}' | '[' | ']' | '<' | '>')
+    }) {
+        if token.contains("://") && uri_has_inline_password(token) {
+            return Err(TransferError::InvalidConfig(
+                "workspace_doc payload must not contain inline URI passwords".into(),
+            ));
+        }
+        if let Some((_, qf)) = token.split_once('?') {
+            let q = qf.split('#').next().unwrap_or("");
+            for pair in q.split(['&', ';']) {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "password"
+                        | "pass"
+                        | "token"
+                        | "access_token"
+                        | "refresh_token"
+                        | "sig"
+                        | "signature"
+                        | "sas"
+                        | "secret"
+                        | "client_secret"
+                        | "x-amz-signature"
+                        | "x-amz-security-token"
+                        | "x-amz-credential"
+                        | "x-goog-signature"
+                ) && !v.is_empty()
+                    && !v.eq_ignore_ascii_case("[REDACTED]")
+                    && !v.eq_ignore_ascii_case("%5BREDACTED%5D")
+                {
+                    return Err(TransferError::InvalidConfig(
+                        "workspace_doc payload must not contain secret URI query parameters".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Composite CRDT key for a schema-opaque [`WorkspaceDoc`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WorkspaceDocKey {
+    pub namespace: String,
+    pub doc_id: String,
+}
+
+impl WorkspaceDocKey {
+    pub fn new(namespace: impl Into<String>, doc_id: impl Into<String>) -> Result<Self> {
+        let key = Self {
+            namespace: namespace.into(),
+            doc_id: doc_id.into(),
+        };
+        key.validate()?;
+        Ok(key)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let _ = validate_workspace_doc_part("workspace_doc.namespace", &self.namespace, true)?;
+        let _ = validate_workspace_doc_part("workspace_doc.doc_id", &self.doc_id, false)?;
+        Ok(())
+    }
+}
+
+/// Schema-opaque, namespaced LWW workspace document synced across devices in `Library`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDoc {
+    pub namespace: String,
+    pub doc_id: String,
+    #[serde(default = "default_workspace_doc_schema_version")]
+    pub schema_version: u32,
+    pub payload_json: String,
+}
+
+impl WorkspaceDoc {
+    pub fn key(&self) -> WorkspaceDocKey {
+        WorkspaceDocKey {
+            namespace: self.namespace.clone(),
+            doc_id: self.doc_id.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.key().validate()?;
+        if self.schema_version == 0 {
+            return Err(TransferError::InvalidConfig(
+                "workspace_doc.schema_version must be >= 1".into(),
+            ));
+        }
+        if self.payload_json.trim().is_empty() {
+            return Err(TransferError::InvalidConfig(
+                "workspace_doc.payload_json must not be empty".into(),
+            ));
+        }
+        if self.payload_json.len() > MAX_WORKSPACE_DOC_BYTES {
+            return Err(TransferError::InvalidConfig(format!(
+                "workspace_doc.payload_json of {} bytes exceeds {MAX_WORKSPACE_DOC_BYTES} byte limit",
+                self.payload_json.len()
+            )));
+        }
+        validate_workspace_doc_secret_free(&self.payload_json)?;
+        Ok(())
+    }
+}

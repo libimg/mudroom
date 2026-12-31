@@ -3333,3 +3333,144 @@ fn p1_real_pull_after_gc_unbatched_stale_upsert_and_schema_v4_readonly() {
     let ro_v4 = SqliteCatalogStore::open_readonly(&v4_path).unwrap();
     assert!(ro_v4.load_state().unwrap().locations.is_empty());
 }
+
+#[test]
+fn workspace_doc_crdt_sync_compaction_and_validation() {
+    use mudroom_catalog::{LibraryInitOptions, LibraryStore, gc_store, sync_with_remote};
+    use mudroom_core::{MudroomConfig, RepoRemote, RepoRole, WorkspaceDoc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let hub_uri = format!("file://{}", hub_dir.display());
+    let cfg = MudroomConfig::default();
+
+    let lib_a_path = dir.path().join("lib_a.sqlite");
+    let lib_b_path = dir.path().join("lib_b.sqlite");
+    let lib_a = LibraryStore::init(
+        &lib_a_path,
+        LibraryInitOptions {
+            catalog_id: Some("ws-doc-cat".to_owned()),
+            actor_id: Some(ActorId::parse("actor-a").unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lib_b = LibraryStore::init(
+        &lib_b_path,
+        LibraryInitOptions {
+            catalog_id: Some("ws-doc-cat".to_owned()),
+            actor_id: Some(ActorId::parse("actor-b").unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let remote = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "ws-doc-cat".to_owned(),
+        kind: mudroom_core::RepoBackendKind::TransportBundle,
+        redacted_uri: hub_uri.clone(),
+        auth_env: None,
+        role: RepoRole::ReadWriteMirror,
+        auto_sync: true,
+        priority: 10,
+    };
+    for lib in [&lib_a, &lib_b] {
+        lib.upsert_repo_remote(&remote).unwrap();
+    }
+
+    // Reject oversized (> 256 KiB), invalid JSON, and secret-bearing payloads.
+    let big_payload = format!("\"{}\"", "x".repeat(256 * 1024 + 1));
+    assert!(
+        lib_a
+            .upsert_workspace_doc(WorkspaceDoc {
+                namespace: "catalog".to_owned(),
+                doc_id: "too-big".to_owned(),
+                schema_version: 1,
+                payload_json: big_payload,
+            })
+            .is_err()
+    );
+    assert!(
+        lib_a
+            .upsert_workspace_doc(WorkspaceDoc {
+                namespace: "catalog".to_owned(),
+                doc_id: "bad-json".to_owned(),
+                schema_version: 1,
+                payload_json: "{not-json".to_owned(),
+            })
+            .is_err()
+    );
+    assert!(
+        lib_a
+            .upsert_workspace_doc(WorkspaceDoc {
+                namespace: "catalog".to_owned(),
+                doc_id: "secret-key".to_owned(),
+                schema_version: 1,
+                payload_json: r#"{"api_token":"ghp_secret123"}"#.to_owned(),
+            })
+            .is_err()
+    );
+    assert!(
+        lib_a
+            .upsert_workspace_doc(WorkspaceDoc {
+                namespace: "catalog".to_owned(),
+                doc_id: "inline-pw".to_owned(),
+                schema_version: 1,
+                payload_json: r#"{"endpoint":"https://user:pass@example.com/hub"}"#.to_owned(),
+            })
+            .is_err()
+    );
+
+    // Replica A upserts two workspace docs; Replica B deletes one after syncing and updates another.
+    lib_a
+        .upsert_workspace_doc(WorkspaceDoc {
+            namespace: "catalog".to_owned(),
+            doc_id: "selects-4".to_owned(),
+            schema_version: 1,
+            payload_json: r#"{"name":"Selects 4+","query":"rating:>=4"}"#.to_owned(),
+        })
+        .unwrap();
+    lib_a
+        .upsert_workspace_doc(WorkspaceDoc {
+            namespace: "catalog".to_owned(),
+            doc_id: "temp-view".to_owned(),
+            schema_version: 1,
+            payload_json: r#"{"name":"Temp","query":"flag:pick"}"#.to_owned(),
+        })
+        .unwrap();
+    sync_with_remote(&lib_a, &remote, &cfg).unwrap();
+    sync_with_remote(&lib_b, &remote, &cfg).unwrap();
+
+    assert_eq!(lib_b.list_workspace_docs(Some("catalog")).unwrap().len(), 2);
+    lib_b.remove_workspace_doc("catalog", "temp-view").unwrap();
+    lib_b
+        .upsert_workspace_doc(WorkspaceDoc {
+            namespace: "catalog".to_owned(),
+            doc_id: "selects-4".to_owned(),
+            schema_version: 2,
+            payload_json: r#"{"name":"Selects 5","query":"rating:5"}"#.to_owned(),
+        })
+        .unwrap();
+    sync_with_remote(&lib_b, &remote, &cfg).unwrap();
+
+    // Compact remote hub into checkpoint and verify tombstone + schema_version=2 survive on A.
+    let gc_report = gc_store(&lib_b, Some(&remote), 0, &cfg).unwrap();
+    assert!(gc_report.remote_ops_pruned > 0);
+
+    sync_with_remote(&lib_a, &remote, &cfg).unwrap();
+    assert!(
+        lib_a
+            .get_workspace_doc("catalog", "temp-view")
+            .unwrap()
+            .is_none()
+    );
+    let (doc, _) = lib_a
+        .get_workspace_doc("catalog", "selects-4")
+        .unwrap()
+        .expect("selects-4 present after sync");
+    assert_eq!(doc.schema_version, 2);
+    assert!(doc.payload_json.contains("Selects 5"));
+    assert_eq!(lib_a.list_workspace_docs(None).unwrap().len(), 1);
+}

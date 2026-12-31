@@ -130,6 +130,12 @@ pub struct CatalogLocationSummary {
     pub rel_path: String,
     pub present: bool,
     pub raw: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
 }
 
 /// Non-destructive edit variant summary for an asset.
@@ -178,6 +184,12 @@ pub struct CatalogAssetRow {
     pub collections: Vec<String>,
     #[serde(default)]
     pub locations: Vec<CatalogLocationSummary>,
+    #[serde(default)]
+    pub has_known_original: bool,
+    #[serde(default)]
+    pub is_reachable_here: bool,
+    #[serde(default)]
+    pub distinct_non_dead_copies: usize,
     #[serde(default)]
     pub variants: Vec<CatalogVariantSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

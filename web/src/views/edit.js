@@ -98,11 +98,12 @@ const LOOK_PRESETS = [
  *   bridge: import('../bridge.js').TransportBridge,
  *   refreshCatalog: () => Promise<void>,
  *   rerender: () => void,
+ *   onOpenConflictCompare?: (assetId: string) => void,
  * }} ctx
  * @returns {HTMLElement}
  */
 export function renderEditView(ctx) {
-  const { store, bridge, refreshCatalog, rerender } = ctx;
+  const { store, bridge, refreshCatalog, rerender, onOpenConflictCompare } = ctx;
   const assets = store.assets || [];
   const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
   if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
@@ -667,12 +668,52 @@ export function renderEditView(ctx) {
     );
   };
 
-  // Panel 5: History & Batch Undo
+  const activeConflicts = (store.conflicts || []).filter((c) => active && c.asset_id === active.asset_id);
+  const variantList = active?.variants?.length ? active.variants : [{ variant_id: 'master', name: 'Master', is_master: true }];
+  const variantSel = (variantList.length > 1 || activeConflicts.length > 0)
+    ? el(
+        'select',
+        {
+          class: 'btn btn-xs',
+          style: { maxWidth: '170px', marginLeft: '6px' },
+          'aria-label': 'Edit variant',
+          'data-testid': 'edit-variant-select',
+          onChange: (/** @type {Event} */ e) => {
+            store.editVariant = /** @type {HTMLSelectElement} */ (e.target).value || 'master';
+            probedAssetId = null;
+            activePreviewUrl = null;
+            rerender();
+          },
+        },
+        ...variantList.map((/** @type {any} */ v) => {
+          const baseLbl = v.name || v.variant_id;
+          const lbl = v.variant_id === 'master' && activeConflicts.length > 0
+            ? `${baseLbl} · ${plural(activeConflicts.length, 'alternate')}`
+            : baseLbl;
+          return el('option', { value: v.variant_id, selected: (store.editVariant || 'master') === v.variant_id }, lbl);
+        })
+      )
+    : null;
+
+  // Panel 5: History, Variant Conflicts & Batch Undo
   const batches = store.editBatches || [];
   const renderHistoryPanel = () =>
     el(
       'div',
       { class: 'tool-panel col', 'data-testid': 'edit-card-history' },
+      activeConflicts.length > 0
+        ? el(
+            'div',
+            { class: 'history-row', 'data-testid': 'edit-conflict-row' },
+            StatusBadge({ text: `${plural(activeConflicts.length, 'Conflict')}`, tone: 'warn' }),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-xs btn-primary',
+              'data-testid': 'edit-conflict-compare-btn',
+              onClick: () => active && onOpenConflictCompare && onOpenConflictCompare(active.asset_id),
+            }, 'Compare A / B')
+          )
+        : null,
       el('div', { class: 'tool-subhead' }, el('span', { class: 'num' }, `Edit Batches (${batches.length})`)),
       ...(batches.slice(0, 8).map((b) =>
         el(
@@ -735,6 +776,7 @@ export function renderEditView(ctx) {
         showFaces: store.editOverlays.faces,
         speedHudText,
         faceRegions: store.assetDetails[active.asset_id]?.face_regions || [],
+        fileMetaExtra: variantSel,
         onToggleOverlay: (key) => {
           /** @type {any} */ (store.editOverlays)[key] = !/** @type {any} */ (store.editOverlays)[key];
           rerender();
@@ -899,7 +941,10 @@ export function renderEditView(ctx) {
         },
       },
       fImg,
-      fFb
+      fFb,
+      (a.variant_conflicts || []).length > 0
+        ? el('span', { class: 'conflict-dot', style: { position: 'absolute', top: '4px', right: '4px' }, title: 'Concurrent edit conflict' })
+        : null
     );
   });
 
@@ -1033,7 +1078,7 @@ export function renderEditView(ctx) {
     { id: 'curve', label: 'Curve', icon: 'curve', testId: 'edit-tool-curve' },
     { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
     { id: 'looks', label: 'Looks', icon: 'sparkles', testId: 'edit-tool-looks' },
-    { id: 'history', label: 'History', icon: 'undo', count: batches.length, testId: 'edit-tool-history' },
+    { id: 'history', label: 'History', icon: 'undo', count: batches.length + activeConflicts.length, testId: 'edit-tool-history' },
     ...(isNarrowDesktop ? [{ id: 'scopes', label: 'Scopes', icon: 'eye', testId: 'edit-tool-scopes' }] : []),
   ];
 

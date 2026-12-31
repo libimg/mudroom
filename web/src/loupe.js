@@ -1,5 +1,5 @@
 // @ts-check
-import { el, colorLabelHex } from './dom.js';
+import { beginWorking, el, colorLabelHex, toast } from './dom.js';
 import { icon } from './icons.js';
 
 /**
@@ -140,6 +140,7 @@ export function renderContactSheetGrid(opts) {
                 ? el('span', { class: 'tile-status tile-status-reject', title: 'Rejected' }, icon('ban', 10), 'Reject')
                 : null,
             dotColor ? el('span', { class: 'color-dot', style: { background: dotColor }, title: asset.color_label }) : null,
+            (asset.variant_conflicts || []).length > 0 ? el('span', { class: 'conflict-dot', title: 'Concurrent edit conflict' }) : null,
             (asset.tags || []).length > 0 ? el('span', { class: 'muted num' }, `${asset.tags.length}t`) : null
           )
         )
@@ -263,6 +264,7 @@ export function drawRgbHistogram(canvas, source, serverHist = null) {
  *   delta?: any,
  *   previewSrcOverride?: string | null,
  *   faceRegions?: any[],
+ *   fileMetaExtra?: HTMLElement | null,
  *   people?: any[],
  *   speedHudText?: string | null,
  *   onToggleOverlay?: (key: string) => void,
@@ -289,6 +291,7 @@ export function renderLoupeDetailView(opts) {
     delta = null,
     previewSrcOverride = null,
     faceRegions = [],
+    fileMetaExtra = null,
     people = [],
     speedHudText = null,
     onToggleOverlay,
@@ -517,7 +520,8 @@ export function renderLoupeDetailView(opts) {
       'div',
       { class: 'loupe-file-meta', 'data-testid': 'loupe-file-hud' },
       el('span', { class: 'loupe-filename truncate' }, asset.primary_filename || asset.short_id || asset.asset_id),
-      el('span', { class: 'loupe-colorspace' }, 'P3')
+      el('span', { class: 'loupe-colorspace' }, 'P3'),
+      fileMetaExtra
     ),
     el(
       'div',
@@ -612,20 +616,76 @@ export function renderLoupeDetailView(opts) {
 }
 
 /**
- * Shared 2-up CompareView reused across I/O -> Cull and Catalog (including LinkSuggestion triage).
+ * Shared 2-up CompareView reused across I/O -> Cull and Catalog (including EditRecipe conflicts & LinkSuggestion triage).
+ * Supports comparing two different assets OR two rendered EditRecipe variants (`leftSrc` / `rightSrc`) with synced zoom/pan.
  * @param {{
  *   leftAsset: any,
  *   rightAsset: any,
  *   bridge: import('./bridge.js').TransportBridge,
+ *   title?: string,
  *   leftLabel?: string,
  *   rightLabel?: string,
+ *   leftMeta?: string,
+ *   rightMeta?: string,
+ *   leftSrc?: string | Promise<string | null>,
+ *   rightSrc?: string | Promise<string | null>,
+ *   leftFooter?: HTMLElement | null,
+ *   rightFooter?: HTMLElement | null,
+ *   headerActions?: HTMLElement | null,
+ *   footerBar?: HTMLElement | null,
  *   onClose?: () => void,
  * }} opts
  * @returns {HTMLElement}
  */
 export function renderCompareView(opts) {
-  const { leftAsset, rightAsset, bridge, leftLabel = 'Reference', rightLabel = 'Candidate', onClose } = opts;
-  const pane = (/** @type {any} */ a, /** @type {string} */ lbl) => {
+  const {
+    leftAsset,
+    rightAsset,
+    bridge,
+    title = '2-Up Compare',
+    leftLabel = 'Reference',
+    rightLabel = 'Candidate',
+    leftMeta,
+    rightMeta,
+    leftSrc,
+    rightSrc,
+    leftFooter = null,
+    rightFooter = null,
+    headerActions = null,
+    footerBar = null,
+    onClose,
+  } = opts;
+
+  let zoom = /** @type {'fit' | '1:1' | '2:1'} */ ('fit');
+  let panX = 0;
+  let panY = 0;
+  /** @type {HTMLImageElement[]} */
+  const imgRefs = [];
+  /** @type {HTMLButtonElement[]} */
+  const zoomBtns = [];
+
+  const syncTransform = () => {
+    const scale = zoom === 'fit' ? 1 : zoom === '1:1' ? 1.8 : 2.8;
+    const tx = zoom === 'fit' ? 'none' : `translate(${panX}px, ${panY}px) scale(${scale})`;
+    for (const im of imgRefs) {
+      im.style.transformOrigin = 'center center';
+      im.style.transform = tx;
+      im.style.cursor = zoom === 'fit' ? 'default' : 'grab';
+    }
+    for (const b of zoomBtns) {
+      const z = b.dataset.zoom || 'fit';
+      b.classList.toggle('is-active', z === zoom);
+      b.setAttribute('aria-pressed', z === zoom ? 'true' : 'false');
+    }
+  };
+
+  const pane = (
+    /** @type {any} */ a,
+    /** @type {string} */ lbl,
+    /** @type {string | undefined} */ meta,
+    /** @type {string | Promise<string | null> | undefined} */ srcOverride,
+    /** @type {HTMLElement | null} */ paneFooter
+  ) => {
     if (!a) {
       return el(
         'div',
@@ -634,24 +694,79 @@ export function renderCompareView(opts) {
         el('div', { class: 'empty-state muted' }, 'Select a second photo to compare.')
       );
     }
-    const cImg = el('img', {
-      src: bridge.mediaUrl('preview', a.asset_id),
-      alt: a.primary_filename || a.asset_id,
-      class: 'compare-media',
-    });
+    const initUrl = typeof srcOverride === 'string' ? srcOverride : bridge.mediaUrl('preview', a.asset_id);
+    const cImg = /** @type {HTMLImageElement} */ (
+      el('img', {
+        src: initUrl,
+        alt: a.primary_filename || a.asset_id,
+        class: 'compare-media',
+      })
+    );
     const cFb = el('div', { class: 'muted', hidden: true }, 'Preview unavailable');
     cImg.addEventListener('error', () => {
       cImg.hidden = true;
       cFb.hidden = false;
     });
-    return el(
+    if (srcOverride && typeof srcOverride !== 'string') {
+      srcOverride
+        .then((u) => {
+          if (u) {
+            cImg.src = u;
+            cImg.hidden = false;
+            cFb.hidden = true;
+          }
+        })
+        .catch(() => {});
+    }
+    imgRefs.push(cImg);
+    const mediaBox = el(
       'div',
-      { class: 'compare-pane col' },
-      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono truncate' }, a.primary_filename || a.short_id)),
+      {
+        style: { overflow: 'hidden', position: 'relative', flex: '1 1 auto' },
+        onPointerMove: (/** @type {PointerEvent} */ e) => {
+          if (zoom === 'fit' || e.buttons !== 1) return;
+          panX += e.movementX;
+          panY += e.movementY;
+          syncTransform();
+        },
+      },
       cImg,
       cFb
     );
+    return el(
+      'div',
+      { class: 'compare-pane col', style: { gap: '8px' } },
+      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono truncate' }, meta ?? (a.primary_filename || a.short_id))),
+      mediaBox,
+      paneFooter
+    );
   };
+
+  const zoomSeg = el(
+    'div',
+    { class: 'loupe-seg', role: 'group', 'aria-label': 'Synced zoom' },
+    ...(['fit', '1:1', '2:1'].map((z) => {
+      const btn = /** @type {HTMLButtonElement} */ (
+        el(
+          'button',
+          {
+            type: 'button',
+            class: `loupe-rail-btn ${zoom === z ? 'is-active' : ''}`,
+            'aria-pressed': zoom === z ? 'true' : 'false',
+            dataset: { zoom: z },
+            onClick: () => {
+              zoom = /** @type {any} */ (z);
+              if (zoom === 'fit') { panX = 0; panY = 0; }
+              syncTransform();
+            },
+          },
+          z.toUpperCase()
+        )
+      );
+      zoomBtns.push(btn);
+      return btn;
+    }))
+  );
 
   return el(
     'div',
@@ -659,9 +774,153 @@ export function renderCompareView(opts) {
     el(
       'div',
       { class: 'stage-bar row-between' },
-      el('strong', null, '2-Up Compare'),
-      onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, icon('grid', 13), el('span', null, 'Grid')) : null
+      el('strong', null, title),
+      el(
+        'div',
+        { class: 'row', style: { gap: '6px' } },
+        zoomSeg,
+        headerActions,
+        onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, icon('grid', 13), el('span', null, 'Grid')) : null
+      )
     ),
-    el('div', { class: 'compare-grid' }, pane(leftAsset, leftLabel), pane(rightAsset, rightLabel))
+    el(
+      'div',
+      { class: 'compare-grid' },
+      pane(leftAsset, leftLabel, leftMeta, leftSrc, leftFooter),
+      pane(rightAsset, rightLabel, rightMeta, rightSrc, rightFooter)
+    ),
+    footerBar
   );
+}
+
+/** @param {any} rev @returns {string} */
+function formatConflictRev(rev) {
+  const actor = rev?.actor_id || 'peer';
+  const ms = Number(rev?.wall_ms || 0);
+  if (!ms) return actor;
+  try {
+    const t = new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return `${actor} · ${t}`;
+  } catch {
+    return actor;
+  }
+}
+
+/** @param {any} recipe @returns {string} */
+function formatConflictRecipeSummary(recipe) {
+  const d = recipe?.delta || {};
+  const parts = [];
+  if (typeof d.ev_delta === 'number' && Math.abs(d.ev_delta) > 1e-4) parts.push(`EV ${d.ev_delta >= 0 ? '+' : ''}${d.ev_delta.toFixed(2)}`);
+  if (typeof d.wb_temp_k === 'number') parts.push(`WB ${Math.round(d.wb_temp_k)}K`);
+  if (typeof d.contrast === 'number' && Math.abs(d.contrast) > 1e-4) parts.push(`Contrast ${d.contrast >= 0 ? '+' : ''}${Math.round(d.contrast)}`);
+  if (typeof d.saturation === 'number' && Math.abs(d.saturation) > 1e-4) parts.push(`Sat ${d.saturation >= 0 ? '+' : ''}${Math.round(d.saturation)}`);
+  if (d.crop) parts.push('Crop');
+  if (recipe?.look_profile_id) parts.push(`Look: ${recipe.look_profile_id}`);
+  return parts.length ? parts.join(' · ') : 'Neutral / base';
+}
+
+/**
+ * Calm 2-up CompareView for resolving concurrent EditRecipe conflicts (`Keep A / Keep B / Keep Both`),
+ * supporting pairwise `1 of K` stepping and one-click `Apply to all N in batch`.
+ * @param {{
+ *   conflict: any,
+ *   asset?: any,
+ *   index?: number,
+ *   total?: number,
+ *   batchConflicts?: any[],
+ *   bridge: import('./bridge.js').TransportBridge,
+ *   onStep?: (delta: number) => void,
+ *   onResolved?: () => Promise<void> | void,
+ *   onClose?: () => void,
+ * }} opts
+ * @returns {HTMLElement}
+ */
+export function renderConflictCompareView(opts) {
+  const { conflict, asset, index = 0, total = 1, batchConflicts = [], bridge, onStep, onResolved, onClose } = opts;
+  const assetName = asset?.primary_filename || asset?.short_id || String(conflict.asset_id).slice(0, 12);
+  const stubAsset = asset || { asset_id: conflict.asset_id, primary_filename: assetName };
+
+  const resolveList = async (/** @type {any[]} */ list, /** @type {'keep_a' | 'keep_b' | 'keep_both'} */ choice, /** @type {HTMLElement | null} */ btn) => {
+    const w = beginWorking(`Resolving ${list.length > 1 ? `${list.length} conflicts` : 'edit conflict'}...`, btn);
+    try {
+      for (const c of list) {
+        await bridge.resolveConflict({
+          asset_id: c.asset_id,
+          variant_id: c.variant_id || 'master',
+          conflict_rev: c.conflict_rev,
+          choice,
+        });
+      }
+      if (onResolved) await onResolved();
+      w.done(`Resolved ${list.length} (${choice.replace('_', ' ')})`, 'ok');
+    } catch (err) {
+      w.fail(err);
+      toast(/** @type {Error} */ (err).message, 'err');
+    }
+  };
+
+  const renderRecipeSrc = (/** @type {any} */ recipe) =>
+    recipe?.delta
+      ? bridge
+          .editPreviewJson({
+            asset_id: conflict.asset_id,
+            variant_id: conflict.variant_id || 'master',
+            edit_delta: recipe.delta,
+            max_edge_px: 720,
+          })
+          .then((res) => (res?.data_b64 && res?.content_type ? `data:${res.content_type};base64,${res.data_b64}` : null))
+          .catch(() => null)
+      : undefined;
+
+  const stepControls = total > 1 && onStep
+    ? el(
+        'div',
+        { class: 'row', style: { gap: '4px' } },
+        el('button', { type: 'button', class: 'btn btn-xs', disabled: index <= 0, 'data-testid': 'conflict-prev-btn', onClick: () => onStep(-1) }, 'Prev'),
+        el('span', { class: 'muted num', style: { fontSize: '11.5px' }, 'data-testid': 'conflict-step-label' }, `${index + 1} of ${total}`),
+        el('button', { type: 'button', class: 'btn btn-xs', disabled: index >= total - 1, 'data-testid': 'conflict-next-btn', onClick: () => onStep(1) }, 'Next')
+      )
+    : null;
+
+  const batchBar = batchConflicts.length > 1
+    ? el(
+        'div',
+        { class: 'row', style: { gap: '6px' }, 'data-testid': 'conflict-batch-actions' },
+        el('span', { class: 'muted', style: { fontSize: '11.5px' } }, `Batch (${batchConflicts.length}):`),
+        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList(batchConflicts, 'keep_a', /** @type {HTMLElement} */ (ev.currentTarget)) }, `Keep all A`),
+        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList(batchConflicts, 'keep_b', /** @type {HTMLElement} */ (ev.currentTarget)) }, `Keep all B`),
+        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList(batchConflicts, 'keep_both', /** @type {HTMLElement} */ (ev.currentTarget)) }, `Keep all Both`)
+      )
+    : null;
+
+  const footerBar = el(
+    'div',
+    { class: 'stage-bar row-between', 'data-testid': 'conflict-resolution-bar' },
+    el(
+      'div',
+      { class: 'row', style: { gap: '6px' } },
+      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList([conflict], 'keep_a', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep A'),
+      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList([conflict], 'keep_b', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep B'),
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'conflict-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList([conflict], 'keep_both', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep Both')
+    ),
+    batchBar
+  );
+
+  const shell = renderCompareView({
+    leftAsset: stubAsset,
+    rightAsset: stubAsset,
+    bridge,
+    title: `Edit Conflict · ${assetName} (${conflict.variant_id || 'master'})`,
+    leftLabel: `Variant A (${formatConflictRev(conflict.winning_rev)})`,
+    rightLabel: `Variant B (${formatConflictRev(conflict.conflict_rev)})`,
+    leftMeta: formatConflictRecipeSummary(conflict.winning_recipe),
+    rightMeta: formatConflictRecipeSummary(conflict.conflict_recipe),
+    leftSrc: renderRecipeSrc(conflict.winning_recipe),
+    rightSrc: renderRecipeSrc(conflict.conflict_recipe),
+    headerActions: stepControls,
+    footerBar,
+    onClose,
+  });
+  shell.dataset.testid = 'conflict-compare-view';
+  return shell;
 }

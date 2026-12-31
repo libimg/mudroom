@@ -170,6 +170,19 @@ export class TransportBridge {
   startTransfer(/** @type {any} */ body) { return this.request('POST', '/api/transfers', body); }
   cancelTransfer(/** @type {number} */ jobId) { return this.request('POST', `/api/transfers/${jobId}/cancel`, {}); }
   listLocations() { return this.request('GET', '/api/library/locations'); }
+  listLocationDefs() { return this.request('GET', '/api/library/locations/defs'); }
+  upsertLocationDef(/** @type {any} */ body) { return this.request('POST', '/api/library/locations/defs', body); }
+  setLocationAlias(/** @type {any} */ body) { return this.request('POST', '/api/library/locations/alias', body); }
+  listWorkspaceDocs(/** @type {string} */ namespace = '') {
+    const q = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
+    return this.request('GET', `/api/workspace/docs${q}`);
+  }
+  upsertWorkspaceDoc(/** @type {string} */ namespace, /** @type {string} */ docId, /** @type {any} */ body) {
+    return this.request('PUT', `/api/workspace/docs/${encodeURIComponent(namespace)}/${encodeURIComponent(docId)}`, body);
+  }
+  deleteWorkspaceDoc(/** @type {string} */ namespace, /** @type {string} */ docId) {
+    return this.request('DELETE', `/api/workspace/docs/${encodeURIComponent(namespace)}/${encodeURIComponent(docId)}`);
+  }
   upsertLocation(/** @type {any} */ body) {
     return this.request('POST', '/api/library/locations/register', {
       location_id: body.id || body.location_id,
@@ -265,6 +278,8 @@ export class TransportBridge {
   resolveLink(/** @type {string} */ suggestionId, /** @type {boolean} */ confirm) {
     return this.request('POST', `/api/library/link-suggestions/${encodeURIComponent(suggestionId)}/${confirm ? 'confirm' : 'reject'}`, {});
   }
+  listConflicts() { return this.request('GET', '/api/catalog/conflicts'); }
+  resolveConflict(/** @type {any} */ body) { return this.request('POST', '/api/catalog/conflicts/resolve', body); }
   publishCatalog(/** @type {any} */ body) { return this.request('POST', '/api/catalog/publish', body); }
 
   // Media, Edit, People & Settings

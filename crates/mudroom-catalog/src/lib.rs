@@ -40,8 +40,9 @@ pub use capture_one::{
 pub use crdt::{
     CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState,
     HlcClock, HlcTimestamp, LocationDefCrdt, LwwRegister, TypedTagProvenanceAction,
-    VariantRecipeMvr, append_actor_event_ndjson, decode_events_ndjson,
-    decode_events_ndjson_with_limit, encode_events_ndjson, read_actor_shards, write_actor_shard,
+    VariantRecipeMvr, WorkspaceDocCrdt, WorkspaceDocPayload, append_actor_event_ndjson,
+    decode_events_ndjson, decode_events_ndjson_with_limit, encode_events_ndjson, read_actor_shards,
+    validate_workspace_doc_fields, write_actor_shard,
 };
 pub use darktable::{
     DarktableAdapter, NS_DARKTABLE, darktable_code_from_color, darktable_color_from_code,

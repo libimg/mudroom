@@ -27,9 +27,10 @@ use mudroom_catalog::{
     import_with_format, load_remote_store_state, redact_uri_credentials, sync_with_remote,
 };
 use mudroom_core::{
-    AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, MudroomConfig,
-    NasConfig, PathTransform, PlannedTransfer, RelPath, RepoBackendKind, RepoRemote, RepoRole,
-    Result as MudroomResult, TransferError, TransferPlan, TransferStatus, parse_query,
+    AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, LocationDef,
+    LocationId, MudroomConfig, NasConfig, PathTransform, PlannedTransfer, ReachabilityState,
+    RelPath, RepoBackendKind, RepoRemote, RepoRole, Result as MudroomResult, TransferError,
+    TransferPlan, TransferStatus, parse_query,
 };
 use mudroom_io::{
     BatchTransferRequest, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig, ListingResult,
@@ -136,7 +137,28 @@ struct CachedCatalog {
     assets_by_id: HashMap<AssetId, Asset>,
     store: SqliteCatalogStore,
     checkout_status: Option<CatalogCheckoutUiStatus>,
+    local_reachability: BTreeMap<LocationId, ReachabilityState>,
+    local_aliases: BTreeMap<LocationId, EndpointUri>,
     preview_cache: Mutex<MediaPreviewCache>,
+}
+
+fn library_local_context(
+    lib: &LibraryStore,
+) -> (
+    BTreeMap<LocationId, ReachabilityState>,
+    BTreeMap<LocationId, EndpointUri>,
+) {
+    let mut reach = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    if let Ok(recs) = lib.list_locations() {
+        for r in recs {
+            reach.insert(r.id.clone(), r.reachability);
+            if let Ok(ep) = EndpointUri::parse(&r.redacted_uri) {
+                aliases.insert(r.id, ep);
+            }
+        }
+    }
+    (reach, aliases)
 }
 
 fn build_assets_index(state: &CatalogState) -> HashMap<AssetId, Asset> {
@@ -2061,7 +2083,26 @@ fn collections_for_asset_map(state: &CatalogState) -> HashMap<AssetId, Vec<Strin
     map
 }
 
-fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAssetRow {
+#[derive(Default)]
+struct RowLocationCtx<'a> {
+    defs: Option<&'a BTreeMap<LocationId, LocationDef>>,
+    local_reachability: Option<&'a BTreeMap<LocationId, ReachabilityState>>,
+    local_aliases: Option<&'a BTreeMap<LocationId, EndpointUri>>,
+}
+
+fn asset_to_row(
+    asset: &Asset,
+    col_names: &[String],
+    score: f64,
+    loc_ctx: &RowLocationCtx<'_>,
+) -> CatalogAssetRow {
+    let empty_defs = BTreeMap::new();
+    let empty_reach = BTreeMap::new();
+    let empty_aliases = BTreeMap::new();
+    let defs = loc_ctx.defs.unwrap_or(&empty_defs);
+    let local_reach = loc_ctx.local_reachability.unwrap_or(&empty_reach);
+    let local_aliases = loc_ctx.local_aliases.unwrap_or(&empty_aliases);
+
     let mut filenames = Vec::new();
     let mut seen_fn = BTreeSet::new();
     let mut locations = Vec::with_capacity(asset.locations.len());
@@ -2078,11 +2119,32 @@ fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAsset
         } else {
             format!("{}/{}", endpoint.trim_end_matches('/'), rel_clean)
         };
+        let matching_replica = asset.replicas.iter().find(|r| {
+            r.rel_path == loc.rel_path
+                && defs
+                    .get(&r.location_id)
+                    .and_then(|d| d.canonical_uri.as_deref())
+                    .and_then(|u| EndpointUri::parse(u).ok())
+                    .is_some_and(|ep| ep == loc.endpoint_uri)
+        });
+        let lid = matching_replica
+            .map(|r| r.location_id.clone())
+            .unwrap_or_else(|| LocationId::from_uri(&loc.endpoint_uri));
+        let trust = defs
+            .get(&lid)
+            .and_then(|d| serde_json::to_value(d.trust).ok())
+            .and_then(|v| v.as_str().map(ToOwned::to_owned));
+        let role = serde_json::to_value(loc.role)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned));
         locations.push(CatalogLocationSummary {
             endpoint,
             rel_path,
             present: loc.present,
             raw,
+            location_id: Some(lid.to_string()),
+            role,
+            trust,
         });
     }
     let short_id = asset.id.short_hex_8();
@@ -2124,6 +2186,10 @@ fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAsset
         })
         .collect();
 
+    let has_known_original = asset.has_known_original_with_defs(defs);
+    let is_reachable_here = asset.is_reachable_here(defs, local_reach, local_aliases);
+    let distinct_non_dead_copies = asset.distinct_non_dead_copy_locations(defs);
+
     CatalogAssetRow {
         asset_id: asset.id.to_hex(),
         short_id,
@@ -2146,6 +2212,9 @@ fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAsset
             .collect(),
         collections: col_names.to_vec(),
         locations,
+        has_known_original,
+        is_reachable_here,
+        distinct_non_dead_copies,
         variants,
         variant_conflicts,
         camera_make: asset.metadata.camera_make.clone(),
@@ -2162,6 +2231,7 @@ fn hit_to_row(
     hit: &CatalogSearchHit,
     asset_map: Option<&HashMap<AssetId, &Asset>>,
     col_map: Option<&HashMap<AssetId, Vec<String>>>,
+    loc_ctx: &RowLocationCtx<'_>,
 ) -> CatalogAssetRow {
     if let Some(assets) = asset_map
         && let Some(asset) = assets.get(&hit.asset_id)
@@ -2169,7 +2239,7 @@ fn hit_to_row(
         let cols = col_map
             .and_then(|m| m.get(&hit.asset_id))
             .map_or(&[][..], Vec::as_slice);
-        return asset_to_row(asset, cols, hit.score);
+        return asset_to_row(asset, cols, hit.score, loc_ctx);
     }
 
     let short_id = hit.asset_id.short_hex_8();
@@ -2193,6 +2263,9 @@ fn hit_to_row(
                 rel_path,
                 present: true,
                 raw: clean,
+                location_id: None,
+                role: None,
+                trust: None,
             }
         })
         .collect();
@@ -2209,6 +2282,9 @@ fn hit_to_row(
         tags: hit.tags.iter().map(|t| t.as_str().to_owned()).collect(),
         collections: hit.collections.clone(),
         locations,
+        has_known_original: false,
+        is_reachable_here: false,
+        distinct_non_dead_copies: 0,
         variants: vec![CatalogVariantSummary {
             variant_id: "master".to_owned(),
             name: Some("Master".to_owned()),
@@ -2227,15 +2303,26 @@ fn hit_to_row(
     }
 }
 
-fn hits_from_state(state: &CatalogState, limit: usize) -> Vec<CatalogAssetRow> {
+fn hits_from_state(
+    state: &CatalogState,
+    limit: usize,
+    local_reachability: Option<&BTreeMap<LocationId, ReachabilityState>>,
+    local_aliases: Option<&BTreeMap<LocationId, EndpointUri>>,
+) -> Vec<CatalogAssetRow> {
     let col_map = collections_for_asset_map(state);
+    let defs = state.active_location_defs();
+    let loc_ctx = RowLocationCtx {
+        defs: Some(&defs),
+        local_reachability,
+        local_aliases,
+    };
     state
         .active_assets()
         .into_iter()
         .take(limit)
         .map(|asset| {
             let cols = col_map.get(&asset.id).map_or(&[][..], Vec::as_slice);
-            asset_to_row(&asset, cols, 0.0)
+            asset_to_row(&asset, cols, 0.0, &loc_ctx)
         })
         .collect()
 }
@@ -2471,79 +2558,93 @@ impl CatalogEngineHandle {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let (state, store, backend, checkout_status) = if !raw_path.is_empty() {
-            let raw = Path::new(raw_path);
-            let dir_library = raw.is_dir().then(|| raw.join("library.sqlite"));
-            let lib_path = if is_mudroom_library_sqlite(raw) {
-                Some(raw.to_path_buf())
-            } else {
-                dir_library.filter(|p| is_mudroom_library_sqlite(p))
-            };
-            if let Some(lib_path) = lib_path {
-                let lib = LibraryStore::open_existing(&lib_path)
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let state = lib
-                    .load_state()
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                if req.rebuild_cache {
-                    lib.catalog_store()
-                        .rebuild_from_state(&state)
+        let (state, store, backend, checkout_status, local_reachability, local_aliases) =
+            if !raw_path.is_empty() {
+                let raw = Path::new(raw_path);
+                let dir_library = raw.is_dir().then(|| raw.join("library.sqlite"));
+                let lib_path = if is_mudroom_library_sqlite(raw) {
+                    Some(raw.to_path_buf())
+                } else {
+                    dir_library.filter(|p| is_mudroom_library_sqlite(p))
+                };
+                if let Some(lib_path) = lib_path {
+                    let lib = LibraryStore::open_existing(&lib_path)
                         .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    let state = lib
+                        .load_state()
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    if req.rebuild_cache {
+                        lib.catalog_store()
+                            .rebuild_from_state(&state)
+                            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    }
+                    let ui_st = library_status_to_ui(&lib)?;
+                    let (local_reach, local_al) = library_local_context(&lib);
+                    (
+                        state,
+                        lib.catalog_store().clone(),
+                        "library (sqlite_fts5)".to_owned(),
+                        Some(ui_st),
+                        local_reach,
+                        local_al,
+                    )
+                } else {
+                    let fmt = CatalogFormat::infer_from_path(raw)
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    let actor = ActorId::parse("mudroom-ui").map_err(|e| e.to_string())?;
+                    let cat_id = req
+                        .catalog_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| default_catalog_id(raw));
+                    let mut opts = ImportOptions::new(actor, cat_id);
+                    opts.ignore_locks = req.ignore_locks;
+                    let imported = import_with_format(fmt, raw, &opts)
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    let store = SqliteCatalogStore::open_in_memory()
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    store
+                        .rebuild_from_state(&imported.state)
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    (
+                        imported.state,
+                        store,
+                        format!("{} (sqlite_fts5)", fmt.as_str()),
+                        None,
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                    )
                 }
-                let ui_st = library_status_to_ui(&lib)?;
-                (
-                    state,
-                    lib.catalog_store().clone(),
-                    "library (sqlite_fts5)".to_owned(),
-                    Some(ui_st),
-                )
-            } else {
-                let fmt = CatalogFormat::infer_from_path(raw)
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let actor = ActorId::parse("mudroom-ui").map_err(|e| e.to_string())?;
-                let cat_id = req
+            } else if let Some(hub_uri) = hub_opt {
+                let hub_catalog_id = req
                     .catalog_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| default_catalog_id(raw));
-                let mut opts = ImportOptions::new(actor, cat_id);
-                opts.ignore_locks = req.ignore_locks;
-                let imported = import_with_format(fmt, raw, &opts)
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    .unwrap_or("mudroom");
+                let state =
+                    load_remote_state_for_ui(hub_uri, hub_catalog_id, &self.cloud, &self.nas)?;
                 let store = SqliteCatalogStore::open_in_memory()
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
                 store
-                    .rebuild_from_state(&imported.state)
+                    .rebuild_from_state(&state)
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
                 (
-                    imported.state,
+                    state,
                     store,
-                    format!("{} (sqlite_fts5)", fmt.as_str()),
+                    "io (sqlite_fts5)".to_owned(),
                     None,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
                 )
-            }
-        } else if let Some(hub_uri) = hub_opt {
-            let hub_catalog_id = req
-                .catalog_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("mudroom");
-            let state = load_remote_state_for_ui(hub_uri, hub_catalog_id, &self.cloud, &self.nas)?;
-            let store = SqliteCatalogStore::open_in_memory()
-                .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-            store
-                .rebuild_from_state(&state)
-                .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-            (state, store, "io (sqlite_fts5)".to_owned(), None)
-        } else {
-            return Err("specify a catalog path or hub URI".to_owned());
-        };
+            } else {
+                return Err("specify a catalog path or hub URI".to_owned());
+            };
 
         let facets = build_facets_from_state(&state);
-        let hits = hits_from_state(&state, 200);
+        let hits = hits_from_state(&state, 200, Some(&local_reachability), Some(&local_aliases));
         let assets_by_id = build_assets_index(&state);
         let key = cache_key_for(raw_path, hub_opt, req.catalog_id.as_deref());
         let entry = Arc::new(CachedCatalog {
@@ -2552,6 +2653,8 @@ impl CatalogEngineHandle {
             assets_by_id,
             store,
             checkout_status,
+            local_reachability,
+            local_aliases,
             preview_cache: Mutex::new(MediaPreviewCache::default()),
         });
         {
@@ -2742,12 +2845,18 @@ impl CatalogEngineHandle {
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
         let asset_map: HashMap<AssetId, &Asset> = active.iter().map(|a| (a.id, a)).collect();
         let col_map = collections_for_asset_map(&entry.state);
+        let defs = entry.state.active_location_defs();
+        let loc_ctx = RowLocationCtx {
+            defs: Some(&defs),
+            local_reachability: Some(&entry.local_reachability),
+            local_aliases: Some(&entry.local_aliases),
+        };
 
         let (total, rows) = if let Some(loc_needle) = &loc_filter {
             let clean_needle = scrub_uri_query_secrets(loc_needle);
             let mut filtered: Vec<CatalogAssetRow> = raw_hits
                 .iter()
-                .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map)))
+                .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map), &loc_ctx))
                 .filter(|row| {
                     row.locations
                         .iter()
@@ -2762,7 +2871,7 @@ impl CatalogEngineHandle {
             let rows: Vec<CatalogAssetRow> = raw_hits
                 .iter()
                 .take(effective_limit)
-                .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map)))
+                .map(|h| hit_to_row(h, Some(&asset_map), Some(&col_map), &loc_ctx))
                 .collect();
             (total, rows)
         };
@@ -2929,8 +3038,9 @@ impl CatalogEngineHandle {
         let state = lib
             .load_state()
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let (local_reachability, local_aliases) = library_local_context(&lib);
         let facets = build_facets_from_state(&state);
-        let hits = hits_from_state(&state, 200);
+        let hits = hits_from_state(&state, 200, Some(&local_reachability), Some(&local_aliases));
 
         let sync_summary = CatalogSyncSummary {
             hub_uri: hub_uri_out,
@@ -2956,6 +3066,8 @@ impl CatalogEngineHandle {
                 assets_by_id,
                 store: lib.catalog_store().clone(),
                 checkout_status: Some(ui_status.clone()),
+                local_reachability,
+                local_aliases,
                 preview_cache: Mutex::new(MediaPreviewCache::default()),
             }));
         }
@@ -2986,8 +3098,9 @@ impl CatalogEngineHandle {
         store
             .rebuild_from_state(&state)
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let (local_reachability, local_aliases) = library_local_context(lib);
         let facets = build_facets_from_state(&state);
-        let hits = hits_from_state(&state, 200);
+        let hits = hits_from_state(&state, 200, Some(&local_reachability), Some(&local_aliases));
         let assets_by_id = build_assets_index(&state);
         let raw_path = library_path.to_string_lossy().to_string();
         let key = cache_key_for(&raw_path, None, Some(&state.catalog_id));
@@ -2997,6 +3110,8 @@ impl CatalogEngineHandle {
             assets_by_id,
             store,
             checkout_status: None,
+            local_reachability,
+            local_aliases,
             preview_cache: Mutex::new(MediaPreviewCache::default()),
         });
         {
@@ -3036,6 +3151,8 @@ impl CatalogEngineHandle {
             assets_by_id,
             store,
             checkout_status: None,
+            local_reachability: BTreeMap::new(),
+            local_aliases: BTreeMap::new(),
             preview_cache: Mutex::new(MediaPreviewCache::default()),
         });
         {
@@ -3425,7 +3542,13 @@ impl CatalogEngineHandle {
 
         let col_map = collections_for_asset_map(&catalog.state);
         let cols = col_map.get(&asset.id).map_or(&[][..], Vec::as_slice);
-        let row = asset_to_row(asset, cols, 0.0);
+        let defs = catalog.state.active_location_defs();
+        let loc_ctx = RowLocationCtx {
+            defs: Some(&defs),
+            local_reachability: Some(&catalog.local_reachability),
+            local_aliases: Some(&catalog.local_aliases),
+        };
+        let row = asset_to_row(asset, cols, 0.0, &loc_ctx);
         let resolved = resolve_asset_preview_sources(asset);
         let has_online_original = !resolved.originals.is_empty();
         let has_surrogate_preview = !resolved.surrogates.is_empty();

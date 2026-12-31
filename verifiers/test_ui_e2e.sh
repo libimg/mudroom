@@ -956,6 +956,21 @@ def main():
         cdp.fill('[data-testid="catalog-search-input"]', "rating:>=4")
         cdp.click('[data-testid="catalog-search-btn"]')
         time.sleep(0.3)
+        # Saved View (WorkspaceDoc) creation & reload check
+        cdp.click('[data-testid="saved-view-add-btn"]')
+        cdp.wait_for('[data-testid="saved-view-name-input"]')
+        cdp.fill('[data-testid="saved-view-name-input"]', "SelectsFourPlus")
+        cdp.click('[data-testid="saved-view-save-btn"]')
+        deadline_wd = time.time() + 6.0
+        while time.time() < deadline_wd:
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"saved-view-row-selectsfourplus\"]'))"):
+                break
+            time.sleep(0.08)
+        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"saved-view-row-selectsfourplus\"]'))"):
+            raise RuntimeError("Saved View (WorkspaceDoc) 'SelectsFourPlus' did not render")
+        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"inspector-replica-status\"]'))"):
+            raise RuntimeError("Inspector replica status badges missing")
+
         cdp.click('[data-testid="smart-collection-1click-btn"]')
         cdp.wait_for('[data-testid="collection-name-input"]')
         cdp.fill('[data-testid="collection-name-input"]', "TopKyoto")
@@ -1018,10 +1033,18 @@ def main():
         time.sleep(1.0)
         cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
-        persisted = cdp.eval_js("document.body.innerText.includes('TopKyoto') && document.body.innerText.includes('Kyoto')")
+        persisted = cdp.eval_js("document.body.innerText.includes('TopKyoto') && document.body.innerText.includes('Kyoto') && document.body.innerText.includes('SelectsFourPlus')")
         if not persisted:
-            raise RuntimeError("Catalog edits/collections did not persist across reload")
-        print("  ✓ Catalog View: Tag tree, Smart Collection, SEARCH_DSL, Links, Publish & reload persistence verified")
+            raise RuntimeError("Catalog edits/collections/Saved Views did not persist across reload")
+        cdp.click('[data-testid="saved-view-row-selectsfourplus"]')
+        time.sleep(0.25)
+        restored_q = cdp.eval_js("document.querySelector('[data-testid=\"catalog-search-input\"]')?.value || ''")
+        if restored_q != "rating:>=4":
+            raise RuntimeError(f"Saved View did not restore search query across reload: {restored_q!r}")
+        cdp.fill('[data-testid="catalog-search-input"]', "")
+        cdp.click('[data-testid="catalog-search-btn"]')
+        time.sleep(0.25)
+        print("  ✓ Catalog View: Tag tree, Smart Collection, Saved Views (WorkspaceDoc), SEARCH_DSL, Links, Publish & reload persistence verified")
 
         # 5. Edit View: Resolve 4-bay horizontal console, 2D Color Balance Wheel sync, RGB Parade, preview, crop, looks & undo
         cdp.click('[data-testid="nav-edit"]')

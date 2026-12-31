@@ -1,5 +1,5 @@
 // @ts-check
-import { beginWorking, el, formatBytes, plural, toast } from '../dom.js';
+import { beginWorking, closeModal, el, formatBytes, openModal, plural, toast } from '../dom.js';
 import { icon } from '../icons.js';
 import { SegmentedBar, StatusBadge } from '../components/index.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
@@ -159,14 +159,92 @@ function renderLocationsSubtab(ctx) {
     )
   );
 
+  const defsById = new Map((store.locationDefs || []).map((/** @type {any} */ d) => [d.location_id, d]));
+
+  /** @param {any} loc @param {any} [def] */
+  const openLocationPolicyModal = (loc, def) => {
+    const id = def?.location_id || loc.id;
+    const aliasIn = /** @type {HTMLInputElement} */ (
+      el('input', { type: 'text', value: loc?.redacted_uri || def?.canonical_uri || '', placeholder: 'file:///Volumes/MountedDrive', 'data-testid': 'loc-alias-uri-input' })
+    );
+    const trustSel = /** @type {HTMLSelectElement} */ (
+      el(
+        'select',
+        { 'data-testid': 'loc-def-trust-select' },
+        ...(['trusted', 'ephemeral', 'dead'].map((t) => el('option', { value: t, selected: (def?.trust || 'trusted') === t }, t)))
+      )
+    );
+    const retiredChk = /** @type {HTMLInputElement} */ (
+      el('input', { type: 'checkbox', checked: Boolean(def?.retired), 'data-testid': 'loc-def-retired-chk' })
+    );
+    openModal({
+      title: `Location Policy · ${def?.label || loc?.name || id}`,
+      testId: 'loc-policy-modal',
+      body: el(
+        'div',
+        { class: 'col' },
+        el('div', { class: 'muted mono', style: { fontSize: '11px' } }, id),
+        el('label', { class: 'field' }, 'Local Mount Alias (0 CRDT events)', aliasIn),
+        el('label', { class: 'field' }, 'Synced Trust Tier', trustSel),
+        el('label', { class: 'check' }, retiredChk, 'Retired (excluded from new transfers)'),
+        el(
+          'div',
+          { class: 'row' },
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            'data-testid': 'loc-alias-save-btn',
+            onClick: async () => {
+              try {
+                await bridge.setLocationAlias({ location_id: id, uri: aliasIn.value.trim() });
+                await refreshIo();
+                closeModal();
+                rerender();
+                toast('Local mount alias saved', 'ok');
+              } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+            },
+          }, 'Bind Alias'),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm btn-primary',
+            'data-testid': 'loc-def-save-btn',
+            onClick: async () => {
+              try {
+                const nextDef = {
+                  location_id: id,
+                  label: def?.label || loc?.name || id,
+                  kind: def?.kind || loc?.kind || 'local_disk',
+                  volume_identity: def?.volume_identity || loc?.volume_identity || undefined,
+                  canonical_uri: def?.canonical_uri || loc?.redacted_uri || undefined,
+                  role: def?.role || loc?.role || 'working_store',
+                  trust: trustSel.value,
+                  wanted: def?.wanted || { mode: 'all' },
+                  min_copies: def?.min_copies ?? 1,
+                  retired: retiredChk.checked,
+                };
+                await bridge.upsertLocationDef({ def: nextDef });
+                await refreshIo();
+                closeModal();
+                rerender();
+                toast('Synced LocationDef updated', 'ok');
+              } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+            },
+          }, 'Save Synced Policy')
+        )
+      ),
+    });
+  };
+
   const locRows = (store.locations || []).map((/** @type {any} */ loc) => {
     const reach = formatReachability(loc.reachability);
+    const def = defsById.get(loc.id);
+    const trustLabel = def ? (def.retired ? `${def.trust} · retired` : def.trust) : null;
     return el(
       'tr',
       { 'data-testid': `location-row-${loc.id}` },
       el('td', null, el('strong', null, loc.name || loc.id), el('div', { class: 'muted mono' }, loc.id)),
       el('td', { class: 'mono truncate' }, loc.redacted_uri || ''),
-      el('td', null, `${loc.kind} / ${loc.role}`),
+      el('td', null, `${loc.kind} / ${loc.role}`, trustLabel ? el('div', { class: 'muted mono', style: { fontSize: '11px' } }, trustLabel) : null),
       el(
         'td',
         null,
@@ -198,6 +276,16 @@ function renderLocationsSubtab(ctx) {
               },
             },
             'Scan'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              'data-testid': `policy-loc-${loc.id}`,
+              onClick: () => openLocationPolicyModal(loc, def),
+            },
+            'Policy'
           ),
           el(
             'button',

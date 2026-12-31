@@ -96,7 +96,7 @@ export function renderOnboardingView(ctx) {
   const statusCard = InstrumentPanel(
     {
       title: 'Centralized Library',
-      subtitle: 'Full centralized media store & sync hub. This device holds a fast local SQLite checkout.',
+      subtitle: 'Unified I/O, Catalog, Edit & WorkspaceDoc state. This device holds a fast local SQLite checkout.',
       testId: 'library-status-card',
       right: StatusBadge({ text: store.libraryInitialized ? 'Initialized' : 'Not Initialized', tone: store.libraryInitialized ? 'ok' : 'warn' }),
     },
@@ -170,7 +170,7 @@ export function renderOnboardingView(ctx) {
             }
           },
         },
-        'Open Catalog'
+        'Open Library'
       )
     )
   );

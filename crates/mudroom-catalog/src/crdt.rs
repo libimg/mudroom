@@ -8,7 +8,7 @@ use std::{
 use mudroom_core::{
     AssetId, CaptureFingerprint, EndpointUri, LocationDef, LocationId, LocationKind, LocationRole,
     LocationTrust, LocationUsageRole, LocationWanted, RelPath, ReplicaKey, ReplicaPresence,
-    ReplicaState,
+    ReplicaState, WorkspaceDoc, WorkspaceDocKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1059,6 +1059,142 @@ impl LocationDefCrdt {
             min_copies: self.min_copies.as_ref().map_or(1, |r| r.value),
             retired: self.retired.as_ref().is_some_and(|r| r.value),
         })
+    }
+}
+
+fn is_secret_json_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if k.ends_with("_env") || k.ends_with("_var") {
+        return false;
+    }
+    matches!(
+        k.as_str(),
+        "password" | "passwd" | "secret" | "api_key" | "apikey" | "private_key" | "token"
+    ) || k.ends_with("_token")
+        || k.ends_with("_secret")
+        || k.ends_with("_password")
+        || k.ends_with("_passwd")
+        || k.ends_with("_api_key")
+}
+
+fn validate_json_value_secret_free(val: &serde_json::Value) -> Result<()> {
+    match val {
+        serde_json::Value::String(s) => mudroom_core::validate_workspace_doc_secret_free(s)
+            .map_err(|e| CatalogError::invalid_field("workspace_doc.payload_json", e.to_string())),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                validate_json_value_secret_free(item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if is_secret_json_key(k)
+                    && let serde_json::Value::String(s) = v
+                    && !s.trim().is_empty()
+                    && !s.trim().eq_ignore_ascii_case("[REDACTED]")
+                {
+                    return Err(CatalogError::invalid_field(
+                        "workspace_doc.payload_json",
+                        format!("must not store raw secret under key '{k}'"),
+                    ));
+                }
+                validate_json_value_secret_free(v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validates a schema-opaque [`WorkspaceDoc`] (key bounds, `<= 256 KiB` cap, valid JSON, secret-free).
+pub fn validate_workspace_doc_fields(
+    namespace: &str,
+    doc_id: &str,
+    schema_version: u32,
+    payload_json: &str,
+) -> Result<()> {
+    let doc = WorkspaceDoc {
+        namespace: namespace.to_owned(),
+        doc_id: doc_id.to_owned(),
+        schema_version,
+        payload_json: payload_json.to_owned(),
+    };
+    doc.validate()
+        .map_err(|e| CatalogError::invalid_field("workspace_doc", e.to_string()))?;
+    let parsed: serde_json::Value = serde_json::from_str(payload_json)?;
+    validate_json_value_secret_free(&parsed)?;
+    Ok(())
+}
+
+/// Atomic `(schema_version, payload_json)` value stored in [`WorkspaceDocCrdt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDocPayload {
+    pub schema_version: u32,
+    pub payload_json: String,
+}
+
+/// Per-document LWW CRDT state for a schema-opaque [`WorkspaceDoc`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceDocCrdt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<LwwRegister<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<LwwRegister<WorkspaceDocPayload>>,
+}
+
+impl WorkspaceDocCrdt {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.active, &other.active);
+        merge_opt_reg(&mut self.doc, &other.doc);
+    }
+
+    fn apply_upsert(&mut self, schema_version: u32, payload_json: String, ts: &HlcTimestamp) {
+        set_reg(&mut self.active, true, ts.clone());
+        set_reg(
+            &mut self.doc,
+            WorkspaceDocPayload {
+                schema_version,
+                payload_json,
+            },
+            ts.clone(),
+        );
+    }
+
+    fn apply_remove(&mut self, ts: &HlcTimestamp) {
+        set_reg(&mut self.active, false, ts.clone());
+    }
+
+    fn validate(&self, key: &WorkspaceDocKey) -> Result<()> {
+        key.validate()
+            .map_err(|e| CatalogError::invalid_field("workspace_doc", e.to_string()))?;
+        if let Some(ref reg) = self.doc {
+            validate_workspace_doc_fields(
+                &key.namespace,
+                &key.doc_id,
+                reg.value.schema_version,
+                &reg.value.payload_json,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Resolves the active [`WorkspaceDoc`] and its LWW timestamp in UTC unix ms.
+    pub fn resolve(&self, key: &WorkspaceDocKey) -> Option<(WorkspaceDoc, i64)> {
+        if !self.active.as_ref().is_some_and(|r| r.value) {
+            return None;
+        }
+        let reg = self.doc.as_ref()?;
+        Some((
+            WorkspaceDoc {
+                namespace: key.namespace.clone(),
+                doc_id: key.doc_id.clone(),
+                schema_version: reg.value.schema_version,
+                payload_json: reg.value.payload_json.clone(),
+            },
+            reg.ts.wall_ms,
+        ))
     }
 }
 
@@ -2589,6 +2725,24 @@ pub enum CatalogOp {
         /// Retract timestamp in UTC unix ms.
         retracted_at_ms: i64,
     },
+    /// Upserts a schema-opaque, namespaced LWW [`WorkspaceDoc`] (saved views, presets, tabs).
+    UpsertWorkspaceDoc {
+        /// Document namespace (e.g. `"view.saved"`, `"view.tabs"`, `"view.publish_preset"`).
+        namespace: String,
+        /// Document ID within `namespace`.
+        doc_id: String,
+        /// Client-owned schema version (`>= 1`).
+        schema_version: u32,
+        /// Valid secret-free JSON payload (`<= 256 KiB`).
+        payload_json: String,
+    },
+    /// Tombstones a [`WorkspaceDoc`] by `(namespace, doc_id)`.
+    RemoveWorkspaceDoc {
+        /// Document namespace.
+        namespace: String,
+        /// Document ID.
+        doc_id: String,
+    },
 }
 
 impl CatalogOp {
@@ -2733,6 +2887,17 @@ impl CatalogOp {
                 }
                 Ok(())
             }
+            Self::UpsertWorkspaceDoc {
+                namespace,
+                doc_id,
+                schema_version,
+                payload_json,
+            } => validate_workspace_doc_fields(namespace, doc_id, *schema_version, payload_json),
+            Self::RemoveWorkspaceDoc { namespace, doc_id } => {
+                WorkspaceDocKey::new(namespace.clone(), doc_id.clone())
+                    .map(|_| ())
+                    .map_err(|e| CatalogError::invalid_field("workspace_doc", e.to_string()))
+            }
             _ => Ok(()),
         }
     }
@@ -2827,6 +2992,13 @@ pub struct CatalogState {
     /// Synced storage location definitions keyed by stable [`LocationId`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub locations: BTreeMap<LocationId, LocationDefCrdt>,
+    /// Synced schema-opaque workspace documents keyed by `(namespace, doc_id)`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
+    pub workspace_docs: BTreeMap<WorkspaceDocKey, WorkspaceDocCrdt>,
     /// Highest observed [`HlcTimestamp`] per actor.
     #[serde(default)]
     pub actor_watermarks: BTreeMap<ActorId, HlcTimestamp>,
@@ -2860,6 +3032,7 @@ impl CatalogState {
             publish_retracts: BTreeMap::new(),
             batch_max_ts: BTreeMap::new(),
             locations: BTreeMap::new(),
+            workspace_docs: BTreeMap::new(),
             actor_watermarks: BTreeMap::new(),
             covered_watermarks: BTreeMap::new(),
         })
@@ -2916,6 +3089,9 @@ impl CatalogState {
         }
         for l in self.locations.values() {
             l.validate()?;
+        }
+        for (wk, wc) in &self.workspace_docs {
+            wc.validate(wk)?;
         }
         for (actor, ts) in &self.actor_watermarks {
             if actor != &ts.actor_id {
@@ -3761,6 +3937,32 @@ impl CatalogState {
                     );
                 }
             }
+            CatalogOp::UpsertWorkspaceDoc {
+                namespace,
+                doc_id,
+                schema_version,
+                payload_json,
+            } => {
+                let key = WorkspaceDocKey {
+                    namespace: namespace.clone(),
+                    doc_id: doc_id.clone(),
+                };
+                self.workspace_docs.entry(key).or_default().apply_upsert(
+                    *schema_version,
+                    payload_json.clone(),
+                    &ts,
+                );
+            }
+            CatalogOp::RemoveWorkspaceDoc { namespace, doc_id } => {
+                let key = WorkspaceDocKey {
+                    namespace: namespace.clone(),
+                    doc_id: doc_id.clone(),
+                };
+                self.workspace_docs
+                    .entry(key)
+                    .or_default()
+                    .apply_remove(&ts);
+            }
         }
         Ok(())
     }
@@ -3996,6 +4198,14 @@ impl CatalogState {
                 Some(cur) => cur.merge(other_loc),
                 None => {
                     self.locations.insert(lid.clone(), other_loc.clone());
+                }
+            }
+        }
+        for (wk, other_doc) in &other.workspace_docs {
+            match self.workspace_docs.get_mut(wk) {
+                Some(cur) => cur.merge(other_doc),
+                None => {
+                    self.workspace_docs.insert(wk.clone(), other_doc.clone());
                 }
             }
         }
@@ -4377,6 +4587,24 @@ impl CatalogState {
             .collect()
     }
 
+    /// Resolves a single active [`WorkspaceDoc`] and its LWW timestamp in UTC unix ms.
+    pub fn get_workspace_doc(&self, namespace: &str, doc_id: &str) -> Option<(WorkspaceDoc, i64)> {
+        let key = WorkspaceDocKey {
+            namespace: namespace.to_owned(),
+            doc_id: doc_id.to_owned(),
+        };
+        self.workspace_docs.get(&key)?.resolve(&key)
+    }
+
+    /// Resolves all active [`WorkspaceDoc`]s (optionally filtered by `namespace`) with their LWW timestamps.
+    pub fn active_workspace_docs(&self, namespace: Option<&str>) -> Vec<(WorkspaceDoc, i64)> {
+        self.workspace_docs
+            .iter()
+            .filter(|(k, _)| namespace.is_none_or(|ns| k.namespace == ns))
+            .filter_map(|(k, crdt)| crdt.resolve(k))
+            .collect()
+    }
+
     /// Returns the winning head timestamp for `(asset_id, variant_id)`, if present.
     pub fn winning_variant_head(
         &self,
@@ -4694,6 +4922,17 @@ impl CatalogState {
             events.push(CatalogEvent::new(
                 clock.tick(now_ms),
                 CatalogOp::UpsertLocationDef { def },
+            )?);
+        }
+        for (doc, _) in self.active_workspace_docs(None) {
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertWorkspaceDoc {
+                    namespace: doc.namespace,
+                    doc_id: doc.doc_id,
+                    schema_version: doc.schema_version,
+                    payload_json: doc.payload_json,
+                },
             )?);
         }
         for asset in self.active_assets() {

@@ -3394,4 +3394,79 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
             .unwrap(),
     );
     assert_eq!(resolved["remaining_conflicts"].as_u64(), Some(0));
+
+    // 7. Slice 4: WorkspaceDoc CRUD + secret rejection
+    let wd_put = read_json_val(
+        agent
+            .put(&format!("{base_url}/api/workspace/docs/catalog/selects-4"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "schema_version": 1,
+                    "payload": {
+                        "name": "Selects 4+",
+                        "query": "rating:>=4",
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(wd_put["events_emitted"].as_u64(), Some(1));
+
+    let wd_list = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/workspace/docs?namespace=catalog"))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(wd_list["count"].as_u64(), Some(1));
+    assert_eq!(wd_list["docs"][0]["doc_id"], "selects-4");
+    assert_eq!(wd_list["docs"][0]["payload"]["name"], "Selects 4+");
+
+    let wd_get = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/workspace/docs/catalog/selects-4"))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(wd_get["schema_version"].as_u64(), Some(1));
+
+    // Secret-bearing WorkspaceDoc payload must be rejected with 400 and no secret echo.
+    let secret_probe = "MUDROOM_TEST_SECRET_VALUE_999";
+    let bad_wd = agent
+        .put(&format!("{base_url}/api/workspace/docs/catalog/bad"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "payload": { "api_token": secret_probe }
+            })
+            .to_string(),
+        );
+    match bad_wd {
+        Ok(mut r) => {
+            assert_eq!(r.status().as_u16(), 400);
+            let txt = r.body_mut().read_to_string().unwrap();
+            assert!(!txt.contains(secret_probe), "secret leaked: {txt}");
+        }
+        Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 400),
+        Err(e) => panic!("unexpected error: {e}"),
+    }
+
+    let wd_del = read_json_val(
+        agent
+            .delete(&format!("{base_url}/api/workspace/docs/catalog/selects-4"))
+            .header("Content-Type", "application/json")
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(wd_del["removed"], true);
+    match agent
+        .get(&format!("{base_url}/api/workspace/docs/catalog/selects-4"))
+        .call()
+    {
+        Ok(r) => assert_eq!(r.status().as_u16(), 404),
+        Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 404),
+        Err(e) => panic!("unexpected error: {e}"),
+    }
 }

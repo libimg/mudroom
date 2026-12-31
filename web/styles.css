@@ -668,6 +668,7 @@ html[data-theme="light"] .tile.active, html[data-theme="light"] .tile.selected {
 .tile-status-pick { color: var(--ok); }
 .tile-status-reject { color: var(--err); }
 .color-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.conflict-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: var(--warn); }
 .stars { display: inline-flex; align-items: center; gap: 1px; color: var(--warn); }
 
 /* Loupe Optical Viewfinder & Docked Flat Rails */
@@ -872,6 +873,7 @@ html[data-theme="light"] .tile.active, html[data-theme="light"] .tile.selected {
   gap: 12px;
   animation: surface-in var(--dur-normal) var(--ease-spatial);
 }
+.conflict-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); display: inline-block; flex-shrink: 0; }
 @keyframes surface-in {
   from { opacity: 0; transform: scale(0.985); }
   to { opacity: 1; transform: scale(1); }
