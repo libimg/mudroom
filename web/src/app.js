@@ -62,10 +62,15 @@ const VIEWS = [
   { id: 'settings', label: 'Settings', icon: 'settings', title: 'Config, library lifecycle & shortcuts' },
 ];
 
+let lastEditWide = true;
+
 function updateBreakpoint() {
   const w = window.innerWidth || 1280;
   const next = w < 768 ? 'mobile' : w <= 1024 ? 'tablet' : 'desktop';
-  if (next !== store.breakpoint) {
+  const nextWide = w > 1240;
+  const wideChanged = store.view === 'edit' && nextWide !== lastEditWide;
+  lastEditWide = nextWide;
+  if (next !== store.breakpoint || wideChanged) {
     store.breakpoint = next;
     renderApp();
   }

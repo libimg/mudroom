@@ -813,21 +813,39 @@ def main():
         console_geom = cdp.eval_js("""(() => {
             const ws = document.querySelector('.edit-workspace');
             const loupe = document.querySelector('.edit-workspace > .loupe-shell');
+            const stage = document.querySelector('.edit-workspace .loupe-stage');
+            const frame = document.querySelector('.edit-workspace .loupe-frame');
+            const canvas = document.querySelector('.edit-workspace [data-testid="loupe-canvas"]');
             const consoleEl = document.querySelector('[data-testid="edit-resolve-console"]');
             const bays = ['edit-bay-balance', 'edit-card-light', 'edit-bay-tools', 'edit-bay-scopes']
                 .map(id => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect());
-            if (!ws || !loupe || !consoleEl || bays.some(b => !b || b.width < 180 || b.height < 220)) {
+            if (!ws || !loupe || !stage || !frame || !canvas || !consoleEl || bays.some(b => !b || b.width < 180 || b.height < 220)) {
                 return 'missing Resolve console bays';
             }
             const lr = loupe.getBoundingClientRect();
+            const sr = stage.getBoundingClientRect();
+            const fr = frame.getBoundingClientRect();
+            const cvr = canvas.getBoundingClientRect();
             const cr = consoleEl.getBoundingClientRect();
             if (lr.height < 460) return `viewer height ${lr.height} < 460`;
+            if (cvr.bottom > sr.bottom - 36) return `canvas bottom ${cvr.bottom} intrudes on stage bottom HUD (${sr.bottom})`;
+            if (cvr.height > fr.height + 1.5) return `canvas height ${cvr.height} overflows frame height ${fr.height}`;
             if (cr.bottom > window.innerHeight + 1) return `console clipped bottom ${cr.bottom} > ${window.innerHeight}`;
             if (ws.scrollHeight > ws.clientHeight + 1) return `workspace vertical scroll ${ws.scrollHeight} > ${ws.clientHeight}`;
             return null;
         })()""")
         if console_geom:
             raise RuntimeError(f"Resolve Console geometry check failed: {console_geom}")
+
+        # Reverse sync check: slider wb_temp_k -> wheel puck & readout
+        cdp.fill('[data-testid="edit-slider-wb_temp_k"]', "4200")
+        time.sleep(0.1)
+        rev_wb = cdp.eval_js("""(() => ({
+            cx: Number(document.querySelector('.color-wheel-puck')?.getAttribute('cx') || 80),
+            txt: document.querySelector('.color-wheel-readouts')?.textContent || '',
+        }))()""")
+        if rev_wb["cx"] >= 79 or "4200K" not in rev_wb["txt"]:
+            raise RuntimeError(f"Slider -> Color Wheel reverse sync failed: {rev_wb}")
 
         # Drag 2D Color Balance Wheel and verify bi-directional sync with wb_temp_k / wb_tint sliders
         wheel_rect = cdp.eval_js("""(() => {
@@ -861,17 +879,42 @@ def main():
             const ctx = c.getContext('2d');
             if (!ctx) return false;
             const d = ctx.getImageData(0, 0, c.width, c.height).data;
-            let nonZero = 0;
-            for (let i = 3; i < d.length; i += 16) { if (d[i] > 20) nonZero++; }
-            return nonZero > 20;
+            const colW = Math.floor(c.width / 3);
+            const cols = [0, 0, 0];
+            for (let y = 17; y < c.height; y++) {
+                for (let x = 0; x < c.width; x++) {
+                    const idx = (y * c.width + x) * 4;
+                    const mx = Math.max(d[idx], d[idx + 1], d[idx + 2]);
+                    const mn = Math.min(d[idx], d[idx + 1], d[idx + 2]);
+                    if (d[idx + 3] > 20 && mx - mn > 30) {
+                        cols[Math.min(2, Math.floor(x / colW))]++;
+                    }
+                }
+            }
+            return cols[0] > 15 && cols[1] > 15 && cols[2] > 15;
         })()""")
         if not parade_ok:
-            raise RuntimeError("RGB Parade canvas did not render waveform pixels")
+            raise RuntimeError("RGB Parade canvas did not render chromatic waveform pixels across R, G, and B channels")
+        hist_preview_sig = cdp.eval_js("""(() => {
+            const h = document.querySelector('[data-testid="edit-histogram"]');
+            const ctx = h?.getContext('2d');
+            if (!ctx) return '';
+            const d = ctx.getImageData(0, 0, h.width, h.height).data;
+            let acc = 0;
+            for (let i = 0; i < d.length; i += 31) acc = (acc * 31 + d[i]) >>> 0;
+            return String(acc);
+        })()""")
         cdp.snap("08_edit_desktop")
         cdp.click('[data-testid="edit-apply-batch-btn"]')
         time.sleep(0.4)
         cdp.click('[data-testid="edit-auto-level-btn"]')
-        time.sleep(0.3)
+        time.sleep(0.35)
+        auto_wb_chk = cdp.eval_js("""(() => ({
+            temp: Number(document.querySelector('[data-testid="edit-slider-wb_temp_k"]')?.value || 0),
+            cx: Number(document.querySelector('.color-wheel-puck')?.getAttribute('cx') || 0),
+        }))()""")
+        if auto_wb_chk["cx"] <= 0 or auto_wb_chk["temp"] < 2000:
+            raise RuntimeError(f"Auto-level did not keep Color Balance Wheel valid: {auto_wb_chk}")
         cdp.click('[data-testid="edit-tool-curve"]')
         cdp.wait_for('[data-testid="edit-card-curve"]')
         cdp.click('[data-testid="edit-tool-crop"]')
@@ -889,14 +932,42 @@ def main():
         cdp.click('[data-testid="edit-tool-light"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.click('[data-testid="edit-reset-btn"]')
-        time.sleep(0.2)
-        reset_wb = cdp.eval_js("""(() => ({
-            temp: Number(document.querySelector('[data-testid="edit-slider-wb_temp_k"]')?.value || 0),
-            tint: Number(document.querySelector('[data-testid="edit-slider-wb_tint"]')?.value || 0),
-            mod: document.querySelector('.color-wheel-wrap')?.dataset.modified || '',
-        }))()""")
+        time.sleep(0.35)
+        reset_wb = cdp.eval_js("""(() => {
+            const h = document.querySelector('[data-testid="edit-histogram"]');
+            const ctx = h?.getContext('2d');
+            let acc = 0;
+            if (ctx) {
+                const d = ctx.getImageData(0, 0, h.width, h.height).data;
+                for (let i = 0; i < d.length; i += 31) acc = (acc * 31 + d[i]) >>> 0;
+            }
+            return {
+                temp: Number(document.querySelector('[data-testid="edit-slider-wb_temp_k"]')?.value || 0),
+                tint: Number(document.querySelector('[data-testid="edit-slider-wb_tint"]')?.value || 0),
+                mod: document.querySelector('.color-wheel-wrap')?.dataset.modified || '',
+                histSig: String(acc),
+            };
+        })()""")
         if reset_wb["temp"] != 5500 or reset_wb["tint"] != 0 or reset_wb["mod"] != "false":
             raise RuntimeError(f"Edit Reset did not reset Color Balance Wheel: {reset_wb}")
+        if reset_wb["histSig"] == hist_preview_sig:
+            raise RuntimeError(f"Histogram remained stale after Edit Reset ({reset_wb['histSig']} == {hist_preview_sig})")
+
+        # Narrow desktop (1024x768) Scopes tab check (no stolen canvases)
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1024, "height": 768, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.2)
+        cdp.click('[data-testid="edit-tool-scopes"]')
+        cdp.wait_for('[data-testid="edit-parade"]')
+        time.sleep(0.3)
+        narrow_scopes = cdp.eval_js("""(() => {
+            const h = document.querySelector('[data-testid="edit-histogram"]')?.getBoundingClientRect();
+            const p = document.querySelector('[data-testid="edit-parade"]')?.getBoundingClientRect();
+            return { hw: h?.width || 0, hh: h?.height || 0, pw: p?.width || 0, ph: p?.height || 0 };
+        })()""")
+        if narrow_scopes["hw"] < 100 or narrow_scopes["hh"] < 40 or narrow_scopes["pw"] < 100 or narrow_scopes["ph"] < 40:
+            raise RuntimeError(f"Narrow-desktop Scopes tab empty or stolen canvases: {narrow_scopes}")
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.2)
         cdp.eval_js("document.querySelector('[data-testid=\"edit-filmstrip\"]')?.offsetHeight")
         film_chk = cdp.eval_js("""(() => {
             const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] img'));
@@ -1047,6 +1118,7 @@ def main():
                 if wheel_ok:
                     raise RuntimeError(wheel_ok)
                 cdp.wait_for('[data-testid="edit-color-wheel"]')
+                cdp.snap("11b_mobile_edit_wheel")
                 cdp.eval_js("document.querySelector('[data-testid=\"mobile-edit-tabs\"] button')?.click()")
         min_touch = cdp.eval_js(
             "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"

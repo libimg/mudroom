@@ -171,6 +171,7 @@ export function HardwareFader(opts) {
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+let wheelSeq = 0;
 
 /**
  * Interactive 2D Color Balance Wheel (Temp x Tint) modeled on DaVinci Resolve Primary Wheels.
@@ -191,6 +192,7 @@ export function ColorBalanceWheel(opts) {
   const cx = 80;
   const cy = 80;
   const radius = 64;
+  const uid = ++wheelSeq;
 
   const toNorm = (/** @type {number} */ k, /** @type {number} */ t) => {
     const nx = k >= 5500 ? (k - 5500) / 6500 : (k - 5500) / 3500;
@@ -213,22 +215,25 @@ export function ColorBalanceWheel(opts) {
 
   const svg = mkSvg('svg', {
     viewBox: '0 0 160 160',
-    class: `color-wheel-svg ${compact ? 'is-compact' : ''}`.trim(),
+    class: 'color-wheel-svg',
     'aria-hidden': 'true',
   });
 
   const defs = mkSvg('defs');
-  const gradCoolWarm = mkSvg('linearGradient', { id: 'cw-x', x1: '0%', y1: '50%', x2: '100%', y2: '50%' });
+  const idX = `cw-x-${uid}`;
+  const idY = `cw-y-${uid}`;
+  const idRad = `cw-rad-${uid}`;
+  const gradCoolWarm = mkSvg('linearGradient', { id: idX, x1: '0%', y1: '50%', x2: '100%', y2: '50%' });
   gradCoolWarm.appendChild(mkSvg('stop', { offset: '0%', 'stop-color': '#3f7ec9', 'stop-opacity': '0.58' }));
   gradCoolWarm.appendChild(mkSvg('stop', { offset: '50%', 'stop-color': '#808088', 'stop-opacity': '0.08' }));
   gradCoolWarm.appendChild(mkSvg('stop', { offset: '100%', 'stop-color': '#d88642', 'stop-opacity': '0.58' }));
 
-  const gradGreenMag = mkSvg('linearGradient', { id: 'cw-y', x1: '50%', y1: '0%', x2: '50%', y2: '100%' });
+  const gradGreenMag = mkSvg('linearGradient', { id: idY, x1: '50%', y1: '0%', x2: '50%', y2: '100%' });
   gradGreenMag.appendChild(mkSvg('stop', { offset: '0%', 'stop-color': '#c45ca0', 'stop-opacity': '0.52' }));
   gradGreenMag.appendChild(mkSvg('stop', { offset: '50%', 'stop-color': '#808088', 'stop-opacity': '0.05' }));
   gradGreenMag.appendChild(mkSvg('stop', { offset: '100%', 'stop-color': '#4aa874', 'stop-opacity': '0.52' }));
 
-  const gradCenter = mkSvg('radialGradient', { id: 'cw-rad', cx: '50%', cy: '50%', r: '50%' });
+  const gradCenter = mkSvg('radialGradient', { id: idRad, cx: '50%', cy: '50%', r: '50%' });
   gradCenter.appendChild(mkSvg('stop', { offset: '0%', 'stop-color': '#232327', 'stop-opacity': '0.42' }));
   gradCenter.appendChild(mkSvg('stop', { offset: '78%', 'stop-color': '#232327', 'stop-opacity': '0.08' }));
   gradCenter.appendChild(mkSvg('stop', { offset: '100%', 'stop-color': '#111113', 'stop-opacity': '0.28' }));
@@ -240,9 +245,9 @@ export function ColorBalanceWheel(opts) {
 
   // Outer bezel + color field discs
   svg.appendChild(mkSvg('circle', { cx: String(cx), cy: String(cy), r: String(radius + 6), class: 'color-wheel-bezel' }));
-  svg.appendChild(mkSvg('circle', { cx: String(cx), cy: String(cy), r: String(radius), fill: 'url(#cw-x)' }));
-  svg.appendChild(mkSvg('circle', { cx: String(cx), cy: String(cy), r: String(radius), fill: 'url(#cw-y)' }));
-  svg.appendChild(mkSvg('circle', { cx: String(cx), cy: String(cy), r: String(radius), fill: 'url(#cw-rad)', class: 'color-wheel-rim' }));
+  svg.appendChild(mkSvg('circle', { cx: String(cx), cy: String(cy), r: String(radius), fill: `url(#${idX})` }));
+  svg.appendChild(mkSvg('circle', { cx: String(cx), cy: String(cy), r: String(radius), fill: `url(#${idY})` }));
+  svg.appendChild(mkSvg('circle', { cx: String(cx), cy: String(cy), r: String(radius), fill: `url(#${idRad})`, class: 'color-wheel-rim' }));
 
   // Crosshair axes & cardinal ticks
   svg.appendChild(mkSvg('line', { x1: String(cx - radius), y1: String(cy), x2: String(cx + radius), y2: String(cy), class: 'color-wheel-axis' }));
@@ -306,14 +311,16 @@ export function ColorBalanceWheel(opts) {
   const wheelHit = el(
     'div',
     {
-      class: 'color-wheel-hit',
+      class: `color-wheel-hit ${compact ? 'is-compact' : ''}`.trim(),
       role: 'group',
       tabindex: '0',
       'aria-label': '2D Color Balance Wheel (Temp and Tint)',
       'data-testid': 'edit-color-wheel',
       title: 'Drag to adjust Temp (X) & Tint (Y). Double-click to reset.',
       onPointerDown: (/** @type {PointerEvent} */ e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
         e.preventDefault();
+        wheelHit.focus({ preventScroll: true });
         dragging = true;
         wheelHit.setPointerCapture(e.pointerId);
         applyPointer(e);
@@ -456,12 +463,12 @@ export function drawRgbParade(canvas, source, cssFilter = '') {
     }
   }
 
-  // Channel corner tags (R / G / B)
+  // Channel corner tags (R / G / B) with >= 4.5:1 WCAG AA contrast
   ctx.font = '600 9px ui-monospace, monospace';
   const tags = [
-    ['R', isLight ? '#b3322e' : '#f07870'],
-    ['G', isLight ? '#257848' : '#6ed090'],
-    ['B', isLight ? '#2d68b8' : '#78b2f8'],
+    ['R', isLight ? '#a82c28' : '#f07870'],
+    ['G', isLight ? '#1d633a' : '#6ed090'],
+    ['B', isLight ? '#23569c' : '#78b2f8'],
   ];
   for (let i = 0; i < 3; i++) {
     ctx.fillStyle = tags[i][1];

@@ -12,10 +12,12 @@ let activePreviewAssetId = null;
 let activePreviewUrl = null;
 /** @type {{ r?: number[], g?: number[], b?: number[], luma?: number[] } | number[] | null} */
 let activeServerHistogram = null;
-/** @type {{ ev_delta: number, contrast: number, saturation: number, rotation_deg: number }} */
-let bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
-/** @type {{ ev_delta: number, contrast: number, saturation: number, rotation_deg: number }} */
-let serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
+/** @type {{ ev_delta: number, contrast: number, saturation: number, rotation_deg: number, wb_temp_k: number, wb_tint: number }} */
+let bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0, wb_temp_k: 5500, wb_tint: 0 };
+/** @type {{ ev_delta: number, contrast: number, saturation: number, rotation_deg: number, wb_temp_k: number, wb_tint: number }} */
+let serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0, wb_temp_k: 5500, wb_tint: 0 };
+/** @type {string | null} */
+let probedAssetId = null;
 /** @type {string | null} */
 let heldSpeedKey = null;
 /** @type {string | null} */
@@ -104,19 +106,60 @@ export function renderEditView(ctx) {
   const assets = store.assets || [];
   const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
   if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
+  const zeroDelta = () => ({ ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0, wb_temp_k: 5500, wb_tint: 0 });
+  const deltaSnapshot = (/** @type {any} */ d) => ({
+    ev_delta: Number(d?.ev_delta || 0),
+    contrast: Number(d?.contrast || 0),
+    saturation: Number(d?.saturation || 0),
+    rotation_deg: Number(d?.rotation_deg || 0),
+    wb_temp_k: Number(d?.wb_temp_k ?? 5500),
+    wb_tint: Number(d?.wb_tint ?? 0),
+  });
+  const applyServerDelta = (/** @type {any} */ raw) => {
+    if (!raw || typeof raw !== 'object') return false;
+    const next = /** @type {any} */ ({ ...INITIAL_EDIT_DELTA });
+    for (const [k, v] of Object.entries(raw)) {
+      if (v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0)) {
+        next[k] = v;
+      }
+    }
+    store.editDelta = next;
+    bakedCanvasDelta = deltaSnapshot(next);
+    return true;
+  };
+  const findPlanDelta = (/** @type {any} */ res, /** @type {'before' | 'after'} */ field) => {
+    if (!active) return null;
+    const items = res?.plan?.items || [];
+    const variant = store.editVariant || 'master';
+    const hit = items.find((/** @type {any} */ it) => it.asset_id === active.asset_id && (!it.variant_id || it.variant_id === variant))
+      || items.find((/** @type {any} */ it) => it.asset_id === active.asset_id);
+    return hit ? hit[field] || null : null;
+  };
+
   if (active && activePreviewAssetId !== active.asset_id) {
     activePreviewAssetId = active.asset_id;
     activePreviewUrl = null;
     activeServerHistogram = null;
-    const savedDelta = store.assetDetails[active.asset_id]?.variant_deltas?.[store.editVariant || 'master'];
-    store.editDelta = { ...INITIAL_EDIT_DELTA, ...(savedDelta || {}) };
-    bakedCanvasDelta = {
-      ev_delta: Number(store.editDelta.ev_delta || 0),
-      contrast: Number(store.editDelta.contrast || 0),
-      saturation: Number(store.editDelta.saturation || 0),
-      rotation_deg: Number(store.editDelta.rotation_deg || 0),
-    };
-    serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
+    store.editDelta = { ...INITIAL_EDIT_DELTA };
+    bakedCanvasDelta = zeroDelta();
+    serverPreviewDelta = zeroDelta();
+  }
+  if (active && probedAssetId !== active.asset_id) {
+    probedAssetId = active.asset_id;
+    const targetAssetId = active.asset_id;
+    bridge.editApply({
+      asset_ids: [targetAssetId],
+      variant: store.editVariant || 'master',
+      patch: {},
+      dry_run: true,
+    }).then((res) => {
+      if (activePreviewAssetId !== targetAssetId) return;
+      const items = res?.plan?.items || [];
+      const hit = items.find((/** @type {any} */ it) => it.asset_id === targetAssetId);
+      if (hit?.before && applyServerDelta(hit.before)) {
+        rerender();
+      }
+    }).catch(() => {});
   }
 
   const histCanvas = /** @type {HTMLCanvasElement} */ (
@@ -129,15 +172,12 @@ export function renderEditView(ctx) {
   let lastPaintedImg = null;
   /** @type {HTMLCanvasElement | null} */
   let lastPaintedCanvas = null;
+  /** @type {HTMLElement | null} */
+  let modCountBadge = null;
 
   const fetchPreview = async (/** @type {boolean} */ showWorking = true) => {
     if (!active) return;
-    const reqDelta = {
-      ev_delta: Number(store.editDelta.ev_delta || 0),
-      contrast: Number(store.editDelta.contrast || 0),
-      saturation: Number(store.editDelta.saturation || 0),
-      rotation_deg: Number(store.editDelta.rotation_deg || 0),
-    };
+    const reqDelta = deltaSnapshot(store.editDelta);
     const w = showWorking ? beginWorking('Rendering Display-P3 preview...') : null;
     try {
       const res = await bridge.editPreviewJson({
@@ -172,32 +212,46 @@ export function renderEditView(ctx) {
     }
   };
 
+  const buildFilterStr = (/** @type {any} */ d, /** @type {any} */ base) => {
+    const relEv = Number(d.ev_delta || 0) - base.ev_delta;
+    const bright = Math.max(0.2, Math.min(2.5, Math.pow(2, relEv)));
+    const bakedCont = Math.max(0.2, 1 + base.contrast / 100);
+    const curCont = Math.max(0.2, 1 + Number(d.contrast || 0) / 100);
+    const cont = Math.max(0.2, Math.min(2.5, curCont / bakedCont));
+    const bakedSat = Math.max(0.05, 1 + base.saturation / 100);
+    const curSat = Math.max(0, 1 + Number(d.saturation || 0) / 100);
+    const sat = Math.max(0, Math.min(2.5, curSat / bakedSat));
+    const relTemp = Number(d.wb_temp_k ?? 5500) - (base.wb_temp_k ?? 5500);
+    const relTint = Number(d.wb_tint ?? 0) - (base.wb_tint ?? 0);
+    const parts = [];
+    if (Math.abs(bright - 1) >= 0.005) parts.push(`brightness(${bright.toFixed(2)})`);
+    if (Math.abs(cont - 1) >= 0.005) parts.push(`contrast(${cont.toFixed(2)})`);
+    if (Math.abs(sat - 1) >= 0.005) parts.push(`saturate(${sat.toFixed(2)})`);
+    if (relTemp > 100) parts.push(`sepia(${Math.min(0.42, (relTemp / 6500) * 0.42).toFixed(2)})`);
+    const hueDeg = (relTemp < -100 ? Math.max(-22, (relTemp / 3500) * 18) : (relTemp > 100 ? -4 : 0)) + (Math.abs(relTint) >= 2 ? relTint * 0.25 : 0);
+    if (Math.abs(hueDeg) >= 0.5) parts.push(`hue-rotate(${hueDeg.toFixed(1)}deg)`);
+    return parts.join(' ');
+  };
+
   const previewClientFilter = () => {
     const canvas = /** @type {HTMLCanvasElement | null} */ (document.querySelector('[data-testid="loupe-canvas"]'));
     if (!canvas) return;
+    if (modCountBadge) {
+      const primaries = ADJUST_PARAMS.filter((p) => p.group === 'tone' || p.group === 'presence');
+      const cnt = primaries.filter((p) => Math.abs(Number(store.editDelta[p.key] ?? p.defVal) - p.defVal) > 1e-4).length;
+      modCountBadge.textContent = cnt ? `${cnt} active` : 'Neutral';
+    }
     if (store.editOverlays.beforeAfter) {
       canvas.style.filter = '';
       canvas.style.transform = '';
       drawRgbParade(paradeCanvas, lastPaintedCanvas || canvas);
       return;
     }
-    const base = bakedCanvasDelta;
-    const relEv = Number(store.editDelta.ev_delta || 0) - base.ev_delta;
-    const bright = Math.max(0.2, Math.min(2.5, Math.pow(2, relEv)));
-    const bakedCont = Math.max(0.2, 1 + base.contrast / 100);
-    const curCont = Math.max(0.2, 1 + Number(store.editDelta.contrast || 0) / 100);
-    const cont = Math.max(0.2, Math.min(2.5, curCont / bakedCont));
-    const bakedSat = Math.max(0.05, 1 + base.saturation / 100);
-    const curSat = Math.max(0, 1 + Number(store.editDelta.saturation || 0) / 100);
-    const sat = Math.max(0, Math.min(2.5, curSat / bakedSat));
-    if (Math.abs(bright - 1) < 0.005 && Math.abs(cont - 1) < 0.005 && Math.abs(sat - 1) < 0.005) {
-      canvas.style.filter = '';
-    } else {
-      canvas.style.filter = `brightness(${bright.toFixed(2)}) contrast(${cont.toFixed(2)}) saturate(${sat.toFixed(2)})`;
-    }
-    const relRot = Number(store.editDelta.rotation_deg || 0) - base.rotation_deg;
+    canvas.style.filter = buildFilterStr(store.editDelta, bakedCanvasDelta);
+    const relRot = Number(store.editDelta.rotation_deg || 0) - bakedCanvasDelta.rotation_deg;
     canvas.style.transform = Math.abs(relRot) > 0.05 ? `rotate(${relRot.toFixed(1)}deg)` : '';
-    drawRgbParade(paradeCanvas, lastPaintedImg || lastPaintedCanvas || canvas, canvas.style.filter);
+    const paradeSrc = lastPaintedCanvas || canvas;
+    drawRgbParade(paradeCanvas, paradeSrc, canvas.style.filter);
   };
 
   /**
@@ -275,18 +329,14 @@ export function renderEditView(ctx) {
           e.preventDefault();
           const w = beginWorking('Computing Auto-Level & WB...', /** @type {HTMLElement} */ (e.currentTarget));
           try {
-            await bridge.editAutoLevel({ asset_ids: targetIds, variant: store.editVariant || 'master', auto_wb: true });
-            const [bRes, det] = await Promise.all([
-              bridge.listEditBatches(),
-              active ? bridge.assetDetail(active.asset_id).catch(() => null) : Promise.resolve(null),
-            ]);
+            const res = await bridge.editAutoLevel({ asset_ids: targetIds, variant: store.editVariant || 'master', auto_wb: true });
+            const bRes = await bridge.listEditBatches();
             store.editBatches = bRes.batches || [];
-            if (active && det) {
-              store.assetDetails[active.asset_id] = det;
-              const saved = det.variant_deltas?.[store.editVariant || 'master'];
-              if (saved) store.editDelta = { ...INITIAL_EDIT_DELTA, ...saved };
-            }
+            const after = findPlanDelta(res, 'after');
+            if (after) applyServerDelta(after);
             activePreviewUrl = null;
+            activeServerHistogram = null;
+            serverPreviewDelta = zeroDelta();
             await refreshCatalog();
             rerender();
             w.done('Auto-Level & WB applied', 'ok');
@@ -332,6 +382,7 @@ export function renderEditView(ctx) {
   const renderPrimariesBay = () => {
     const primaries = ADJUST_PARAMS.filter((p) => p.group === 'tone' || p.group === 'presence');
     const modCount = primaries.filter((p) => Math.abs(Number(store.editDelta[p.key] ?? p.defVal) - p.defVal) > 1e-4).length;
+    modCountBadge = el('span', { class: 'muted mono', style: { fontSize: '10px' } }, modCount ? `${modCount} active` : 'Neutral');
     return el(
       'section',
       { class: 'resolve-bay', 'data-testid': 'edit-card-light' },
@@ -352,7 +403,7 @@ export function renderEditView(ctx) {
           },
           'Primaries'
         ),
-        el('span', { class: 'muted mono', style: { fontSize: '10px' } }, modCount ? `${modCount} active` : 'Neutral')
+        modCountBadge
       ),
       el(
         'div',
@@ -371,28 +422,29 @@ export function renderEditView(ctx) {
     const pts = store.editDelta.tone_curve || INITIAL_EDIT_DELTA.tone_curve;
     const curveMidY = Number(pts[1]?.y ?? 0.25);
     const curveHiY = Number(pts[2]?.y ?? 0.75);
+    const W = 320;
     const H = 96;
 
     const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('viewBox', `0 0 220 ${H}`);
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
     svg.setAttribute('class', 'curve-svg');
     svg.setAttribute('aria-label', 'Tone curve');
 
     for (const frac of [0.25, 0.5, 0.75]) {
-      const gx = (220 * frac).toFixed(1);
+      const gx = (W * frac).toFixed(1);
       const gy = (H * frac).toFixed(1);
       const vl = document.createElementNS(SVG_NS, 'line');
       vl.setAttribute('x1', gx); vl.setAttribute('y1', '0'); vl.setAttribute('x2', gx); vl.setAttribute('y2', String(H));
       vl.setAttribute('class', 'curve-grid');
       const hl = document.createElementNS(SVG_NS, 'line');
-      hl.setAttribute('x1', '0'); hl.setAttribute('y1', gy); hl.setAttribute('x2', '220'); hl.setAttribute('y2', gy);
+      hl.setAttribute('x1', '0'); hl.setAttribute('y1', gy); hl.setAttribute('x2', String(W)); hl.setAttribute('y2', gy);
       hl.setAttribute('class', 'curve-grid');
       svg.appendChild(vl);
       svg.appendChild(hl);
     }
 
     const diag = document.createElementNS(SVG_NS, 'line');
-    diag.setAttribute('x1', '0'); diag.setAttribute('y1', String(H)); diag.setAttribute('x2', '220'); diag.setAttribute('y2', '0');
+    diag.setAttribute('x1', '0'); diag.setAttribute('y1', String(H)); diag.setAttribute('x2', String(W)); diag.setAttribute('y2', '0');
     diag.setAttribute('class', 'curve-diag');
     svg.appendChild(diag);
 
@@ -414,9 +466,9 @@ export function renderEditView(ctx) {
     const updateCurveSvg = (/** @type {number} */ sY, /** @type {number} */ hY) => {
       const k = /** @type {[number, number][]} */ ([
         [0, H],
-        [55, (1 - sY) * H],
-        [165, (1 - hY) * H],
-        [220, 0],
+        [W * 0.25, (1 - sY) * H],
+        [W * 0.75, (1 - hY) * H],
+        [W, 0],
       ]);
       const clampY = (/** @type {number} */ y) => Math.max(0, Math.min(H, y));
       let d = `M ${k[0][0]} ${k[0][1].toFixed(1)}`;
@@ -432,7 +484,7 @@ export function renderEditView(ctx) {
         d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2[0]} ${p2[1].toFixed(1)}`;
       }
       curvePath.setAttribute('d', d);
-      areaPath.setAttribute('d', `${d} L 220 ${H} Z`);
+      areaPath.setAttribute('d', `${d} L ${W} ${H} Z`);
       dot1.setAttribute('cx', String(k[1][0])); dot1.setAttribute('cy', k[1][1].toFixed(1));
       dot2.setAttribute('cx', String(k[2][0])); dot2.setAttribute('cy', k[2][1].toFixed(1));
     };
@@ -584,7 +636,7 @@ export function renderEditView(ctx) {
               if (!active) return;
               const w = beginWorking('Matching look across selection...', /** @type {HTMLElement} */ (ev.currentTarget));
               try {
-                await bridge.editMatchLook({
+                const res = await bridge.editMatchLook({
                   hero_asset_id: active.asset_id,
                   asset_ids: targetIds,
                   variant: store.editVariant || 'master',
@@ -593,7 +645,13 @@ export function renderEditView(ctx) {
                 });
                 const bRes = await bridge.listEditBatches();
                 store.editBatches = bRes.batches || [];
+                const after = findPlanDelta(res, 'after');
+                if (after) applyServerDelta(after);
+                activePreviewUrl = null;
+                activeServerHistogram = null;
+                serverPreviewDelta = zeroDelta();
                 await refreshCatalog();
+                rerender();
                 w.done('Matched look across selection', 'ok');
               } catch (err) { w.fail(err); }
             },
@@ -628,17 +686,23 @@ export function renderEditView(ctx) {
                     const w = beginWorking(`Undoing batch ${b.batch_id}...`, /** @type {HTMLElement} */ (ev.currentTarget));
                     try {
                       await bridge.editUndoBatch({ batch_id: b.batch_id, conflict_policy: 'skip' });
-                      const [bRes, det] = await Promise.all([
+                      const [bRes, probeRes] = await Promise.all([
                         bridge.listEditBatches(),
-                        active ? bridge.assetDetail(active.asset_id).catch(() => null) : Promise.resolve(null),
+                        active
+                          ? bridge.editApply({
+                              asset_ids: [active.asset_id],
+                              variant: store.editVariant || 'master',
+                              patch: {},
+                              dry_run: true,
+                            }).catch(() => null)
+                          : Promise.resolve(null),
                       ]);
                       store.editBatches = bRes.batches || [];
-                      if (active && det) {
-                        store.assetDetails[active.asset_id] = det;
-                        const saved = det.variant_deltas?.[store.editVariant || 'master'];
-                        store.editDelta = { ...INITIAL_EDIT_DELTA, ...(saved || {}) };
-                      }
+                      const curBefore = findPlanDelta(probeRes, 'before');
+                      if (curBefore) applyServerDelta(curBefore);
                       activePreviewUrl = null;
+                      activeServerHistogram = null;
+                      serverPreviewDelta = zeroDelta();
                       await refreshCatalog();
                       rerender();
                       w.done(`Undid batch ${b.batch_id}`, 'ok');
@@ -675,18 +739,13 @@ export function renderEditView(ctx) {
           lastPaintedImg = img;
           lastPaintedCanvas = _canvas;
           if (store.editOverlays.beforeAfter) {
-            bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
+            bakedCanvasDelta = zeroDelta();
           } else if (activePreviewUrl) {
             bakedCanvasDelta = { ...serverPreviewDelta };
           } else {
-            bakedCanvasDelta = {
-              ev_delta: Number(store.editDelta.ev_delta || 0),
-              contrast: Number(store.editDelta.contrast || 0),
-              saturation: Number(store.editDelta.saturation || 0),
-              rotation_deg: Number(store.editDelta.rotation_deg || 0),
-            };
+            bakedCanvasDelta = deltaSnapshot(store.editDelta);
           }
-          drawRgbHistogram(histCanvas, img, store.editOverlays.beforeAfter ? null : activeServerHistogram);
+          drawRgbHistogram(histCanvas, img, activePreviewUrl && !store.editOverlays.beforeAfter ? activeServerHistogram : null);
           drawRgbParade(paradeCanvas, _canvas);
         },
       })
@@ -727,8 +786,9 @@ export function renderEditView(ctx) {
         onClick: () => {
           store.editDelta = { ...INITIAL_EDIT_DELTA };
           activePreviewUrl = null;
-          serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
-          bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
+          activeServerHistogram = null;
+          serverPreviewDelta = zeroDelta();
+          bakedCanvasDelta = zeroDelta();
           rerender();
         },
       }, icon('reset', 12), el('span', null, 'Reset'))
@@ -808,10 +868,6 @@ export function renderEditView(ctx) {
       onSelect: (id) => {
         mobileEditTab = id;
         rerender();
-        if (id === 'scopes' && lastPaintedImg) {
-          drawRgbHistogram(histCanvas, lastPaintedImg, store.editOverlays.beforeAfter ? null : activeServerHistogram);
-          drawRgbParade(paradeCanvas, lastPaintedCanvas || lastPaintedImg);
-        }
       },
     });
 
@@ -884,6 +940,7 @@ export function renderEditView(ctx) {
 
   // Desktop DaVinci Resolve Horizontal Multi-Bay Grading Console
   const isNarrowDesktop = (typeof window !== 'undefined' ? window.innerWidth : 1440) <= 1240;
+  if (!isNarrowDesktop && desktopEditTool === 'scopes') desktopEditTool = 'curve';
   const DESKTOP_TOOLS = [
     { id: 'curve', label: 'Curve', icon: 'curve', testId: 'edit-tool-curve' },
     { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
@@ -893,6 +950,25 @@ export function renderEditView(ctx) {
   ];
 
   const { wheelEl, tempFader, tintFader } = makeWheelAndFaders(false);
+  const wbResetBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn-xs btn-ghost',
+      'data-testid': 'edit-wb-reset-btn',
+      title: 'Reset White Balance (5500K / 0)',
+      onClick: () => {
+        store.editDelta.wb_temp_k = 5500;
+        store.editDelta.wb_tint = 0;
+        wheelEl.sync?.(5500, 0);
+        /** @type {any} */ (tempFader).syncValue?.(5500);
+        /** @type {any} */ (tintFader).syncValue?.(0);
+        previewClientFilter();
+        fetchPreview(false);
+      },
+    },
+    icon('reset', 11)
+  );
   const balanceBay = el(
     'section',
     { class: 'resolve-bay', 'data-testid': 'edit-bay-balance' },
@@ -900,7 +976,7 @@ export function renderEditView(ctx) {
       'div',
       { class: 'resolve-bay-head' },
       el('span', { class: 'resolve-bay-title' }, 'Balance'),
-      makeAutoBtn()
+      el('div', { class: 'row', style: { gap: '4px', flexWrap: 'nowrap' } }, wbResetBtn, makeAutoBtn())
     ),
     el(
       'div',
@@ -916,7 +992,7 @@ export function renderEditView(ctx) {
     if (desktopEditTool === 'crop') return renderCropPanel();
     if (desktopEditTool === 'looks') return renderLooksPanel();
     if (desktopEditTool === 'history') return renderHistoryPanel();
-    if (desktopEditTool === 'scopes') return renderScopesBody(true);
+    if (isNarrowDesktop && desktopEditTool === 'scopes') return renderScopesBody(true);
     return renderCurvePanel();
   };
 
@@ -930,43 +1006,37 @@ export function renderEditView(ctx) {
       onSelect: (id) => {
         desktopEditTool = id;
         rerender();
-        if (id === 'scopes' && lastPaintedImg) {
-          drawRgbHistogram(histCanvas, lastPaintedImg, store.editOverlays.beforeAfter ? null : activeServerHistogram);
-          drawRgbParade(paradeCanvas, lastPaintedCanvas || lastPaintedImg);
-        }
       },
     }),
     el('div', { class: 'edit-tool-scroll' }, renderDesktopToolBody())
   );
 
-  const scopesBay = el(
-    'section',
-    { class: 'resolve-bay resolve-bay-scopes', 'data-testid': 'edit-bay-scopes' },
-    el(
-      'div',
-      { class: 'resolve-bay-head' },
-      el('span', { class: 'resolve-bay-title' }, 'Scopes'),
-      SegmentedBar({
-        role: 'group',
-        ariaLabel: 'Scope mode',
-        value: scopeMode,
-        items: [
-          { id: 'split', label: 'Both' },
-          { id: 'hist', label: 'Hist' },
-          { id: 'parade', label: 'Parade' },
-        ],
-        onSelect: (id) => {
-          scopeMode = /** @type {any} */ (id);
-          rerender();
-          if (lastPaintedImg) {
-            drawRgbHistogram(histCanvas, lastPaintedImg, store.editOverlays.beforeAfter ? null : activeServerHistogram);
-            drawRgbParade(paradeCanvas, lastPaintedCanvas || lastPaintedImg);
-          }
-        },
-      })
-    ),
-    renderScopesBody(false)
-  );
+  const scopesBay = !isNarrowDesktop
+    ? el(
+        'section',
+        { class: 'resolve-bay resolve-bay-scopes', 'data-testid': 'edit-bay-scopes' },
+        el(
+          'div',
+          { class: 'resolve-bay-head' },
+          el('span', { class: 'resolve-bay-title' }, 'Scopes'),
+          SegmentedBar({
+            role: 'group',
+            ariaLabel: 'Scope mode',
+            value: scopeMode,
+            items: [
+              { id: 'split', label: 'Both' },
+              { id: 'hist', label: 'Hist' },
+              { id: 'parade', label: 'Parade' },
+            ],
+            onSelect: (id) => {
+              scopeMode = /** @type {any} */ (id);
+              rerender();
+            },
+          })
+        ),
+        renderScopesBody(false)
+      )
+    : null;
 
   const resolveConsole = el(
     'div',
