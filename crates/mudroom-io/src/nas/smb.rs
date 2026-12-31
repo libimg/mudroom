@@ -704,9 +704,16 @@ impl ByteSource for SmbByteSource {
                 let step = (want - done).min(self.inner.max_read_len);
                 let pos = off + done as u64;
                 let n = timed(self.inner.timeout, "smb read", async {
-                    file.read_block(&mut out[done..done + step], pos, None, false)
-                        .await
-                        .map_err(|e| io_err("smb read", e))
+                    loop {
+                        match file
+                            .read_block(&mut out[done..done + step], pos, None, false)
+                            .await
+                        {
+                            Ok(n) => return Ok(n),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(io_err("smb read", e)),
+                        }
+                    }
                 })
                 .await?;
                 if n == 0 {
@@ -778,9 +785,13 @@ impl ByteSink for SmbSink {
             while done < chunk.len() {
                 let step = (chunk.len() - done).min(inner.max_write_len);
                 let n = timed(inner.timeout, "smb write", async {
-                    f.write_block(&chunk[done..done + step], pos, None)
-                        .await
-                        .map_err(|e| io_err("smb write", e))
+                    loop {
+                        match f.write_block(&chunk[done..done + step], pos, None).await {
+                            Ok(n) => return Ok(n),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(io_err("smb write", e)),
+                        }
+                    }
                 })
                 .await?;
                 if n == 0 || n > step {

@@ -19,7 +19,8 @@ use mudroom_io::{
     EnqueueWalUpload, FileEndpoint, HttpConfig, HttpEndpoint, ListingResult, MultiSourceInput,
     MultiSourceTransferRequest, OpenedStream, ReadThroughMediaCache, STAGING_PREFIX, SeenStore,
     SourceEndpoint, TransferCommitObserver, TransferRequest, TransportEngine, WalUploadQueue,
-    Watcher, WatcherMountTracker, WatcherSourceInput, hash_bytes, hash_file, run_watcher_spec_once,
+    Watcher, WatcherDestInput, WatcherMountTracker, WatcherSourceInput, hash_bytes, hash_file,
+    is_dest_path_available, run_watcher_spec_once, run_watcher_spec_with_dests,
 };
 use tempfile::TempDir;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -1510,4 +1511,337 @@ fn wave2c_r1_regressions_cache_budget_mn_move_seq_and_watcher_seeding() {
     let r2 = run_watcher_spec_once(&spec, &w_inputs, &w_dests, &eng, &seen, None).unwrap();
     assert_eq!(r2.queued_for_filter.len(), 1);
     assert_eq!(r2.queued_for_filter[0].entry.key, "ARRIVED.DNG");
+}
+
+#[test]
+fn destination_availability_staggered_mount_catchup_and_move_safety() {
+    let dir = TempDir::new().unwrap();
+    let src_dir = dir.path().join("card_src");
+    let dst1_dir = dir.path().join("nvme_dst1");
+    let dst2_dir = dir.path().join("nas_dst2_unmounted");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst1_dir).unwrap();
+    // Intentionally do NOT create dst2_dir yet.
+
+    let data_a = payload(128 * 1024, 0xCAFE_BABE);
+    let hash_a = hash_bytes(&data_a);
+    fs::write(src_dir.join("A.DNG"), &data_a).unwrap();
+
+    let seen = SeenStore::open(dir.path().join("seen_dest_avail.sqlite")).unwrap();
+    let eng = TransportEngine::new(TransportConfig::default(), Some(seen.clone())).unwrap();
+    let loc_src = LocationId::parse("loc-card").unwrap();
+    let loc_d1 = LocationId::parse("loc-d1").unwrap();
+    let loc_d2 = LocationId::parse("loc-d2").unwrap();
+
+    let spec = WatcherSpec {
+        id: WatcherId::parse("w-dest-avail").unwrap(),
+        name: "Staggered Dest Sync".into(),
+        enabled: true,
+        sources: vec![WatcherSource {
+            location_id: loc_src.clone(),
+            subpath: None,
+        }],
+        trigger_mode: WatcherTriggerMode::OnMount,
+        filter_mode: IngestFilterMode::Immediate,
+        quiescence_ms: 10,
+        poll_interval_ms: 50,
+        emit_initial: true,
+        mode: TransferMode::Move,
+        dest_location_ids: vec![loc_d1.clone(), loc_d2.clone()],
+        path_transform: PathTransformConfig::default(),
+        stamp_ingest_tags: false,
+        resource_preset: ResourcePreset::Balanced,
+    };
+
+    let src_ep = Arc::new(FileEndpoint::from_path(&src_dir).unwrap());
+    let d1_ep: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst1_dir).unwrap());
+    let d1_uri = d1_ep.uri().clone();
+    let d2_uri = EndpointUri::parse(&format!("file://{}", dst2_dir.display())).unwrap();
+    let src_inputs = [WatcherSourceInput {
+        location_id: loc_src,
+        subpath: None,
+        online: true,
+        endpoint: Some(src_ep),
+    }];
+    let mut tracker = WatcherMountTracker::new();
+
+    // 1. Both destinations offline -> WaitingForLocation, no stub dirs created, source untouched.
+    let all_offline_dests = [
+        WatcherDestInput {
+            location_id: loc_d1.clone(),
+            uri: d1_uri.clone(),
+            online: false,
+            endpoint: None,
+        },
+        WatcherDestInput {
+            location_id: loc_d2.clone(),
+            uri: d2_uri.clone(),
+            online: false,
+            endpoint: None,
+        },
+    ];
+    let r_wait = run_watcher_spec_with_dests(
+        &spec,
+        &src_inputs,
+        &all_offline_dests,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(r_wait.run_state, WatcherRunState::WaitingForLocation);
+    assert!(r_wait.transfer_report.is_none());
+    assert!(src_dir.join("A.DNG").exists());
+    assert!(!dst2_dir.exists());
+
+    // 2. D1 online, D2 still offline -> A.DNG syncs to D1, D2 stub NOT created, Move does NOT delete source.
+    assert!(!is_dest_path_available(&d2_uri));
+    let partial_dests = [
+        WatcherDestInput {
+            location_id: loc_d1.clone(),
+            uri: d1_uri.clone(),
+            online: true,
+            endpoint: Some(Arc::clone(&d1_ep)),
+        },
+        WatcherDestInput {
+            location_id: loc_d2.clone(),
+            uri: d2_uri.clone(),
+            online: false,
+            endpoint: None,
+        },
+    ];
+    let r_d1 = run_watcher_spec_with_dests(
+        &spec,
+        &src_inputs,
+        &partial_dests,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(r_d1.run_state, WatcherRunState::Active);
+    assert_eq!(r_d1.transfer_report.as_ref().unwrap().files_succeeded, 1);
+    assert_eq!(hash_file(&dst1_dir.join("A.DNG")).unwrap().0, hash_a);
+    assert!(
+        src_dir.join("A.DNG").exists(),
+        "source must stay until all dests sync"
+    );
+    assert!(
+        !dst2_dir.exists(),
+        "offline destination must not create stub directory"
+    );
+
+    // 3. Steady state with D1 latched & D2 still offline -> no duplicate work, source still safe.
+    let r_steady = run_watcher_spec_with_dests(
+        &spec,
+        &src_inputs,
+        &partial_dests,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(r_steady.run_state, WatcherRunState::Active);
+    assert!(r_steady.transfer_report.is_none());
+    assert!(src_dir.join("A.DNG").exists());
+
+    // 4. D2 becomes available -> OnMount detects destination transition, catches up D2,
+    // skips already-synced D1, verifies blake3, and safely completes Move by removing source.
+    fs::create_dir_all(&dst2_dir).unwrap();
+    assert!(is_dest_path_available(&d2_uri));
+    let d2_ep: Arc<dyn DestEndpoint> = Arc::new(FileEndpoint::from_path(&dst2_dir).unwrap());
+    let both_online_dests = [
+        WatcherDestInput {
+            location_id: loc_d1,
+            uri: d1_uri,
+            online: true,
+            endpoint: Some(d1_ep),
+        },
+        WatcherDestInput {
+            location_id: loc_d2,
+            uri: d2_uri,
+            online: true,
+            endpoint: Some(d2_ep),
+        },
+    ];
+    let r_d2 = run_watcher_spec_with_dests(
+        &spec,
+        &src_inputs,
+        &both_online_dests,
+        &eng,
+        &seen,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(r_d2.run_state, WatcherRunState::Active);
+    let rep2 = r_d2.transfer_report.as_ref().unwrap();
+    assert_eq!(rep2.files_succeeded, 1);
+    assert_eq!(rep2.files_failed, 0);
+    assert_eq!(
+        rep2.files[0].destinations[0].status,
+        TransferStatus::Skipped
+    );
+    assert_eq!(
+        rep2.files[0].destinations[1].status,
+        TransferStatus::Committed
+    );
+    assert_eq!(hash_file(&dst2_dir.join("A.DNG")).unwrap().0, hash_a);
+    assert!(
+        !src_dir.join("A.DNG").exists(),
+        "Move should remove source once all destinations are online and verified"
+    );
+}
+
+#[test]
+fn continuous_watcher_syncs_files_when_destination_paths_become_available() {
+    let dir = TempDir::new().unwrap();
+    let src_dir = dir.path().join("live_src");
+    let dst1_dir = dir.path().join("live_dst1");
+    let dst2_dir = dir.path().join("live_dst2");
+    fs::create_dir_all(&src_dir).unwrap();
+    // Pre-existing file before watcher start (emit_initial = false -> skipped).
+    fs::write(src_dir.join("PRE_EXISTING.DNG"), b"ignore-me").unwrap();
+
+    let seen = SeenStore::open(dir.path().join("live_dest_seen.sqlite")).unwrap();
+    let eng =
+        Arc::new(TransportEngine::new(TransportConfig::default(), Some(seen.clone())).unwrap());
+    let loc_src = LocationId::parse("loc-live-src").unwrap();
+    let loc_d1 = LocationId::parse("loc-live-d1").unwrap();
+    let loc_d2 = LocationId::parse("loc-live-d2").unwrap();
+
+    let spec = WatcherSpec {
+        id: WatcherId::parse("w-live-dest-catchup").unwrap(),
+        name: "Live Dest Availability".into(),
+        enabled: true,
+        sources: vec![WatcherSource {
+            location_id: loc_src.clone(),
+            subpath: None,
+        }],
+        trigger_mode: WatcherTriggerMode::Continuous,
+        filter_mode: IngestFilterMode::Immediate,
+        quiescence_ms: 15,
+        poll_interval_ms: 50,
+        emit_initial: false,
+        mode: TransferMode::Copy,
+        dest_location_ids: vec![loc_d1.clone(), loc_d2.clone()],
+        path_transform: PathTransformConfig::default(),
+        stamp_ingest_tags: false,
+        resource_preset: ResourcePreset::Balanced,
+    };
+
+    struct CountingSource {
+        inner: Arc<FileEndpoint>,
+        list_calls: Arc<AtomicUsize>,
+    }
+    impl SourceEndpoint for CountingSource {
+        fn uri(&self) -> &EndpointUri {
+            SourceEndpoint::uri(&*self.inner)
+        }
+        fn list(&self, if_none_match: Option<&str>) -> mudroom_core::Result<ListingResult> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.list(if_none_match)
+        }
+        fn stat(&self, key: &RelPath) -> mudroom_core::Result<Option<EntryMeta>> {
+            SourceEndpoint::stat(&*self.inner, key)
+        }
+        fn open_stream(&self, key: &RelPath) -> mudroom_core::Result<OpenedStream> {
+            self.inner.open_stream(key)
+        }
+        fn open_random(&self, key: &RelPath) -> mudroom_core::Result<Arc<dyn ByteSource>> {
+            self.inner.open_random(key)
+        }
+        fn remove(&self, key: &RelPath) -> mudroom_core::Result<()> {
+            self.inner.remove(key)
+        }
+    }
+
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let src_ep = Arc::new(CountingSource {
+        inner: Arc::new(FileEndpoint::from_path(&src_dir).unwrap()),
+        list_calls: Arc::clone(&list_calls),
+    });
+    let d1_uri = EndpointUri::parse(&format!("file://{}", dst1_dir.display())).unwrap();
+    let d2_uri = EndpointUri::parse(&format!("file://{}", dst2_dir.display())).unwrap();
+    let handle = Watcher::start_from_spec_with_dests(
+        &spec,
+        &[WatcherSourceInput {
+            location_id: loc_src,
+            subpath: None,
+            online: true,
+            endpoint: Some(src_ep),
+        }],
+        &[
+            WatcherDestInput {
+                location_id: loc_d1,
+                uri: d1_uri,
+                online: false,
+                endpoint: None,
+            },
+            WatcherDestInput {
+                location_id: loc_d2,
+                uri: d2_uri,
+                online: false,
+                endpoint: None,
+            },
+        ],
+        eng,
+        seen,
+    )
+    .unwrap();
+
+    // Write B.DNG while both destination paths are offline.
+    let payload_b = payload(64 * 1024, 0x1234_5678);
+    let hash_b = hash_bytes(&payload_b);
+    fs::write(src_dir.join("B.DNG"), &payload_b).unwrap();
+
+    let wait_res = handle
+        .results()
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(wait_res.run_state, WatcherRunState::WaitingForLocation);
+    assert!(!dst1_dir.exists());
+    assert!(!dst2_dir.exists());
+
+    // Mount dst1 -> B.DNG should sync automatically to dst1 (and PRE_EXISTING stays skipped).
+    fs::create_dir_all(&dst1_dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if dst1_dir.join("B.DNG").exists()
+            && hash_file(&dst1_dir.join("B.DNG")).ok().map(|h| h.0) == Some(hash_b)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(hash_file(&dst1_dir.join("B.DNG")).unwrap().0, hash_b);
+    assert!(!dst1_dir.join("PRE_EXISTING.DNG").exists());
+    assert!(!dst2_dir.exists());
+
+    // Verify Continuous dest-watch latched dst1 cleanly (no repeated poll_interval full-list loop).
+    thread::sleep(Duration::from_millis(250));
+    let calls_after_d1 = list_calls.load(Ordering::Relaxed);
+    assert!(
+        calls_after_d1 <= 2,
+        "Continuous dest-watch must latch dst1 and not spin-poll list(); got {calls_after_d1}"
+    );
+
+    // Mount dst2 -> B.DNG should automatically catch up to dst2 as well.
+    fs::create_dir_all(&dst2_dir).unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline2 {
+        if dst2_dir.join("B.DNG").exists()
+            && hash_file(&dst2_dir.join("B.DNG")).ok().map(|h| h.0) == Some(hash_b)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(hash_file(&dst2_dir.join("B.DNG")).unwrap().0, hash_b);
+    assert!(!dst2_dir.join("PRE_EXISTING.DNG").exists());
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        list_calls.load(Ordering::Relaxed) <= calls_after_d1 + 1,
+        "Continuous dest-watch must latch dst2 too"
+    );
+    handle.stop();
 }

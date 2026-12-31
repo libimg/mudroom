@@ -139,7 +139,8 @@ impl CloudStore for S3Store {
                 blake3: None,
             });
         }
-        let trunc = child(root, "IsTruncated").is_some_and(|s| s.trim() == "true");
+        let trunc =
+            child(root, "IsTruncated").is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
         let next = if trunc {
             let t = child(root, "NextContinuationToken")
                 .map(str::trim)

@@ -1482,15 +1482,29 @@ fn cmd_persisted_watcher(a: PersistedWatcherArgs, j: bool) -> Result<()> {
                     endpoint: ep,
                 });
             }
-            let mut dest_eps = Vec::new();
-            if spec.filter_mode == IngestFilterMode::Immediate {
-                for uri in &dest_uris {
-                    dest_eps.push(open_dest_with(
-                        uri,
-                        &HttpConfig::default(),
-                        &cfg.cloud,
-                        &cfg.nas,
-                    )?);
+            let mut dest_inputs = Vec::with_capacity(dest_uris.len());
+            for (did, uri) in spec.dest_location_ids.iter().zip(&dest_uris) {
+                if spec.filter_mode == IngestFilterMode::Immediate {
+                    let probed = lib.probe_location_presence(did, &cfg)?;
+                    let online = matches!(probed.reachability, ReachabilityState::Online { .. });
+                    let ep = if online {
+                        open_dest_with(uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas).ok()
+                    } else {
+                        None
+                    };
+                    dest_inputs.push(WatcherDestInput {
+                        location_id: did.clone(),
+                        uri: uri.clone(),
+                        online: online && ep.is_some(),
+                        endpoint: ep,
+                    });
+                } else {
+                    dest_inputs.push(WatcherDestInput {
+                        location_id: did.clone(),
+                        uri: uri.clone(),
+                        online: true,
+                        endpoint: None,
+                    });
                 }
             }
             let mut tcfg = spec.resource_preset.config();
@@ -1505,8 +1519,14 @@ fn cmd_persisted_watcher(a: PersistedWatcherArgs, j: bool) -> Result<()> {
                 ..Default::default()
             });
             eng.set_commit_observer(Some(obs.clone()));
-            let res =
-                run_watcher_spec_once(&spec, &src_inputs, &dest_eps, &eng, lib.seen_store(), None)?;
+            let res = run_watcher_spec_with_dests(
+                &spec,
+                &src_inputs,
+                &dest_inputs,
+                &eng,
+                lib.seen_store(),
+                None,
+            )?;
             emit(j, &res, || {
                 println!(
                     "watcher={} queued={} skipped={} errors={}",
@@ -1581,6 +1601,12 @@ fn cmd_cache(a: CacheArgs, j: bool) -> Result<()> {
             check_cross_origin_endpoints(&cfg, &[], &pending_dests)?;
             let eng = TransportEngine::new(cfg.transport.clone(), Some(lib.seen_store().clone()))?;
             let rep = wal.flush_with(&eng, |uri| {
+                if !is_dest_path_available(uri) {
+                    return Err(TransferError::Io(
+                        format!("destination path unavailable: {uri}"),
+                        true,
+                    ));
+                }
                 open_dest_with(uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas)
             })?;
             emit(j, &rep, || {
@@ -2064,5 +2090,185 @@ mod tests {
         assert_eq!(rec.name, "Drive Renamed");
         assert_eq!(rec.indexed_file_count, 1);
         assert!(rec.last_online_ms.is_some());
+    }
+
+    #[test]
+    fn cli_watcher_and_wal_flush_sync_when_paths_become_available() {
+        use clap::Parser;
+        use std::fs;
+        use tempfile::TempDir;
+
+        #[derive(Parser)]
+        struct TestIoCli {
+            #[command(flatten)]
+            io: IoArgs,
+        }
+
+        let dir = TempDir::new().unwrap();
+        let lib_path = dir.path().join("cli_sync.sqlite");
+        let cache_dir = dir.path().join("cache");
+        let src = dir.path().join("card");
+        let d1 = dir.path().join("nvme");
+        let d2 = dir.path().join("nas_unmounted");
+        let wal_dest = dir.path().join("wal_unmounted");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&d1).unwrap();
+        // Do NOT create d2 or wal_dest yet.
+
+        let img_bytes = b"RAW-FRAME-CLI-SYNC-001";
+        let img_hash = hash_bytes(img_bytes);
+        fs::write(src.join("IMG_001.DNG"), img_bytes).unwrap();
+
+        let wal_src = dir.path().join("sidecar.xmp");
+        let wal_bytes = b"<xmp>offline-pending</xmp>";
+        let wal_hash = hash_bytes(wal_bytes);
+        fs::write(&wal_src, wal_bytes).unwrap();
+
+        // Register locations + immediate move watcher + enqueue offline WAL upload.
+        for args in [
+            vec![
+                "io",
+                "locations",
+                "add",
+                "Card",
+                src.to_str().unwrap(),
+                "--id",
+                "loc-card",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "add",
+                "NVMe",
+                d1.to_str().unwrap(),
+                "--id",
+                "loc-nvme",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "locations",
+                "add",
+                "NAS",
+                d2.to_str().unwrap(),
+                "--id",
+                "loc-nas",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+            vec![
+                "io",
+                "watcher",
+                "add",
+                "ImmediateSync",
+                "--id",
+                "w-cli-sync",
+                "--from",
+                "loc-card",
+                "--to",
+                "loc-nvme",
+                "--to",
+                "loc-nas",
+                "--filter",
+                "immediate",
+                "--mode",
+                "move",
+                "--library",
+                lib_path.to_str().unwrap(),
+            ],
+        ] {
+            let c = TestIoCli::try_parse_from(args).unwrap();
+            cmd_io(c.io, false).unwrap();
+        }
+
+        {
+            let lib = LibraryStore::open(&lib_path).unwrap();
+            let wal = lib.wal_upload_queue().unwrap();
+            wal.enqueue(EnqueueWalUpload {
+                id: Some("wal-avail-1".to_owned()),
+                source_path: wal_src,
+                asset_id: Some(wal_hash),
+                dest_uri: parse_uri(wal_dest.to_str().unwrap()).unwrap(),
+                dest_key: RelPath::parse("2026/sidecar.xmp").unwrap(),
+                collision: CollisionPolicy::Overwrite,
+                expected_bytes: Some(wal_bytes.len() as u64),
+                expected_blake3: Some(wal_hash),
+            })
+            .unwrap();
+        }
+
+        // 1. Run watcher while NAS (d2) is unavailable: d1 gets synced, d2 stub NOT created, source preserved.
+        let run_partial = TestIoCli::try_parse_from([
+            "io",
+            "watcher",
+            "run-once",
+            "w-cli-sync",
+            "--library",
+            lib_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        cmd_io(run_partial.io, false).unwrap();
+        assert_eq!(hash_file(&d1.join("IMG_001.DNG")).unwrap().0, img_hash);
+        assert!(
+            !d2.exists(),
+            "must not create stub directory for unmounted dest"
+        );
+        assert!(
+            src.join("IMG_001.DNG").exists(),
+            "Move must not delete source while d2 is offline"
+        );
+
+        // 2. Flush WAL while wal_dest is unavailable -> fails cleanly, does NOT create stub dir, stays pending.
+        let flush_offline = TestIoCli::try_parse_from([
+            "io",
+            "cache",
+            "flush",
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(cmd_io(flush_offline.io, false).is_err());
+        assert!(!wal_dest.exists());
+
+        // 3. Now mount both d2 and wal_dest -> watcher catch-up syncs d2 & completes Move; WAL flush succeeds!
+        fs::create_dir_all(&d2).unwrap();
+        fs::create_dir_all(&wal_dest).unwrap();
+
+        let run_catchup = TestIoCli::try_parse_from([
+            "io",
+            "watcher",
+            "run-once",
+            "w-cli-sync",
+            "--library",
+            lib_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        cmd_io(run_catchup.io, false).unwrap();
+        assert_eq!(hash_file(&d2.join("IMG_001.DNG")).unwrap().0, img_hash);
+        assert!(
+            !src.join("IMG_001.DNG").exists(),
+            "Move completes once all destinations are available"
+        );
+
+        let flush_online = TestIoCli::try_parse_from([
+            "io",
+            "cache",
+            "flush",
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        cmd_io(flush_online.io, false).unwrap();
+        assert_eq!(
+            hash_file(&wal_dest.join("2026/sidecar.xmp")).unwrap().0,
+            wal_hash
+        );
     }
 }

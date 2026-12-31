@@ -10,8 +10,8 @@ use crossbeam_channel::{
 use mudroom_core::{
     AssetId, EndpointScheme, EndpointUri, EntryFingerprint, EntryMeta, IngestFilterMode,
     LocationId, MultiSourceTransferReport, PathTransform, QueuedFilterCandidate, RelPath, Result,
-    TransferError, WatchEvent, WatchEventKind, WatcherId, WatcherRunState, WatcherSpec,
-    WatcherTriggerMode,
+    TransferError, TransferMode, WatchEvent, WatchEventKind, WatcherId, WatcherRunState,
+    WatcherSpec, WatcherTriggerMode,
 };
 use notify::event::RemoveKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
@@ -464,6 +464,27 @@ pub struct WatcherSourceInput {
     pub endpoint: Option<Arc<dyn SourceEndpoint>>,
 }
 
+/// Resolved runtime destination endpoint for executing a persisted [`WatcherSpec`].
+#[derive(Clone)]
+pub struct WatcherDestInput {
+    pub location_id: LocationId,
+    pub uri: EndpointUri,
+    pub online: bool,
+    pub endpoint: Option<Arc<dyn DestEndpoint>>,
+}
+
+/// Returns `true` if `uri` is currently available as a destination path (`file://` checks
+/// whether the root directory exists on disk without creating an unmounted stub directory;
+/// non-file schemes return `true` here unless marked offline by a caller probe).
+pub fn is_dest_path_available(uri: &EndpointUri) -> bool {
+    if uri.scheme() == EndpointScheme::File {
+        return uri
+            .file_path_str()
+            .is_ok_and(|p| std::path::Path::new(&p).is_dir());
+    }
+    true
+}
+
 /// Output of evaluating or running a persisted [`WatcherSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatcherIngestResult {
@@ -476,11 +497,13 @@ pub struct WatcherIngestResult {
     pub errors: Vec<String>,
 }
 
-/// Tracks mount-epoch state for `WatcherTriggerMode::OnMount` so an already-mounted card does
-/// not re-trigger in a loop until it goes `Offline` and mounts again.
+/// Tracks mount-epoch state for `WatcherTriggerMode::OnMount` (both sources and destinations)
+/// so an already-mounted card does not re-trigger in a loop, while a newly-mounted destination
+/// triggers catch-up replication of pending/unreplicated files.
 #[derive(Debug, Default, Clone)]
 pub struct WatcherMountTracker {
     latched_online: HashSet<(WatcherId, LocationId)>,
+    latched_dest_online: HashSet<(WatcherId, LocationId)>,
 }
 
 impl WatcherMountTracker {
@@ -490,6 +513,11 @@ impl WatcherMountTracker {
 
     pub fn is_latched(&self, watcher_id: &WatcherId, location_id: &LocationId) -> bool {
         self.latched_online
+            .contains(&(watcher_id.clone(), location_id.clone()))
+    }
+
+    pub fn is_dest_latched(&self, watcher_id: &WatcherId, location_id: &LocationId) -> bool {
+        self.latched_dest_online
             .contains(&(watcher_id.clone(), location_id.clone()))
     }
 
@@ -510,8 +538,30 @@ impl WatcherMountTracker {
         }
     }
 
+    /// Updates destination mount state for `(watcher_id, location_id)` and returns `true` only
+    /// when transitioning into `online = true` for this mount epoch.
+    pub fn observe_dest_mount(
+        &mut self,
+        watcher_id: &WatcherId,
+        location_id: &LocationId,
+        online: bool,
+    ) -> bool {
+        let key = (watcher_id.clone(), location_id.clone());
+        if online {
+            self.latched_dest_online.insert(key)
+        } else {
+            self.latched_dest_online.remove(&key);
+            false
+        }
+    }
+
     pub fn unlatch(&mut self, watcher_id: &WatcherId, location_id: &LocationId) {
         self.latched_online
+            .remove(&(watcher_id.clone(), location_id.clone()));
+    }
+
+    pub fn unlatch_dest(&mut self, watcher_id: &WatcherId, location_id: &LocationId) {
+        self.latched_dest_online
             .remove(&(watcher_id.clone(), location_id.clone()));
     }
 }
@@ -533,6 +583,31 @@ fn send_cancellable<T>(tx: &crossbeam_channel::Sender<T>, mut val: T, stop: &Can
     }
 }
 
+fn entry_needs_dest_catchup(
+    seen: &SeenStore,
+    src_uri: &EndpointUri,
+    entry: &EntryMeta,
+    online_dests: &[Arc<dyn DestEndpoint>],
+) -> Result<bool> {
+    if online_dests.is_empty() {
+        return Ok(false);
+    }
+    let recs = seen.list_transfers_for_source(src_uri, &entry.key)?;
+    if recs.is_empty() {
+        // Never transferred to any destination (e.g. seeded under `emit_initial = false`).
+        return Ok(false);
+    }
+    for d in online_dests {
+        let ok = recs
+            .iter()
+            .any(|r| &r.outcome.dest_uri == d.uri() && r.is_completed_for(entry));
+        if !ok {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Executes one evaluation sweep of a persisted [`WatcherSpec`] against its resolved sources
 /// and destinations, returning either queued `I/O -> Cull` filter candidates (`QueueHumanFilter`)
 /// or executing `M -> N` deduplicated ingest (`Immediate`).
@@ -540,6 +615,37 @@ pub fn run_watcher_spec_once(
     spec: &WatcherSpec,
     sources: &[WatcherSourceInput],
     destinations: &[Arc<dyn DestEndpoint>],
+    engine: &TransportEngine,
+    seen: &SeenStore,
+    mount_tracker: Option<&mut WatcherMountTracker>,
+) -> Result<WatcherIngestResult> {
+    let dest_inputs: Vec<WatcherDestInput> = destinations
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let lid = spec
+                .dest_location_ids
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| LocationId::from_uri(d.uri()));
+            WatcherDestInput {
+                location_id: lid,
+                uri: d.uri().clone(),
+                online: true,
+                endpoint: Some(Arc::clone(d)),
+            }
+        })
+        .collect();
+    run_watcher_spec_with_dests(spec, sources, &dest_inputs, engine, seen, mount_tracker)
+}
+
+/// Executes one evaluation sweep of a persisted [`WatcherSpec`] with explicit destination
+/// availability ([`WatcherDestInput`]), supporting destination-mount catch-up sync and preventing
+/// `Move` source removal while any destination is offline.
+pub fn run_watcher_spec_with_dests(
+    spec: &WatcherSpec,
+    sources: &[WatcherSourceInput],
+    dest_inputs: &[WatcherDestInput],
     engine: &TransportEngine,
     seen: &SeenStore,
     mut mount_tracker: Option<&mut WatcherMountTracker>,
@@ -556,6 +662,26 @@ pub fn run_watcher_spec_once(
     }
 
     let tx = Arc::new(PathTransform::compile(spec.path_transform.clone())?);
+    let mut online_dests = Vec::new();
+    let mut any_dest_offline = false;
+    let mut dest_transitioned = false;
+    for d in dest_inputs {
+        let is_online = d.online && d.endpoint.is_some();
+        if spec.trigger_mode == WatcherTriggerMode::OnMount
+            && let Some(tr) = mount_tracker.as_deref_mut()
+            && tr.observe_dest_mount(&spec.id, &d.location_id, is_online)
+        {
+            dest_transitioned = true;
+        }
+        if let Some(ref ep) = d.endpoint
+            && d.online
+        {
+            online_dests.push(Arc::clone(ep));
+        } else {
+            any_dest_offline = true;
+        }
+    }
+
     let mut online_sources = Vec::new();
     let mut triggered_sources = Vec::new();
     let mut errors = Vec::new();
@@ -569,7 +695,7 @@ pub fn run_watcher_spec_once(
             };
             if is_online {
                 online_sources.push(src);
-                if transitioned {
+                if transitioned || dest_transitioned {
                     triggered_sources.push(src);
                 }
             }
@@ -579,7 +705,9 @@ pub fn run_watcher_spec_once(
         }
     }
 
-    if online_sources.is_empty() {
+    if online_sources.is_empty()
+        || (spec.filter_mode == IngestFilterMode::Immediate && online_dests.is_empty())
+    {
         return Ok(WatcherIngestResult {
             watcher_id: spec.id.clone(),
             run_state: WatcherRunState::WaitingForLocation,
@@ -651,8 +779,12 @@ pub fn run_watcher_spec_once(
             if let Some(prev) = seen_map.get(&entry.key)
                 && prev.fingerprint() == entry.fingerprint()
             {
-                seen_skipped += 1;
-                continue;
+                let catchup = spec.filter_mode == IngestFilterMode::Immediate
+                    && entry_needs_dest_catchup(seen, uri, &entry, &online_dests)?;
+                if !catchup {
+                    seen_skipped += 1;
+                    continue;
+                }
             }
             match spec.filter_mode {
                 IngestFilterMode::QueueHumanFilter => {
@@ -719,11 +851,17 @@ pub fn run_watcher_spec_once(
                     errors,
                 });
             }
+            // Safety invariant: never delete source files in Move mode while any destination is offline.
+            let effective_mode = if any_dest_offline && spec.mode == TransferMode::Move {
+                TransferMode::Copy
+            } else {
+                spec.mode
+            };
             let report = match engine.transfer_multi_source(MultiSourceTransferRequest {
                 sources: immediate_inputs.clone(),
-                destinations: destinations.to_vec(),
+                destinations: online_dests,
                 transform: tx,
-                mode: spec.mode,
+                mode: effective_mode,
                 resume: true,
             }) {
                 Ok(rep) => rep,
@@ -835,12 +973,88 @@ impl Drop for PersistedWatcherHandle {
     }
 }
 
+fn dest_input_available(d: &WatcherDestInput) -> bool {
+    if d.uri.scheme() == EndpointScheme::File {
+        return is_dest_path_available(&d.uri);
+    }
+    d.online && d.endpoint.is_some()
+}
+
+fn resolve_live_dests(
+    dest_inputs: &[WatcherDestInput],
+) -> (Vec<WatcherDestInput>, Vec<Arc<dyn DestEndpoint>>, bool) {
+    let mut resolved = Vec::with_capacity(dest_inputs.len());
+    let mut active = Vec::new();
+    let mut any_offline = false;
+    for d in dest_inputs {
+        let avail = dest_input_available(d);
+        let ep = if avail {
+            d.endpoint.clone().or_else(|| {
+                (d.uri.scheme() == EndpointScheme::File)
+                    .then(|| {
+                        FileEndpoint::from_uri(&d.uri)
+                            .ok()
+                            .map(|f| Arc::new(f) as Arc<dyn DestEndpoint>)
+                    })
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let online = avail && ep.is_some();
+        if let Some(ref e) = ep {
+            active.push(Arc::clone(e));
+        } else {
+            any_offline = true;
+        }
+        resolved.push(WatcherDestInput {
+            location_id: d.location_id.clone(),
+            uri: d.uri.clone(),
+            online,
+            endpoint: ep,
+        });
+    }
+    (resolved, active, any_offline)
+}
+
 impl Watcher {
     /// Starts a live continuous runtime for a persisted [`WatcherSpec`].
     pub fn start_from_spec(
         spec: &WatcherSpec,
         sources: &[WatcherSourceInput],
         destinations: Vec<Arc<dyn DestEndpoint>>,
+        engine: Arc<TransportEngine>,
+        seen: SeenStore,
+    ) -> Result<PersistedWatcherHandle> {
+        let dest_inputs: Vec<WatcherDestInput> = destinations
+            .into_iter()
+            .enumerate()
+            .map(|(idx, d)| {
+                let lid = spec
+                    .dest_location_ids
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| LocationId::from_uri(d.uri()));
+                let uri = d.uri().clone();
+                let online = is_dest_path_available(&uri);
+                WatcherDestInput {
+                    location_id: lid,
+                    uri,
+                    online,
+                    endpoint: Some(d),
+                }
+            })
+            .collect();
+        Self::start_from_spec_with_dests(spec, sources, &dest_inputs, engine, seen)
+    }
+
+    /// Starts a live continuous runtime for a persisted [`WatcherSpec`] with explicit
+    /// destination inputs, automatically detecting offline-to-online destination path transitions
+    /// and running catch-up syncs without creating stub directories on unmounted `file://` targets.
+    pub fn start_from_spec_with_dests(
+        spec: &WatcherSpec,
+        sources: &[WatcherSourceInput],
+        dest_inputs: &[WatcherDestInput],
         engine: Arc<TransportEngine>,
         seen: SeenStore,
     ) -> Result<PersistedWatcherHandle> {
@@ -858,6 +1072,7 @@ impl Watcher {
         let stop = CancellationToken::new();
         let mut joins = Vec::new();
         let mut inner_handles = Vec::new();
+        let dests_shared: Arc<[WatcherDestInput]> = Arc::from(dest_inputs.to_vec());
 
         if spec.enabled {
             for src in sources {
@@ -867,6 +1082,30 @@ impl Watcher {
                 let Some(ref ep) = src.endpoint else {
                     continue;
                 };
+                if !spec.emit_initial && !seen.is_watcher_seeded(spec.id.as_str(), ep.uri())? {
+                    match ep.list(None) {
+                        Ok(ListingResult::Entries { entries, .. }) => {
+                            for entry in entries {
+                                if !entry_matches_subpath(&entry.key, src.subpath.as_ref()) {
+                                    continue;
+                                }
+                                if let Ok(rel) = RelPath::parse(&entry.key)
+                                    && tx.is_ignored(&rel)
+                                {
+                                    continue;
+                                }
+                                seen.upsert_seen(ep.uri(), &entry)?;
+                            }
+                            seen.mark_watcher_seeded(spec.id.as_str(), ep.uri())?;
+                        }
+                        Ok(ListingResult::NotModified) => {
+                            seen.mark_watcher_seeded(spec.id.as_str(), ep.uri())?;
+                        }
+                        Err(e) => {
+                            let _ = errors_tx.try_send(e);
+                        }
+                    }
+                }
                 let handle = if ep.uri().scheme() == EndpointScheme::File {
                     let fe = Arc::new(FileEndpoint::from_uri(ep.uri())?);
                     Watcher::start_local(fe, wcfg, seen.clone())?
@@ -882,7 +1121,7 @@ impl Watcher {
                 let loc_id = src.location_id.clone();
                 let subpath = src.subpath.clone();
                 let ep_c = Arc::clone(ep);
-                let dests_c = destinations.clone();
+                let dests_c = Arc::clone(&dests_shared);
                 let eng_c = Arc::clone(&engine);
                 let seen_c = seen.clone();
                 let tx_c = Arc::clone(&tx);
@@ -930,15 +1169,40 @@ impl Watcher {
                                             });
                                         }
                                         IngestFilterMode::Immediate => {
+                                            let (_, active_dests, any_offline) =
+                                                resolve_live_dests(&dests_c);
+                                            if active_dests.is_empty() {
+                                                send_cancellable(
+                                                    &rtx,
+                                                    WatcherIngestResult {
+                                                        watcher_id: spec_c.id.clone(),
+                                                        run_state:
+                                                            WatcherRunState::WaitingForLocation,
+                                                        queued_for_filter: Vec::new(),
+                                                        transfer_report: None,
+                                                        seen_skipped: 0,
+                                                        errors: Vec::new(),
+                                                    },
+                                                    &stop_c,
+                                                );
+                                                continue;
+                                            }
+                                            let eff_mode = if any_offline
+                                                && spec_c.mode == TransferMode::Move
+                                            {
+                                                TransferMode::Copy
+                                            } else {
+                                                spec_c.mode
+                                            };
                                             let res = eng_c.transfer_multi_source(
                                                 MultiSourceTransferRequest {
                                                     sources: vec![MultiSourceInput {
                                                         source: Arc::clone(&ep_c),
                                                         entries: Some(vec![ev.entry.clone()]),
                                                     }],
-                                                    destinations: dests_c.clone(),
+                                                    destinations: active_dests,
                                                     transform: Arc::clone(&tx_c),
-                                                    mode: spec_c.mode,
+                                                    mode: eff_mode,
                                                     resume: true,
                                                 },
                                             );
@@ -990,6 +1254,83 @@ impl Watcher {
                     })
                     .map_err(|e| io_err("spawn persisted watcher", e))?;
                 joins.push(j);
+            }
+
+            if spec.filter_mode == IngestFilterMode::Immediate && !dests_shared.is_empty() {
+                let stop_m = stop.clone();
+                let spec_m = spec.clone();
+                let srcs_m = sources.to_vec();
+                let dests_m = Arc::clone(&dests_shared);
+                let eng_m = Arc::clone(&engine);
+                let seen_m = seen.clone();
+                let rtx_m = results_tx.clone();
+                let etx_m = errors_tx.clone();
+                let poll = wcfg.poll_interval;
+                let mut tracker = WatcherMountTracker::new();
+                for s in &srcs_m {
+                    tracker.observe_mount(
+                        &spec_m.id,
+                        &s.location_id,
+                        s.online && s.endpoint.is_some(),
+                    );
+                }
+                let (init_dests, _, _) = resolve_live_dests(&dests_m);
+                for d in &init_dests {
+                    tracker.observe_dest_mount(&spec_m.id, &d.location_id, d.online);
+                }
+
+                let mj = thread::Builder::new()
+                    .name(format!("mudroom-dest-watch-{}", spec.id))
+                    .spawn(move || {
+                        while !stop_m.wait_timeout(poll) {
+                            let (live_dests, _, _) = resolve_live_dests(&dests_m);
+                            let dest_became_online = live_dests.iter().any(|d| {
+                                d.online && !tracker.is_dest_latched(&spec_m.id, &d.location_id)
+                            });
+                            if !dest_became_online {
+                                for d in &live_dests {
+                                    tracker.observe_dest_mount(
+                                        &spec_m.id,
+                                        &d.location_id,
+                                        d.online,
+                                    );
+                                }
+                                continue;
+                            }
+                            match run_watcher_spec_with_dests(
+                                &spec_m,
+                                &srcs_m,
+                                &live_dests,
+                                &eng_m,
+                                &seen_m,
+                                Some(&mut tracker),
+                            ) {
+                                Ok(res) => {
+                                    let failed = res
+                                        .transfer_report
+                                        .as_ref()
+                                        .is_some_and(|r| r.files_failed > 0);
+                                    if res.errors.is_empty() && !failed {
+                                        for d in &live_dests {
+                                            tracker.observe_dest_mount(
+                                                &spec_m.id,
+                                                &d.location_id,
+                                                d.online,
+                                            );
+                                        }
+                                    }
+                                    if res.transfer_report.is_some() {
+                                        send_cancellable(&rtx_m, res, &stop_m);
+                                    }
+                                }
+                                Err(err) => {
+                                    send_cancellable(&etx_m, err, &stop_m);
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| io_err("spawn dest availability watcher", e))?;
+                joins.push(mj);
             }
         }
 

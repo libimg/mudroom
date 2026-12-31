@@ -475,6 +475,8 @@ impl OneDriveEndpoint {
         // Graph upload session URLs are pre-authenticated; never attach Authorization.
         let mut guard = AbortGuard::new(&self.http, upload_url.clone(), false);
         let mut off = 0u64;
+        let mut no_progress = 0u32;
+        let max_no_progress = self.http.opts.max_retries;
         while off < len {
             check_cancel(c, "onedrive chunk PUT")?;
             let clen = (len - off).min(self.chunk_size);
@@ -510,16 +512,37 @@ impl OneDriveEndpoint {
                 guard.disarm();
                 return Ok(true);
             }
-            if pst != 202 {
-                drain(&mut pr);
-                return Err(TransferError::Http(
-                    pst,
-                    format!("onedrive chunk PUT {}", redact(&upload_url)),
-                ));
+            if pst == 202 {
+                let prog: UploadProgressResponse = read_json(&self.http, &mut pr, &upload_url)?;
+                let next = parse_next_expected_offset(
+                    &prog.next_expected_ranges,
+                    off,
+                    off + clen,
+                    len,
+                    &upload_url,
+                )?;
+                if next == off {
+                    no_progress += 1;
+                    if no_progress > max_no_progress {
+                        return Err(bad_io(
+                            format!(
+                                "onedrive 202 made no byte progress: {}",
+                                redact(&upload_url)
+                            ),
+                            true,
+                        ));
+                    }
+                } else {
+                    no_progress = 0;
+                }
+                off = next;
+                continue;
             }
-            let prog: UploadProgressResponse = read_json(&self.http, &mut pr, &upload_url)?;
-            verify_next_expected_ranges(&prog.next_expected_ranges, off + clen, len, &upload_url)?;
-            off += clen;
+            drain(&mut pr);
+            return Err(TransferError::Http(
+                pst,
+                format!("onedrive chunk PUT {}", redact(&upload_url)),
+            ));
         }
         Err(bad_io(
             "onedrive chunked upload called with empty file",
@@ -905,12 +928,13 @@ fn decode_graph_root_path(path: &str) -> Option<String> {
     Some(segs.join("/"))
 }
 
-fn verify_next_expected_ranges(
+fn parse_next_expected_offset(
     ranges: &[String],
-    expected_next: u64,
+    min_allowed: u64,
+    max_allowed: u64,
     total_len: u64,
     url: &str,
-) -> Result<()> {
+) -> Result<u64> {
     let safe = redact(url);
     if ranges.is_empty() {
         return Err(bad_io(
@@ -939,15 +963,15 @@ fn verify_next_expected_ranges(
         }
         min_start = min_start.min(start);
     }
-    if min_start != expected_next {
+    if min_start < min_allowed || min_start > max_allowed || min_start >= total_len {
         return Err(bad_io(
             format!(
-                "onedrive 202 ack mismatch (expected {expected_next}, got {min_start}): {safe}"
+                "onedrive 202 ack out of window ({min_allowed}..={max_allowed}, got {min_start}): {safe}"
             ),
             true,
         ));
     }
-    Ok(())
+    Ok(min_start)
 }
 
 fn sha256_file_hex(file: &File, len: u64) -> Result<String> {

@@ -49,8 +49,9 @@ pub use libimg_io::{
 };
 pub use nas::{SftpEndpoint, SmbEndpoint};
 pub use watcher::{
-    PersistedWatcherHandle, QuiescenceGate, WatchConfig, Watcher, WatcherHandle,
-    WatcherIngestResult, WatcherMountTracker, WatcherSourceInput, run_watcher_spec_once,
+    PersistedWatcherHandle, QuiescenceGate, WatchConfig, Watcher, WatcherDestInput, WatcherHandle,
+    WatcherIngestResult, WatcherMountTracker, WatcherSourceInput, is_dest_path_available,
+    run_watcher_spec_once, run_watcher_spec_with_dests,
 };
 
 pub const STAGING_PREFIX: &str = ".mudroom-part-";

@@ -46,7 +46,7 @@ pub use {
 };
 
 pub(crate) const MAX_LIST_PAGES: usize = 10_000;
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+pub(crate) const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 type Origin = (EndpointScheme, String, u16);
 pub(crate) type Cancel<'a> = Option<&'a CancellationToken>;
 pub(crate) type Req<'a> = (&'a str, &'a str, &'a [Kv<'a>], &'a [Kv<'a>], &'a [u8]);
@@ -98,6 +98,66 @@ pub(crate) fn bad_io(m: impl Into<String>, retry: bool) -> TransferError {
 }
 pub(crate) fn check_cancel(c: Cancel<'_>, ctx: &str) -> Result<()> {
     c.map_or(Ok(()), |t| t.check(ctx).map_err(|e| img_err(ctx, e)))
+}
+
+pub(crate) fn parse_retry_after_value(raw: &str) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY));
+    }
+    if let Ok(secs) = s.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some(Duration::from_secs_f64(
+            secs.min(MAX_RETRY_DELAY.as_secs_f64()),
+        ));
+    }
+    let dt = DateTime::parse_from_rfc2822(s).ok()?;
+    let delta = dt.with_timezone(&Utc).signed_duration_since(Utc::now());
+    Some(
+        delta
+            .to_std()
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_RETRY_DELAY),
+    )
+}
+
+pub(crate) fn extract_retry_after(resp: &mut Response<Body>) -> Option<Duration> {
+    if let Some(ra) = hdr(resp.headers(), "retry-after").and_then(parse_retry_after_value) {
+        drain(resp);
+        return Some(ra);
+    }
+    let st = resp.status().as_u16();
+    let is_json = hdr(resp.headers(), "content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+    if st == 429 && is_json {
+        if let Ok(raw) = read_bounded(&mut resp.body_mut().as_reader(), 8 * 1024, "retry_after")
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+        {
+            let ra = val
+                .get("retry_after")
+                .or_else(|| val.get("error").and_then(|e| e.get("retry_after")));
+            if let Some(secs) = ra.and_then(|v| v.as_u64()) {
+                return Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY));
+            }
+            if let Some(secs) = ra.and_then(|v| v.as_f64())
+                && secs.is_finite()
+                && secs >= 0.0
+            {
+                return Some(Duration::from_secs_f64(
+                    secs.min(MAX_RETRY_DELAY.as_secs_f64()),
+                ));
+            }
+        }
+        drain(resp);
+        return None;
+    }
+    drain(resp);
+    None
 }
 
 /// Origin-pinned, redirect-disabled (`max_redirects = 0`) pooled HTTP client for cloud REST APIs.
@@ -254,6 +314,7 @@ impl CloudHttp {
             } else {
                 self.agent.run(b.body(()).map_err(bad)?)
             };
+            let mut retry_after = None;
             match res.map_err(|e| ureq_err(m, lbl, e)) {
                 Ok(mut r) => {
                     let st = r.status().as_u16();
@@ -269,13 +330,17 @@ impl CloudHttp {
                     if !retry || att >= self.opts.max_retries {
                         return Ok(r);
                     }
-                    drain(&mut r);
+                    retry_after = extract_retry_after(&mut r);
                 }
                 Err(e) if e.is_retryable() && att < self.opts.max_retries => {}
                 Err(e) => return Err(e),
             }
-            let d = self.opts.retry_base.saturating_mul(1u32 << att.min(10));
-            let d = d.min(MAX_RETRY_DELAY);
+            let d = self
+                .opts
+                .retry_base
+                .saturating_mul(1u32 << att.min(10))
+                .max(retry_after.unwrap_or(Duration::ZERO))
+                .min(MAX_RETRY_DELAY);
             att += 1;
             match c {
                 Some(t) if t.wait_timeout(d) => {
@@ -993,5 +1058,31 @@ impl<U: SpoolUploader> StagedSink for SpoolSink<U> {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_parsing_covers_seconds_rfc2822_cap_and_invalid() {
+        assert_eq!(parse_retry_after_value("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parse_retry_after_value("999"), Some(MAX_RETRY_DELAY));
+        assert_eq!(
+            parse_retry_after_value("0.08"),
+            Some(Duration::from_millis(80))
+        );
+        assert_eq!(parse_retry_after_value(""), None);
+        assert_eq!(parse_retry_after_value("-1"), None);
+        assert_eq!(parse_retry_after_value("NaN"), None);
+        assert_eq!(parse_retry_after_value("inf"), None);
+        assert_eq!(parse_retry_after_value("not-a-date"), None);
+
+        let past = (Utc::now() - chrono::Duration::seconds(30)).to_rfc2822();
+        assert_eq!(parse_retry_after_value(&past), Some(Duration::ZERO));
+
+        let future = (Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+        assert_eq!(parse_retry_after_value(&future), Some(MAX_RETRY_DELAY));
     }
 }

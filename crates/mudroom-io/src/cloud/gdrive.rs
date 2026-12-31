@@ -841,6 +841,8 @@ impl SpoolUploader for GDriveEndpoint {
         let chunk = self.http.opts.part_size;
         let mut buf = vec![0u8; chunk.min(len.min(usize::MAX as u64) as usize)];
         let mut off = 0u64;
+        let mut no_progress = 0u32;
+        let max_no_progress = self.http.opts.max_retries;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| io_err("seek", e))?;
         while off < len {
@@ -856,10 +858,7 @@ impl SpoolUploader for GDriveEndpoint {
             ];
             let mut r = self.http.send_url(surl, ("PUT", &h, &buf[..n]), c)?;
             let st = r.status().as_u16();
-            if end + 1 == len {
-                check_commit_resp(&self.http, &mut r, safe, len)?;
-                off = len;
-            } else if st == 308 {
+            if st == 308 {
                 let ack = hdr(r.headers(), "range").map(str::to_owned);
                 drain(&mut r);
                 // Per Drive API v3, 308 without Range means 0 bytes persisted; fail closed.
@@ -867,11 +866,25 @@ impl SpoolUploader for GDriveEndpoint {
                     .as_deref()
                     .ok_or_else(|| bad_io("gdrive 308 missing Range ack", true))?;
                 let next = parse_resume_range(raw, off, end)?;
+                if next >= len {
+                    return Err(TransferError::Http(308, format!("resumable finish {safe}")));
+                }
+                if next == off {
+                    no_progress += 1;
+                    if no_progress > max_no_progress {
+                        return Err(bad_io("gdrive 308 made no byte progress", true));
+                    }
+                } else {
+                    no_progress = 0;
+                }
                 if next != end + 1 {
                     file.seek(SeekFrom::Start(next))
                         .map_err(|e| io_err("seek", e))?;
                 }
                 off = next;
+            } else if end + 1 == len {
+                check_commit_resp(&self.http, &mut r, safe, len)?;
+                off = len;
             } else {
                 drain(&mut r);
                 return Err(TransferError::Http(st, format!("resumable chunk {safe}")));
@@ -1086,10 +1099,11 @@ fn parse_resume_range(raw: &str, off: u64, end: u64) -> Result<u64> {
         .ok_or_else(bad)?
         .parse()
         .map_err(|_| bad())?;
-    if acked < off || acked > end {
+    let next = acked.checked_add(1).ok_or_else(bad)?;
+    if next < off || acked > end {
         return Err(bad());
     }
-    Ok(acked + 1)
+    Ok(next)
 }
 
 /// Apply incremental Drive changes to `snap`. Returns `Ok(None)` if a folder-level
@@ -1163,7 +1177,8 @@ mod tests {
     fn resume_range_validation() {
         assert_eq!(parse_resume_range("bytes=0-255", 0, 255).unwrap(), 256);
         assert_eq!(parse_resume_range("bytes=0-127", 0, 255).unwrap(), 128);
-        assert!(parse_resume_range("bytes=0-99", 100, 255).is_err());
+        assert_eq!(parse_resume_range("bytes=0-99", 100, 255).unwrap(), 100);
+        assert!(parse_resume_range("bytes=0-98", 100, 255).is_err());
         assert!(parse_resume_range("bytes=0-300", 0, 255).is_err());
         assert!(parse_resume_range("bytes=10-20", 10, 20).is_err());
     }

@@ -158,6 +158,19 @@ impl SeenStore {
             "SELECT payload FROM transfers WHERE source_uri=?1 AND source_key=?2 AND dest_uri=?3";
         self.get_one(q, &[s.as_str(), k, d.as_str()])
     }
+    pub fn list_transfers_for_source(
+        &self,
+        s: &EndpointUri,
+        k: &str,
+    ) -> Result<Vec<TransferRecord>> {
+        let c = lock(&self.0);
+        let q = "SELECT payload FROM transfers WHERE source_uri=?1 AND source_key=?2";
+        let mut stmt = c.prepare(q).map_err(jerr)?;
+        let rows = stmt
+            .query_map([s.as_str(), k], |r| r.get(0))
+            .map_err(jerr)?;
+        rows.map(|r| dec(r.map_err(jerr)?)).collect()
+    }
     pub fn list_transfers(
         &self,
         st: Option<TransferStatus>,

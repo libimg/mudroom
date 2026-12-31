@@ -15,7 +15,10 @@ use ureq::{Body, SendBody};
 use url::Url;
 
 use super::auth::{Env, Kv, env_opt, hex_lower};
-use super::{Cancel, CloudHttp, MAX_RETRY_DELAY, bad_io, check_cancel, quote_etag, redact};
+use super::{
+    Cancel, CloudHttp, MAX_RETRY_DELAY, bad_io, check_cancel, extract_retry_after, quote_etag,
+    redact,
+};
 use crate::http::{RangeFetcher, check_ok, drain, hdr, read_bounded, ureq_err};
 use crate::{CommitOutcome, ETAG_CHANGED, STAGING_PREFIX, StagedSink, TempStage, io_err, lock};
 
@@ -91,11 +94,17 @@ fn read_bytes(http: &CloudHttp, resp: &mut Response<Body>, ctx: &str) -> Result<
     })
 }
 
-fn sleep_retry(http: &CloudHttp, att: u32, c: Cancel<'_>) -> Result<()> {
+fn sleep_retry(
+    http: &CloudHttp,
+    att: u32,
+    retry_after: Option<Duration>,
+    c: Cancel<'_>,
+) -> Result<()> {
     let d = http
         .opts
         .retry_base
         .saturating_mul(1u32 << att.min(10))
+        .max(retry_after.unwrap_or(Duration::ZERO))
         .min(MAX_RETRY_DELAY);
     match c {
         Some(t) if t.wait_timeout(d) => Err(TransferError::Cancelled("retry".into())),
@@ -149,6 +158,7 @@ pub(super) fn send_reader<R: Read>(
         let req = b
             .body(SendBody::from_reader(&mut r))
             .map_err(|e| TransferError::InvalidUri(format!("{method} {lbl}: {e}")))?;
+        let mut retry_after = None;
         match http.agent.run(req).map_err(|e| ureq_err(method, lbl, e)) {
             Ok(mut resp) => {
                 let st = resp.status().as_u16();
@@ -164,12 +174,12 @@ pub(super) fn send_reader<R: Read>(
                 if !is_retryable_status(st) || att >= http.opts.max_retries {
                     return Ok(resp);
                 }
-                drain(&mut resp);
+                retry_after = extract_retry_after(&mut resp);
             }
             Err(e) if e.is_retryable() && att < http.opts.max_retries => {}
             Err(e) => return Err(e),
         }
-        sleep_retry(http, att, c)?;
+        sleep_retry(http, att, retry_after, c)?;
         att += 1;
     }
 }
@@ -213,17 +223,18 @@ pub(super) fn send_unauthed(
 fn send_unauthed_get(http: &CloudHttp, url: &str, hdrs: &[Kv<'_>]) -> Result<Response<Body>> {
     let mut att = 0;
     loop {
+        let mut retry_after = None;
         match send_unauthed(http, "GET", url, hdrs) {
             Ok(mut resp) => {
                 if !is_retryable_status(resp.status().as_u16()) || att >= http.opts.max_retries {
                     return Ok(resp);
                 }
-                drain(&mut resp);
+                retry_after = extract_retry_after(&mut resp);
             }
             Err(e) if e.is_retryable() && att < http.opts.max_retries => {}
             Err(e) => return Err(e),
         }
-        sleep_retry(http, att, None)?;
+        sleep_retry(http, att, retry_after, None)?;
         att += 1;
     }
 }
