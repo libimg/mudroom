@@ -82,13 +82,13 @@ export function renderPeopleView(ctx) {
       ),
       el(
         'div',
-        { class: 'row', style: { gap: '6px' } },
-        el('div', { style: { flex: '1 1 120px', minWidth: '0' } }, renameIn),
+        { class: 'inline-action-row' },
+        renameIn,
         el(
           'button',
           {
             type: 'button',
-            class: 'btn btn-sm',
+            class: 'btn btn-xs',
             'data-testid': `person-rename-btn-${pid}`,
             onClick: async (/** @type {MouseEvent} */ ev) => {
               const nextName = renameIn.value.trim();
@@ -304,13 +304,13 @@ export function renderPeopleView(ctx) {
           'div',
           { class: 'rail-section col' },
           el('span', { class: 'rail-title' }, 'Split Active Face'),
-          el('div', { class: 'row', style: { gap: '6px' } },
-            el('div', { style: { flex: '1 1 130px', minWidth: '0' } }, splitNameIn),
+          el('div', { class: 'inline-action-row' },
+            splitNameIn,
             el(
               'button',
               {
                 type: 'button',
-                class: 'btn btn-sm',
+                class: 'btn btn-xs',
                 'data-testid': 'people-split-btn',
                 onClick: async () => {
                   if (!active || !faceRegions.length) return;

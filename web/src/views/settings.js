@@ -1,14 +1,16 @@
 // @ts-check
 import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
-import { FieldRow, InstrumentPanel } from '../components/index.js';
+
+/** @param {string} label @param {HTMLElement} control @param {boolean} [top] */
+const edRow = (label, control, top = false) =>
+  el('div', { class: `ed-row ${top ? 'ed-row-top' : ''}`.trim() },
+    el('label', { class: 'ed-row-label' }, label),
+    el('div', { class: 'ed-row-control' }, control)
+  );
 
 /**
- * Render the Settings View:
- * - Live TOML [io]/[library]/[watch]/[cloud]/[nas] config editor (secret-free env fields)
- * - Settings -> Library lifecycle (mirror / migrate / merge / split)
- * - Dark/Light theme + theme-color-meta sync
- * - Keyboard Shortcuts reference
+ * Render the Settings View (centered 700px editorial column).
  * @param {{
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
@@ -25,7 +27,7 @@ export function renderSettingsView(ctx) {
   const tomlArea = /** @type {HTMLTextAreaElement} */ (
     el('textarea', {
       value: initialConfigJson,
-      style: { minHeight: '240px' },
+      style: { minHeight: '220px' },
       'data-testid': 'settings-toml-editor',
     })
   );
@@ -34,7 +36,6 @@ export function renderSettingsView(ctx) {
   );
   const configStatus = el('div', { class: 'muted mono', 'data-testid': 'settings-status' }, `Source: ${s.source || 'defaults'}${s.config_path ? ` (${s.config_path})` : ''}`);
 
-  // Settings -> Library lifecycle inputs
   const migTarget = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: '/path/to/export.sqlite', 'data-testid': 'lib-migrate-target' }));
   const migTo = /** @type {HTMLSelectElement} */ (
     el('select', { 'data-testid': 'lib-migrate-to' }, el('option', { value: 'sqlite' }, 'SQLite'), el('option', { value: 'in_place' }, 'In-Place'))
@@ -57,149 +58,160 @@ export function renderSettingsView(ctx) {
   return el(
     'div',
     { class: 'editorial-scroll', 'data-testid': 'view-settings' },
-    el('div', { class: 'editorial-page col' },
+    el(
+      'div',
+      { class: 'editorial-col' },
       el(
         'div',
-        { class: 'grid-2' },
-        InstrumentPanel(
-          {
-            title: 'Configuration',
-            subtitle: '.mudroom.toml',
-            right: el('button', {
-              type: 'button',
-              class: 'btn btn-sm',
-              'data-testid': 'settings-theme-btn',
-              onClick: () => {
-                store.setTheme(store.theme === 'dark' ? 'light' : 'dark');
-                rerender();
-              },
-            }, icon(store.theme === 'dark' ? 'moon' : 'sun', 13), el('span', null, store.theme === 'dark' ? 'Darkroom' : 'Daylight')),
-          },
-          configStatus,
-          FieldRow('Config File Path (optional)', pathIn),
-          FieldRow('Secret-Free Config JSON ([io], [library], [watch], [cloud], [nas])', tomlArea),
-          el(
-            'div',
-            { class: 'row' },
-            el('button', {
-              type: 'button',
-              class: 'btn btn-primary',
-              'data-testid': 'settings-save-btn',
-              onClick: async (/** @type {MouseEvent} */ ev) => {
-                const w = beginWorking('Validating & saving config...', /** @type {HTMLElement} */ (ev.currentTarget));
-                try {
-                  const parsedCfg = JSON.parse(tomlArea.value || '{}');
-                  const res = await bridge.settingsSave({
-                    config: parsedCfg,
-                    config_path: pathIn.value.trim() || undefined,
-                  });
-                  store.settings = { ...store.settings, ...res };
-                  tomlArea.value = JSON.stringify(res.config || parsedCfg, null, 2);
-                  configStatus.textContent = res.saved
-                    ? `Saved to ${res.config_path || 'config.toml'}`
-                    : `Validated (${res.config_path || 'in-memory'})`;
-                  rerender();
-                  w.done('Settings validated & saved', 'ok');
-                } catch (err) {
-                  configStatus.textContent = `Error: ${/** @type {Error} */ (err).message}`;
-                  w.fail(err);
-                }
-              },
-            }, icon('check', 14), el('span', null, 'Validate & Save')),
-            el('button', {
-              type: 'button',
-              class: 'btn',
-              onClick: async (/** @type {MouseEvent} */ ev) => {
-                const w = beginWorking('Reloading config...', /** @type {HTMLElement} */ (ev.currentTarget));
-                try {
-                  store.settings = await bridge.settingsGet();
-                  rerender();
-                  w.done('Config reloaded', 'ok');
-                } catch (err) {
-                  w.fail(err);
-                }
-              },
-            }, icon('reset', 14), el('span', null, 'Reload'))
-          )
+        { class: 'ed-head' },
+        el('div', null,
+          el('h1', { class: 'ed-h1' }, 'Settings'),
+          el('p', { class: 'ed-sub' }, 'Workspace theme, .mudroom.toml configuration, library lifecycle & keyboard bindings.')
         ),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-sm',
+          'data-testid': 'settings-theme-btn',
+          onClick: () => {
+            store.setTheme(store.theme === 'dark' ? 'light' : 'dark');
+            rerender();
+          },
+        }, icon(store.theme === 'dark' ? 'moon' : 'sun', 14), el('span', null, store.theme === 'dark' ? 'Darkroom' : 'Daylight'))
+      ),
+
+      el(
+        'section',
+        { class: 'ed-section' },
+        el('div', { class: 'ed-section-head' },
+          el('h2', { class: 'ed-section-title' }, 'Configuration'),
+          configStatus
+        ),
+        edRow('Config File Path', pathIn),
+        edRow('Config JSON', tomlArea, true),
         el(
           'div',
-          { class: 'tonal-panel col' },
-          el('h3', { class: 'panel-title' }, 'Library Lifecycle'),
-          el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Migrate Mode', migTo), el('label', { class: 'field' }, 'Migrate Target Path', migTarget)),
-          el('div', { class: 'row' },
-            el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
-              const w = beginWorking('Planning migration...', /** @type {HTMLElement} */ (ev.currentTarget));
+          { class: 'ed-actions' },
+          el('button', {
+            type: 'button',
+            class: 'btn btn-primary',
+            'data-testid': 'settings-save-btn',
+            onClick: async (/** @type {MouseEvent} */ ev) => {
+              const w = beginWorking('Validating & saving config...', /** @type {HTMLElement} */ (ev.currentTarget));
               try {
-                const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: true });
-                libOpOut.textContent = JSON.stringify(r);
-                w.done('Migrate dry-run ready', 'ok');
-              } catch (err) { w.fail(err); }
-            } }, 'Migrate Dry-Run'),
-            el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
-              const w = beginWorking('Migrating Library...', /** @type {HTMLElement} */ (ev.currentTarget));
+                const parsedCfg = JSON.parse(tomlArea.value || '{}');
+                const res = await bridge.settingsSave({
+                  config: parsedCfg,
+                  config_path: pathIn.value.trim() || undefined,
+                });
+                store.settings = { ...store.settings, ...res };
+                tomlArea.value = JSON.stringify(res.config || parsedCfg, null, 2);
+                configStatus.textContent = res.saved
+                  ? `Saved to ${res.config_path || 'config.toml'}`
+                  : `Validated (${res.config_path || 'in-memory'})`;
+                rerender();
+                w.done('Settings validated & saved', 'ok');
+              } catch (err) {
+                configStatus.textContent = `Error: ${/** @type {Error} */ (err).message}`;
+                w.fail(err);
+              }
+            },
+          }, icon('check', 14), el('span', null, 'Validate & Save')),
+          el('button', {
+            type: 'button',
+            class: 'btn',
+            onClick: async (/** @type {MouseEvent} */ ev) => {
+              const w = beginWorking('Reloading config...', /** @type {HTMLElement} */ (ev.currentTarget));
               try {
-                const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: false });
-                libOpOut.textContent = JSON.stringify(r);
-                await refreshAll();
-                w.done('Library migrated', 'ok');
-              } catch (err) { w.fail(err); }
-            } }, 'Apply Migrate')
-          ),
-          el('div', { class: 'section-rule' }),
-          el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Split Query', splitQuery), el('label', { class: 'field' }, 'Split Target Path', splitOut)),
-          el('div', { class: 'row' },
-            el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
-              const w = beginWorking('Planning Library split...', /** @type {HTMLElement} */ (ev.currentTarget));
-              try {
-                const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: true });
-                libOpOut.textContent = JSON.stringify(r);
-                w.done('Split dry-run ready', 'ok');
-              } catch (err) { w.fail(err); }
-            } }, 'Split Dry-Run'),
-            el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
-              const w = beginWorking('Splitting Library...', /** @type {HTMLElement} */ (ev.currentTarget));
-              try {
-                const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: false });
-                libOpOut.textContent = JSON.stringify(r);
-                w.done('Library split complete', 'ok');
-              } catch (err) { w.fail(err); }
-            } }, 'Split Library')
-          ),
-          el('div', { class: 'section-rule' }),
-          el('label', { class: 'field' }, 'Merge Other Library Path', mergeOther),
-          el('div', { class: 'row' },
-            el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
-              const w = beginWorking('Planning Library merge...', /** @type {HTMLElement} */ (ev.currentTarget));
-              try {
-                const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: true });
-                libOpOut.textContent = JSON.stringify(r);
-                w.done('Merge dry-run ready', 'ok');
-              } catch (err) { w.fail(err); }
-            } }, 'Merge Dry-Run'),
-            el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
-              const w = beginWorking('Merging Library...', /** @type {HTMLElement} */ (ev.currentTarget));
-              try {
-                const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: false });
-                libOpOut.textContent = JSON.stringify(r);
-                await refreshAll();
-                w.done('Library merged', 'ok');
-              } catch (err) { w.fail(err); }
-            } }, 'Merge Library')
-          ),
-          libOpOut
+                store.settings = await bridge.settingsGet();
+                rerender();
+                w.done('Config reloaded', 'ok');
+              } catch (err) {
+                w.fail(err);
+              }
+            },
+          }, icon('reset', 14), el('span', null, 'Reload'))
         )
       ),
-      InstrumentPanel(
-        { title: 'Keyboard Shortcuts' },
+
+      el(
+        'section',
+        { class: 'ed-section' },
+        el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Library Lifecycle')),
+        edRow('Migrate Library', el('div', { class: 'grid-2' }, migTo, migTarget)),
+        el('div', { class: 'ed-actions' },
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Planning migration...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: true });
+              libOpOut.textContent = JSON.stringify(r);
+              w.done('Migrate dry-run ready', 'ok');
+            } catch (err) { w.fail(err); }
+          } }, 'Migrate Dry-Run'),
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Migrating Library...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: false });
+              libOpOut.textContent = JSON.stringify(r);
+              await refreshAll();
+              w.done('Library migrated', 'ok');
+            } catch (err) { w.fail(err); }
+          } }, 'Apply Migrate')
+        ),
+        edRow('Split Library', el('div', { class: 'grid-2' }, splitQuery, splitOut)),
+        el('div', { class: 'ed-actions' },
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Planning Library split...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: true });
+              libOpOut.textContent = JSON.stringify(r);
+              w.done('Split dry-run ready', 'ok');
+            } catch (err) { w.fail(err); }
+          } }, 'Split Dry-Run'),
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Splitting Library...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: false });
+              libOpOut.textContent = JSON.stringify(r);
+              w.done('Library split complete', 'ok');
+            } catch (err) { w.fail(err); }
+          } }, 'Split Library')
+        ),
+        edRow('Merge Library', mergeOther),
+        el('div', { class: 'ed-actions' },
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Planning Library merge...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: true });
+              libOpOut.textContent = JSON.stringify(r);
+              w.done('Merge dry-run ready', 'ok');
+            } catch (err) { w.fail(err); }
+          } }, 'Merge Dry-Run'),
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Merging Library...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: false });
+              libOpOut.textContent = JSON.stringify(r);
+              await refreshAll();
+              w.done('Library merged', 'ok');
+            } catch (err) { w.fail(err); }
+          } }, 'Merge Library')
+        ),
+        el('div', { class: 'ed-actions' }, libOpOut)
+      ),
+
+      el(
+        'section',
+        { class: 'ed-section' },
+        el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Keyboard Shortcuts')),
         el(
           'div',
           { class: 'table-wrap' },
           el(
             'table',
             { class: 'data-table' },
-            el('thead', null, el('tr', null, el('th', null, 'Shortcut'), el('th', null, 'Action'))),
-            el('tbody', null, ...shortcuts.map(([k, desc]) => el('tr', null, el('td', null, el('kbd', { class: 'kbd' }, k)), el('td', null, desc))))
+            el('tbody', null, ...shortcuts.map(([k, desc]) =>
+              el('tr', null, el('td', { style: { width: '190px' } }, el('kbd', { class: 'kbd' }, k)), el('td', { class: 'muted' }, desc))
+            ))
           )
         )
       )

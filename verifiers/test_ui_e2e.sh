@@ -1563,7 +1563,7 @@ def main():
         cdp.snap("10_settings_desktop_light")
         theme_light = cdp.eval_js("document.documentElement.dataset.theme")
         meta_light = cdp.eval_js("document.getElementById('theme-color-meta')?.getAttribute('content')")
-        if theme_light != "light" or meta_light != "#f0f1f4":
+        if theme_light != "light" or meta_light != "#f6f6f3":
             raise RuntimeError(f"Theme toggle failed: theme={theme_light} meta={meta_light}")
         # Verify hovered .btn-primary retains visible opaque background (P1-1 regression guard)
         hover_bg = cdp.eval_js("""(() => {

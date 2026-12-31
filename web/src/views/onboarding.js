@@ -1,13 +1,20 @@
 // @ts-check
 import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
-import { FieldRow, InstrumentPanel, StatusBadge } from '../components/index.js';
+import { StatusBadge } from '../components/index.js';
 
 /** @type {string} */
 let lastImportSummary = '';
 
+/** @param {string} label @param {HTMLElement} control @param {boolean} [top] */
+const edRow = (label, control, top = false) =>
+  el('div', { class: `ed-row ${top ? 'ed-row-top' : ''}`.trim() },
+    el('label', { class: 'ed-row-label' }, label),
+    el('div', { class: 'ed-row-control' }, control)
+  );
+
 /**
- * Onboarding & Library switcher view.
+ * Onboarding & Library Setup view (centered 700px editorial column).
  * @param {{
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
@@ -93,13 +100,18 @@ export function renderOnboardingView(ctx) {
   );
   const importOut = el('div', { class: 'muted mono', 'data-testid': 'onboard-import-result' }, lastImportSummary);
 
-  const statusCard = InstrumentPanel(
-    {
-      title: 'Centralized Library',
-      subtitle: 'Unified I/O, Tags, Collections, Edits & Saved Views. This device holds a fast local SQLite checkout.',
-      testId: 'library-status-card',
-      right: StatusBadge({ text: store.libraryInitialized ? 'Initialized' : 'Not Initialized', tone: store.libraryInitialized ? 'ok' : 'warn' }),
-    },
+  const headerSection = el(
+    'section',
+    { class: 'col', style: { paddingBottom: '18px' }, 'data-testid': 'library-status-card' },
+    el(
+      'div',
+      { class: 'ed-head', style: { paddingBottom: '0' } },
+      el('div', null,
+        el('h1', { class: 'ed-h1' }, 'Library Setup'),
+        el('p', { class: 'ed-sub' }, 'Unified I/O, Tags, Collections, Edits & Saved Views backed by a local SQLite checkout.')
+      ),
+      StatusBadge({ text: store.libraryInitialized ? 'Initialized' : 'Not Initialized', tone: store.libraryInitialized ? 'ok' : 'warn' })
+    ),
     st
       ? el(
           'div',
@@ -111,17 +123,19 @@ export function renderOnboardingView(ctx) {
           el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Watchers / Remotes'), el('span', { class: 'kpi-val num' }, `${st.watchers ?? 0} / ${st.repo_remotes ?? 0}`)),
           el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Variants / Events'), el('span', { class: 'kpi-val num' }, `${st.variants ?? 0} / ${st.events ?? 0}`))
         )
-      : el('div', { class: 'muted' }, 'No local Library cache loaded yet. Initialize below for zero-config setup.'),
-    store.libraryPath ? el('div', { class: 'mono muted truncate', style: { fontSize: '11px' } }, `Local checkout: ${store.libraryPath}`) : null
+      : el('div', { class: 'muted', style: { fontSize: '12px' } }, 'No local Library checkout loaded yet. Initialize below for zero-config setup.'),
+    store.libraryPath ? el('div', { class: 'mono muted truncate', style: { fontSize: '11px' } }, `Checkout: ${store.libraryPath}`) : null
   );
 
-  const freshCard = InstrumentPanel(
-    { title: 'Local Checkout' },
-    FieldRow('Library Path', pathInput),
-    FieldRow('Library ID (optional)', catalogIdInput),
+  const checkoutSection = el(
+    'section',
+    { class: 'ed-section' },
+    el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Local Checkout')),
+    edRow('Library Path', pathInput),
+    edRow('Library ID', catalogIdInput),
     el(
       'div',
-      { class: 'row', style: { marginTop: 'auto', paddingTop: '6px' } },
+      { class: 'ed-actions' },
       el(
         'button',
         {
@@ -156,9 +170,7 @@ export function renderOnboardingView(ctx) {
           onClick: async (/** @type {MouseEvent} */ ev) => {
             const w = beginWorking('Opening Library...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
-              const res = await bridge.libraryOpen({
-                path: pathInput.value.trim() || undefined,
-              });
+              const res = await bridge.libraryOpen({ path: pathInput.value.trim() || undefined });
               store.libraryInitialized = Boolean(res.library_path || res.status || res.initialized);
               store.libraryPath = res.library_path || store.libraryPath;
               store.libraryStatus = res.status || null;
@@ -175,88 +187,95 @@ export function renderOnboardingView(ctx) {
     )
   );
 
-  const mirrorCard = InstrumentPanel(
-    { title: 'Remote Mirror' },
-    FieldRow('Remote Name', mirrorName),
-    FieldRow('Mirror Kind', mirrorKind),
-    FieldRow('Remote URI', mirrorUri),
-    FieldRow('Auth Env Var (optional)', mirrorEnv),
+  const mirrorSection = el(
+    'section',
+    { class: 'ed-section' },
+    el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Remote Mirror')),
+    edRow('Remote Name', mirrorName),
+    edRow('Mirror Kind', mirrorKind),
+    edRow('Remote URI', mirrorUri),
+    edRow('Auth Env Var', mirrorEnv),
     el(
-      'button',
-      {
-        type: 'button',
-        class: 'btn',
-        style: { marginTop: 'auto' },
-        'data-testid': 'onboard-connect-mirror-btn',
-        onClick: async (/** @type {MouseEvent} */ ev) => {
-          const w = beginWorking('Connecting remote mirror...', /** @type {HTMLElement} */ (ev.currentTarget));
-          try {
-            await bridge.libraryMirror({
-              action: 'add',
-              name: mirrorName.value.trim() || 'origin',
-              kind: mirrorKind.value,
-              uri: mirrorUri.value.trim(),
-              auth_env: mirrorEnv.value.trim() || undefined,
-              role: 'read_write_mirror',
-            });
-            await refreshAll();
-            w.done('Remote mirror connected', 'ok');
-          } catch (err) {
-            w.fail(err);
-          }
+      'div',
+      { class: 'ed-actions' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn',
+          'data-testid': 'onboard-connect-mirror-btn',
+          onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Connecting remote mirror...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              await bridge.libraryMirror({
+                action: 'add',
+                name: mirrorName.value.trim() || 'origin',
+                kind: mirrorKind.value,
+                uri: mirrorUri.value.trim(),
+                auth_env: mirrorEnv.value.trim() || undefined,
+                role: 'read_write_mirror',
+              });
+              await refreshAll();
+              w.done('Remote mirror connected', 'ok');
+            } catch (err) {
+              w.fail(err);
+            }
+          },
         },
-      },
-      icon('sync', 14),
-      el('span', null, 'Connect Mirror & Sync')
+        icon('sync', 14),
+        el('span', null, 'Connect Mirror & Sync')
+      )
     )
   );
 
-  const importCard = InstrumentPanel(
-    { title: 'Import Catalog or Folder' },
-    FieldRow('Source Path (.lrcat, .lrlibrary, folder, XMP)', importSrc),
-    FieldRow('Format', importFmt),
-    el('label', { class: 'check' }, importDry, 'Dry run preview'),
+  const importSection = el(
+    'section',
+    { class: 'ed-section' },
+    el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Import Catalog or Folder')),
+    edRow('Source Path', importSrc),
+    edRow('Format', importFmt),
+    edRow('Preview', el('label', { class: 'check' }, importDry, 'Dry run without modifying Library')),
     el(
-      'button',
-      {
-        type: 'button',
-        class: store.libraryInitialized ? 'btn btn-primary' : 'btn',
-        style: { marginTop: 'auto' },
-        'data-testid': 'onboard-import-btn',
-        onClick: async (/** @type {MouseEvent} */ ev) => {
-          const w = beginWorking('Importing catalog into Library...', /** @type {HTMLElement} */ (ev.currentTarget));
-          importOut.textContent = 'Scanning & importing...';
-          try {
-            const res = await bridge.libraryImport({
-              source_path: importSrc.value.trim(),
-              format: importFmt.value,
-              dry_run: importDry.checked,
-            });
-            const count = res.assets_migrated ?? res.assets_imported ?? res.ingest_report?.assets_created ?? 0;
-            const cols = res.collections_migrated ?? res.collections_imported ?? 0;
-            lastImportSummary = `${res.dry_run ? '[DRY RUN] ' : ''}Imported ${count} assets (${cols} collections) via ${res.source_format || res.mode || 'auto'}`;
-            importOut.textContent = lastImportSummary;
-            await refreshAll();
-            w.done('Import finished', 'ok');
-          } catch (err) {
-            lastImportSummary = `Error: ${/** @type {Error} */ (err).message}`;
-            importOut.textContent = lastImportSummary;
-            w.fail(err);
-          }
+      'div',
+      { class: 'ed-actions' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: store.libraryInitialized ? 'btn btn-primary' : 'btn',
+          'data-testid': 'onboard-import-btn',
+          onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Importing catalog into Library...', /** @type {HTMLElement} */ (ev.currentTarget));
+            importOut.textContent = 'Scanning & importing...';
+            try {
+              const res = await bridge.libraryImport({
+                source_path: importSrc.value.trim(),
+                format: importFmt.value,
+                dry_run: importDry.checked,
+              });
+              const count = res.assets_migrated ?? res.assets_imported ?? res.ingest_report?.assets_created ?? 0;
+              const cols = res.collections_migrated ?? res.collections_imported ?? 0;
+              lastImportSummary = `${res.dry_run ? '[DRY RUN] ' : ''}Imported ${count} assets (${cols} collections) via ${res.source_format || res.mode || 'auto'}`;
+              importOut.textContent = lastImportSummary;
+              await refreshAll();
+              w.done('Import finished', 'ok');
+            } catch (err) {
+              lastImportSummary = `Error: ${/** @type {Error} */ (err).message}`;
+              importOut.textContent = lastImportSummary;
+              w.fail(err);
+            }
+          },
         },
-      },
-      icon('download', 14),
-      el('span', null, 'Import into Library')
+        icon('download', 14),
+        el('span', null, 'Import into Library')
+      )
     ),
-    importOut
+    lastImportSummary || importOut.textContent ? el('div', { class: 'ed-actions' }, importOut) : el('div', { class: 'ed-actions' }, importOut)
   );
 
   return el(
     'div',
     { class: 'editorial-scroll', 'data-testid': 'view-onboarding' },
-    el('div', { class: 'editorial-page col' },
-      statusCard,
-      el('div', { class: 'grid-3' }, freshCard, mirrorCard, importCard)
-    )
+    el('div', { class: 'editorial-col' }, headerSection, checkoutSection, mirrorSection, importSection)
   );
 }

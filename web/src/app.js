@@ -279,7 +279,7 @@ function renderNav() {
           'data-testid': `nav-${v.id}`,
           onClick: () => navigateTo(v.id),
         },
-        icon(v.icon, 14),
+        icon(v.icon, 15),
         el('span', null, v.label)
       )
     );
@@ -296,7 +296,7 @@ function renderNav() {
           'data-testid': `mobile-nav-${v.id}`,
           onClick: () => navigateTo(v.id),
         },
-        el('span', { class: 'nav-icon-pill' }, icon(v.icon, 17)),
+        el('span', { class: 'nav-icon-pill' }, icon(v.icon, 18)),
         el('span', { class: 'nav-label' }, v.label)
       )
     );

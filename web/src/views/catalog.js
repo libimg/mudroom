@@ -560,13 +560,13 @@ export function renderCatalogView(ctx) {
       { class: 'row', style: { gap: '6px' } },
       el('div', { class: 'search-field', style: { flex: '1 1 200px', minWidth: '0' } }, icon('search', 14), searchInput),
       el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-search-btn', onClick: () => runSearch(searchInput.value) }, 'Search'),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 13), el('span', null, 'Smart')),
+      el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 13), el('span', null, 'Smart')),
       el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 13), el('span', null, 'Publish'))
     ),
     el(
       'div',
       { class: 'row-between' },
-      el('span', { class: 'muted num', style: { fontSize: '12px' } }, `${plural(assets.length, 'photo')} \u00b7 ${selectedIds.length} selected`),
+      el('span', { class: 'muted num', style: { fontSize: '11.5px' } }, `${plural(assets.length, 'photo')} · ${selectedIds.length} selected`),
       SegmentedBar({
         role: 'tablist',
         ariaLabel: 'Library view mode',
@@ -875,6 +875,7 @@ export function renderCatalogView(ctx) {
                 )
               )
             ),
+            el('div', { class: 'section-rule' }),
             el('div', { class: 'inspector-field' },
               el('span', { class: 'field-label' }, 'Tags'),
               (active.tags || []).length
@@ -893,8 +894,8 @@ export function renderCatalogView(ctx) {
                 : null,
               el(
                 'div',
-                { class: 'row', style: { gap: '6px' } },
-                el('div', { style: { flex: '1 1 110px', minWidth: '0' } }, addTagInput),
+                { class: 'inline-action-row' },
+                addTagInput,
                 el('button', {
                   type: 'button',
                   class: 'btn btn-sm',
@@ -915,8 +916,8 @@ export function renderCatalogView(ctx) {
                   el('span', { class: 'field-label' }, 'Add to Collection'),
                   el(
                     'div',
-                    { class: 'row', style: { gap: '6px' } },
-                    el('div', { style: { flex: '1 1 110px', minWidth: '0' } }, colAssignSel),
+                    { class: 'inline-action-row' },
+                    colAssignSel,
                     el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'inspector-add-col-btn', onClick: () => mutateSelection({ add_collections: [colAssignSel.value] }) }, icon('plus', 12), el('span', null, 'Add'))
                   )
                 )

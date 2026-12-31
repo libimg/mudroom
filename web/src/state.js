@@ -138,7 +138,7 @@ export class AppStore {
   /** @param {'dark' | 'light'} theme */
   setTheme(theme) {
     this.theme = theme;
-    const hex = theme === 'dark' ? '#141416' : '#f0f1f4';
+    const hex = theme === 'dark' ? '#101012' : '#f6f6f3';
     document.documentElement.setAttribute('data-theme', theme);
     document.documentElement.style.background = hex;
     const meta = document.getElementById('theme-color-meta');

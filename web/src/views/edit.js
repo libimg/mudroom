@@ -1188,10 +1188,10 @@ export function renderEditView(ctx) {
   const resolveConsole = el(
     'div',
     { class: 'resolve-console', 'data-testid': 'edit-resolve-console' },
+    scopesBay,
     balanceBay,
     primariesBay,
-    toolsBay,
-    scopesBay
+    toolsBay
   );
 
   return el(

@@ -269,8 +269,8 @@ function renderLocationsSubtab(ctx) {
       return el(
         'tr',
         { 'data-testid': `location-row-${loc.id}` },
-        el('td', null, el('strong', null, loc.name || loc.id), el('div', { class: 'muted mono' }, loc.id)),
-        el('td', { class: 'mono truncate' }, loc.redacted_uri || ''),
+        el('td', null, el('strong', { style: { fontWeight: '600' } }, loc.name || loc.id), el('div', { class: 'muted mono', style: { fontSize: '11px' } }, loc.id)),
+        el('td', { class: 'mono truncate', style: { maxWidth: '280px', color: 'var(--muted)' } }, loc.redacted_uri || ''),
         el('td', null, `${loc.kind} / ${loc.role}`, trustLabel ? el('div', { class: 'muted mono', style: { fontSize: '11px' } }, trustLabel) : null),
         el(
           'td',
@@ -283,12 +283,12 @@ function renderLocationsSubtab(ctx) {
           null,
           el(
             'div',
-            { class: 'row' },
+            { class: 'row', style: { gap: '4px', flexWrap: 'nowrap' } },
             el(
               'button',
               {
                 type: 'button',
-                class: 'btn btn-sm',
+                class: 'btn btn-xs',
                 'data-testid': `scan-loc-${loc.id}`,
                 onClick: async (/** @type {MouseEvent} */ ev) => {
                   const w = beginWorking(`Scanning ${loc.name}...`, /** @type {HTMLElement} */ (ev.currentTarget));
@@ -308,7 +308,7 @@ function renderLocationsSubtab(ctx) {
               'button',
               {
                 type: 'button',
-                class: 'btn btn-sm',
+                class: 'btn btn-xs btn-ghost',
                 'data-testid': `policy-loc-${loc.id}`,
                 onClick: () => openLocationPolicyModal(loc, def),
               },
@@ -318,7 +318,7 @@ function renderLocationsSubtab(ctx) {
               'button',
               {
                 type: 'button',
-                class: 'btn btn-sm btn-danger',
+                class: 'btn btn-xs btn-danger',
                 'data-testid': `del-loc-${loc.id}`,
                 onClick: async () => {
                   try {
@@ -373,15 +373,15 @@ function renderLocationsSubtab(ctx) {
 
   return el(
     'div',
-    { class: 'col' },
+    { class: 'col', style: { gap: '20px' } },
     el(
       'div',
-      { class: 'grid-2' },
+      { class: 'io-action-grid' },
       el(
         'div',
         { class: 'tonal-panel col' },
-        el('h3', { class: 'panel-title' }, 'Register / Update Location'),
-        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Name', locName), el('div', { class: 'field' }, 'Kind (Auto)', inferredKindEl)),
+        el('h3', { class: 'panel-title' }, 'Register Location'),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Name', locName), el('div', { class: 'field' }, 'Kind', inferredKindEl)),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'URI', locUri), el('label', { class: 'field' }, 'Role', locRole)),
         el(
           'div',
@@ -390,7 +390,7 @@ function renderLocationsSubtab(ctx) {
             'button',
             {
               type: 'button',
-              class: 'btn btn-primary',
+              class: 'btn btn-primary btn-sm',
               'data-testid': 'loc-add-btn',
               onClick: async () => {
                 try {
@@ -419,7 +419,7 @@ function renderLocationsSubtab(ctx) {
             'button',
             {
               type: 'button',
-              class: 'btn',
+              class: 'btn btn-sm',
               'data-testid': 'loc-probe-all-btn',
               onClick: async (/** @type {MouseEvent} */ ev) => {
                 const locsToProbe = store.locations || [];
@@ -445,14 +445,15 @@ function renderLocationsSubtab(ctx) {
       el(
         'div',
         { class: 'tonal-panel col' },
-        el('h3', { class: 'panel-title' }, 'Prefix Rebind (Moved Mount)'),
+        el('h3', { class: 'panel-title' }, 'Prefix Rebind'),
         el('label', { class: 'field' }, 'From Prefix', fromPrefix),
         el('label', { class: 'field' }, 'To Prefix', toPrefix),
         el(
           'button',
           {
             type: 'button',
-            class: 'btn',
+            class: 'btn btn-sm',
+            style: { marginTop: 'auto' },
             'data-testid': 'loc-rebind-btn',
             onClick: async () => {
               try {
@@ -472,8 +473,8 @@ function renderLocationsSubtab(ctx) {
       )
     ),
     el(
-      'div',
-      { class: 'tonal-panel col' },
+      'section',
+      { class: 'io-section' },
       el('h3', { class: 'panel-title num' }, `Registered Locations (${locRows.length})`),
       el(
         'div',
@@ -487,45 +488,41 @@ function renderLocationsSubtab(ctx) {
       )
     ),
     el(
-      'div',
-      { class: 'tonal-panel col' },
+      'section',
+      { class: 'io-section' },
+      el('h3', { class: 'panel-title num' }, `Offline Location Index (${store.indexTotal || indexRows.length})`),
       el(
         'div',
-        { class: 'row-between' },
-        el('h3', { class: 'panel-title num' }, `Offline Location Index (${store.indexTotal || indexRows.length})`),
+        { class: 'index-toolbar' },
+        indexLocFilter,
+        indexPrefix,
+        indexPresence,
         el(
-          'div',
-          { class: 'index-toolbar' },
-          indexLocFilter,
-          indexPrefix,
-          indexPresence,
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm',
-              'data-testid': 'index-query-btn',
-              onClick: async () => {
-                try {
-                  const res = await bridge.ioIndex({
-                    location_id: indexLocFilter.value || undefined,
-                    q: indexPrefix.value.trim() || undefined,
-                    limit: 100,
-                  });
-                  let files = res.files || res.entries || [];
-                  if (indexPresence.value) {
-                    files = files.filter((/** @type {any} */ f) => String(f.presence || '').toLowerCase() === indexPresence.value);
-                  }
-                  store.indexEntries = files;
-                  store.indexTotal = files.length;
-                  rerender();
-                } catch (err) {
-                  toast(/** @type {Error} */ (err).message, 'err');
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm',
+            'data-testid': 'index-query-btn',
+            onClick: async () => {
+              try {
+                const res = await bridge.ioIndex({
+                  location_id: indexLocFilter.value || undefined,
+                  q: indexPrefix.value.trim() || undefined,
+                  limit: 100,
+                });
+                let files = res.files || res.entries || [];
+                if (indexPresence.value) {
+                  files = files.filter((/** @type {any} */ f) => String(f.presence || '').toLowerCase() === indexPresence.value);
                 }
-              },
+                store.indexEntries = files;
+                store.indexTotal = files.length;
+                rerender();
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
             },
-            'Browse Index'
-          )
+          },
+          'Browse Index'
         )
       ),
       el(
@@ -582,12 +579,12 @@ function renderWatchersSubtab(ctx) {
         null,
         el(
           'div',
-          { class: 'row' },
+          { class: 'row', style: { gap: '4px', flexWrap: 'nowrap' } },
           el(
             'button',
             {
               type: 'button',
-              class: 'btn btn-sm',
+              class: 'btn btn-xs',
               'data-testid': `watcher-run-${w.id}`,
               onClick: async (/** @type {MouseEvent} */ ev) => {
                 const work = beginWorking(`Running watcher "${w.name}"...`, /** @type {HTMLElement} */ (ev.currentTarget));
@@ -616,7 +613,7 @@ function renderWatchersSubtab(ctx) {
           'button',
           {
             type: 'button',
-            class: 'btn btn-sm',
+            class: 'btn btn-xs btn-ghost',
             onClick: async () => {
               try {
                 await bridge.upsertWatcher({ id: w.id, enabled: !w.enabled });
@@ -632,7 +629,7 @@ function renderWatchersSubtab(ctx) {
           'button',
           {
             type: 'button',
-            class: 'btn btn-sm btn-danger',
+            class: 'btn btn-xs btn-danger',
             onClick: async () => {
               try {
                 await bridge.deleteWatcher(w.id);
@@ -693,8 +690,8 @@ function renderWatchersSubtab(ctx) {
       )
     ),
     el(
-      'div',
-      { class: 'tonal-panel col' },
+      'section',
+      { class: 'io-section' },
       el('h3', { class: 'panel-title num' }, `Persisted Watchers (${(store.watchers || []).length})`),
       el(
         'div',
@@ -1022,9 +1019,9 @@ function renderReposSubtab(ctx) {
         el(
           'div',
           { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing remote', 'Synced', r.remote_name, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync'),
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pushing remote', 'Pushed', r.remote_name, 'push', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Push'),
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pulling remote', 'Pulled', r.remote_name, 'pull', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Pull')
+          el('button', { type: 'button', class: 'btn btn-xs', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing remote', 'Synced', r.remote_name, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync'),
+          el('button', { type: 'button', class: 'btn btn-xs btn-ghost', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pushing remote', 'Pushed', r.remote_name, 'push', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Push'),
+          el('button', { type: 'button', class: 'btn btn-xs btn-ghost', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pulling remote', 'Pulled', r.remote_name, 'pull', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Pull')
         )
       )
     )
@@ -1032,10 +1029,10 @@ function renderReposSubtab(ctx) {
 
   return el(
     'div',
-    { class: 'col' },
+    { class: 'col', style: { gap: '20px' } },
     el(
-      'div',
-      { class: 'tonal-panel col' },
+      'section',
+      { class: 'col', style: { gap: '12px' } },
       el(
         'div',
         { class: 'row-between' },
@@ -1054,8 +1051,8 @@ function renderReposSubtab(ctx) {
       )
     ),
     el(
-      'div',
-      { class: 'tonal-panel col' },
+      'section',
+      { class: 'io-section' },
       el(
         'div',
         { class: 'row-between' },
