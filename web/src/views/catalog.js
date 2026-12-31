@@ -1,5 +1,5 @@
 // @ts-check
-import { closeModal, colorLabelHex, el, openModal, plural, toast } from '../dom.js';
+import { beginWorking, closeModal, colorLabelHex, el, openModal, plural, toast } from '../dom.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @type {string | null} */
@@ -391,7 +391,8 @@ export function renderCatalogView(ctx) {
       )
     );
     const summaryEl = el('div', { class: 'muted mono', 'data-testid': 'publish-summary' });
-    const runPub = async (/** @type {boolean} */ dryRun) => {
+    const runPub = async (/** @type {boolean} */ dryRun, /** @type {HTMLElement | null} */ btn = null) => {
+      const w = beginWorking(dryRun ? 'Computing publish plan...' : 'Publishing assets...', btn);
       try {
         const rawDest = destInput.value.trim();
         const res = await bridge.publishCatalog({
@@ -404,12 +405,15 @@ export function renderCatalogView(ctx) {
         if (dryRun && res.plan) {
           const s = res.plan.summary;
           summaryEl.textContent = `Plan: new=${s.new_count}, modified=${s.modified_count}, unchanged=${s.unchanged_count}, offline_blocked=${s.offline_blocked_count}, removed=${s.removed_count}`;
+          w.done('Publish plan ready', 'ok');
         } else if (res.report) {
           summaryEl.textContent = `Published=${res.report.published}, skipped_unchanged=${res.report.skipped_unchanged}, skipped_offline=${res.report.skipped_offline}`;
-          toast(`Published ${plural(res.report.published, 'item')}`, 'ok');
+          w.done(`Published ${plural(res.report.published, 'item')}`, 'ok');
+        } else {
+          w.done('Publish complete', 'ok');
         }
       } catch (err) {
-        toast(/** @type {Error} */ (err).message, 'err');
+        w.fail(err);
       }
     };
 
@@ -424,8 +428,8 @@ export function renderCatalogView(ctx) {
         el(
           'div',
           { class: 'row' },
-          el('button', { type: 'button', class: 'btn', 'data-testid': 'publish-dry-run-btn', onClick: () => runPub(true) }, 'Dry-Run Diff'),
-          el('button', { type: 'button', class: 'btn btn-primary', 'data-testid': 'publish-execute-btn', onClick: () => runPub(false) }, 'Execute Publish')
+          el('button', { type: 'button', class: 'btn', 'data-testid': 'publish-dry-run-btn', onClick: (/** @type {MouseEvent} */ ev) => runPub(true, /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Dry-Run Diff'),
+          el('button', { type: 'button', class: 'btn btn-primary', 'data-testid': 'publish-execute-btn', onClick: (/** @type {MouseEvent} */ ev) => runPub(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Execute Publish')
         ),
         summaryEl
       ),
@@ -554,6 +558,8 @@ export function renderCatalogView(ctx) {
   // --- RIGHT PANE: Batch Asset Inspector ---
   const mutateSelection = async (/** @type {Record<string, any>} */ body) => {
     if (!selectedIds.length) return;
+    const snap = store.applyOptimisticAssetPatch(selectedIds, body);
+    rerender();
     try {
       if (body.add_tags?.length) {
         for (const tag of body.add_tags) await bridge.catalogAddTag({ asset_ids: selectedIds, tag });
@@ -566,8 +572,9 @@ export function renderCatalogView(ctx) {
       }
       await refreshCatalog();
       rerender();
-      toast('Updated selection', 'ok');
     } catch (err) {
+      store.restoreAssetsSnapshot(snap);
+      rerender();
       toast(/** @type {Error} */ (err).message, 'err');
     }
   };

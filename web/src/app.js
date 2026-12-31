@@ -20,19 +20,19 @@ async function loadViewModule(id) {
   return viewModules[id];
 }
 
-/** @type {{ id: import('./state.js').ViewId, label: string }[]} */
+/** @type {{ id: import('./state.js').ViewId, label: string, title: string }[]} */
 const VIEWS = [
-  { id: 'onboarding', label: 'Library' },
-  { id: 'io', label: 'I/O' },
-  { id: 'catalog', label: 'Catalog' },
-  { id: 'edit', label: 'Edit' },
-  { id: 'people', label: 'People' },
-  { id: 'settings', label: 'Settings' },
+  { id: 'onboarding', label: 'Library', title: 'Centralized Library store, local cache, remotes & catalog import' },
+  { id: 'io', label: 'I/O', title: 'Locations, watchers, M->N ingest, culling & remote sync' },
+  { id: 'catalog', label: 'Catalog', title: 'Tag hierarchy & contact sheet for organizing photos' },
+  { id: 'edit', label: 'Edit', title: 'Non-destructive Display-P3 darkroom edits' },
+  { id: 'people', label: 'People', title: 'Face regions, clusters & named people' },
+  { id: 'settings', label: 'Settings', title: 'Config, library lifecycle & shortcuts' },
 ];
 
 function updateBreakpoint() {
   const w = window.innerWidth || 1280;
-  const next = w < 720 ? 'mobile' : w <= 1024 ? 'tablet' : 'desktop';
+  const next = w < 768 ? 'mobile' : w <= 1024 ? 'tablet' : 'desktop';
   if (next !== store.breakpoint) {
     store.breakpoint = next;
     renderApp();
@@ -201,12 +201,20 @@ function renderNav() {
   const primary = document.getElementById('primary-nav');
   const mobile = document.getElementById('mobile-nav');
   const pill = document.getElementById('library-pill');
+  const themeBtn = document.getElementById('theme-toggle-btn');
+
+  if (themeBtn) {
+    themeBtn.textContent = store.theme === 'dark' ? 'Darkroom' : 'Daylight';
+  }
 
   if (pill) {
     pill.textContent = store.libraryInitialized
       ? plural(store.libraryStatus?.assets ?? 0, 'asset')
       : 'No Library';
     pill.className = `badge ${store.libraryInitialized ? 'badge-ok' : 'badge-warn'}`;
+    pill.title = store.libraryPath
+      ? `Local Library cache: ${store.libraryPath}`
+      : 'Centralized Library store not initialized locally';
   }
 
   const makeNavButtons = (/** @type {string} */ prefix) =>
@@ -216,6 +224,7 @@ function renderNav() {
         {
           type: 'button',
           class: 'btn btn-sm nav-btn',
+          title: v.title,
           'aria-current': store.view === v.id ? 'page' : 'false',
           'data-testid': `${prefix}-${v.id}`,
           onClick: () => navigateTo(v.id),
@@ -365,22 +374,47 @@ function bindGlobalEvents() {
         navigateTo('edit');
       } else if (e.key.length === 1 && '012345'.includes(e.key) && store.activeAssetId) {
         const rating = Number(e.key);
-        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), rating })
-          .then(() => { advanceIfCull(); return refreshCatalog(); })
+        const ids = store.getSelectedAssetIds();
+        const snap = store.applyOptimisticAssetPatch(ids, { rating });
+        advanceIfCull();
+        renderApp();
+        bridge.catalogRateFlagLabel({ asset_ids: ids, rating })
+          .then(() => refreshCatalog())
           .then(renderApp)
-          .catch((err) => toast(/** @type {Error} */ (err).message, 'err'));
+          .catch((err) => {
+            store.restoreAssetsSnapshot(snap);
+            renderApp();
+            toast(/** @type {Error} */ (err).message, 'err');
+          });
       } else if (e.key.length === 1 && '6789'.includes(e.key) && store.activeAssetId) {
         const map = /** @type {Record<string, string>} */ ({ '6': 'red', '7': 'yellow', '8': 'green', '9': 'blue' });
-        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), color_label: map[e.key] })
-          .then(() => { advanceIfCull(); return refreshCatalog(); })
+        const color_label = map[e.key];
+        const ids = store.getSelectedAssetIds();
+        const snap = store.applyOptimisticAssetPatch(ids, { color_label });
+        advanceIfCull();
+        renderApp();
+        bridge.catalogRateFlagLabel({ asset_ids: ids, color_label })
+          .then(() => refreshCatalog())
           .then(renderApp)
-          .catch((err) => toast(/** @type {Error} */ (err).message, 'err'));
+          .catch((err) => {
+            store.restoreAssetsSnapshot(snap);
+            renderApp();
+            toast(/** @type {Error} */ (err).message, 'err');
+          });
       } else if (['p', 'u', 'x'].includes(lower) && store.activeAssetId) {
         const flag = lower === 'p' ? 'pick' : lower === 'x' ? 'reject' : 'unflagged';
-        bridge.catalogRateFlagLabel({ asset_ids: store.getSelectedAssetIds(), flag })
-          .then(() => { advanceIfCull(); return refreshCatalog(); })
+        const ids = store.getSelectedAssetIds();
+        const snap = store.applyOptimisticAssetPatch(ids, { flag });
+        advanceIfCull();
+        renderApp();
+        bridge.catalogRateFlagLabel({ asset_ids: ids, flag })
+          .then(() => refreshCatalog())
           .then(renderApp)
-          .catch((err) => toast(/** @type {Error} */ (err).message, 'err'));
+          .catch((err) => {
+            store.restoreAssetsSnapshot(snap);
+            renderApp();
+            toast(/** @type {Error} */ (err).message, 'err');
+          });
       }
     }
   });

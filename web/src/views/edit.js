@@ -1,5 +1,5 @@
 // @ts-check
-import { el, toast } from '../dom.js';
+import { beginWorking, el, toast } from '../dom.js';
 import { INITIAL_EDIT_DELTA } from '../state.js';
 import { drawRgbHistogram, renderLoupeDetailView } from '../loupe.js';
 
@@ -46,8 +46,9 @@ export function renderEditView(ctx) {
     el('canvas', { class: 'histogram-canvas', width: '290', height: '76', 'data-testid': 'edit-histogram' })
   );
 
-  const fetchPreview = async () => {
+  const fetchPreview = async (/** @type {boolean} */ showWorking = true) => {
     if (!active) return;
+    const w = showWorking ? beginWorking('Rendering Display-P3 preview...') : null;
     try {
       const res = await bridge.editPreviewJson({
         asset_id: active.asset_id,
@@ -61,10 +62,20 @@ export function renderEditView(ctx) {
       if (Array.isArray(res.histogram)) {
         activeServerHistogram = res.histogram;
       }
+      if (w) w.done('Preview rendered', 'ok');
       rerender();
     } catch {
-      // Non-fatal fallback to fast client Display-P3 filter preview.
+      if (w) w.done('Using instant client preview', 'info');
     }
+  };
+
+  const previewClientFilter = () => {
+    const canvas = /** @type {HTMLCanvasElement | null} */ (document.querySelector('[data-testid="loupe-canvas"]'));
+    if (!canvas) return;
+    const bright = Math.max(0.2, Math.min(2.5, Math.pow(2, Number(store.editDelta.ev_delta || 0))));
+    const cont = Math.max(0.2, Math.min(2.5, 1 + Number(store.editDelta.contrast || 0) / 100));
+    const sat = Math.max(0, Math.min(2.5, 1 + Number(store.editDelta.saturation || 0) / 100));
+    canvas.style.filter = `brightness(${bright.toFixed(2)}) contrast(${cont.toFixed(2)}) saturate(${sat.toFixed(2)})`;
   };
 
   const makeSlider = (/** @type {string} */ label, /** @type {string} */ key, /** @type {number} */ min, /** @type {number} */ max, /** @type {number} */ step, /** @type {number} */ defVal) => {
@@ -82,13 +93,16 @@ export function renderEditView(ctx) {
           const next = Number(/** @type {HTMLInputElement} */ (e.target).value);
           store.editDelta[key] = next;
           numSpan.textContent = String(next);
+          previewClientFilter();
         },
         onChange: () => {
-          fetchPreview();
+          fetchPreview(false);
         },
         onDblClick: () => {
           store.editDelta[key] = defVal;
-          fetchPreview();
+          numSpan.textContent = String(defVal);
+          previewClientFilter();
+          fetchPreview(false);
         },
       })
     );
@@ -99,7 +113,8 @@ export function renderEditView(ctx) {
   const buildSelector = () =>
     targetIds.length > 0 ? { type: 'assets', asset_ids: targetIds } : { type: 'all' };
 
-  const applyEditPatch = async (/** @type {boolean} */ dryRun = false) => {
+  const applyEditPatch = async (/** @type {boolean} */ dryRun = false, /** @type {HTMLElement | null} */ btn = null) => {
+    const w = beginWorking(dryRun ? 'Planning edit batch...' : 'Applying edit batch...', btn);
     try {
       const patch = {
         ev: { op: 'set', value: Number(store.editDelta.ev_delta || 0) },
@@ -125,14 +140,14 @@ export function renderEditView(ctx) {
       store.editBatches = bRes.batches || [];
       await refreshCatalog();
       rerender();
-      toast(
+      w.done(
         dryRun
           ? `Dry run: ${res.plan?.targets?.length ?? 0} targets`
           : `Applied edit batch (${res.report?.updated ?? targetIds.length} targets)`,
         'ok'
       );
     } catch (err) {
-      toast(/** @type {Error} */ (err).message, 'err');
+      w.fail(err);
     }
   };
 
@@ -140,19 +155,20 @@ export function renderEditView(ctx) {
   const card1 = el(
     'details',
     { class: 'inspector-card', open: true, 'data-testid': 'edit-card-light' },
-    el('summary', null, '1. Light & Color', el('button', {
+    el('summary', null, 'Light & Color', el('button', {
       type: 'button',
       class: 'btn btn-sm',
       'data-testid': 'edit-auto-level-btn',
       onClick: async (/** @type {MouseEvent} */ e) => {
         e.preventDefault();
+        const w = beginWorking('Computing Auto-Level & WB...', /** @type {HTMLElement} */ (e.currentTarget));
         try {
           await bridge.editAutoLevel({ asset_ids: targetIds, variant: store.editVariant || 'master', auto_wb: true });
           const bRes = await bridge.listEditBatches();
           store.editBatches = bRes.batches || [];
           await refreshCatalog();
-          toast('Auto-Level & WB applied', 'ok');
-        } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          w.done('Auto-Level & WB applied', 'ok');
+        } catch (err) { w.fail(err); }
       },
     }, 'Auto Level')),
     makeSlider('Exposure', 'ev_delta', -5, 5, 0.05, 0),
@@ -174,7 +190,7 @@ export function renderEditView(ctx) {
   const card2 = el(
     'details',
     { class: 'inspector-card', 'data-testid': 'edit-card-curve' },
-    el('summary', null, '2. Tone Curve'),
+    el('summary', null, 'Tone Curve'),
     el(
       'div',
       { class: 'slider-row' },
@@ -194,7 +210,7 @@ export function renderEditView(ctx) {
             { x: 1, y: 1 },
           ];
         },
-        onChange: () => fetchPreview(),
+        onChange: () => fetchPreview(false),
       }),
       el('span', { class: 'mono' }, curveMidY.toFixed(2))
     )
@@ -204,7 +220,7 @@ export function renderEditView(ctx) {
   const card3 = el(
     'details',
     { class: 'inspector-card', 'data-testid': 'edit-card-crop' },
-    el('summary', null, '3. Crop & Straighten'),
+    el('summary', null, 'Crop & Straighten'),
     makeSlider('Angle (deg)', 'rotation_deg', -45, 45, 0.5, 0),
     el(
       'div',
@@ -213,8 +229,9 @@ export function renderEditView(ctx) {
         type: 'button',
         class: 'btn btn-sm',
         'data-testid': 'edit-crop-apply-btn',
-        onClick: async () => {
+        onClick: async (/** @type {MouseEvent} */ ev) => {
           if (!active) return;
+          const w = beginWorking('Applying crop & angle...', /** @type {HTMLElement} */ (ev.currentTarget));
           try {
             await bridge.editCrop({
               asset_id: active.asset_id,
@@ -225,8 +242,8 @@ export function renderEditView(ctx) {
             const bRes = await bridge.listEditBatches();
             store.editBatches = bRes.batches || [];
             await refreshCatalog();
-            toast('Crop / straighten applied', 'ok');
-          } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+            w.done('Crop / straighten applied', 'ok');
+          } catch (err) { w.fail(err); }
         },
       }, 'Apply Crop & Angle')
     )
@@ -237,7 +254,7 @@ export function renderEditView(ctx) {
   const card4 = el(
     'details',
     { class: 'inspector-card', 'data-testid': 'edit-card-looks' },
-    el('summary', null, '4. Looks & Styles'),
+    el('summary', null, 'Looks & Styles'),
     el('label', { class: 'field', style: { marginTop: '6px' } }, 'LookProfile ID', lookInput),
     el(
       'div',
@@ -246,8 +263,9 @@ export function renderEditView(ctx) {
         type: 'button',
         class: 'btn btn-sm',
         'data-testid': 'edit-match-look-btn',
-        onClick: async () => {
+        onClick: async (/** @type {MouseEvent} */ ev) => {
           if (!active) return;
+          const w = beginWorking('Matching look across selection...', /** @type {HTMLElement} */ (ev.currentTarget));
           try {
             await bridge.editMatchLook({
               hero_asset_id: active.asset_id,
@@ -258,8 +276,8 @@ export function renderEditView(ctx) {
             const bRes = await bridge.listEditBatches();
             store.editBatches = bRes.batches || [];
             await refreshCatalog();
-            toast('Matched look across selection', 'ok');
-          } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+            w.done('Matched look across selection', 'ok');
+          } catch (err) { w.fail(err); }
         },
       }, 'Match Look from Hero')
     )
@@ -270,7 +288,7 @@ export function renderEditView(ctx) {
   const card5 = el(
     'details',
     { class: 'inspector-card', open: true, 'data-testid': 'edit-card-history' },
-    el('summary', null, `5. History & Batch Undo (${batches.length})`),
+    el('summary', null, `History & Batch Undo (${batches.length})`),
     el(
       'div',
       { class: 'col', style: { marginTop: '6px' } },
@@ -286,14 +304,15 @@ export function renderEditView(ctx) {
                   type: 'button',
                   class: 'btn btn-sm btn-danger',
                   'data-testid': `edit-undo-batch-${b.batch_id}`,
-                  onClick: async () => {
+                  onClick: async (/** @type {MouseEvent} */ ev) => {
+                    const w = beginWorking(`Undoing batch ${b.batch_id}...`, /** @type {HTMLElement} */ (ev.currentTarget));
                     try {
                       await bridge.editUndoBatch({ batch_id: b.batch_id, conflict_policy: 'skip' });
                       const bRes = await bridge.listEditBatches();
                       store.editBatches = bRes.batches || [];
                       await refreshCatalog();
-                      toast(`Undid batch ${b.batch_id}`, 'ok');
-                    } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+                      w.done(`Undid batch ${b.batch_id}`, 'ok');
+                    } catch (err) { w.fail(err); }
                   },
                 },
                 'Undo'
@@ -366,8 +385,8 @@ export function renderEditView(ctx) {
     el(
       'div',
       { class: 'row', style: { flexShrink: '0' } },
-      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'edit-apply-batch-btn', onClick: () => applyEditPatch(false) }, `Apply (${targetIds.length || assets.length})`),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'edit-preview-btn', onClick: () => fetchPreview() }, 'Render Preview'),
+      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, `Apply (${targetIds.length || assets.length})`),
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'edit-preview-btn', onClick: () => fetchPreview(true) }, 'Render Preview'),
       el('button', {
         type: 'button',
         class: 'btn btn-sm',
@@ -402,11 +421,12 @@ export function renderEditView(ctx) {
   );
 
   if (store.breakpoint === 'mobile') {
+    const labels = /** @type {Record<string, string>} */ ({ adjust: 'Adjust', scopes: 'Scopes', filmstrip: 'Filmstrip', history: 'History' });
     const mobileTabs = el(
       'div',
-      { class: 'row' },
+      { class: 'subtab-bar', role: 'tablist', 'aria-label': 'Edit panels' },
       ...['adjust', 'scopes', 'filmstrip', 'history'].map((t) =>
-        el('button', { type: 'button', class: `btn btn-sm ${mobileEditTab === t ? 'btn-active' : ''}`, onClick: () => { mobileEditTab = t; rerender(); } }, t.toUpperCase())
+        el('button', { type: 'button', role: 'tab', class: 'btn btn-sm subtab-btn', 'aria-selected': mobileEditTab === t ? 'true' : 'false', onClick: () => { mobileEditTab = t; rerender(); } }, labels[t])
       )
     );
     const mobileDrawer =

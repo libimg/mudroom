@@ -1,5 +1,5 @@
 // @ts-check
-import { el, formatBytes, toast } from '../dom.js';
+import { beginWorking, el, formatBytes, toast } from '../dom.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @param {any} r @returns {string} */
@@ -192,14 +192,15 @@ function renderLocationsSubtab(ctx) {
               type: 'button',
               class: 'btn btn-sm',
               'data-testid': `scan-loc-${loc.id}`,
-              onClick: async () => {
+              onClick: async (/** @type {MouseEvent} */ ev) => {
+                const w = beginWorking(`Scanning ${loc.name}...`, /** @type {HTMLElement} */ (ev.currentTarget));
                 try {
                   await bridge.scanLocation({ id: loc.id });
                   await refreshIo();
                   rerender();
-                  toast(`Scanned ${loc.name}`, 'ok');
+                  w.done(`Scanned ${loc.name}`, 'ok');
                 } catch (err) {
-                  toast(/** @type {Error} */ (err).message, 'err');
+                  w.fail(err);
                 }
               },
             },
@@ -291,19 +292,20 @@ function renderLocationsSubtab(ctx) {
               type: 'button',
               class: 'btn',
               'data-testid': 'loc-probe-all-btn',
-              onClick: async () => {
+              onClick: async (/** @type {MouseEvent} */ ev) => {
+                const locsToProbe = store.locations || [];
+                if (!locsToProbe.length) {
+                  toast('No locations registered to probe', 'info');
+                  return;
+                }
+                const w = beginWorking(`Probing ${locsToProbe.length} location(s)...`, /** @type {HTMLElement} */ (ev.currentTarget));
                 try {
-                  const locsToProbe = store.locations || [];
-                  if (!locsToProbe.length) {
-                    toast('No locations registered to probe', 'info');
-                    return;
-                  }
                   await Promise.all(locsToProbe.map((/** @type {any} */ l) => bridge.probeLocations({ id: l.id })));
                   await refreshIo();
                   rerender();
-                  toast(`Probed ${locsToProbe.length} location${locsToProbe.length === 1 ? '' : 's'}`, 'ok');
+                  w.done(`Probed ${locsToProbe.length} location${locsToProbe.length === 1 ? '' : 's'}`, 'ok');
                 } catch (err) {
-                  toast(/** @type {Error} */ (err).message, 'err');
+                  w.fail(err);
                 }
               },
             },
@@ -739,6 +741,14 @@ function renderCullSubtab(ctx) {
   const commitCull = async (/** @type {Record<string, any>} */ patch) => {
     const ids = store.getSelectedAssetIds();
     if (!ids.length) return;
+    const snap = store.applyOptimisticAssetPatch(ids, patch);
+    if (store.cullAutoAdvance && active) {
+      const idx = assets.findIndex((/** @type {any} */ a) => a.asset_id === active.asset_id);
+      if (idx >= 0 && idx + 1 < assets.length) {
+        store.setSingleSelection(assets[idx + 1].asset_id);
+      }
+    }
+    rerender();
     try {
       await bridge.cullDecide({
         session_id: 'default',
@@ -751,15 +761,10 @@ function renderCullSubtab(ctx) {
         persist_to_catalog: true,
       });
       await refreshCatalog();
-      if (store.cullAutoAdvance && active) {
-        const idx = assets.findIndex((/** @type {any} */ a) => a.asset_id === active.asset_id);
-        if (idx >= 0 && idx + 1 < assets.length) {
-          store.setSingleSelection(assets[idx + 1].asset_id);
-        }
-      }
       rerender();
-      toast('Cull updated', 'ok');
     } catch (err) {
+      store.restoreAssetsSnapshot(snap);
+      rerender();
       toast(/** @type {Error} */ (err).message, 'err');
     }
   };

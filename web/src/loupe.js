@@ -113,22 +113,18 @@ export function renderContactSheetGrid(opts) {
         { class: 'tile-media' },
         img,
         fallbackEl,
-        el(
-          'span',
-          {
-            class: `badge ${onlineCount > 0 ? 'badge-ok' : 'badge-warn'}`,
-            style: { position: 'absolute', top: '4px', left: '4px', padding: '1px 5px', fontSize: '10px' },
-          },
-          onlineCount > 0 ? 'Online' : 'Offline'
-        ),
+        onlineCount === 0
+          ? el(
+              'span',
+              { class: 'tile-pill tile-pill-left' },
+              'Offline'
+            )
+          : null,
         flag === 'pick' || flag === 'reject'
           ? el(
               'span',
-              {
-                class: `badge ${flag === 'pick' ? 'badge-ok' : 'badge-err'}`,
-                style: { position: 'absolute', top: '4px', right: '4px', padding: '1px 5px', fontSize: '10px' },
-              },
-              flag === 'pick' ? 'Pick' : 'Reject'
+              { class: `tile-pill tile-pill-right ${flag === 'reject' ? 'tile-pill-reject' : ''}` },
+              flag === 'pick' ? '\u2713 Pick' : 'Reject'
             )
           : null
       ),
@@ -228,10 +224,21 @@ export function drawRgbHistogram(canvas, source, serverBins = null) {
     ctx.fill();
   };
 
-  drawChannel(rBins, 'rgba(248, 81, 73, 0.35)');
-  drawChannel(gBins, 'rgba(63, 185, 80, 0.35)');
-  drawChannel(bBins, 'rgba(88, 166, 255, 0.35)');
-  drawChannel(lBins, 'rgba(230, 237, 243, 0.28)');
+  const isLight = document.documentElement.dataset.theme === 'light';
+  ctx.strokeStyle = isLight ? 'rgba(29, 28, 26, 0.08)' : 'rgba(255, 255, 255, 0.08)';
+  ctx.lineWidth = 1;
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const x = Math.round(w * frac) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
+    ctx.stroke();
+  }
+
+  drawChannel(rBins, 'rgba(218, 86, 80, 0.36)');
+  drawChannel(gBins, 'rgba(84, 176, 108, 0.36)');
+  drawChannel(bBins, 'rgba(92, 148, 218, 0.36)');
+  drawChannel(lBins, isLight ? 'rgba(29, 28, 26, 0.22)' : 'rgba(236, 236, 236, 0.24)');
 }
 
 /**
@@ -442,9 +449,10 @@ export function renderLoupeDetailView(opts) {
     canvas.height = 240;
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      ctx.fillStyle = '#07090d';
+      const isLight = document.documentElement.dataset.theme === 'light';
+      ctx.fillStyle = isLight ? '#e7e5de' : '#0c0c0c';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = '#8b949e';
+      ctx.fillStyle = isLight ? '#62605b' : '#989898';
       ctx.font = '13px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('Preview unavailable for this item', canvas.width / 2, canvas.height / 2);
@@ -522,7 +530,7 @@ export function renderCompareView(opts) {
     const cImg = el('img', {
       src: bridge.mediaUrl('preview', a.asset_id),
       alt: a.primary_filename || a.asset_id,
-      style: { width: '100%', maxHeight: '340px', objectFit: 'contain', background: '#07090d', borderRadius: '6px' },
+      class: 'compare-media',
     });
     const cFb = el('div', { class: 'muted', hidden: true }, 'Preview unavailable');
     cImg.addEventListener('error', () => {

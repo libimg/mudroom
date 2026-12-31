@@ -76,25 +76,86 @@ export function plural(count, singular, pluralWord) {
   return `${count} ${count === 1 ? singular : pluralWord || `${singular}s`}`;
 }
 
+let activeWorkingCount = 0;
+
+/** @param {number} delta */
+function bumpActivityRail(delta) {
+  activeWorkingCount = Math.max(0, activeWorkingCount + delta);
+  const rail = document.getElementById('activity-rail');
+  if (rail) rail.hidden = activeWorkingCount === 0;
+}
+
 /**
  * @param {string} msg
- * @param {'info' | 'ok' | 'warn' | 'err'} [kind]
+ * @param {'info' | 'ok' | 'warn' | 'err' | 'working'} [kind]
+ * @param {number} [durationMs]
  */
-export function toast(msg, kind = 'info') {
+export function toast(msg, kind = 'info', durationMs = 2200) {
   const root = document.getElementById('toast-root');
-  if (!root) return;
+  if (!root) return null;
   const last = /** @type {HTMLElement | null} */ (root.lastElementChild);
   if (last && last.dataset.msg === msg && last.classList.contains(kind)) {
-    return;
+    return last;
   }
   while (root.children.length >= 2 && root.firstElementChild) {
     root.firstElementChild.remove();
   }
   const item = el('div', { class: `toast ${kind}`, 'data-msg': msg }, msg);
   root.appendChild(item);
-  window.setTimeout(() => {
-    item.remove();
-  }, 2200);
+  if (durationMs > 0) {
+    window.setTimeout(() => {
+      item.remove();
+    }, durationMs);
+  }
+  return item;
+}
+
+/**
+ * Begin a calm in-place working indicator (global hairline rail + morphing toast).
+ * @param {string} workingMsg
+ * @param {HTMLElement | null} [triggerEl]
+ */
+export function beginWorking(workingMsg, triggerEl = null) {
+  bumpActivityRail(1);
+  if (triggerEl) {
+    triggerEl.dataset.working = 'true';
+    triggerEl.setAttribute('aria-busy', 'true');
+  }
+  const item = toast(workingMsg, 'working', 0);
+  let finished = false;
+  const settle = () => {
+    if (finished) return;
+    finished = true;
+    bumpActivityRail(-1);
+    if (triggerEl) {
+      delete triggerEl.dataset.working;
+      triggerEl.removeAttribute('aria-busy');
+    }
+  };
+  return {
+    /** @param {string} nextMsg @param {'info' | 'ok' | 'warn' | 'err'} [kind] */
+    done(nextMsg, kind = 'ok') {
+      settle();
+      if (item && item.isConnected) {
+        item.className = `toast ${kind}`;
+        item.dataset.msg = nextMsg;
+        item.textContent = nextMsg;
+        window.setTimeout(() => item.remove(), 2200);
+      } else {
+        toast(nextMsg, kind);
+      }
+    },
+    /** @param {unknown} err */
+    fail(err) {
+      const msg = err instanceof Error ? err.message : String(err || 'Operation failed');
+      this.done(msg, 'err');
+    },
+  };
+}
+
+/** @param {KeyboardEvent} e */
+function onModalEscape(e) {
+  if (e.key === 'Escape') closeModal();
 }
 
 /**
@@ -109,7 +170,7 @@ export function openModal(opts) {
     el(
       'div',
       { class: 'row-between' },
-      el('h3', { style: { margin: '0', fontSize: '15px' } }, opts.title),
+      el('h3', { style: { margin: '0', fontSize: '15px', fontWeight: '600' } }, opts.title),
       el(
         'button',
         {
@@ -123,6 +184,11 @@ export function openModal(opts) {
     ),
     ...(Array.isArray(opts.body) ? opts.body : [opts.body])
   );
+  root.onclick = (e) => {
+    if (e.target === root) closeModal();
+  };
+  window.removeEventListener('keydown', onModalEscape);
+  window.addEventListener('keydown', onModalEscape);
   root.replaceChildren(card);
   root.hidden = false;
 }
@@ -131,6 +197,8 @@ export function closeModal() {
   const root = document.getElementById('modal-root');
   if (!root) return;
   root.hidden = true;
+  root.onclick = null;
+  window.removeEventListener('keydown', onModalEscape);
   root.replaceChildren();
 }
 

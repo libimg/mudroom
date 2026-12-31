@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Mudroom</title>
-  <meta id="theme-color-meta" name="theme-color" content="#0d1117">
+  <meta id="theme-color-meta" name="theme-color" content="#141414">
   <meta name="application-name" content="Mudroom">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -27,9 +27,10 @@
       <div class="header-actions">
         <button id="install-btn" type="button" class="btn btn-primary btn-sm" hidden title="Install Mudroom PWA">Install</button>
         <span id="sse-indicator" class="badge badge-muted" title="Server event stream status">SSE</span>
-        <button id="theme-toggle-btn" type="button" class="btn btn-ghost btn-sm" title="Toggle Dark/Light theme">Theme</button>
+        <button id="theme-toggle-btn" type="button" class="btn btn-ghost btn-sm" title="Switch between Darkroom and Daylight theme">Darkroom</button>
       </div>
     </header>
+    <div id="activity-rail" class="activity-rail" hidden aria-hidden="true"></div>
 
     <main id="app-main" class="app-main" role="main"></main>
 
@@ -46,7 +47,7 @@
     </div>
   </form>
 
-  <div id="modal-root" class="modal-root" hidden></div>
+  <div id="modal-root" class="modal-root modal-backdrop" hidden></div>
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
   <script>

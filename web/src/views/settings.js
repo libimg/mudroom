@@ -1,5 +1,5 @@
 // @ts-check
-import { el, toast } from '../dom.js';
+import { beginWorking, el, toast } from '../dom.js';
 
 /**
  * Render the Settings View:
@@ -76,7 +76,7 @@ export function renderSettingsView(ctx) {
                 store.setTheme(store.theme === 'dark' ? 'light' : 'dark');
                 rerender();
               },
-            }, `Theme: ${store.theme === 'dark' ? 'Darkroom' : 'Light'}`)
+            }, `Theme: ${store.theme === 'dark' ? 'Darkroom' : 'Daylight'}`)
           )
         ),
         configStatus,
@@ -89,7 +89,8 @@ export function renderSettingsView(ctx) {
             type: 'button',
             class: 'btn btn-primary',
             'data-testid': 'settings-save-btn',
-            onClick: async () => {
+            onClick: async (/** @type {MouseEvent} */ ev) => {
+              const w = beginWorking('Validating & saving config...', /** @type {HTMLElement} */ (ev.currentTarget));
               try {
                 const parsedCfg = JSON.parse(tomlArea.value || '{}');
                 const res = await bridge.settingsSave({
@@ -102,19 +103,25 @@ export function renderSettingsView(ctx) {
                   ? `Saved to ${res.config_path || 'config.toml'}`
                   : `Validated (${res.config_path || 'in-memory'})`;
                 rerender();
-                toast('Settings validated & saved', 'ok');
+                w.done('Settings validated & saved', 'ok');
               } catch (err) {
                 configStatus.textContent = `Error: ${/** @type {Error} */ (err).message}`;
-                toast(/** @type {Error} */ (err).message, 'err');
+                w.fail(err);
               }
             },
           }, 'Validate & Save Config'),
           el('button', {
             type: 'button',
             class: 'btn',
-            onClick: async () => {
-              store.settings = await bridge.settingsGet();
-              rerender();
+            onClick: async (/** @type {MouseEvent} */ ev) => {
+              const w = beginWorking('Reloading config...', /** @type {HTMLElement} */ (ev.currentTarget));
+              try {
+                store.settings = await bridge.settingsGet();
+                rerender();
+                w.done('Config reloaded', 'ok');
+              } catch (err) {
+                w.fail(err);
+              }
             },
           }, 'Reload')
         )
@@ -125,55 +132,61 @@ export function renderSettingsView(ctx) {
         el('div', { class: 'card-title' }, 'Library Lifecycle (Migrate, Split & Merge)'),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Migrate Mode', migTo), el('label', { class: 'field' }, 'Migrate Target Path', migTarget)),
         el('div', { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-dry-btn', onClick: async () => {
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Planning migration...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: true });
               libOpOut.textContent = JSON.stringify(r);
-              toast('Migrate dry-run ready', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+              w.done('Migrate dry-run ready', 'ok');
+            } catch (err) { w.fail(err); }
           } }, 'Migrate Dry-Run'),
-          el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'lib-migrate-apply-btn', onClick: async () => {
+          el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'lib-migrate-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Migrating Library...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: false });
               libOpOut.textContent = JSON.stringify(r);
               await refreshAll();
-              toast('Library migrated', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+              w.done('Library migrated', 'ok');
+            } catch (err) { w.fail(err); }
           } }, 'Apply Migrate')
         ),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Split SEARCH_DSL Query', splitQuery), el('label', { class: 'field' }, 'Split Target Path', splitOut)),
         el('div', { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-dry-btn', onClick: async () => {
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Planning Library split...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: true });
               libOpOut.textContent = JSON.stringify(r);
-              toast('Split dry-run ready', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+              w.done('Split dry-run ready', 'ok');
+            } catch (err) { w.fail(err); }
           } }, 'Split Dry-Run'),
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-apply-btn', onClick: async () => {
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Splitting Library...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: false });
               libOpOut.textContent = JSON.stringify(r);
-              toast('Library split complete', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+              w.done('Library split complete', 'ok');
+            } catch (err) { w.fail(err); }
           } }, 'Split Library')
         ),
         el('label', { class: 'field' }, 'Merge Other Library Path', mergeOther),
         el('div', { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-dry-btn', onClick: async () => {
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Planning Library merge...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: true });
               libOpOut.textContent = JSON.stringify(r);
-              toast('Merge dry-run ready', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+              w.done('Merge dry-run ready', 'ok');
+            } catch (err) { w.fail(err); }
           } }, 'Merge Dry-Run'),
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-apply-btn', onClick: async () => {
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Merging Library...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: false });
               libOpOut.textContent = JSON.stringify(r);
               await refreshAll();
-              toast('Library merged', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+              w.done('Library merged', 'ok');
+            } catch (err) { w.fail(err); }
           } }, 'Merge Library')
         ),
         libOpOut

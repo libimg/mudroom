@@ -890,8 +890,18 @@ def main():
         cdp.snap("10_settings_desktop_light")
         theme_light = cdp.eval_js("document.documentElement.dataset.theme")
         meta_light = cdp.eval_js("document.getElementById('theme-color-meta')?.getAttribute('content')")
-        if theme_light != "light" or meta_light != "#f6f8fa":
+        if theme_light != "light" or meta_light != "#f5f4f0":
             raise RuntimeError(f"Theme toggle failed: theme={theme_light} meta={meta_light}")
+        cdp.click('[data-testid="nav-catalog"]')
+        cdp.wait_for('[data-testid="catalog-search-input"]')
+        time.sleep(0.2)
+        cdp.snap("10b_catalog_desktop_light")
+        cdp.click('[data-testid="nav-edit"]')
+        cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
+        time.sleep(0.25)
+        cdp.snap("10c_edit_desktop_light")
+        cdp.click('[data-testid="nav-settings"]')
+        cdp.wait_for('[data-testid="settings-theme-btn"]')
         cdp.click('[data-testid="settings-theme-btn"]')
         cdp.click('[data-testid="settings-save-btn"]')
         time.sleep(0.3)
@@ -923,6 +933,14 @@ def main():
         )
         if min_touch < 44:
             raise RuntimeError(f"Mobile nav touch target {min_touch}px < 44px")
+        hdr_overlap = cdp.eval_js("""(() => {
+            const bg = document.querySelector('.brand-group')?.getBoundingClientRect();
+            const act = document.querySelector('.header-actions')?.getBoundingClientRect();
+            if (!bg || !act) return null;
+            return bg.right > act.left + 1 ? `brand.right=${bg.right} > actions.left=${act.left}` : null;
+        })()""")
+        if hdr_overlap:
+            raise RuntimeError(f"Mobile header overlap at 390x844: {hdr_overlap}")
         print("  ✓ Mobile 390x844: zero horizontal overflow across all 6 views, touch targets >= 44px")
 
         # 9. Check zero console/runtime/network errors & collect V8 JS + CSS coverage

@@ -1,5 +1,5 @@
 // @ts-check
-import { el, toast } from '../dom.js';
+import { beginWorking, el, toast } from '../dom.js';
 
 /** @type {string} */
 let lastImportSummary = '';
@@ -99,32 +99,33 @@ export function renderOnboardingView(ctx) {
     el(
       'div',
       { class: 'card-title' },
-      el('span', null, 'Active Unified SQLite Library'),
+      el('span', null, 'Centralized Library Store'),
       el(
         'span',
         { class: `badge ${store.libraryInitialized ? 'badge-ok' : 'badge-warn'}` },
         store.libraryInitialized ? 'Initialized' : 'Not Initialized'
       )
     ),
+    el('div', { class: 'muted' }, 'Full centralized catalog store & sync hub. This device keeps a fast local SQLite cache/checkout.'),
     st
       ? el(
           'div',
           { class: 'grid-3' },
           el('div', null, el('div', { class: 'muted' }, 'Library ID'), el('div', { class: 'mono truncate' }, st.library_id || '-')),
-          el('div', null, el('div', { class: 'muted' }, 'Assets'), el('strong', null, String(st.assets ?? 0))),
-          el('div', null, el('div', { class: 'muted' }, 'Tags / Collections'), el('strong', null, `${st.tags ?? 0} / ${st.collections ?? 0}`)),
-          el('div', null, el('div', { class: 'muted' }, 'Locations / Index'), el('strong', null, `${st.locations_registered ?? 0} / ${st.location_index_entries ?? 0}`)),
-          el('div', null, el('div', { class: 'muted' }, 'Watchers / Remotes'), el('strong', null, `${st.watchers ?? 0} / ${st.repo_remotes ?? 0}`)),
-          el('div', null, el('div', { class: 'muted' }, 'Variants / Events'), el('strong', null, `${st.variants ?? 0} / ${st.events ?? 0}`))
+          el('div', null, el('div', { class: 'muted' }, 'Assets'), el('strong', { class: 'num' }, String(st.assets ?? 0))),
+          el('div', null, el('div', { class: 'muted' }, 'Tags / Collections'), el('strong', { class: 'num' }, `${st.tags ?? 0} / ${st.collections ?? 0}`)),
+          el('div', null, el('div', { class: 'muted' }, 'Locations / Index'), el('strong', { class: 'num' }, `${st.locations_registered ?? 0} / ${st.location_index_entries ?? 0}`)),
+          el('div', null, el('div', { class: 'muted' }, 'Watchers / Remotes'), el('strong', { class: 'num' }, `${st.watchers ?? 0} / ${st.repo_remotes ?? 0}`)),
+          el('div', null, el('div', { class: 'muted' }, 'Variants / Events'), el('strong', { class: 'num' }, `${st.variants ?? 0} / ${st.events ?? 0}`))
         )
-      : el('div', { class: 'muted' }, 'No SQLite Library loaded yet. Click "Initialize Library" below for zero-config Day-1 setup.'),
-    store.libraryPath ? el('div', { class: 'mono muted truncate' }, `Path: ${store.libraryPath}`) : null
+      : el('div', { class: 'muted' }, 'No local Library cache loaded yet. Initialize below for zero-config Day-1 setup.'),
+    store.libraryPath ? el('div', { class: 'mono muted truncate' }, `Local cache: ${store.libraryPath}`) : null
   );
 
   const freshCard = el(
     'div',
     { class: 'card col' },
-    el('h3', { class: 'card-title' }, '1. Start Fresh / Open Local SQLite Library'),
+    el('h3', { class: 'card-title' }, 'Local Library Checkout / Init'),
     el('label', { class: 'field' }, 'Library Path', pathInput),
     el('label', { class: 'field' }, 'Catalog ID (optional)', catalogIdInput),
     el(
@@ -136,7 +137,8 @@ export function renderOnboardingView(ctx) {
           type: 'button',
           class: 'btn btn-primary',
           'data-testid': 'onboard-init-btn',
-          onClick: async () => {
+          onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Initializing Library...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const res = await bridge.libraryInit({
                 path: pathInput.value.trim() || undefined,
@@ -146,9 +148,9 @@ export function renderOnboardingView(ctx) {
               store.libraryPath = res.library_path || store.libraryPath;
               store.libraryStatus = res.status || null;
               await refreshAll();
-              toast('Library initialized', 'ok');
+              w.done('Library initialized', 'ok');
             } catch (err) {
-              toast(/** @type {Error} */ (err).message, 'err');
+              w.fail(err);
             }
           },
         },
@@ -160,7 +162,8 @@ export function renderOnboardingView(ctx) {
           type: 'button',
           class: 'btn',
           'data-testid': 'onboard-open-btn',
-          onClick: async () => {
+          onClick: async (/** @type {MouseEvent} */ ev) => {
+            const w = beginWorking('Opening Library...', /** @type {HTMLElement} */ (ev.currentTarget));
             try {
               const res = await bridge.libraryOpen({
                 path: pathInput.value.trim() || undefined,
@@ -169,10 +172,10 @@ export function renderOnboardingView(ctx) {
               store.libraryPath = res.library_path || store.libraryPath;
               store.libraryStatus = res.status || null;
               await refreshAll();
-              toast('Opened Library', 'ok');
+              w.done('Opened Library', 'ok');
               onNavigate('catalog');
             } catch (err) {
-              toast(/** @type {Error} */ (err).message, 'err');
+              w.fail(err);
             }
           },
         },
@@ -184,7 +187,7 @@ export function renderOnboardingView(ctx) {
   const mirrorCard = el(
     'div',
     { class: 'card col' },
-    el('h3', { class: 'card-title' }, '2. Connect Remote Mirror / Hub'),
+    el('h3', { class: 'card-title' }, 'Connect Remote Mirror / Hub'),
     el('label', { class: 'field' }, 'Remote Name', mirrorName),
     el('label', { class: 'field' }, 'Mirror Kind', mirrorKind),
     el('label', { class: 'field' }, 'Remote URI', mirrorUri),
@@ -195,7 +198,8 @@ export function renderOnboardingView(ctx) {
         type: 'button',
         class: 'btn',
         'data-testid': 'onboard-connect-mirror-btn',
-        onClick: async () => {
+        onClick: async (/** @type {MouseEvent} */ ev) => {
+          const w = beginWorking('Connecting remote mirror...', /** @type {HTMLElement} */ (ev.currentTarget));
           try {
             await bridge.libraryMirror({
               action: 'add',
@@ -206,9 +210,9 @@ export function renderOnboardingView(ctx) {
               role: 'read_write_mirror',
             });
             await refreshAll();
-            toast('Remote mirror connected', 'ok');
+            w.done('Remote mirror connected', 'ok');
           } catch (err) {
-            toast(/** @type {Error} */ (err).message, 'err');
+            w.fail(err);
           }
         },
       },
@@ -219,7 +223,7 @@ export function renderOnboardingView(ctx) {
   const importCard = el(
     'div',
     { class: 'card col' },
-    el('h3', { class: 'card-title' }, '3. Import Existing Catalog or Folder'),
+    el('h3', { class: 'card-title' }, 'Import External Catalog or Folder'),
     el('label', { class: 'field' }, 'Source Path (.lrcat, .lrlibrary, folder, XMP)', importSrc),
     el('label', { class: 'field' }, 'Format', importFmt),
     el('label', { class: 'check' }, importDry, 'Dry Run Preview'),
@@ -229,7 +233,9 @@ export function renderOnboardingView(ctx) {
         type: 'button',
         class: 'btn btn-primary',
         'data-testid': 'onboard-import-btn',
-        onClick: async () => {
+        onClick: async (/** @type {MouseEvent} */ ev) => {
+          const w = beginWorking('Importing catalog into Library...', /** @type {HTMLElement} */ (ev.currentTarget));
+          importOut.textContent = 'Scanning & importing...';
           try {
             const res = await bridge.libraryImport({
               source_path: importSrc.value.trim(),
@@ -241,11 +247,11 @@ export function renderOnboardingView(ctx) {
             lastImportSummary = `${res.dry_run ? '[DRY RUN] ' : ''}Imported ${count} assets (${cols} collections) via ${res.source_format || res.mode || 'auto'}`;
             importOut.textContent = lastImportSummary;
             await refreshAll();
-            toast('Import finished', 'ok');
+            w.done('Import finished', 'ok');
           } catch (err) {
             lastImportSummary = `Error: ${/** @type {Error} */ (err).message}`;
             importOut.textContent = lastImportSummary;
-            toast(/** @type {Error} */ (err).message, 'err');
+            w.fail(err);
           }
         },
       },

@@ -1,5 +1,5 @@
 // @ts-check
-import { el, plural, toast } from '../dom.js';
+import { beginWorking, el, plural, toast } from '../dom.js';
 import { renderLoupeDetailView } from '../loupe.js';
 
 let addFaceMode = false;
@@ -84,12 +84,13 @@ export function renderPeopleView(ctx) {
             type: 'button',
             class: 'btn btn-sm',
             'data-testid': `person-rename-btn-${pid}`,
-            onClick: async () => {
+            onClick: async (/** @type {MouseEvent} */ ev) => {
               const nextName = renameIn.value.trim();
               if (!nextName) {
                 toast('Enter a display name', 'warn');
                 return;
               }
+              const w = beginWorking('Renaming person...', /** @type {HTMLElement} */ (ev.currentTarget));
               try {
                 const res = await bridge.peopleRename({
                   person_id: pid,
@@ -102,8 +103,8 @@ export function renderPeopleView(ctx) {
                 }
                 await refreshCatalog();
                 rerender();
-                toast('Person renamed', 'ok');
-              } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+                w.done('Person renamed', 'ok');
+              } catch (err) { w.fail(err); }
             },
           },
           'Rename'
@@ -189,10 +190,10 @@ export function renderPeopleView(ctx) {
   const loupeSection = active
     ? el(
         'div',
-        { class: 'card col' },
+        { class: 'col' },
         el(
           'div',
-          { class: 'row-between' },
+          { class: 'card row-between' },
           el('strong', null, `Face Regions Inspector: ${active.primary_filename || active.short_id}`),
           el(
             'div',
