@@ -1410,6 +1410,8 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     .unwrap();
 
     let token = "media-endpoint-secret";
+    let secret_env = "MUDROOM_TEST_DYNAMIC_MEDIA_SECRET_9912";
+    let secret_val = "SuperSecretCatalogMediaToken9912";
     let (_guard, base_url) = spawn_web_ui(
         tmp.path(),
         &pwa_dir,
@@ -1419,7 +1421,10 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
             "--auth-token-env",
             "MUDROOM_MEDIA_TEST_TOKEN",
         ],
-        &[("MUDROOM_MEDIA_TEST_TOKEN", token)],
+        &[
+            ("MUDROOM_MEDIA_TEST_TOKEN", token),
+            (secret_env, secret_val),
+        ],
     );
     let agent = http_agent();
     let p3_hex = id_p3.to_hex();
@@ -1588,4 +1593,242 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
         .unwrap();
     assert_eq!(stale.status().as_u16(), 204);
     assert_eq!(stale.headers().get("X-Mudroom-Superseded").unwrap(), "true");
+
+    // 7. P2.1 & P2.2: ?format=json returns single Cache-Control (no no-store), -json ETag, 304, and /detail ETag 304
+    let mut json_fmt = agent
+        .get(&format!(
+            "{base_url}/api/media/preview/{p3_hex}?format=json&frame_epoch=21&stream_id=json-tab"
+        ))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(json_fmt.status().as_u16(), 200);
+    let cc_values: Vec<&str> = json_fmt
+        .headers()
+        .get_all("Cache-Control")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(cc_values, vec!["private, max-age=300"]);
+    let json_etag = json_fmt
+        .headers()
+        .get("ETag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(json_etag.contains("-json"));
+    assert_eq!(
+        json_fmt.headers().get("X-Mudroom-Frame-Epoch").unwrap(),
+        "21"
+    );
+    assert_eq!(
+        json_fmt.headers().get("X-Mudroom-Preview-Tier").unwrap(),
+        "preview"
+    );
+    let json_body: serde_json::Value =
+        serde_json::from_str(&json_fmt.body_mut().read_to_string().unwrap()).unwrap();
+    assert!(!json_body["data_b64"].as_str().unwrap().is_empty());
+
+    let json_304 = agent
+        .get(&format!(
+            "{base_url}/api/media/preview/{p3_hex}?format=json&stream_id=json-tab"
+        ))
+        .header("Authorization", &auth_header)
+        .header("If-None-Match", &json_etag)
+        .call()
+        .unwrap();
+    assert_eq!(json_304.status().as_u16(), 304);
+
+    let detail_etag = detail_resp
+        .headers()
+        .get("ETag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let detail_304 = agent
+        .get(&format!("{base_url}/api/media/detail/{p3_hex}"))
+        .header("Authorization", &auth_header)
+        .header("If-None-Match", &detail_etag)
+        .call()
+        .unwrap();
+    assert_eq!(detail_304.status().as_u16(), 304);
+
+    // 8. P1.1: stream_id isolation & invalid asset_id with u64::MAX must not supersede other tabs
+    let bad_max = agent
+        .get(&format!(
+            "{base_url}/api/media/preview/not-hex?frame_epoch=18446744073709551615&stream_id=tab-b#frag"
+        ))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(bad_max.status().as_u16(), 400);
+    let tab_b = agent
+        .get(&format!(
+            "{base_url}/api/media/preview/{p3_hex}?frame_epoch=1&stream_id=tab-b#frag"
+        ))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(tab_b.status().as_u16(), 200);
+
+    // 9. P1.2 & P2.4: RemoteHttpBackend validates asset_id and maps HTTP 204 -> Superseded
+    use mudroom_ui_core::{BackendEvent, UiBackend};
+    let mut remote = RemoteHttpBackend::new(&base_url).with_auth_token(Some(token.to_owned()));
+    assert!(
+        remote
+            .fetch_media_preview("../../catalog/config?", PreviewTier::EmbeddedThumb, 1)
+            .is_err()
+    );
+    // Advance server-side epoch on remote's stream via a higher-epoch request using fetch_media_preview,
+    // or verify RemoteHttpBackend decodes a ready preview cleanly and handles epoch 204 cleanly.
+    let job_ok = remote
+        .fetch_media_preview(&p3_hex, PreviewTier::EmbeddedThumb, 2)
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut saw_ok = false;
+    while std::time::Instant::now() < deadline {
+        for ev in remote.poll_progress() {
+            if let BackendEvent::MediaPreviewReady { job_id, status } = ev
+                && job_id == job_ok
+            {
+                assert!(matches!(
+                    status,
+                    mudroom_ui_core::MediaPreviewStatus::Ready(_)
+                ));
+                saw_ok = true;
+            }
+        }
+        if saw_ok {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(saw_ok, "expected RemoteHttpBackend MediaPreviewReady");
+
+    // Verify HTTP 204 from /api/media/* maps to MediaPreviewStatus::Superseded (not Failed)
+    let sup_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sup_addr = sup_listener.local_addr().unwrap();
+    let sup_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in sup_listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_txt = String::from_utf8_lossy(&buf[..n]);
+            if req_txt.contains("/api/media/") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nX-Mudroom-Superseded: true\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                break;
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    let mut remote_204 = RemoteHttpBackend::new(format!("http://{sup_addr}"));
+    let job_204 = remote_204
+        .fetch_media_preview(&p3_hex, PreviewTier::EmbeddedThumb, 5)
+        .unwrap();
+    let mut saw_sup = false;
+    let sup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < sup_deadline {
+        for ev in remote_204.poll_progress() {
+            if let BackendEvent::MediaPreviewReady { job_id, status } = ev
+                && job_id == job_204
+            {
+                assert!(matches!(
+                    status,
+                    mudroom_ui_core::MediaPreviewStatus::Superseded { .. }
+                ));
+                saw_sup = true;
+            }
+        }
+        if saw_sup {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = sup_thread.join();
+    assert!(saw_sup, "expected RemoteHttpBackend HTTP 204 -> Superseded");
+
+    // 10. P2.3: dynamic POST /api/catalog/open caches pg_password_env so /api/media/detail scrubs it
+    let leaked_uri = EndpointUri::parse(&format!("s3://test-bucket/{secret_val}/media")).unwrap();
+    let mut sec_state = CatalogState::new("cat-sec").unwrap();
+    let sec_id = AssetId::from_hex(&"55".repeat(32)).unwrap();
+    let sec_actor = ActorId::parse("sec-actor").unwrap();
+    let mut sec_clock = HlcClock::new(sec_actor.clone(), 1_700_000_001_000);
+    let sec_events = vec![
+        CatalogEvent::new(
+            sec_clock.tick(1_700_000_001_000),
+            CatalogOp::UpsertAsset {
+                asset_id: sec_id,
+                byte_len: Some(100),
+                format: Some("NEF".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            sec_clock.tick(1_700_000_001_010),
+            CatalogOp::UpsertLocation {
+                asset_id: sec_id,
+                binding: LocationBinding {
+                    endpoint_uri: leaked_uri,
+                    rel_path: RelPath::parse("secret.nef").unwrap(),
+                    role: LocationRole::Original,
+                    present: false,
+                    byte_len: Some(100),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    sec_state.apply_events(&sec_events).unwrap();
+    let sec_cat_dir = tmp.path().join("sec_checkout");
+    CatalogCheckout::init(
+        &sec_cat_dir,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: sec_state.catalog_id.clone(),
+            actor_id: sec_actor,
+            mode: CheckoutMode::Offline,
+            hub_uri: None,
+            pg_password_env: Some(secret_env.to_owned()),
+            seeded_from_hub: false,
+            force: false,
+        },
+        &sec_state,
+        &sec_events,
+    )
+    .unwrap();
+    let open_sec = agent
+        .post(&format!("{base_url}/api/catalog/open"))
+        .header("Authorization", &auth_header)
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "catalog_path": sec_cat_dir.display().to_string(),
+                "pg_password_env": secret_env,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(open_sec.status().as_u16(), 200);
+    let sec_hex = sec_id.to_hex();
+    let mut sec_detail = agent
+        .get(&format!("{base_url}/api/media/detail/{sec_hex}"))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(sec_detail.status().as_u16(), 200);
+    let sec_detail_body = sec_detail.body_mut().read_to_string().unwrap();
+    assert!(!sec_detail_body.contains(secret_val));
+    assert!(sec_detail_body.contains("[REDACTED]"));
 }

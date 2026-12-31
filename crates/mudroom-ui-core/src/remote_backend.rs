@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use mudroom_core::AssetId;
 use serde::Deserialize;
 
 use crate::backend::{
@@ -13,6 +14,8 @@ use crate::catalog::{
     CatalogSearchRequest, CatalogSearchResponse, CatalogSyncRequest, CatalogSyncResponse,
 };
 use crate::doctor::{DoctorRequest, DoctorSummary, EnvVarPresence, evaluate_doctor_with_lookup};
+#[cfg(target_arch = "wasm32")]
+use crate::media::decode_base64;
 use crate::media::{
     AssetDetailSnapshot, MediaPreviewStatus, PreviewTier, decode_preview_bytes_with_libimg,
 };
@@ -382,6 +385,8 @@ fn handle_job_post_response(
 ///
 /// Works in the browser PWA (`wasm32-unknown-unknown` via `fetch` + `EventSource`)
 /// as well as from native desktop clients (`ureq` + background SSE stream).
+static NEXT_REMOTE_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct RemoteHttpBackend {
     base_url: String,
     auth_token: Option<String>,
@@ -390,6 +395,7 @@ pub struct RemoteHttpBackend {
     started: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     latest_loupe_epoch: Arc<AtomicU64>,
+    stream_id: u64,
     #[cfg(target_arch = "wasm32")]
     sse_instance_id: u64,
 }
@@ -427,6 +433,7 @@ impl RemoteHttpBackend {
 
     fn build(raw_base: String, auth_token: Option<String>) -> Self {
         let base_url = raw_base.trim().trim_end_matches('/').to_owned();
+        let stream_id = NEXT_REMOTE_STREAM_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_arch = "wasm32")]
         let sse_instance_id = wasm_impl::next_instance_id();
         Self {
@@ -437,6 +444,7 @@ impl RemoteHttpBackend {
             started: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             latest_loupe_epoch: Arc::new(AtomicU64::new(0)),
+            stream_id,
             #[cfg(target_arch = "wasm32")]
             sse_instance_id,
         }
@@ -671,10 +679,9 @@ impl TransportUiBackend for RemoteHttpBackend {
         frame_epoch: u64,
     ) -> Result<u64, String> {
         self.ensure_started();
-        let clean_id = asset_id.trim();
-        if clean_id.is_empty() {
-            return Err("asset_id is required".to_owned());
-        }
+        let parsed = AssetId::from_hex(asset_id.trim())
+            .map_err(|_| "invalid asset_id (expected 64-hex blake3)".to_owned())?;
+        let clean_id = parsed.to_hex();
         if frame_epoch > 0 {
             self.latest_loupe_epoch
                 .fetch_max(frame_epoch, Ordering::AcqRel);
@@ -686,7 +693,7 @@ impl TransportUiBackend for RemoteHttpBackend {
             st.push_event(BackendEvent::MediaPreviewReady {
                 job_id: local_id,
                 status: MediaPreviewStatus::Superseded {
-                    asset_id: clean_id.to_owned(),
+                    asset_id: clean_id,
                     tier,
                     frame_epoch,
                 },
@@ -696,15 +703,16 @@ impl TransportUiBackend for RemoteHttpBackend {
 
         let seg = tier.route_segment();
         let tp = tier.query_param();
+        let stream_id = self.stream_id;
         let url = self.endpoint(&format!(
-            "/api/media/{seg}/{clean_id}?tier={tp}&frame_epoch={frame_epoch}"
+            "/api/media/{seg}/{clean_id}?tier={tp}&frame_epoch={frame_epoch}&stream_id=remote-{stream_id}"
         ));
         let token = self.auth_token.clone();
         let req_args = RemoteMediaFetchArgs {
             url,
             token,
             local_id,
-            asset_id: clean_id.to_owned(),
+            asset_id: clean_id,
             tier,
             frame_epoch,
             latest_epoch: Arc::clone(&self.latest_loupe_epoch),
@@ -725,22 +733,20 @@ impl TransportUiBackend for RemoteHttpBackend {
 
     fn fetch_asset_detail(&mut self, asset_id: &str) -> Result<u64, String> {
         self.ensure_started();
-        let clean_id = asset_id.trim();
-        if clean_id.is_empty() {
-            return Err("asset_id is required".to_owned());
-        }
+        let parsed = AssetId::from_hex(asset_id.trim())
+            .map_err(|_| "invalid asset_id (expected 64-hex blake3)".to_owned())?;
+        let clean_id = parsed.to_hex();
         self.next_id += 1;
         let local_id = self.next_id;
         let url = self.endpoint(&format!("/api/media/detail/{clean_id}"));
         let token = self.auth_token.clone();
         let shared = Arc::clone(&self.shared);
-        let id_owned = clean_id.to_owned();
 
         #[cfg(target_arch = "wasm32")]
-        wasm_impl::fetch_asset_detail(url, token, local_id, id_owned, shared);
+        wasm_impl::fetch_asset_detail(url, token, local_id, clean_id, shared);
 
         #[cfg(not(target_arch = "wasm32"))]
-        native_impl::fetch_asset_detail(url, token, local_id, id_owned, shared);
+        native_impl::fetch_asset_detail(url, token, local_id, clean_id, shared);
 
         Ok(local_id)
     }
@@ -819,6 +825,12 @@ fn handle_media_binary_response(
     }
 
     let ev = match res {
+        Ok(out) if out.status == 204 => MediaPreviewStatus::Superseded {
+            asset_id,
+            tier,
+            frame_epoch,
+        }
+        .into_event(local_id),
         Ok(out) if (200..300).contains(&out.status) => {
             match decode_preview_bytes_with_libimg(
                 &asset_id,
@@ -918,9 +930,20 @@ fn handle_media_json_response(
         return;
     }
     match res {
+        Ok((204, _)) => {
+            let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+            st.push_event(
+                MediaPreviewStatus::Superseded {
+                    asset_id,
+                    tier,
+                    frame_epoch,
+                }
+                .into_event(local_id),
+            );
+        }
         Ok((status, body)) if (200..300).contains(&status) => {
             match serde_json::from_str::<MediaJsonResponse>(&body) {
-                Ok(parsed) => match decode_base64_str(&parsed.data_b64) {
+                Ok(parsed) => match decode_base64(&parsed.data_b64) {
                     Ok(bytes) => handle_media_binary_response(
                         shared,
                         latest_epoch,
@@ -1029,36 +1052,6 @@ impl MediaPreviewStatus {
             status: self,
         }
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            break;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err("invalid base64 character in media response".to_owned()),
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy)]

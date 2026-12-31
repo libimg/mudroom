@@ -1,12 +1,15 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use base64::Engine as _;
 use libimg_codec::{
     DecodedImage, JpegEncodeOptions, decode_auto, embed_jpeg_icc, encode_jpeg_with_options,
     encode_png, encode_webp,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use libimg_codec::{JpegScale, JpegScaledDecodeOptions, decode_jpeg_scaled};
 use libimg_core::{
-    BitDepth, ChannelLayout, ColorInfo, ImageSpec, PixelFormat, Primaries, ResourceBudget,
+    BitDepth, ChannelLayout, Cicp, ColorInfo, ImageSpec, PixelFormat, Primaries, ResourceBudget,
     SampleType,
 };
 use serde::{Deserialize, Serialize};
@@ -353,7 +356,7 @@ impl ContactSheetGridState {
             NavDirection::Left => cur.saturating_sub(1),
             NavDirection::Right => (cur + 1).min(len - 1),
             NavDirection::Up => cur.saturating_sub(cols),
-            NavDirection::Down => (cur + cols).min(len - 1),
+            NavDirection::Down => cur.saturating_add(cols).min(len - 1),
             NavDirection::Home => 0,
             NavDirection::End => len - 1,
         };
@@ -428,7 +431,7 @@ impl ContactSheetGridState {
                 self.scroll_to_active_pending = true;
                 GridCommand::None
             }
-            GridKeyKind::KeyC => {
+            GridKeyKind::KeyC if !key.ctrl_cmd => {
                 let targets = self.target_asset_ids(item_ids);
                 if let Some(left) = targets.first().cloned() {
                     let right = targets.get(1).cloned().or_else(|| {
@@ -445,7 +448,7 @@ impl ContactSheetGridState {
                     GridCommand::None
                 }
             }
-            GridKeyKind::KeyP if self.cull_mode != CullMode::ReadOnly => {
+            GridKeyKind::KeyP if self.cull_mode != CullMode::ReadOnly && !key.ctrl_cmd => {
                 let ids = self.target_asset_ids(item_ids);
                 if ids.is_empty() {
                     return GridCommand::None;
@@ -456,7 +459,7 @@ impl ContactSheetGridState {
                     flag: "pick",
                 }
             }
-            GridKeyKind::KeyU if self.cull_mode != CullMode::ReadOnly => {
+            GridKeyKind::KeyU if self.cull_mode != CullMode::ReadOnly && !key.ctrl_cmd => {
                 let ids = self.target_asset_ids(item_ids);
                 if ids.is_empty() {
                     return GridCommand::None;
@@ -464,10 +467,10 @@ impl ContactSheetGridState {
                 self.maybe_auto_advance(item_ids);
                 GridCommand::SetFlag {
                     asset_ids: ids,
-                    flag: "unflagged",
+                    flag: "none",
                 }
             }
-            GridKeyKind::KeyX if self.cull_mode != CullMode::ReadOnly => {
+            GridKeyKind::KeyX if self.cull_mode != CullMode::ReadOnly && !key.ctrl_cmd => {
                 let ids = self.target_asset_ids(item_ids);
                 if ids.is_empty() {
                     return GridCommand::None;
@@ -478,7 +481,7 @@ impl ContactSheetGridState {
                     flag: "reject",
                 }
             }
-            GridKeyKind::Digit(d) if self.cull_mode != CullMode::ReadOnly => {
+            GridKeyKind::Digit(d) if self.cull_mode != CullMode::ReadOnly && !key.ctrl_cmd => {
                 let ids = self.target_asset_ids(item_ids);
                 if ids.is_empty() {
                     return GridCommand::None;
@@ -782,7 +785,7 @@ impl Default for RgbHistogram {
 }
 
 impl RgbHistogram {
-    /// Computes an RGB + Luma histogram from RGBA8 pixel data (sub-sampled cleanly for huge images).
+    /// Computes an RGB + Rec.709 Luma histogram from RGBA8 pixel data (sub-sampled cleanly for huge images).
     pub fn from_rgba8(rgba: &[u8]) -> Self {
         let mut hist = Self::default();
         let px_count = rgba.len() / 4;
@@ -796,7 +799,7 @@ impl RgbHistogram {
             let r = rgba[base];
             let g = rgba[base + 1];
             let b = rgba[base + 2];
-            let l = ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8).min(255);
+            let l = ((54u32 * r as u32 + 183u32 * g as u32 + 19u32 * b as u32) >> 8).min(255);
             hist.r[r as usize] += 1;
             hist.g[g as usize] += 1;
             hist.b[b as usize] += 1;
@@ -953,23 +956,53 @@ pub struct CachedPreviewEntry {
     pub icc_profile: Option<Vec<u8>>,
 }
 
-/// Returns `true` when raw ICC profile bytes carry a Display-P3 descriptor signature.
+/// Encodes raw bytes as standard Base64.
+pub fn encode_base64(input: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(input)
+}
+
+/// Decodes standard Base64 into raw bytes.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("invalid base64: {e}"))
+}
+
+/// Returns `true` when raw ICC profile bytes carry a Display-P3 descriptor signature (ASCII or UTF-16BE).
 pub fn icc_looks_like_display_p3(icc: &[u8]) -> bool {
+    const UTF16_DISPLAY_P3: &[u8] = &[
+        0, b'D', 0, b'i', 0, b's', 0, b'p', 0, b'l', 0, b'a', 0, b'y', 0, b' ', 0, b'P', 0, b'3',
+    ];
+    const UTF16_DISPLAYP3: &[u8] = &[
+        0, b'D', 0, b'i', 0, b's', 0, b'p', 0, b'l', 0, b'a', 0, b'y', 0, b'P', 0, b'3',
+    ];
+    const UTF16_DCI_P3: &[u8] = &[0, b'D', 0, b'C', 0, b'I', 0, b'-', 0, b'P', 0, b'3'];
     icc.windows(b"Display P3".len()).any(|w| w == b"Display P3")
         || icc.windows(b"DisplayP3".len()).any(|w| w == b"DisplayP3")
         || icc.windows(b"DCI-P3".len()).any(|w| w == b"DCI-P3")
+        || icc
+            .windows(UTF16_DISPLAY_P3.len())
+            .any(|w| w == UTF16_DISPLAY_P3)
+        || icc
+            .windows(UTF16_DISPLAYP3.len())
+            .any(|w| w == UTF16_DISPLAYP3)
+        || icc.windows(UTF16_DCI_P3.len()).any(|w| w == UTF16_DCI_P3)
 }
 
 /// Human-readable color space label derived from decoded `libimg` colorimetry / ICC profile.
 pub fn color_space_label(color: &ColorInfo) -> String {
     if color.primaries == Primaries::DisplayP3
+        || color.cicp.is_some_and(|c| c.color_primaries == 12)
         || color
             .icc_profile
             .as_deref()
             .is_some_and(icc_looks_like_display_p3)
     {
         "Display P3".to_owned()
-    } else if color.primaries == Primaries::Rec2020 {
+    } else if color.primaries == Primaries::Rec2020
+        || color.cicp.is_some_and(|c| c.color_primaries == 9)
+    {
         "Rec. 2020".to_owned()
     } else if color.icc_profile.is_some() {
         "ICC".to_owned()
@@ -978,7 +1011,7 @@ pub fn color_space_label(color: &ColorInfo) -> String {
     }
 }
 
-/// Encodes an RGBA8 pixel buffer as PNG, optionally embedding `icc_profile` and Display-P3 primaries.
+/// Encodes an RGBA8 pixel buffer as PNG, optionally embedding `icc_profile` and Display-P3 primaries/CICP.
 pub fn encode_rgba8_to_png_with_icc(
     width: u32,
     height: u32,
@@ -993,6 +1026,7 @@ pub fn encode_rgba8_to_png_with_icc(
         spec.color = ColorInfo::srgb();
         if display_p3 {
             spec.color.primaries = Primaries::DisplayP3;
+            spec.color.cicp = Some(Cicp::DISPLAY_P3);
         }
         if let Some(icc) = icc_profile {
             spec.color.icc_profile = Some(Arc::from(icc));
@@ -1001,8 +1035,29 @@ pub fn encode_rgba8_to_png_with_icc(
     encode_png(&spec, rgba).map_err(|e| e.to_string())
 }
 
-/// Transcodes a [`CachedPreviewEntry`] to `target_fmt` (`jpeg`, `webp`, `png`), preserving any
-/// Display-P3 / embedded ICC profile on the wire.
+fn decode_oriented_preview_bytes(
+    bytes: &[u8],
+    budget: &ResourceBudget,
+) -> Result<DecodedImage, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return decode_jpeg_scaled(
+            bytes,
+            JpegScaledDecodeOptions {
+                scale: JpegScale::Full,
+                apply_orientation: true,
+            },
+            budget,
+        )
+        .map_err(|e| e.to_string());
+    }
+    decode_auto(bytes, budget)
+        .map(|(_, img)| img)
+        .map_err(|e| e.to_string())
+}
+
+/// Transcodes a [`CachedPreviewEntry`] to `target_fmt` (`jpeg`, `webp`, `png`), preserving EXIF
+/// orientation and any Display-P3 / embedded ICC profile on the wire.
 pub fn encode_preview_entry_as(
     entry: &CachedPreviewEntry,
     target_fmt: PreviewOutputFormat,
@@ -1010,8 +1065,13 @@ pub fn encode_preview_entry_as(
     if entry.content_type == target_fmt.content_type() {
         return Ok((entry.encoded_bytes.clone(), entry.content_type));
     }
-    let budget = ResourceBudget::default();
-    let (_, decoded) = decode_auto(&entry.encoded_bytes, &budget).map_err(|e| e.to_string())?;
+    let budget = ResourceBudget {
+        max_live_bytes: 128 * 1024 * 1024,
+        max_total_bytes: 256 * 1024 * 1024,
+        max_pixels: 100_000_000,
+        ..ResourceBudget::default()
+    };
+    let decoded = decode_oriented_preview_bytes(&entry.encoded_bytes, &budget)?;
     let (w, h, rgba) = decoded_image_to_rgba8(&decoded)?;
     let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::U8, BitDepth::B8, false)
         .map_err(|e| e.to_string())?;
@@ -1024,6 +1084,9 @@ pub fn encode_preview_entry_as(
     }
     if entry.color_space == "Display P3" {
         spec.color.primaries = Primaries::DisplayP3;
+        if spec.color.cicp.is_none() {
+            spec.color.cicp = Some(Cicp::DISPLAY_P3);
+        }
     }
 
     match target_fmt {
@@ -1115,25 +1178,34 @@ impl MediaPreviewCache {
     }
 
     pub fn insert(&mut self, asset_id: String, tier: PreviewTier, entry: CachedPreviewEntry) {
-        let entry_bytes = entry.encoded_bytes.len();
-        if entry_bytes > self.max_bytes {
-            return;
-        }
         let key = (asset_id, tier);
         if let Some(prev) = self.entries.remove(&key) {
-            self.current_bytes = self.current_bytes.saturating_sub(prev.encoded_bytes.len());
+            let prev_bytes = prev
+                .encoded_bytes
+                .len()
+                .saturating_add(prev.icc_profile.as_ref().map_or(0, Vec::len));
+            self.current_bytes = self.current_bytes.saturating_sub(prev_bytes);
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
                 self.order.remove(pos);
             }
+        }
+        let entry_bytes = entry
+            .encoded_bytes
+            .len()
+            .saturating_add(entry.icc_profile.as_ref().map_or(0, Vec::len));
+        if entry_bytes > self.max_bytes {
+            return;
         }
         while (self.entries.len() >= self.max_entries
             || self.current_bytes.saturating_add(entry_bytes) > self.max_bytes)
             && let Some(oldest) = self.order.pop_front()
         {
             if let Some(evicted) = self.entries.remove(&oldest) {
-                self.current_bytes = self
-                    .current_bytes
-                    .saturating_sub(evicted.encoded_bytes.len());
+                let ev_bytes = evicted
+                    .encoded_bytes
+                    .len()
+                    .saturating_add(evicted.icc_profile.as_ref().map_or(0, Vec::len));
+                self.current_bytes = self.current_bytes.saturating_sub(ev_bytes);
             }
         }
         self.current_bytes = self.current_bytes.saturating_add(entry_bytes);
@@ -1149,20 +1221,26 @@ pub fn decoded_image_to_rgba8(img: &DecodedImage) -> Result<(u32, u32, Vec<u8>),
     let px = (w as usize)
         .checked_mul(h as usize)
         .ok_or_else(|| "image dimensions overflow".to_owned())?;
+    let rgba_bytes = px
+        .checked_mul(4)
+        .ok_or_else(|| "RGBA buffer dimensions overflow".to_owned())?;
+    let rgb_bytes = px
+        .checked_mul(3)
+        .ok_or_else(|| "RGB buffer dimensions overflow".to_owned())?;
     if img.spec.format.layout == ChannelLayout::Rgba
         && img.spec.format.sample_type == SampleType::U8
         && !img.spec.format.is_planar
-        && img.data.len() >= px * 4
+        && img.data.len() >= rgba_bytes
     {
-        return Ok((w, h, img.data[..px * 4].to_vec()));
+        return Ok((w, h, img.data[..rgba_bytes].to_vec()));
     }
     if img.spec.format.layout == ChannelLayout::Rgb
         && img.spec.format.sample_type == SampleType::U8
         && !img.spec.format.is_planar
-        && img.data.len() >= px * 3
+        && img.data.len() >= rgb_bytes
     {
-        let mut rgba = Vec::with_capacity(px * 4);
-        let (rgb_chunks, _) = img.data[..px * 3].as_chunks::<3>();
+        let mut rgba = Vec::with_capacity(rgba_bytes);
+        let (rgb_chunks, _) = img.data[..rgb_bytes].as_chunks::<3>();
         for chunk in rgb_chunks {
             rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
         }
@@ -1173,14 +1251,14 @@ pub fn decoded_image_to_rgba8(img: &DecodedImage) -> Result<(u32, u32, Vec<u8>),
         && !img.spec.format.is_planar
         && img.data.len() >= px
     {
-        let mut rgba = Vec::with_capacity(px * 4);
+        let mut rgba = Vec::with_capacity(rgba_bytes);
         for &v in &img.data[..px] {
             rgba.extend_from_slice(&[v, v, v, 255]);
         }
         return Ok((w, h, rgba));
     }
     let floats = img.to_rgba_f32().map_err(|e| e.to_string())?;
-    let mut rgba = Vec::with_capacity(floats.len() * 4);
+    let mut rgba = Vec::with_capacity(floats.len().saturating_mul(4));
     for [r, g, b, a] in floats {
         rgba.push((r.clamp(0.0, 1.0) * 255.0).round() as u8);
         rgba.push((g.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -1190,14 +1268,22 @@ pub fn decoded_image_to_rgba8(img: &DecodedImage) -> Result<(u32, u32, Vec<u8>),
     Ok((w, h, rgba))
 }
 
-/// Fast bilinear resize for RGBA8 preview buffers so oversized images fit `max_edge`.
+/// Fast nearest-neighbor downscale for RGBA8 preview buffers so oversized images fit `max_edge`.
 pub fn downscale_rgba8(
     width: u32,
     height: u32,
     rgba: Vec<u8>,
     max_edge: u32,
 ) -> (u32, u32, Vec<u8>) {
-    if max_edge == 0 || (width <= max_edge && height <= max_edge) || width == 0 || height == 0 {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if max_edge == 0
+        || (width <= max_edge && height <= max_edge)
+        || width == 0
+        || height == 0
+        || rgba.len() < expected
+    {
         return (width, height, rgba);
     }
     let (new_w, new_h) = if width >= height {
@@ -1224,7 +1310,7 @@ pub fn downscale_rgba8(
     (new_w, new_h, out)
 }
 
-/// Decodes encoded preview bytes (JPEG/PNG/TIFF) via `libimg-codec` into [`MediaPreviewImage`].
+/// Decodes encoded preview bytes (JPEG/PNG/TIFF/WebP) via `libimg-codec` into [`MediaPreviewImage`].
 pub fn decode_preview_bytes_with_libimg(
     asset_id: &str,
     tier: PreviewTier,
@@ -1234,8 +1320,13 @@ pub fn decode_preview_bytes_with_libimg(
     source_label: Option<String>,
     etag: Option<String>,
 ) -> Result<MediaPreviewImage, String> {
-    let budget = ResourceBudget::default();
-    let (_, decoded) = decode_auto(bytes, &budget).map_err(|e| e.to_string())?;
+    let budget = ResourceBudget {
+        max_live_bytes: 128 * 1024 * 1024,
+        max_total_bytes: 256 * 1024 * 1024,
+        max_pixels: 100_000_000,
+        ..ResourceBudget::default()
+    };
+    let decoded = decode_oriented_preview_bytes(bytes, &budget)?;
     let color_space = color_space_label(&decoded.spec.color);
     let icc_profile = decoded
         .spec
@@ -1284,15 +1375,27 @@ pub fn extract_embedded_jpeg_from_bytes(src: &[u8], prefer_largest: bool) -> Opt
         return scan_bounded_jpeg_soi_eoi(src, prefer_largest);
     }
 
-    // 4. Fuji RAF / unknown RAW header fallback: bounded SOI..EOI scan.
+    // 4. Fuji RAF header: read exact BE JPEG offset/len at 84..92 first, then bounded scan.
     if src.starts_with(b"FUJIFILMCCD-RAW ") {
+        if src.len() >= 92 {
+            let off = u32::from_be_bytes([src[84], src[85], src[86], src[87]]) as usize;
+            let len = u32::from_be_bytes([src[88], src[89], src[90], src[91]]) as usize;
+            if len >= 128
+                && off.saturating_add(len) <= src.len()
+                && src[off..off + len].starts_with(&[0xFF, 0xD8, 0xFF])
+                && !looks_like_lossless_sof3(&src[off..off + len])
+            {
+                return Some(&src[off..off + len]);
+            }
+        }
         return scan_bounded_jpeg_soi_eoi(src, prefer_largest);
     }
 
     None
 }
 
-fn extract_jpeg_app1_ifd1_thumb(src: &[u8]) -> Option<&[u8]> {
+/// Extracts an EXIF APP1 IFD1 thumbnail from a JPEG byte slice if present.
+pub fn extract_jpeg_app1_ifd1_thumb(src: &[u8]) -> Option<&[u8]> {
     let mut pos = 2usize;
     let mut segments = 0u32;
     while pos + 4 <= src.len() && segments < 64 {
@@ -1365,7 +1468,7 @@ fn parse_tiff_endian(src: &[u8]) -> Option<(Endian, u32)> {
         _ => return None,
     };
     let magic = endian.u16(&src[2..4]);
-    if magic != 42 && magic != 0x4F52 {
+    if !matches!(magic, 42 | 0x4F52 | 0x0055) {
         return None;
     }
     let ifd0 = endian.u32(&src[4..8]);
@@ -1380,7 +1483,7 @@ fn read_ifd_scalar_u32(src: &[u8], endian: Endian, entry: &[u8]) -> Option<u32> 
     }
     match ty {
         3 => Some(endian.u16(&entry[8..10]) as u32),
-        4 => Some(endian.u32(&entry[8..12])),
+        4 | 13 => Some(endian.u32(&entry[8..12])),
         _ => {
             let _ = src;
             None
@@ -1399,9 +1502,15 @@ fn read_ifd_u32_array(src: &[u8], endian: Endian, entry: &[u8], max_items: usize
             .into_iter()
             .collect();
     }
+    if ty == 3 && count == 2 {
+        return vec![
+            endian.u16(&entry[8..10]) as u32,
+            endian.u16(&entry[10..12]) as u32,
+        ];
+    }
     let elem_size = match ty {
         3 => 2usize,
-        4 => 4usize,
+        4 | 13 => 4usize,
         _ => return Vec::new(),
     };
     let offset = endian.u32(&entry[8..12]) as usize;
@@ -1506,6 +1615,61 @@ fn extract_tiff_embedded_jpeg(src: &[u8], prefer_largest: bool) -> Option<&[u8]>
     }
 }
 
+/// Walks JPEG marker segments through SOS (`0xDA`) before locating the outer `0xFF 0xD9` EOI,
+/// preventing nested APP1 EXIF IFD1 thumbnails from prematurely truncating the JPEG stream.
+fn find_jpeg_eoi_after_markers(buf: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start.checked_add(2)?;
+    let mut segs = 0u32;
+    while pos + 4 <= buf.len() && segs < 256 {
+        if buf[pos] != 0xFF {
+            return None;
+        }
+        while pos < buf.len() && buf[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= buf.len() {
+            return None;
+        }
+        let marker = buf[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            return Some(pos);
+        }
+        if marker == 0xDA {
+            // Reached SOS entropy-coded scan; find trailing EOI (skipping stuffed 0xFF 0x00 and RSTn).
+            while pos + 1 < buf.len() {
+                if buf[pos] == 0xFF {
+                    let next = buf[pos + 1];
+                    if next == 0xD9 {
+                        return Some(pos + 2);
+                    }
+                    if next == 0x00 || (0xD0..=0xD7).contains(&next) || next == 0xFF {
+                        pos += if next == 0xFF { 1 } else { 2 };
+                        continue;
+                    }
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            return None;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > buf.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > buf.len() {
+            return None;
+        }
+        pos += seg_len;
+        segs += 1;
+    }
+    None
+}
+
 fn scan_bounded_jpeg_soi_eoi(src: &[u8], prefer_largest: bool) -> Option<&[u8]> {
     let scan_len = src.len().min(8 * 1024 * 1024);
     let buf = &src[..scan_len];
@@ -1513,22 +1677,15 @@ fn scan_bounded_jpeg_soi_eoi(src: &[u8], prefer_largest: bool) -> Option<&[u8]> 
     let mut i = 0usize;
     while i + 4 < buf.len() {
         if buf[i] == 0xFF && buf[i + 1] == 0xD8 && buf[i + 2] == 0xFF {
-            let start = i;
-            let mut j = i + 3;
-            while j + 1 < buf.len() {
-                if buf[j] == 0xFF && buf[j + 1] == 0xD9 {
-                    let end = j + 2;
-                    let slice = &buf[start..end];
-                    if slice.len() >= 128 && !looks_like_lossless_sof3(slice) {
-                        candidates.push(slice);
-                    }
-                    i = end;
-                    break;
+            let end_opt = find_jpeg_eoi_after_markers(buf, i);
+            if let Some(end) = end_opt {
+                let slice = &buf[i..end];
+                if slice.len() >= 128 && !looks_like_lossless_sof3(slice) {
+                    candidates.push(slice);
                 }
-                j += 1;
-            }
-            if j + 1 >= buf.len() {
-                break;
+                i = end;
+            } else {
+                i += 2;
             }
         } else {
             i += 1;
@@ -1541,7 +1698,8 @@ fn scan_bounded_jpeg_soi_eoi(src: &[u8], prefer_largest: bool) -> Option<&[u8]> 
     }
 }
 
-fn looks_like_lossless_sof3(jpeg: &[u8]) -> bool {
+/// Returns `true` when `jpeg` contains a lossless SOF3/SOF7/SOF11/SOF15 frame header.
+pub fn looks_like_lossless_sof3(jpeg: &[u8]) -> bool {
     let mut pos = 2usize;
     let mut segs = 0u32;
     while pos + 4 <= jpeg.len() && segs < 128 {

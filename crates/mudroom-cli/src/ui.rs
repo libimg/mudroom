@@ -17,7 +17,7 @@ use mudroom_ui_core::{
     BackendEvent, CatalogConvertRequest, CatalogOpenRequest, CatalogSearchRequest,
     CatalogSyncRequest, DoctorRequest, DoctorSummary, LocalBackend, MediaEncodedOutcome,
     MediaPreviewStatus, PROGRESS_COALESCE_INTERVAL_MS, PlanBackendRequest, PreviewOutputFormat,
-    PreviewTier, RouteBuilderState, TransferBackendRequest, TransportUiBackend,
+    PreviewTier, RouteBuilderState, TransferBackendRequest, TransportUiBackend, encode_base64,
     encode_preview_entry_as,
 };
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -356,6 +356,7 @@ struct ServerState {
     mudroom_config: MudroomConfig,
     default_route: RouteBuilderState,
     default_catalog: Option<String>,
+    active_catalog_ctx: Mutex<Option<(String, Option<String>)>>,
     auth_token: Option<Arc<str>>,
     auth_token_env: Option<String>,
     job_redactors: Mutex<HashMap<u64, Redactor>>,
@@ -380,6 +381,7 @@ impl WebUiServer {
             cfg.mudroom_config.nas.clone(),
         );
 
+        let default_catalog_for_ctx = cfg.default_catalog.clone();
         let state = Arc::new(ServerState {
             bound_addr: addr,
             allow_remote: cfg.allow_remote || !addr.ip().is_loopback(),
@@ -388,12 +390,16 @@ impl WebUiServer {
             mudroom_config: cfg.mudroom_config,
             default_route: cfg.default_route,
             default_catalog: cfg.default_catalog,
+            active_catalog_ctx: Mutex::new(None),
             auth_token: cfg.auth_token,
             auth_token_env: cfg.auth_token_env,
             job_redactors: Mutex::new(HashMap::new()),
             sse: Mutex::new(SseHub::new()),
             shutdown: Arc::clone(&shutdown),
         });
+        if let Some(default_cat) = default_catalog_for_ctx.as_deref() {
+            record_active_catalog_ctx(&state, default_cat, None);
+        }
 
         let pump_state = Arc::clone(&state);
         let pump_thread = thread::spawn(move || run_sse_pump(&pump_state));
@@ -472,6 +478,34 @@ fn build_redactor(
     }
 }
 
+fn record_active_catalog_ctx(
+    state: &ServerState,
+    catalog_path: &str,
+    pg_password_env: Option<&str>,
+) {
+    let clean_path = catalog_path.trim();
+    if clean_path.is_empty() {
+        return;
+    }
+    let mut env_name = pg_password_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if env_name.is_none()
+        && let Ok(co) = CatalogCheckout::open(clean_path, None)
+        && let Some(m_env) = co.manifest().pg_password_env.as_deref()
+    {
+        let trimmed = m_env.trim();
+        if !trimmed.is_empty() {
+            env_name = Some(trimmed.to_owned());
+        }
+    }
+    *state
+        .active_catalog_ctx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some((clean_path.to_owned(), env_name));
+}
+
 fn build_catalog_redactor(
     state: &ServerState,
     pg_password_env: Option<&str>,
@@ -480,6 +514,14 @@ fn build_catalog_redactor(
     let mut extra_envs: Vec<String> = vec!["PGPASSWORD".to_owned()];
     if let Some(auth_env) = state.auth_token_env.as_deref() {
         extra_envs.push(auth_env.to_owned());
+    }
+    if let Some((_active_path, Some(env_name))) = state
+        .active_catalog_ctx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        extra_envs.push(env_name);
     }
     if let Some(env_name) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
         extra_envs.push(env_name.to_owned());
@@ -851,6 +893,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(open_req) => {
+                    record_active_catalog_ctx(
+                        state,
+                        &open_req.catalog_path,
+                        open_req.pg_password_env.as_deref(),
+                    );
                     let redactor = build_catalog_redactor(
                         state,
                         open_req.pg_password_env.as_deref(),
@@ -887,6 +934,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogSearchRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(search_req) => {
+                    record_active_catalog_ctx(
+                        state,
+                        &search_req.catalog_path,
+                        search_req.pg_password_env.as_deref(),
+                    );
                     let redactor = build_catalog_redactor(
                         state,
                         search_req.pg_password_env.as_deref(),
@@ -922,6 +974,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(open_req) => {
+                    record_active_catalog_ctx(
+                        state,
+                        &open_req.catalog_path,
+                        open_req.pg_password_env.as_deref(),
+                    );
                     let redactor = build_catalog_redactor(
                         state,
                         open_req.pg_password_env.as_deref(),
@@ -973,6 +1030,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogSyncRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(sync_req) => {
+                    record_active_catalog_ctx(
+                        state,
+                        &sync_req.catalog_path,
+                        sync_req.pg_password_env.as_deref(),
+                    );
                     let redactor = build_catalog_redactor(
                         state,
                         sync_req.pg_password_env.as_deref(),
@@ -1474,7 +1536,8 @@ fn doctor_request_from_query(raw_url: &str, defaults: &RouteBuilderState) -> Doc
 
 fn parse_query_params(raw_url: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Some((_, query)) = raw_url.split_once('?') else {
+    let without_frag = raw_url.split('#').next().unwrap_or(raw_url);
+    let Some((_, query)) = without_frag.split_once('?') else {
         return map;
     };
     for pair in query.split('&') {
@@ -1504,32 +1567,30 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
     })
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
+fn cacheable_json_response(
+    status: u16,
+    payload: &impl Serialize,
+    etag: &str,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(h);
     }
-    out
+    if let Ok(h) = Header::from_bytes("ETag", etag) {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=300") {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+        resp.add_header(h);
+    }
+    resp
 }
 
 fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
-    let redactor = build_catalog_redactor(state, None, state.default_catalog.as_deref());
+    let redactor = build_catalog_redactor(state, None, None);
     let rest = path.strip_prefix("/api/media/").unwrap_or("");
     let Some((kind, raw_id)) = rest.split_once('/') else {
         let _ = req.respond(error_json(404, "unknown media endpoint"));
@@ -1546,6 +1607,7 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
         return;
     }
 
+    let if_none_match = header_value(&req, "If-None-Match").map(ToOwned::to_owned);
     let handle = {
         let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
         backend.catalog_handle()
@@ -1561,7 +1623,42 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
                 for loc in &mut detail.offline_locations {
                     *loc = scrub_catalog_str(&redactor, loc);
                 }
-                json_response(200, &detail)
+                let body = serde_json::to_vec(&detail).unwrap_or_else(|_| b"{}".to_vec());
+                let digest = mudroom_io::hash_bytes(&body);
+                let detail_etag = format!("W/\"detail-{}-{}\"", asset_id, digest.short_hex_8());
+                if let Some(inm) = if_none_match.as_deref()
+                    && etag_matches(inm, &detail_etag)
+                {
+                    let mut r =
+                        Response::from_data(Vec::<u8>::new()).with_status_code(StatusCode(304));
+                    if let Ok(h) = Header::from_bytes("ETag", detail_etag.as_str()) {
+                        r.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=60") {
+                        r.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+                        r.add_header(h);
+                    }
+                    r
+                } else {
+                    let mut r = Response::from_data(body).with_status_code(StatusCode(200));
+                    if let Ok(h) =
+                        Header::from_bytes("Content-Type", "application/json; charset=utf-8")
+                    {
+                        r.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("ETag", detail_etag.as_str()) {
+                        r.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=60") {
+                        r.add_header(h);
+                    }
+                    if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+                        r.add_header(h);
+                    }
+                    r
+                }
             }
             Err(err) => {
                 let status = if err.contains("not found") || err.contains("no catalog") {
@@ -1600,6 +1697,7 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
         .get("frame_epoch")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0);
+    let stream_id = params.get("stream_id").map(String::as_str);
     let (want_json, target_fmt) = match params.get("format").map(|s| s.trim()) {
         None | Some("") => (false, None),
         Some(raw) if raw.eq_ignore_ascii_case("json") => (true, None),
@@ -1611,9 +1709,8 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
             }
         },
     };
-    let if_none_match = header_value(&req, "If-None-Match").map(ToOwned::to_owned);
 
-    match handle.render_encoded_preview(asset_id, tier, frame_epoch) {
+    match handle.render_encoded_preview_for_stream(asset_id, tier, frame_epoch, stream_id) {
         Ok(MediaEncodedOutcome::Superseded) => {
             let mut resp = Response::from_data(Vec::<u8>::new()).with_status_code(StatusCode(204));
             if let Ok(h) = Header::from_bytes("X-Mudroom-Superseded", "true") {
@@ -1644,28 +1741,21 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
             ));
         }
         Ok(MediaEncodedOutcome::Hit(entry)) => {
-            let (out_bytes, out_ct, out_etag) = if let Some(fmt) = target_fmt {
+            // Compute format-specific ETag and handle 304 BEFORE transcoding.
+            let out_etag = if want_json {
+                format!("{}-json\"", entry.etag.trim_end_matches('"'))
+            } else if let Some(fmt) = target_fmt {
                 if entry.content_type == fmt.content_type() {
-                    (entry.encoded_bytes, entry.content_type, entry.etag)
+                    entry.etag.clone()
                 } else {
-                    match encode_preview_entry_as(&entry, fmt) {
-                        Ok((bytes, ct)) => {
-                            let fmt_etag = format!(
-                                "{}-{}\"",
-                                entry.etag.trim_end_matches('"'),
-                                fmt.query_param()
-                            );
-                            (bytes, ct, fmt_etag)
-                        }
-                        Err(err) => {
-                            let _ =
-                                req.respond(error_json(500, scrub_catalog_str(&redactor, &err)));
-                            return;
-                        }
-                    }
+                    format!(
+                        "{}-{}\"",
+                        entry.etag.trim_end_matches('"'),
+                        fmt.query_param()
+                    )
                 }
             } else {
-                (entry.encoded_bytes, entry.content_type, entry.etag)
+                entry.etag.clone()
             };
 
             if let Some(inm) = if_none_match.as_deref()
@@ -1686,8 +1776,25 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
                 return;
             }
 
+            let (out_bytes, out_ct) = if let Some(fmt) = target_fmt {
+                if entry.content_type == fmt.content_type() {
+                    (entry.encoded_bytes, entry.content_type)
+                } else {
+                    match encode_preview_entry_as(&entry, fmt) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ =
+                                req.respond(error_json(500, scrub_catalog_str(&redactor, &err)));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                (entry.encoded_bytes, entry.content_type)
+            };
+
             if want_json {
-                let mut resp = json_response(
+                let mut resp = cacheable_json_response(
                     200,
                     &serde_json::json!({
                         "data_b64": encode_base64(&out_bytes),
@@ -1699,11 +1806,13 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
                         "source_label": entry.source_label,
                         "etag": out_etag,
                     }),
+                    &out_etag,
                 );
-                if let Ok(h) = Header::from_bytes("ETag", out_etag.as_str()) {
+                if let Ok(h) = Header::from_bytes("X-Mudroom-Frame-Epoch", frame_epoch.to_string())
+                {
                     resp.add_header(h);
                 }
-                if let Ok(h) = Header::from_bytes("Cache-Control", "private, max-age=300") {
+                if let Ok(h) = Header::from_bytes("X-Mudroom-Preview-Tier", tier.query_param()) {
                     resp.add_header(h);
                 }
                 let _ = req.respond(resp);

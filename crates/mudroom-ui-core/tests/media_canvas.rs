@@ -578,3 +578,424 @@ fn local_catalog_media_pipeline_preserves_display_p3_handles_surrogates_and_epoc
         .unwrap();
     assert!(matches!(sup, MediaPreviewStatus::Superseded { .. }));
 }
+
+fn synthetic_utf16be_display_p3_icc() -> Vec<u8> {
+    let mut icc = vec![0u8; 180];
+    icc[0..4].copy_from_slice(&(180u32).to_be_bytes());
+    icc[36..40].copy_from_slice(b"acsp");
+    let utf16: Vec<u8> = "Display P3"
+        .encode_utf16()
+        .flat_map(|u| u.to_be_bytes())
+        .collect();
+    icc[128..128 + utf16.len()].copy_from_slice(&utf16);
+    icc
+}
+
+fn build_jpeg_with_exif_app1(
+    base_jpg: &[u8],
+    ifd1_thumb: Option<&[u8]>,
+    orientation: Option<u16>,
+) -> Vec<u8> {
+    assert!(base_jpg.starts_with(&[0xFF, 0xD8]));
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+
+    // IFD0: 1 entry (Orientation 0x0112) if requested, else 1 dummy Software tag
+    let ifd0_count = 1u16;
+    tiff.extend_from_slice(&ifd0_count.to_le_bytes());
+    if let Some(ori) = orientation {
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(ori as u32).to_le_bytes());
+    } else {
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&4u32.to_le_bytes());
+        tiff.extend_from_slice(b"MUD\0");
+    }
+    let next_ifd_off_pos = tiff.len();
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+
+    if let Some(thumb) = ifd1_thumb {
+        let ifd1_off = tiff.len() as u32;
+        tiff[next_ifd_off_pos..next_ifd_off_pos + 4].copy_from_slice(&ifd1_off.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        let data_off = (ifd1_off as usize) + 2 + 2 * 12 + 4;
+        // 0x0201 JpegInterchangeFormat
+        tiff.extend_from_slice(&0x0201u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(data_off as u32).to_le_bytes());
+        // 0x0202 JpegInterchangeFormatLength
+        tiff.extend_from_slice(&0x0202u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(thumb.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(thumb);
+    }
+
+    let mut app1 = Vec::new();
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+    let len = (app1.len() + 2) as u16;
+
+    let mut out = Vec::with_capacity(base_jpg.len() + app1.len() + 4);
+    out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&base_jpg[2..]);
+    out
+}
+
+#[test]
+fn r1_regressions_stream_epochs_cache_invalidation_icc_scaling_and_embedded_jpegs() {
+    // 1. P1.7 UTF-16BE Display-P3 ICC v4 detection
+    let utf16_icc = synthetic_utf16be_display_p3_icc();
+    assert!(icc_looks_like_display_p3(&utf16_icc));
+
+    // 2. P2.8 handle_key ignores ctrl/cmd shortcuts and KeyU sets "none"
+    let mut grid = ContactSheetGridState::default();
+    let hits = vec!["01".repeat(32)];
+    grid.sync_items(&hits);
+    grid.select_click(0, &hits, false, false);
+    assert_eq!(
+        grid.handle_key(
+            GridKeyEvent {
+                kind: GridKeyKind::KeyC,
+                shift: false,
+                ctrl_cmd: true,
+            },
+            1,
+            &hits,
+        ),
+        GridCommand::None
+    );
+    assert_eq!(
+        grid.handle_key(
+            GridKeyEvent {
+                kind: GridKeyKind::KeyU,
+                shift: false,
+                ctrl_cmd: false,
+            },
+            1,
+            &hits,
+        ),
+        GridCommand::SetFlag {
+            asset_ids: vec![hits[0].clone()],
+            flag: "none",
+        }
+    );
+
+    // 3. P2.7 & P3.4 MediaPreviewCache byte-only eviction, ICC accounting, oversize overwrite
+    let mut cache = MediaPreviewCache::new(10, 120);
+    let make_icc_entry = |sz: usize, icc_sz: usize, tag: &str| CachedPreviewEntry {
+        encoded_bytes: vec![1u8; sz],
+        content_type: "image/jpeg",
+        etag: format!("W/\"{tag}\""),
+        width: 10,
+        height: 10,
+        from_surrogate: false,
+        source_label: None,
+        color_space: "sRGB".to_owned(),
+        icc_profile: (icc_sz > 0).then(|| vec![2u8; icc_sz]),
+    };
+    cache.insert(
+        "k1".to_owned(),
+        PreviewTier::EmbeddedThumb,
+        make_icc_entry(30, 20, "1"),
+    );
+    cache.insert(
+        "k2".to_owned(),
+        PreviewTier::EmbeddedThumb,
+        make_icc_entry(30, 20, "2"),
+    );
+    assert_eq!(cache.current_bytes(), 100);
+    cache.insert(
+        "k3".to_owned(),
+        PreviewTier::EmbeddedThumb,
+        make_icc_entry(30, 0, "3"),
+    );
+    assert!(cache.get("k1", PreviewTier::EmbeddedThumb).is_none());
+    assert_eq!(cache.current_bytes(), 80);
+    // Oversize overwrite of "k2" must evict the stale "k2" entry rather than leaving it cached.
+    cache.insert(
+        "k2".to_owned(),
+        PreviewTier::EmbeddedThumb,
+        make_icc_entry(200, 0, "2big"),
+    );
+    assert!(cache.get("k2", PreviewTier::EmbeddedThumb).is_none());
+
+    // 4. P1.8 nested EXIF IFD1 EOI inside embedded JPEG of RAW container (Fuji RAF / CR3)
+    let inner_thumb = make_test_jpeg(32, 24, None);
+    let outer_base = make_test_jpeg(640, 480, None);
+    let outer_with_nested = build_jpeg_with_exif_app1(&outer_base, Some(&inner_thumb), None);
+    let mut raf = vec![0u8; 160];
+    raf[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+    let jpg_off = raf.len() as u32;
+    let jpg_len = outer_with_nested.len() as u32;
+    raf[84..88].copy_from_slice(&jpg_off.to_be_bytes());
+    raf[88..92].copy_from_slice(&jpg_len.to_be_bytes());
+    raf.extend_from_slice(&outer_with_nested);
+    let extracted = extract_embedded_jpeg_from_bytes(&raf, true).unwrap();
+    assert_eq!(extracted.len(), outer_with_nested.len());
+    let (_, dec_ext) = decode_auto(extracted, &ResourceBudget::default()).unwrap();
+    assert_eq!((dec_ext.spec.width, dec_ext.spec.height), (640, 480));
+
+    // Also verify fallback scanner (ISOBMFF/CR3 header) skips nested APP1 EOI
+    let mut cr3_like = b"\x00\x00\x00\x18ftypcrx ".to_vec();
+    cr3_like.extend_from_slice(&outer_with_nested);
+    cr3_like.extend_from_slice(b"TRAILER_BYTES");
+    let scanned = extract_embedded_jpeg_from_bytes(&cr3_like, true).unwrap();
+    assert_eq!(scanned.len(), outer_with_nested.len());
+
+    // 5. P2.5 Orientation=6 rotated JPEG transcodes with oriented dimensions (40x80 from 80x40)
+    let base_rot = make_test_jpeg(80, 40, Some(utf16_icc.as_slice()));
+    let rot_jpg = build_jpeg_with_exif_app1(&base_rot, None, Some(6));
+    let rot_entry = CachedPreviewEntry {
+        encoded_bytes: rot_jpg.clone(),
+        content_type: "image/jpeg",
+        etag: "W/\"rot\"".to_owned(),
+        width: 40,
+        height: 80,
+        from_surrogate: false,
+        source_label: None,
+        color_space: "Display P3".to_owned(),
+        icc_profile: Some(utf16_icc.clone()),
+    };
+    let (png_bytes, _) = encode_preview_entry_as(&rot_entry, PreviewOutputFormat::Png).unwrap();
+    let (_, dec_png) = decode_auto(&png_bytes, &ResourceBudget::default()).unwrap();
+    assert_eq!((dec_png.spec.width, dec_png.spec.height), (40, 80));
+
+    // 6. P1.1, P1.3, P1.4, P1.5, P1.6, P1.7 end-to-end against LocalBackend CatalogEngineHandle
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+
+    // (a) 1280x853 plain JPEG with >32 KiB EXIF IFD1 thumbnail
+    let mut padded_thumb = make_test_jpeg(160, 120, None);
+    padded_thumb.splice(2..2, [0xFF, 0xFE, 0x80, 0x04]); // COM marker ~32772 bytes
+    padded_thumb.splice(6..6, vec![0x41u8; 32768]);
+    let main_1280 = make_test_jpeg(1280, 853, Some(utf16_icc.as_slice()));
+    let jpg_with_big_ifd1 = build_jpeg_with_exif_app1(&main_1280, Some(&padded_thumb), None);
+    fs::write(media_dir.join("big_ifd1.jpg"), &jpg_with_big_ifd1).unwrap();
+
+    // (b) > 4 MiB plain JPEG with NO IFD1 thumb (tests P1.5 Tier-0 re-read above TIER0_PREFIX_BYTES)
+    let mut over_4mib = make_test_jpeg(640, 480, None);
+    let pad_len = 4 * 1024 * 1024 + 8192;
+    let mut app_pad = Vec::with_capacity(pad_len);
+    // Split into valid 64 KiB COM markers so preflight/decode stay 100% valid JPEG
+    let mut remaining = pad_len;
+    while remaining > 0 {
+        let chunk = remaining.min(60_000);
+        app_pad.extend_from_slice(&[0xFF, 0xFE]);
+        app_pad.extend_from_slice(&((chunk + 2) as u16).to_be_bytes());
+        app_pad.resize(app_pad.len() + chunk, 0x20);
+        remaining -= chunk;
+    }
+    over_4mib.splice(2..2, app_pad);
+    assert!(over_4mib.len() > 4 * 1024 * 1024);
+    fs::write(media_dir.join("over4mib.jpg"), &over_4mib).unwrap();
+
+    let actor = ActorId::parse("test-actor").unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 1_700_000_000_000);
+    let mut state_a = CatalogState::new("cat-a").unwrap();
+    let id_main = AssetId::from_hex(&"41".repeat(32)).unwrap();
+    let id_over = AssetId::from_hex(&"42".repeat(32)).unwrap();
+    let uri = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+    let events_a = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_000),
+            CatalogOp::UpsertAsset {
+                asset_id: id_main,
+                byte_len: Some(jpg_with_big_ifd1.len() as u64),
+                format: Some("JPG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_010),
+            CatalogOp::UpsertLocation {
+                asset_id: id_main,
+                binding: LocationBinding {
+                    endpoint_uri: uri.clone(),
+                    rel_path: RelPath::parse("big_ifd1.jpg").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(jpg_with_big_ifd1.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_020),
+            CatalogOp::UpsertAsset {
+                asset_id: id_over,
+                byte_len: Some(over_4mib.len() as u64),
+                format: Some("JPG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_030),
+            CatalogOp::UpsertLocation {
+                asset_id: id_over,
+                binding: LocationBinding {
+                    endpoint_uri: uri.clone(),
+                    rel_path: RelPath::parse("over4mib.jpg").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(over_4mib.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    state_a.apply_events(&events_a).unwrap();
+    let cat_a = tmp.path().join("cat_a");
+    CatalogCheckout::init(
+        &cat_a,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: state_a.catalog_id.clone(),
+            actor_id: actor.clone(),
+            mode: CheckoutMode::Offline,
+            hub_uri: None,
+            pg_password_env: None,
+            seeded_from_hub: false,
+            force: false,
+        },
+        &state_a,
+        &events_a,
+    )
+    .unwrap();
+
+    // Catalog B only contains `id_over` (not `id_main`)
+    let mut state_b = CatalogState::new("cat-b").unwrap();
+    let events_b = vec![events_a[2].clone(), events_a[3].clone()];
+    state_b.apply_events(&events_b).unwrap();
+    let cat_b = tmp.path().join("cat_b");
+    CatalogCheckout::init(
+        &cat_b,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: state_b.catalog_id.clone(),
+            actor_id: actor,
+            mode: CheckoutMode::Offline,
+            hub_uri: None,
+            pg_password_env: None,
+            seeded_from_hub: false,
+            force: false,
+        },
+        &state_b,
+        &events_b,
+    )
+    .unwrap();
+
+    let backend = LocalBackend::new();
+    let handle = backend.catalog_handle();
+    handle
+        .open(&CatalogOpenRequest {
+            catalog_path: cat_a.display().to_string(),
+            catalog_id: None,
+            hub_uri: None,
+            pg_password_env: None,
+            ignore_locks: false,
+            rebuild_cache: false,
+        })
+        .unwrap();
+
+    let main_hex = id_main.to_hex();
+    let over_hex = id_over.to_hex();
+
+    // P1.4 & P1.6: 1280x853 plain JPEG with >32 KiB IFD1 thumb MUST return 1280x853 at ScreenPreview1280
+    let MediaEncodedOutcome::Hit(preview_hit) = handle
+        .render_encoded_preview_for_stream(
+            &main_hex,
+            PreviewTier::ScreenPreview1280,
+            5,
+            Some("tab-a"),
+        )
+        .unwrap()
+    else {
+        panic!("expected hit for main_1280");
+    };
+    assert_eq!((preview_hit.width, preview_hit.height), (1280, 853));
+    assert_eq!(preview_hit.color_space, "Display P3");
+
+    // P1.7: asset_detail detects UTF-16BE Display P3
+    let detail_main = handle.asset_detail(&main_hex).unwrap();
+    assert_eq!(detail_main.exif.color_space.as_deref(), Some("Display P3"));
+    assert_eq!(detail_main.exif.dimensions, Some((1280, 853)));
+
+    // P1.5: Tier-0 EmbeddedThumb on >4 MiB JPEG succeeds without truncation error
+    let MediaEncodedOutcome::Hit(over_hit) = handle
+        .render_encoded_preview_for_stream(&over_hex, PreviewTier::EmbeddedThumb, 6, Some("tab-a"))
+        .unwrap()
+    else {
+        panic!("expected hit for >4 MiB JPEG at Tier 0");
+    };
+    assert!(over_hit.width >= 320);
+
+    // P1.1: stream_id isolation (epoch 1 on tab-a is superseded, epoch 1 on tab-b succeeds) & invalid asset_id with u64::MAX must NOT poison stream
+    assert!(matches!(
+        handle
+            .render_encoded_preview_for_stream(
+                &over_hex,
+                PreviewTier::EmbeddedThumb,
+                1,
+                Some("tab-a"),
+            )
+            .unwrap(),
+        MediaEncodedOutcome::Superseded
+    ));
+    assert!(
+        handle
+            .render_encoded_preview_for_stream(
+                "not-a-valid-id",
+                PreviewTier::ScreenPreview1280,
+                u64::MAX,
+                Some("tab-b"),
+            )
+            .is_err()
+    );
+    let MediaEncodedOutcome::Hit(_) = handle
+        .render_encoded_preview_for_stream(
+            &main_hex,
+            PreviewTier::ScreenPreview1280,
+            1,
+            Some("tab-b"),
+        )
+        .unwrap()
+    else {
+        panic!("stream tab-b at epoch 1 must not be superseded by tab-a epoch 5 or bad asset");
+    };
+
+    // P1.3: switching to catalog B invalidates preview_cache; id_main now returns not found
+    handle
+        .open(&CatalogOpenRequest {
+            catalog_path: cat_b.display().to_string(),
+            catalog_id: None,
+            hub_uri: None,
+            pg_password_env: None,
+            ignore_locks: false,
+            rebuild_cache: false,
+        })
+        .unwrap();
+    assert!(
+        handle
+            .render_encoded_preview_for_stream(&main_hex, PreviewTier::ScreenPreview1280, 0, None)
+            .is_err()
+    );
+}

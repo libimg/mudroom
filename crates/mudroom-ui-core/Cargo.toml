@@ -8,6 +8,7 @@ rust-version = "1.93"
 description = "Pure-Rust wasm32-clean view-model, live plan preview, and async backend trait for Mudroom UI"
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 libimg-codec = { workspace = true, features = ["jpeg_encode", "webp"] }
 libimg-core.workspace = true

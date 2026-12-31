@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,11 +10,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use libimg_codec::{
-    JpegScale, JpegScaledDecodeOptions, MetadataProbeOptions, decode_auto, decode_jpeg_scaled,
-    encode_png, probe_container_metadata_bytes,
+    JpegEncodeOptions, JpegScale, JpegScaledDecodeOptions, MetadataProbeOptions, PreflightedBytes,
+    decode_auto, decode_jpeg_scaled, embed_jpeg_icc, encode_jpeg_with_options, encode_png,
+    probe_container_metadata_bytes,
 };
 use libimg_core::{
-    BitDepth, ChannelLayout, ImageSpec, ImgResult, PixelFormat, ResourceBudget, SampleType,
+    BitDepth, ChannelLayout, Cicp, ColorInfo, ImageSpec, ImgResult, Orientation, PixelFormat,
+    Primaries, ResourceBudget, SampleType,
 };
 use libimg_io::{ByteSink, ByteSource, CancellationToken, SlabPoolStats};
 use mudroom_catalog::{
@@ -56,7 +58,7 @@ use crate::media::{
     AssetDetailSnapshot, CachedPreviewEntry, MediaExifPill, MediaPreviewCache, MediaPreviewImage,
     MediaPreviewStatus, PreviewTier, color_space_label, decode_preview_bytes_with_libimg,
     decoded_image_to_rgba8, downscale_rgba8, extract_embedded_jpeg_from_bytes,
-    icc_looks_like_display_p3,
+    extract_jpeg_app1_ifd1_thumb, looks_like_lossless_sof3,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -124,13 +126,17 @@ impl JobCancelHandle {
     }
 }
 
-/// Cached opened catalog state + disposable SQLite FTS5 index for fast repeat searches.
+const DEFAULT_MEDIA_STREAM_ID: &str = "__default";
+const MAX_MEDIA_STREAMS: usize = 256;
+
+/// Cached opened catalog state + disposable SQLite FTS5 index + catalog-scoped preview cache.
 struct CachedCatalog {
     key: String,
     state: CatalogState,
     assets_by_id: HashMap<AssetId, Asset>,
     store: SqliteCatalogStore,
     checkout_status: Option<CatalogCheckoutUiStatus>,
+    preview_cache: Mutex<MediaPreviewCache>,
 }
 
 fn build_assets_index(state: &CatalogState) -> HashMap<AssetId, Asset> {
@@ -146,8 +152,7 @@ fn build_assets_index(state: &CatalogState) -> HashMap<AssetId, Asset> {
 #[derive(Clone)]
 pub struct CatalogEngineHandle {
     cache: Arc<Mutex<Option<Arc<CachedCatalog>>>>,
-    preview_cache: Arc<Mutex<MediaPreviewCache>>,
-    latest_loupe_epoch: Arc<AtomicU64>,
+    stream_epochs: Arc<Mutex<HashMap<String, u64>>>,
     cloud: CloudConfig,
     nas: NasConfig,
 }
@@ -165,8 +170,7 @@ pub struct LocalBackend {
     open_source: SourceOpener,
     open_dest: DestOpener,
     catalog_cache: Arc<Mutex<Option<Arc<CachedCatalog>>>>,
-    preview_cache: Arc<Mutex<MediaPreviewCache>>,
-    latest_loupe_epoch: Arc<AtomicU64>,
+    stream_epochs: Arc<Mutex<HashMap<String, u64>>>,
     cloud: CloudConfig,
     nas: NasConfig,
     repaint_cb: RepaintCallback,
@@ -197,8 +201,7 @@ impl LocalBackend {
             open_source,
             open_dest,
             catalog_cache: Arc::new(Mutex::new(None)),
-            preview_cache: Arc::new(Mutex::new(MediaPreviewCache::default())),
-            latest_loupe_epoch: Arc::new(AtomicU64::new(0)),
+            stream_epochs: Arc::new(Mutex::new(HashMap::new())),
             cloud: CloudConfig::default(),
             nas: NasConfig::default(),
             repaint_cb: Arc::new(Mutex::new(None)),
@@ -215,8 +218,7 @@ impl LocalBackend {
     pub fn catalog_handle(&self) -> CatalogEngineHandle {
         CatalogEngineHandle {
             cache: Arc::clone(&self.catalog_cache),
-            preview_cache: Arc::clone(&self.preview_cache),
-            latest_loupe_epoch: Arc::clone(&self.latest_loupe_epoch),
+            stream_epochs: Arc::clone(&self.stream_epochs),
             cloud: self.cloud.clone(),
             nas: self.nas.clone(),
         }
@@ -481,14 +483,13 @@ impl TransportUiBackend for LocalBackend {
         if clean_id.is_empty() {
             return Err("asset_id is required".to_owned());
         }
-        if frame_epoch > 0 {
-            self.latest_loupe_epoch
-                .fetch_max(frame_epoch, Ordering::AcqRel);
+        let handle = self.catalog_handle();
+        if frame_epoch > 0 && AssetId::from_hex(clean_id).is_ok() {
+            handle.cancel_media_before_epoch(frame_epoch);
         }
         self.next_id += 1;
         let job_id = self.next_id;
         let tx = self.tx.clone();
-        let handle = self.catalog_handle();
         let repaint = Arc::clone(&self.repaint_cb);
         let id_owned = clean_id.to_owned();
         thread::spawn(move || {
@@ -538,8 +539,8 @@ impl TransportUiBackend for LocalBackend {
     }
 
     fn cancel_media_before_epoch(&mut self, min_frame_epoch: u64) {
-        self.latest_loupe_epoch
-            .fetch_max(min_frame_epoch, Ordering::AcqRel);
+        self.catalog_handle()
+            .cancel_media_before_epoch(min_frame_epoch);
     }
 }
 
@@ -2197,11 +2198,16 @@ impl CatalogEngineHandle {
             assets_by_id,
             store,
             checkout_status,
+            preview_cache: Mutex::new(MediaPreviewCache::default()),
         });
         {
             let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             *guard = Some(Arc::clone(&entry));
         }
+        self.stream_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
 
         Ok((entry, backend, hits, facets))
     }
@@ -2586,8 +2592,13 @@ impl CatalogEngineHandle {
                 assets_by_id,
                 store: cache,
                 checkout_status: Some(ui_status.clone()),
+                preview_cache: Mutex::new(MediaPreviewCache::default()),
             }));
         }
+        self.stream_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
 
         Ok(CatalogSyncResponse {
             sync: sync_summary,
@@ -2597,85 +2608,118 @@ impl CatalogEngineHandle {
         })
     }
 
-    /// Returns `true` when `frame_epoch` belongs to an active loupe/compare stream and was superseded.
+    fn normalize_stream_key(stream_id: Option<&str>) -> String {
+        match stream_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.chars().take(64).collect(),
+            None => DEFAULT_MEDIA_STREAM_ID.to_owned(),
+        }
+    }
+
+    /// Returns `true` when `frame_epoch` belongs to `stream_id` (or default stream) and was superseded.
+    pub fn is_epoch_superseded_for_stream(
+        &self,
+        frame_epoch: u64,
+        stream_id: Option<&str>,
+    ) -> bool {
+        if frame_epoch == 0 {
+            return false;
+        }
+        let key = Self::normalize_stream_key(stream_id);
+        let guard = self.stream_epochs.lock().unwrap_or_else(|p| p.into_inner());
+        guard.get(&key).is_some_and(|&latest| frame_epoch < latest)
+    }
+
+    /// Returns `true` when `frame_epoch` belongs to the default loupe/compare stream and was superseded.
     pub fn is_epoch_superseded(&self, frame_epoch: u64) -> bool {
-        frame_epoch > 0 && frame_epoch < self.latest_loupe_epoch.load(Ordering::Acquire)
+        self.is_epoch_superseded_for_stream(frame_epoch, None)
     }
 
-    /// Advances the minimum non-superseded loupe/compare `frame_epoch`.
+    /// Advances the minimum non-superseded `frame_epoch` for `stream_id` (or default stream).
+    pub fn cancel_media_before_epoch_for_stream(
+        &self,
+        min_frame_epoch: u64,
+        stream_id: Option<&str>,
+    ) {
+        if min_frame_epoch == 0 {
+            return;
+        }
+        let key = Self::normalize_stream_key(stream_id);
+        let mut guard = self.stream_epochs.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.contains_key(&key) && guard.len() >= MAX_MEDIA_STREAMS {
+            if let Some(evict_key) = guard
+                .keys()
+                .find(|k| k.as_str() != DEFAULT_MEDIA_STREAM_ID)
+                .cloned()
+            {
+                guard.remove(&evict_key);
+            } else {
+                guard.clear();
+            }
+        }
+        let entry = guard.entry(key).or_insert(0);
+        *entry = (*entry).max(min_frame_epoch);
+    }
+
+    /// Advances the minimum non-superseded default loupe/compare `frame_epoch`.
     pub fn cancel_media_before_epoch(&self, min_frame_epoch: u64) {
-        self.latest_loupe_epoch
-            .fetch_max(min_frame_epoch, Ordering::AcqRel);
+        self.cancel_media_before_epoch_for_stream(min_frame_epoch, None);
     }
 
-    /// Resolves and caches an encoded preview (`image/jpeg` or `image/png`) for `(asset_id, tier)`.
-    pub fn render_encoded_preview(
+    /// Resolves and caches an encoded preview (`image/jpeg` or `image/png`) for `(asset_id, tier)`
+    /// scoped to the loaded catalog and optional `stream_id`.
+    pub fn render_encoded_preview_for_stream(
         &self,
         asset_id: &str,
         tier: PreviewTier,
         frame_epoch: u64,
+        stream_id: Option<&str>,
     ) -> Result<MediaEncodedOutcome, String> {
-        if frame_epoch > 0 {
-            self.latest_loupe_epoch
-                .fetch_max(frame_epoch, Ordering::AcqRel);
-        }
-        if self.is_epoch_superseded(frame_epoch) {
-            return Ok(MediaEncodedOutcome::Superseded);
-        }
-
-        if let Some(cached) = self
-            .preview_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(asset_id, tier)
-        {
-            if self.is_epoch_superseded(frame_epoch) {
-                return Ok(MediaEncodedOutcome::Superseded);
-            }
-            return Ok(MediaEncodedOutcome::Hit(cached));
-        }
-
         let catalog = {
             let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             guard.as_ref().cloned()
         }
         .ok_or_else(|| "no catalog is currently loaded".to_owned())?;
 
-        let parsed_id = AssetId::from_hex(asset_id)
+        let parsed_id = AssetId::from_hex(asset_id.trim())
             .map_err(|_| format!("invalid asset_id '{asset_id}' (expected 64-hex blake3)"))?;
+        let canonical_id = parsed_id.to_hex();
         let asset = catalog
             .assets_by_id
             .get(&parsed_id)
             .cloned()
             .ok_or_else(|| format!("asset '{asset_id}' not found in loaded catalog"))?;
 
-        let resolved = resolve_asset_preview_sources(&asset);
-        let candidates: Vec<(PathBuf, bool, &'static str)> = match tier {
-            PreviewTier::EmbeddedThumb => resolved
-                .originals
-                .into_iter()
-                .map(|p| (p, false, "Original"))
-                .chain(
-                    resolved
-                        .surrogates
-                        .into_iter()
-                        .map(|p| (p, true, "SmartPreview")),
-                )
-                .collect(),
-            PreviewTier::ScreenPreview1280 | PreviewTier::HighRes2560 | PreviewTier::FullDecode => {
-                resolved
-                    .originals
-                    .into_iter()
-                    .map(|p| (p, false, "Original"))
-                    .chain(
-                        resolved
-                            .surrogates
-                            .into_iter()
-                            .map(|p| (p, true, "SmartPreview")),
-                    )
-                    .collect()
+        if frame_epoch > 0 {
+            self.cancel_media_before_epoch_for_stream(frame_epoch, stream_id);
+        }
+        if self.is_epoch_superseded_for_stream(frame_epoch, stream_id) {
+            return Ok(MediaEncodedOutcome::Superseded);
+        }
+
+        if let Some(cached) = catalog
+            .preview_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&canonical_id, tier)
+        {
+            if self.is_epoch_superseded_for_stream(frame_epoch, stream_id) {
+                return Ok(MediaEncodedOutcome::Superseded);
             }
-        };
+            return Ok(MediaEncodedOutcome::Hit(cached));
+        }
+
+        let resolved = resolve_asset_preview_sources(&asset);
+        let candidates: Vec<(PathBuf, bool, &'static str)> = resolved
+            .originals
+            .into_iter()
+            .map(|(p, label)| (p, false, label))
+            .chain(
+                resolved
+                    .surrogates
+                    .into_iter()
+                    .map(|(p, label)| (p, true, label)),
+            )
+            .collect();
 
         if candidates.is_empty() {
             let locs = resolved.offline_locations;
@@ -2692,24 +2736,25 @@ impl CatalogEngineHandle {
 
         let mut last_err = None;
         for (path, from_surrogate, source_label) in candidates {
-            if self.is_epoch_superseded(frame_epoch) {
+            if self.is_epoch_superseded_for_stream(frame_epoch, stream_id) {
                 return Ok(MediaEncodedOutcome::Superseded);
             }
             match build_cached_preview_from_file(
                 &path,
-                asset_id,
+                &canonical_id,
                 tier,
                 from_surrogate,
                 Some(source_label.to_owned()),
             ) {
                 Ok(entry) => {
-                    if self.is_epoch_superseded(frame_epoch) {
+                    if self.is_epoch_superseded_for_stream(frame_epoch, stream_id) {
                         return Ok(MediaEncodedOutcome::Superseded);
                     }
-                    self.preview_cache
+                    catalog
+                        .preview_cache
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .insert(asset_id.to_owned(), tier, entry.clone());
+                        .insert(canonical_id, tier, entry.clone());
                     return Ok(MediaEncodedOutcome::Hit(entry));
                 }
                 Err(e) => {
@@ -2719,6 +2764,17 @@ impl CatalogEngineHandle {
         }
 
         Err(last_err.unwrap_or_else(|| format!("unable to decode preview for '{asset_id}'")))
+    }
+
+    /// Resolves and caches an encoded preview (`image/jpeg` or `image/png`) for `(asset_id, tier)`
+    /// on the default stream.
+    pub fn render_encoded_preview(
+        &self,
+        asset_id: &str,
+        tier: PreviewTier,
+        frame_epoch: u64,
+    ) -> Result<MediaEncodedOutcome, String> {
+        self.render_encoded_preview_for_stream(asset_id, tier, frame_epoch, None)
     }
 
     /// Resolves and decodes RGBA8 pixels + histogram for native UI consumption.
@@ -2817,51 +2873,67 @@ impl CatalogEngineHandle {
             ..Default::default()
         };
 
-        if let Some(path) = resolved
+        if let Some((path, _)) = resolved
             .originals
             .first()
             .or_else(|| resolved.surrogates.first())
             && let Ok(prefix) = read_bounded_file_prefix(path, 256 * 1024)
-            && let Ok(meta) = probe_container_metadata_bytes(
+        {
+            let detail_budget = ResourceBudget {
+                max_live_bytes: 64 * 1024 * 1024,
+                max_total_bytes: 128 * 1024 * 1024,
+                max_pixels: 100_000_000,
+                ..ResourceBudget::default()
+            };
+            if let Ok(preflight) = PreflightedBytes::check(&prefix, &detail_budget) {
+                let rep = preflight.report();
+                if let (Some(w), Some(h)) = (rep.width, rep.height)
+                    && w > 0
+                    && h > 0
+                {
+                    exif.dimensions = Some((w, h));
+                }
+            }
+            if let Ok(meta) = probe_container_metadata_bytes(
                 &prefix,
                 MetadataProbeOptions {
                     exif: true,
                     icc: true,
                     xmp: false,
                 },
-                &ResourceBudget::default(),
-            )
-        {
-            if let Some(icc) = meta.icc_profile.as_deref() {
-                exif.color_space = Some(if icc_looks_like_display_p3(icc) {
-                    "Display P3".to_owned()
-                } else {
-                    "ICC".to_owned()
-                });
-            } else if meta.primaries == Some(libimg_core::Primaries::DisplayP3) {
-                exif.color_space = Some("Display P3".to_owned());
-            } else {
-                exif.color_space = Some("sRGB".to_owned());
-            }
-            if let Some(ex) = meta.exif {
-                if exif.camera.is_none() {
-                    exif.camera = match (ex.make, ex.model) {
-                        (Some(mk), Some(md)) if !md.starts_with(&mk) => Some(format!("{mk} {md}")),
-                        (_, Some(md)) => Some(md),
-                        (Some(mk), None) => Some(mk),
-                        (None, None) => None,
-                    };
+                &detail_budget,
+            ) {
+                let mut color = ColorInfo::srgb();
+                if let Some(p) = meta.primaries {
+                    color.primaries = p;
                 }
-                if exif.lens.is_none() {
-                    exif.lens = ex.lens_model;
+                color.cicp = meta.cicp;
+                if let Some(icc) = meta.icc_profile.as_deref() {
+                    color.icc_profile = Some(Arc::from(icc));
                 }
-                if exif.capture_time.is_none() {
-                    exif.capture_time = ex.capture_time;
+                exif.color_space = Some(color_space_label(&color));
+                if let Some(ex) = meta.exif {
+                    if exif.camera.is_none() {
+                        exif.camera = match (ex.make, ex.model) {
+                            (Some(mk), Some(md)) if !md.starts_with(&mk) => {
+                                Some(format!("{mk} {md}"))
+                            }
+                            (_, Some(md)) => Some(md),
+                            (Some(mk), None) => Some(mk),
+                            (None, None) => None,
+                        };
+                    }
+                    if exif.lens.is_none() {
+                        exif.lens = ex.lens_model;
+                    }
+                    if exif.capture_time.is_none() {
+                        exif.capture_time = ex.capture_time;
+                    }
+                    exif.iso = ex.iso;
+                    exif.shutter_speed = ex.exposure_time;
+                    exif.aperture = ex.aperture_f_number.map(|f| format!("f/{f:.1}"));
+                    exif.focal_length = ex.focal_length_mm.map(|mm| format!("{mm:.0} mm"));
                 }
-                exif.iso = ex.iso;
-                exif.shutter_speed = ex.exposure_time;
-                exif.aperture = ex.aperture_f_number.map(|f| format!("f/{f:.1}"));
-                exif.focal_length = ex.focal_length_mm.map(|mm| format!("{mm:.0} mm"));
             }
         }
 
@@ -2888,8 +2960,8 @@ pub enum MediaEncodedOutcome {
 }
 
 struct ResolvedPreviewSources {
-    originals: Vec<PathBuf>,
-    surrogates: Vec<PathBuf>,
+    originals: Vec<(PathBuf, &'static str)>,
+    surrogates: Vec<(PathBuf, &'static str)>,
     offline_locations: Vec<String>,
 }
 
@@ -2916,10 +2988,19 @@ fn resolve_asset_preview_sources(asset: &Asset) -> ResolvedPreviewSources {
             && let Some(path) = local_path_from_binding(loc)
             && path.is_file()
         {
-            if loc.role.is_preview_tier() {
-                surrogates.push(path);
-            } else {
-                originals.push(path);
+            match loc.role {
+                mudroom_catalog::LocationRole::SmartPreview => {
+                    surrogates.push((path, "SmartPreview"));
+                }
+                mudroom_catalog::LocationRole::PreviewCache => {
+                    surrogates.push((path, "PreviewCache"));
+                }
+                mudroom_catalog::LocationRole::Original => {
+                    originals.push((path, "Original"));
+                }
+                mudroom_catalog::LocationRole::BackupCopy => {
+                    originals.push((path, "BackupCopy"));
+                }
             }
         } else {
             offline_locations.push(label);
@@ -2978,6 +3059,82 @@ pub fn decode_preview_from_file(
     Ok(img)
 }
 
+fn preview_budget_for_tier(tier: PreviewTier) -> ResourceBudget {
+    match tier {
+        PreviewTier::EmbeddedThumb => ResourceBudget {
+            max_live_bytes: 32 * 1024 * 1024,
+            max_total_bytes: 64 * 1024 * 1024,
+            max_pixels: 25_000_000,
+            ..ResourceBudget::default()
+        },
+        PreviewTier::ScreenPreview1280 | PreviewTier::HighRes2560 | PreviewTier::FullDecode => {
+            ResourceBudget {
+                max_live_bytes: 128 * 1024 * 1024,
+                max_total_bytes: 256 * 1024 * 1024,
+                max_pixels: 100_000_000,
+                ..ResourceBudget::default()
+            }
+        }
+    }
+}
+
+fn oriented_dims(w: u32, h: u32, orientation: Option<Orientation>) -> (u32, u32) {
+    match orientation {
+        Some(
+            Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Transpose
+            | Orientation::Transverse,
+        ) => (h, w),
+        _ => (w, h),
+    }
+}
+
+struct ProbedJpegHeader {
+    width: u32,
+    height: u32,
+    color_space: String,
+    icc_profile: Option<Vec<u8>>,
+}
+
+fn probe_jpeg_header_info(jpg: &[u8], budget: &ResourceBudget) -> Result<ProbedJpegHeader, String> {
+    let preflight = PreflightedBytes::check(jpg, budget).map_err(|e| e.to_string())?;
+    let rep = preflight.report();
+    let mut color = ColorInfo::srgb();
+    let mut orientation = None;
+    if let Ok(meta) = probe_container_metadata_bytes(
+        jpg,
+        MetadataProbeOptions {
+            exif: true,
+            icc: true,
+            xmp: false,
+        },
+        budget,
+    ) {
+        if let Some(p) = meta.primaries {
+            color.primaries = p;
+        }
+        color.cicp = meta.cicp;
+        if let Some(icc) = meta.icc_profile {
+            color.icc_profile = Some(Arc::from(icc));
+        }
+        orientation = meta.exif.and_then(|e| e.orientation);
+    }
+    let (raw_w, raw_h) = match (rep.width, rep.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        _ => return Err("preflight returned empty dimensions".to_owned()),
+    };
+    let (width, height) = oriented_dims(raw_w, raw_h, orientation);
+    let color_space = color_space_label(&color);
+    let icc_profile = color.icc_profile.as_deref().map(|b| b.to_vec());
+    Ok(ProbedJpegHeader {
+        width,
+        height,
+        color_space,
+        icc_profile,
+    })
+}
+
 fn build_cached_preview_from_file(
     path: &Path,
     asset_id: &str,
@@ -2989,28 +3146,37 @@ fn build_cached_preview_from_file(
     const FULL_READ_CAP_BYTES: usize = 64 * 1024 * 1024;
 
     let meta = fs::metadata(path).map_err(|e| format!("stat '{}': {e}", path.display()))?;
-    let file_len = meta.len() as usize;
-    let max_read = match tier {
-        PreviewTier::EmbeddedThumb => TIER0_PREFIX_BYTES,
-        PreviewTier::ScreenPreview1280 | PreviewTier::HighRes2560 | PreviewTier::FullDecode => {
-            FULL_READ_CAP_BYTES
-        }
+    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    let prefer_largest = !matches!(tier, PreviewTier::EmbeddedThumb);
+    let initial_cap = if tier == PreviewTier::EmbeddedThumb {
+        TIER0_PREFIX_BYTES
+    } else {
+        FULL_READ_CAP_BYTES
     };
-    let mut raw = read_bounded_file_prefix(path, max_read)?;
+    let mut raw = read_bounded_file_prefix(path, initial_cap)?;
+    let budget = preview_budget_for_tier(tier);
 
-    // If Tier 0 read a bounded prefix of a large TIFF/RAW file and the embedded IFD JPEG
-    // sits past `TIER0_PREFIX_BYTES`, follow the TIFF IFD pointer directly on disk.
-    if tier == PreviewTier::EmbeddedThumb
-        && file_len > raw.len()
-        && extract_embedded_jpeg_from_bytes(&raw, false).is_none()
-        && let Some(ext_jpg) = read_tiff_embedded_jpeg_via_seek(path, &raw, false)
-    {
-        raw = ext_jpg;
+    // If the file exceeded the initial read cap (either 4 MiB Tier-0 prefix or > 64 MiB RAW),
+    // try following TIFF IFD/SubIFD pointers on disk first; for Tier-0 non-RAW files <= 64 MiB
+    // with no embedded JPEG, expand read up to FULL_READ_CAP_BYTES instead of passing a truncated stream.
+    if file_len > raw.len() {
+        let has_inline_embed = extract_embedded_jpeg_from_bytes(&raw, prefer_largest).is_some();
+        if !has_inline_embed {
+            if let Some(ext_jpg) = read_tiff_embedded_jpeg_via_seek(path, &raw, prefer_largest) {
+                raw = ext_jpg;
+            } else if tier == PreviewTier::EmbeddedThumb && file_len <= FULL_READ_CAP_BYTES {
+                raw = read_bounded_file_prefix(path, FULL_READ_CAP_BYTES)?;
+            } else if file_len > FULL_READ_CAP_BYTES {
+                return Err(format!(
+                    "file '{}' ({} bytes) exceeds 64 MiB preview cap with no embedded preview",
+                    path.display(),
+                    file_len
+                ));
+            }
+        }
     }
 
-    let prefer_largest = !matches!(tier, PreviewTier::EmbeddedThumb);
-    let embedded = extract_embedded_jpeg_from_bytes(&raw, prefer_largest);
-    let budget = ResourceBudget::default();
+    let is_plain_jpeg = raw.starts_with(&[0xFF, 0xD8, 0xFF]);
 
     let EncodedPreviewPart {
         encoded_bytes,
@@ -3019,91 +3185,83 @@ fn build_cached_preview_from_file(
         height,
         color_space,
         icc_profile,
-    } = if let Some(jpg_slice) = embedded.filter(|s| {
-        // For Tier 0 always prefer embedded JPEG; for Tier 1/2 use embedded JPEG when source is not a plain JPEG/PNG.
-        tier == PreviewTier::EmbeddedThumb
-            || !raw.starts_with(&[0xFF, 0xD8, 0xFF])
-            || s.len() > 32 * 1024
-    }) {
-        if tier == PreviewTier::EmbeddedThumb && jpg_slice.len() <= 256 * 1024 {
-            let decoded = decode_jpeg_scaled(
-                jpg_slice,
-                JpegScaledDecodeOptions {
-                    scale: JpegScale::Full,
-                    apply_orientation: true,
-                },
-                &budget,
-            )
-            .map_err(|e| e.to_string())?;
-            let cs = color_space_label(&decoded.spec.color);
-            let icc = decoded
-                .spec
-                .color
-                .icc_profile
-                .as_deref()
-                .map(|b| b.to_vec());
+    } = if is_plain_jpeg {
+        if tier == PreviewTier::EmbeddedThumb
+            && let Some(thumb) = extract_jpeg_app1_ifd1_thumb(&raw)
+            && let Ok(hdr) = probe_jpeg_header_info(thumb, &budget)
+        {
             EncodedPreviewPart {
-                encoded_bytes: jpg_slice.to_vec(),
+                encoded_bytes: thumb.to_vec(),
                 content_type: "image/jpeg",
-                width: decoded.spec.width,
-                height: decoded.spec.height,
-                color_space: cs,
-                icc_profile: icc,
+                width: hdr.width,
+                height: hdr.height,
+                color_space: hdr.color_space,
+                icc_profile: hdr.icc_profile,
             }
-        } else {
-            encode_scaled_jpeg_slice(jpg_slice, tier, &budget)?
-        }
-    } else if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        if tier == PreviewTier::FullDecode && raw.len() <= 16 * 1024 * 1024 {
-            let decoded = decode_jpeg_scaled(
-                &raw,
-                JpegScaledDecodeOptions {
-                    scale: JpegScale::Full,
-                    apply_orientation: true,
-                },
-                &budget,
-            )
-            .map_err(|e| e.to_string())?;
-            let cs = color_space_label(&decoded.spec.color);
-            let icc = decoded
-                .spec
-                .color
-                .icc_profile
-                .as_deref()
-                .map(|b| b.to_vec());
+        } else if let Ok(hdr) = probe_jpeg_header_info(&raw, &budget)
+            && (tier == PreviewTier::FullDecode
+                || tier
+                    .max_edge()
+                    .is_none_or(|edge| hdr.width.max(hdr.height) <= edge))
+            && raw.len() <= 16 * 1024 * 1024
+        {
             EncodedPreviewPart {
                 encoded_bytes: raw,
                 content_type: "image/jpeg",
-                width: decoded.spec.width,
-                height: decoded.spec.height,
-                color_space: cs,
-                icc_profile: icc,
+                width: hdr.width,
+                height: hdr.height,
+                color_space: hdr.color_space,
+                icc_profile: hdr.icc_profile,
             }
         } else {
             encode_scaled_jpeg_slice(&raw, tier, &budget)?
         }
+    } else if tier == PreviewTier::FullDecode {
+        // FullDecode on non-JPEG: try full decode first (PNG/WebP/TIFF), then embedded JPEG for RAW.
+        match decode_auto_for_tier(&raw, None, &budget) {
+            Ok(part) => part,
+            Err(main_err) => {
+                if let Some(jpg_slice) = extract_embedded_jpeg_from_bytes(&raw, true) {
+                    encode_scaled_jpeg_slice(jpg_slice, tier, &budget).map_err(|_| main_err)?
+                } else {
+                    return Err(main_err);
+                }
+            }
+        }
+    } else if tier == PreviewTier::EmbeddedThumb {
+        if let Some(jpg_slice) = extract_embedded_jpeg_from_bytes(&raw, false)
+            && let Ok(part) = try_embedded_jpeg_for_tier(jpg_slice, tier, &budget)
+        {
+            part
+        } else {
+            decode_auto_for_tier(&raw, tier.max_edge(), &budget)?
+        }
     } else {
-        let (_, decoded) = decode_auto(&raw, &budget).map_err(|e| e.to_string())?;
-        let color_info = decoded.spec.color.clone();
-        let cs = color_space_label(&color_info);
-        let icc = color_info.icc_profile.as_deref().map(|b| b.to_vec());
-        let (w, h, rgba) = decoded_image_to_rgba8(&decoded)?;
-        let (sw, sh, srgba) = match tier.max_edge() {
-            Some(edge) => downscale_rgba8(w, h, rgba, edge),
-            None => (w, h, rgba),
-        };
-        let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::U8, BitDepth::B8, false)
-            .map_err(|e| e.to_string())?;
-        let mut spec = ImageSpec::new(sw, sh, fmt).map_err(|e| e.to_string())?;
-        spec.color = color_info;
-        let png = encode_png(&spec, &srgba).map_err(|e| e.to_string())?;
-        EncodedPreviewPart {
-            encoded_bytes: png,
-            content_type: "image/png",
-            width: sw,
-            height: sh,
-            color_space: cs,
-            icc_profile: icc,
+        // ScreenPreview1280 / HighRes2560 on non-JPEG:
+        // If there's an embedded JPEG whose resolution satisfies the tier (or main decode fails, e.g. RAW),
+        // prefer the scaled embedded JPEG; otherwise decode & resize the main raster image (PNG/WebP/TIFF).
+        let target_edge = tier.max_edge().unwrap_or(2560);
+        let embedded = extract_embedded_jpeg_from_bytes(&raw, true);
+        let embedded_large_enough = embedded.is_some_and(|jpg| {
+            probe_jpeg_header_info(jpg, &budget)
+                .is_ok_and(|hdr| hdr.width.max(hdr.height) >= target_edge / 2)
+        });
+        if embedded_large_enough && let Some(jpg_slice) = embedded {
+            match encode_scaled_jpeg_slice(jpg_slice, tier, &budget) {
+                Ok(part) => part,
+                Err(_) => decode_auto_for_tier(&raw, tier.max_edge(), &budget)?,
+            }
+        } else {
+            match decode_auto_for_tier(&raw, tier.max_edge(), &budget) {
+                Ok(part) => part,
+                Err(main_err) => {
+                    if let Some(jpg_slice) = embedded {
+                        encode_scaled_jpeg_slice(jpg_slice, tier, &budget).map_err(|_| main_err)?
+                    } else {
+                        return Err(main_err);
+                    }
+                }
+            }
         }
     };
 
@@ -3129,6 +3287,56 @@ fn build_cached_preview_from_file(
     })
 }
 
+fn try_embedded_jpeg_for_tier(
+    jpg_slice: &[u8],
+    tier: PreviewTier,
+    budget: &ResourceBudget,
+) -> Result<EncodedPreviewPart, String> {
+    if tier == PreviewTier::EmbeddedThumb
+        && jpg_slice.len() <= 256 * 1024
+        && let Ok(hdr) = probe_jpeg_header_info(jpg_slice, budget)
+    {
+        return Ok(EncodedPreviewPart {
+            encoded_bytes: jpg_slice.to_vec(),
+            content_type: "image/jpeg",
+            width: hdr.width,
+            height: hdr.height,
+            color_space: hdr.color_space,
+            icc_profile: hdr.icc_profile,
+        });
+    }
+    encode_scaled_jpeg_slice(jpg_slice, tier, budget)
+}
+
+fn decode_auto_for_tier(
+    raw: &[u8],
+    max_edge: Option<u32>,
+    budget: &ResourceBudget,
+) -> Result<EncodedPreviewPart, String> {
+    let (_, decoded) = decode_auto(raw, budget).map_err(|e| e.to_string())?;
+    let color_info = decoded.spec.color.clone();
+    let cs = color_space_label(&color_info);
+    let icc = color_info.icc_profile.as_deref().map(|b| b.to_vec());
+    let (w, h, rgba) = decoded_image_to_rgba8(&decoded)?;
+    let (sw, sh, srgba) = match max_edge {
+        Some(edge) => downscale_rgba8(w, h, rgba, edge),
+        None => (w, h, rgba),
+    };
+    let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::U8, BitDepth::B8, false)
+        .map_err(|e| e.to_string())?;
+    let mut spec = ImageSpec::new(sw, sh, fmt).map_err(|e| e.to_string())?;
+    spec.color = color_info;
+    let png = encode_png(&spec, &srgba).map_err(|e| e.to_string())?;
+    Ok(EncodedPreviewPart {
+        encoded_bytes: png,
+        content_type: "image/png",
+        width: sw,
+        height: sh,
+        color_space: cs,
+        icc_profile: icc,
+    })
+}
+
 struct EncodedPreviewPart {
     encoded_bytes: Vec<u8>,
     content_type: &'static str,
@@ -3138,15 +3346,32 @@ struct EncodedPreviewPart {
     icc_profile: Option<Vec<u8>>,
 }
 
+fn pick_jpeg_scale_for_edge(src_w: u32, src_h: u32, target_edge: u32) -> JpegScale {
+    let long_edge = src_w.max(src_h);
+    if long_edge >= target_edge.saturating_mul(8) {
+        JpegScale::Eighth
+    } else if long_edge >= target_edge.saturating_mul(4) {
+        JpegScale::Quarter
+    } else if long_edge >= target_edge.saturating_mul(2) {
+        JpegScale::Half
+    } else {
+        JpegScale::Full
+    }
+}
+
 fn encode_scaled_jpeg_slice(
     jpg: &[u8],
     tier: PreviewTier,
     budget: &ResourceBudget,
 ) -> Result<EncodedPreviewPart, String> {
-    let scale = match tier {
-        PreviewTier::EmbeddedThumb => JpegScale::Quarter,
-        PreviewTier::ScreenPreview1280 => JpegScale::Half,
-        PreviewTier::HighRes2560 | PreviewTier::FullDecode => JpegScale::Full,
+    let scale = match (
+        tier.max_edge(),
+        PreflightedBytes::check(jpg, budget)
+            .ok()
+            .and_then(|p| p.report().width.zip(p.report().height)),
+    ) {
+        (Some(edge), Some((w, h))) if w > 0 && h > 0 => pick_jpeg_scale_for_edge(w, h, edge),
+        _ => JpegScale::Full,
     };
     let decoded = decode_jpeg_scaled(
         jpg,
@@ -3178,11 +3403,24 @@ fn encode_scaled_jpeg_slice(
             },
             budget,
         )
-        && let Some(icc) = meta.icc_profile
     {
-        color_info.icc_profile = Some(Arc::from(icc));
+        if let Some(p) = meta.primaries {
+            color_info.primaries = p;
+        }
+        if color_info.cicp.is_none() {
+            color_info.cicp = meta.cicp;
+        }
+        if let Some(icc) = meta.icc_profile {
+            color_info.icc_profile = Some(Arc::from(icc));
+        }
     }
     let cs = color_space_label(&color_info);
+    if cs == "Display P3" {
+        color_info.primaries = Primaries::DisplayP3;
+        if color_info.cicp.is_none() {
+            color_info.cicp = Some(Cicp::DISPLAY_P3);
+        }
+    }
     let icc = color_info.icc_profile.as_deref().map(|b| b.to_vec());
     let (w, h, rgba) = decoded_image_to_rgba8(&decoded)?;
     let (sw, sh, srgba) = match tier.max_edge() {
@@ -3193,10 +3431,17 @@ fn encode_scaled_jpeg_slice(
         .map_err(|e| e.to_string())?;
     let mut spec = ImageSpec::new(sw, sh, fmt).map_err(|e| e.to_string())?;
     spec.color = color_info;
-    let png = encode_png(&spec, &srgba).map_err(|e| e.to_string())?;
+    let opts = JpegEncodeOptions {
+        quality: 88,
+        ..JpegEncodeOptions::default()
+    };
+    let mut out_jpg = encode_jpeg_with_options(&spec, &srgba, opts).map_err(|e| e.to_string())?;
+    if let Some(profile) = spec.color.icc_profile.as_deref() {
+        out_jpg = embed_jpeg_icc(&out_jpg, profile, budget).map_err(|e| e.to_string())?;
+    }
     Ok(EncodedPreviewPart {
-        encoded_bytes: png,
-        content_type: "image/png",
+        encoded_bytes: out_jpg,
+        content_type: "image/jpeg",
         width: sw,
         height: sh,
         color_space: cs,
@@ -3232,49 +3477,118 @@ fn read_tiff_embedded_jpeg_via_seek(
         }
     };
     let magic = read_u16(&header_prefix[2..4]);
-    if magic != 42 && magic != 0x4F52 {
+    if !matches!(magic, 42 | 0x4F52 | 0x0055) {
         return None;
     }
-    let ifd0 = read_u32(&header_prefix[4..8]) as usize;
-    if ifd0 + 2 > header_prefix.len() {
-        return None;
-    }
-    let n_entries = read_u16(&header_prefix[ifd0..ifd0 + 2]) as usize;
-    if n_entries == 0 || n_entries > 256 || ifd0 + 2 + n_entries * 12 > header_prefix.len() {
-        return None;
-    }
-    let mut off_opt = None;
-    let mut len_opt = None;
-    for i in 0..n_entries {
-        let entry = &header_prefix[ifd0 + 2 + i * 12..ifd0 + 2 + (i + 1) * 12];
-        let tag = read_u16(&entry[0..2]);
-        let ty = read_u16(&entry[2..4]);
-        let cnt = read_u32(&entry[4..8]);
-        if cnt == 1 && matches!(ty, 3 | 4) {
-            let val = if ty == 3 {
-                read_u16(&entry[8..10]) as u64
+    let ifd0 = read_u32(&header_prefix[4..8]) as u64;
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+
+    let read_at = |f: &mut File, off: u64, len: usize| -> Option<Vec<u8>> {
+        if off.saturating_add(len as u64) > file_len {
+            return None;
+        }
+        f.seek(SeekFrom::Start(off)).ok()?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut candidates: Vec<(u64, u64)> = Vec::new();
+    queue.push_back(ifd0);
+
+    let mut visited_ifds = 0usize;
+    while let Some(ifd_off) = queue.pop_front() {
+        if visited_ifds >= 32 || !visited.insert(ifd_off) {
+            continue;
+        }
+        visited_ifds += 1;
+        let cnt_bytes = match read_at(&mut file, ifd_off, 2) {
+            Some(b) => b,
+            None => continue,
+        };
+        let n_entries = read_u16(&cnt_bytes) as usize;
+        if n_entries == 0 || n_entries > 256 {
+            continue;
+        }
+        let table_len = n_entries * 12 + 4;
+        let table = match read_at(&mut file, ifd_off.saturating_add(2), table_len) {
+            Some(b) => b,
+            None => continue,
+        };
+
+        let mut jpg_off: Option<u64> = None;
+        let mut jpg_len: Option<u64> = None;
+        let mut strip_off: Option<u64> = None;
+        let mut strip_len: Option<u64> = None;
+        let mut compression: Option<u32> = None;
+
+        for i in 0..n_entries {
+            let entry = &table[i * 12..(i + 1) * 12];
+            let tag = read_u16(&entry[0..2]);
+            let ty = read_u16(&entry[2..4]);
+            let cnt = read_u32(&entry[4..8]);
+            let scalar = if cnt == 1 && matches!(ty, 3 | 4 | 13) {
+                Some(if ty == 3 {
+                    read_u16(&entry[8..10]) as u64
+                } else {
+                    read_u32(&entry[8..12]) as u64
+                })
             } else {
-                read_u32(&entry[8..12]) as u64
+                None
             };
             match tag {
-                0x0201 | 0x0111 => off_opt = Some(val),
-                0x0202 | 0x0117 => len_opt = Some(val),
+                0x0103 => compression = scalar.map(|v| v as u32),
+                0x0111 => strip_off = scalar,
+                0x0117 => strip_len = scalar,
+                0x0201 => jpg_off = scalar,
+                0x0202 => jpg_len = scalar,
+                0x014A | 0x8769 => {
+                    if let Some(sub) = scalar {
+                        queue.push_back(sub);
+                    } else if matches!(ty, 4 | 13) && (2..=16).contains(&cnt) {
+                        let arr_off = read_u32(&entry[8..12]) as u64;
+                        if let Some(raw_arr) = read_at(&mut file, arr_off, cnt as usize * 4) {
+                            for k in 0..cnt as usize {
+                                queue.push_back(read_u32(&raw_arr[k * 4..(k + 1) * 4]) as u64);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+        let next_ifd = read_u32(&table[n_entries * 12..n_entries * 12 + 4]) as u64;
+        if next_ifd > 0 {
+            queue.push_back(next_ifd);
+        }
+
+        if let (Some(off), Some(len)) = (jpg_off, jpg_len)
+            && (64..=16 * 1024 * 1024).contains(&len)
+        {
+            candidates.push((off, len));
+        }
+        if matches!(compression, None | Some(6 | 7))
+            && let (Some(off), Some(len)) = (strip_off, strip_len)
+            && (64..=16 * 1024 * 1024).contains(&len)
+        {
+            candidates.push((off, len));
+        }
     }
-    let _ = prefer_largest;
-    let (off, len) = (off_opt?, len_opt?);
-    if !(64..=16 * 1024 * 1024).contains(&len) {
-        return None;
+
+    candidates.sort_by_key(|&(_, len)| len);
+    if prefer_largest {
+        candidates.reverse();
     }
-    let mut file = File::open(path).ok()?;
-    file.seek(SeekFrom::Start(off)).ok()?;
-    let mut buf = vec![0u8; len as usize];
-    file.read_exact(&mut buf).ok()?;
-    if buf.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some(buf)
-    } else {
-        None
+    for (off, len) in candidates {
+        if let Some(buf) = read_at(&mut file, off, len as usize)
+            && buf.starts_with(&[0xFF, 0xD8, 0xFF])
+            && !looks_like_lossless_sof3(&buf)
+        {
+            return Some(buf);
+        }
     }
+    None
 }
