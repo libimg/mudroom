@@ -1615,25 +1615,33 @@ fn extract_tiff_embedded_jpeg(src: &[u8], prefer_largest: bool) -> Option<&[u8]>
     }
 }
 
+enum JpegEoiScan {
+    Found(usize),
+    NoEoiInTail,
+    InvalidMarker,
+}
+
 /// Walks JPEG marker segments through SOS (`0xDA`) before locating the outer `0xFF 0xD9` EOI,
 /// preventing nested APP1 EXIF IFD1 thumbnails from prematurely truncating the JPEG stream.
-fn find_jpeg_eoi_after_markers(buf: &[u8], start: usize) -> Option<usize> {
-    let mut pos = start.checked_add(2)?;
+fn find_jpeg_eoi_after_markers(buf: &[u8], start: usize) -> JpegEoiScan {
+    let Some(mut pos) = start.checked_add(2) else {
+        return JpegEoiScan::InvalidMarker;
+    };
     let mut segs = 0u32;
     while pos + 4 <= buf.len() && segs < 256 {
         if buf[pos] != 0xFF {
-            return None;
+            return JpegEoiScan::InvalidMarker;
         }
         while pos < buf.len() && buf[pos] == 0xFF {
             pos += 1;
         }
         if pos >= buf.len() {
-            return None;
+            return JpegEoiScan::InvalidMarker;
         }
         let marker = buf[pos];
         pos += 1;
         if marker == 0xD9 {
-            return Some(pos);
+            return JpegEoiScan::Found(pos);
         }
         if marker == 0xDA {
             // Reached SOS entropy-coded scan; find trailing EOI (skipping stuffed 0xFF 0x00 and RSTn).
@@ -1641,7 +1649,7 @@ fn find_jpeg_eoi_after_markers(buf: &[u8], start: usize) -> Option<usize> {
                 if buf[pos] == 0xFF {
                     let next = buf[pos + 1];
                     if next == 0xD9 {
-                        return Some(pos + 2);
+                        return JpegEoiScan::Found(pos + 2);
                     }
                     if next == 0x00 || (0xD0..=0xD7).contains(&next) || next == 0xFF {
                         pos += if next == 0xFF { 1 } else { 2 };
@@ -1652,22 +1660,22 @@ fn find_jpeg_eoi_after_markers(buf: &[u8], start: usize) -> Option<usize> {
                     pos += 1;
                 }
             }
-            return None;
+            return JpegEoiScan::NoEoiInTail;
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             continue;
         }
         if pos + 2 > buf.len() {
-            return None;
+            return JpegEoiScan::InvalidMarker;
         }
         let seg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
         if seg_len < 2 || pos + seg_len > buf.len() {
-            return None;
+            return JpegEoiScan::InvalidMarker;
         }
         pos += seg_len;
         segs += 1;
     }
-    None
+    JpegEoiScan::InvalidMarker
 }
 
 fn scan_bounded_jpeg_soi_eoi(src: &[u8], prefer_largest: bool) -> Option<&[u8]> {
@@ -1675,17 +1683,20 @@ fn scan_bounded_jpeg_soi_eoi(src: &[u8], prefer_largest: bool) -> Option<&[u8]> 
     let buf = &src[..scan_len];
     let mut candidates = Vec::new();
     let mut i = 0usize;
-    while i + 4 < buf.len() {
+    let mut attempts = 0usize;
+    while i + 4 < buf.len() && attempts < 32 {
         if buf[i] == 0xFF && buf[i + 1] == 0xD8 && buf[i + 2] == 0xFF {
-            let end_opt = find_jpeg_eoi_after_markers(buf, i);
-            if let Some(end) = end_opt {
-                let slice = &buf[i..end];
-                if slice.len() >= 128 && !looks_like_lossless_sof3(slice) {
-                    candidates.push(slice);
+            attempts += 1;
+            match find_jpeg_eoi_after_markers(buf, i) {
+                JpegEoiScan::Found(end) => {
+                    let slice = &buf[i..end];
+                    if slice.len() >= 128 && !looks_like_lossless_sof3(slice) {
+                        candidates.push(slice);
+                    }
+                    i = end;
                 }
-                i = end;
-            } else {
-                i += 2;
+                JpegEoiScan::NoEoiInTail => break,
+                JpegEoiScan::InvalidMarker => i += 2,
             }
         } else {
             i += 1;

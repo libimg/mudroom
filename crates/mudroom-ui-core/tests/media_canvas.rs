@@ -999,3 +999,114 @@ fn r1_regressions_stream_epochs_cache_invalidation_icc_scaling_and_embedded_jpeg
             .is_err()
     );
 }
+
+#[test]
+fn r2_regressions_26mp_jpeg_preflight_scale_and_dos_scan_bounds() {
+    // 1. P2.5: Repeated FF D8 FF DA without FF D9 terminates immediately without O(n^2) scan
+    let mut dos_buf = b"\x00\x00\x00\x18ftypcrx ".to_vec();
+    for _ in 0..256 {
+        dos_buf.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x11, 0x22]);
+    }
+    dos_buf.resize(512 * 1024, 0xAA);
+    assert!(extract_embedded_jpeg_from_bytes(&dos_buf, true).is_none());
+
+    // 2. P1.1: 26 MP (6240x4160 > 25 MP & > 32 MiB full-frame estimated_live) baseline JPEG
+    // without an EXIF IFD1 thumb renders at EmbeddedThumb via IDCT Eighth scaling and reports exif.dimensions.
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+
+    let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::U8, BitDepth::B8, false).unwrap();
+    let spec = ImageSpec::new(6240, 4160, fmt).unwrap();
+    let solid_rgba = vec![90u8; 6240 * 4160 * 4];
+    let jpg_26mp = encode_jpeg_with_options(
+        &spec,
+        &solid_rgba,
+        JpegEncodeOptions {
+            quality: 50,
+            ..JpegEncodeOptions::default()
+        },
+    )
+    .unwrap();
+    fs::write(media_dir.join("26mp.jpg"), &jpg_26mp).unwrap();
+
+    let actor = ActorId::parse("r2-actor").unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 1_700_000_000_000);
+    let mut state = CatalogState::new("r2-26mp").unwrap();
+    let id_26mp = AssetId::from_hex(&"66".repeat(32)).unwrap();
+    let uri = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+    let events = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_000),
+            CatalogOp::UpsertAsset {
+                asset_id: id_26mp,
+                byte_len: Some(jpg_26mp.len() as u64),
+                format: Some("JPG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_000_010),
+            CatalogOp::UpsertLocation {
+                asset_id: id_26mp,
+                binding: LocationBinding {
+                    endpoint_uri: uri,
+                    rel_path: RelPath::parse("26mp.jpg").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(jpg_26mp.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    state.apply_events(&events).unwrap();
+    let cat_dir = tmp.path().join("checkout");
+    CatalogCheckout::init(
+        &cat_dir,
+        CheckoutInitOptions {
+            cache_db_path: None,
+            catalog_id: state.catalog_id.clone(),
+            actor_id: actor,
+            mode: CheckoutMode::Offline,
+            hub_uri: None,
+            pg_password_env: None,
+            seeded_from_hub: false,
+            force: false,
+        },
+        &state,
+        &events,
+    )
+    .unwrap();
+
+    let backend = LocalBackend::new();
+    let handle = backend.catalog_handle();
+    handle
+        .open(&CatalogOpenRequest {
+            catalog_path: cat_dir.display().to_string(),
+            catalog_id: None,
+            hub_uri: None,
+            pg_password_env: None,
+            ignore_locks: false,
+            rebuild_cache: false,
+        })
+        .unwrap();
+
+    let hex_26mp = id_26mp.to_hex();
+    let MediaEncodedOutcome::Hit(thumb_hit) = handle
+        .render_encoded_preview_for_stream(&hex_26mp, PreviewTier::EmbeddedThumb, 1, Some("r2"))
+        .unwrap()
+    else {
+        panic!("expected 26 MP EmbeddedThumb hit");
+    };
+    let max_edge = PreviewTier::EmbeddedThumb.max_edge().unwrap();
+    assert!(thumb_hit.width <= max_edge);
+    assert!(thumb_hit.height <= max_edge);
+
+    let detail_26mp = handle.asset_detail(&hex_26mp).unwrap();
+    assert_eq!(detail_26mp.exif.dimensions, Some((6240, 4160)));
+}

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use libimg_codec::{
     JpegEncodeOptions, JpegScale, JpegScaledDecodeOptions, MetadataProbeOptions, PreflightedBytes,
-    decode_auto, decode_jpeg_scaled, embed_jpeg_icc, encode_jpeg_with_options, encode_png,
-    probe_container_metadata_bytes,
+    check_container_prefix_preflight, decode_auto, decode_jpeg_scaled, embed_jpeg_icc,
+    encode_jpeg_with_options, encode_png, probe_container_metadata_bytes,
 };
 use libimg_core::{
     BitDepth, ChannelLayout, Cicp, ColorInfo, ImageSpec, ImgResult, Orientation, PixelFormat,
@@ -484,9 +484,6 @@ impl TransportUiBackend for LocalBackend {
             return Err("asset_id is required".to_owned());
         }
         let handle = self.catalog_handle();
-        if frame_epoch > 0 && AssetId::from_hex(clean_id).is_ok() {
-            handle.cancel_media_before_epoch(frame_epoch);
-        }
         self.next_id += 1;
         let job_id = self.next_id;
         let tx = self.tx.clone();
@@ -2882,17 +2879,16 @@ impl CatalogEngineHandle {
             let detail_budget = ResourceBudget {
                 max_live_bytes: 64 * 1024 * 1024,
                 max_total_bytes: 128 * 1024 * 1024,
-                max_pixels: 100_000_000,
+                max_pixels: 150_000_000,
                 ..ResourceBudget::default()
             };
-            if let Ok(preflight) = PreflightedBytes::check(&prefix, &detail_budget) {
-                let rep = preflight.report();
-                if let (Some(w), Some(h)) = (rep.width, rep.height)
-                    && w > 0
-                    && h > 0
-                {
-                    exif.dimensions = Some((w, h));
-                }
+            let probe_budget = header_probe_budget(&detail_budget);
+            if let Ok(rep) = check_container_prefix_preflight(&prefix, false, &probe_budget)
+                && let (Some(w), Some(h)) = (rep.width, rep.height)
+                && w > 0
+                && h > 0
+            {
+                exif.dimensions = Some((w, h));
             }
             if let Ok(meta) = probe_container_metadata_bytes(
                 &prefix,
@@ -3064,18 +3060,48 @@ fn preview_budget_for_tier(tier: PreviewTier) -> ResourceBudget {
         PreviewTier::EmbeddedThumb => ResourceBudget {
             max_live_bytes: 32 * 1024 * 1024,
             max_total_bytes: 64 * 1024 * 1024,
-            max_pixels: 25_000_000,
+            max_pixels: 100_000_000,
             ..ResourceBudget::default()
         },
-        PreviewTier::ScreenPreview1280 | PreviewTier::HighRes2560 | PreviewTier::FullDecode => {
-            ResourceBudget {
-                max_live_bytes: 128 * 1024 * 1024,
-                max_total_bytes: 256 * 1024 * 1024,
-                max_pixels: 100_000_000,
-                ..ResourceBudget::default()
-            }
-        }
+        PreviewTier::ScreenPreview1280 => ResourceBudget {
+            max_live_bytes: 64 * 1024 * 1024,
+            max_total_bytes: 128 * 1024 * 1024,
+            max_pixels: 100_000_000,
+            ..ResourceBudget::default()
+        },
+        PreviewTier::HighRes2560 => ResourceBudget {
+            max_live_bytes: 128 * 1024 * 1024,
+            max_total_bytes: 256 * 1024 * 1024,
+            max_pixels: 150_000_000,
+            ..ResourceBudget::default()
+        },
+        PreviewTier::FullDecode => ResourceBudget {
+            max_live_bytes: 512 * 1024 * 1024,
+            max_total_bytes: 1024 * 1024 * 1024,
+            max_pixels: 150_000_000,
+            ..ResourceBudget::default()
+        },
     }
+}
+
+/// Mirrors `jpeg_codec::decode_jpeg_scaled` preflight relaxation: keeps metadata/pixel limits
+/// intact while bypassing full-frame `max_live_bytes` when only probing headers or selecting IDCT scale.
+fn header_probe_budget(budget: &ResourceBudget) -> ResourceBudget {
+    let mut b = budget.clone();
+    b.max_metadata_bytes = budget.max_metadata_bytes.min(budget.max_live_bytes);
+    b.max_live_bytes = usize::MAX as u64;
+    b.max_total_bytes = usize::MAX as u64;
+    b
+}
+
+/// Non-JPEG rasters (PNG/WebP/TIFF) cannot IDCT-scale during decode; allow full raster decode
+/// up to at least 128 MiB even when called for `EmbeddedThumb` / `ScreenPreview1280`.
+fn raster_decode_budget(budget: &ResourceBudget) -> ResourceBudget {
+    let mut b = budget.clone();
+    b.max_live_bytes = budget.max_live_bytes.max(128 * 1024 * 1024);
+    b.max_total_bytes = budget.max_total_bytes.max(256 * 1024 * 1024);
+    b.max_pixels = budget.max_pixels.max(100_000_000);
+    b
 }
 
 fn oriented_dims(w: u32, h: u32, orientation: Option<Orientation>) -> (u32, u32) {
@@ -3098,7 +3124,8 @@ struct ProbedJpegHeader {
 }
 
 fn probe_jpeg_header_info(jpg: &[u8], budget: &ResourceBudget) -> Result<ProbedJpegHeader, String> {
-    let preflight = PreflightedBytes::check(jpg, budget).map_err(|e| e.to_string())?;
+    let probe_budget = header_probe_budget(budget);
+    let preflight = PreflightedBytes::check(jpg, &probe_budget).map_err(|e| e.to_string())?;
     let rep = preflight.report();
     let mut color = ColorInfo::srgb();
     let mut orientation = None;
@@ -3109,7 +3136,7 @@ fn probe_jpeg_header_info(jpg: &[u8], budget: &ResourceBudget) -> Result<ProbedJ
             icc: true,
             xmp: false,
         },
-        budget,
+        &probe_budget,
     ) {
         if let Some(p) = meta.primaries {
             color.primaries = p;
@@ -3156,15 +3183,26 @@ fn build_cached_preview_from_file(
     let mut raw = read_bounded_file_prefix(path, initial_cap)?;
     let budget = preview_budget_for_tier(tier);
 
-    // If the file exceeded the initial read cap (either 4 MiB Tier-0 prefix or > 64 MiB RAW),
-    // try following TIFF IFD/SubIFD pointers on disk first; for Tier-0 non-RAW files <= 64 MiB
-    // with no embedded JPEG, expand read up to FULL_READ_CAP_BYTES instead of passing a truncated stream.
+    // If the file exceeded the initial read cap (4 MiB Tier-0 prefix or > 64 MiB RAW):
+    // - Try following TIFF IFD/SubIFD pointers on disk whenever prefer_largest is set (so a >64 MiB
+    //   RAW with a tiny inline 160x120 thumb still finds its full-res preview past 64 MiB) or when
+    //   no inline preview was found.
+    // - For Tier-0 non-RAW files <= 64 MiB with no inline preview (or corrupt inline preview),
+    //   expand read up to FULL_READ_CAP_BYTES instead of passing a truncated 4 MiB prefix.
     if file_len > raw.len() {
-        let has_inline_embed = extract_embedded_jpeg_from_bytes(&raw, prefer_largest).is_some();
-        if !has_inline_embed {
-            if let Some(ext_jpg) = read_tiff_embedded_jpeg_via_seek(path, &raw, prefer_largest) {
+        let inline_embed = extract_embedded_jpeg_from_bytes(&raw, prefer_largest);
+        let seek_jpg = if prefer_largest || inline_embed.is_none() {
+            read_tiff_embedded_jpeg_via_seek(path, &raw, prefer_largest)
+        } else {
+            None
+        };
+        if let Some(ext_jpg) = seek_jpg {
+            let keep_inline = inline_embed.is_some_and(|inl| inl.len() > ext_jpg.len());
+            if !keep_inline {
                 raw = ext_jpg;
-            } else if tier == PreviewTier::EmbeddedThumb && file_len <= FULL_READ_CAP_BYTES {
+            }
+        } else if inline_embed.is_none() {
+            if tier == PreviewTier::EmbeddedThumb && file_len <= FULL_READ_CAP_BYTES {
                 raw = read_bounded_file_prefix(path, FULL_READ_CAP_BYTES)?;
             } else if file_len > FULL_READ_CAP_BYTES {
                 return Err(format!(
@@ -3234,6 +3272,9 @@ fn build_cached_preview_from_file(
         {
             part
         } else {
+            if file_len > raw.len() && file_len <= FULL_READ_CAP_BYTES {
+                raw = read_bounded_file_prefix(path, FULL_READ_CAP_BYTES)?;
+            }
             decode_auto_for_tier(&raw, tier.max_edge(), &budget)?
         }
     } else {
@@ -3313,7 +3354,8 @@ fn decode_auto_for_tier(
     max_edge: Option<u32>,
     budget: &ResourceBudget,
 ) -> Result<EncodedPreviewPart, String> {
-    let (_, decoded) = decode_auto(raw, budget).map_err(|e| e.to_string())?;
+    let raster_budget = raster_decode_budget(budget);
+    let (_, decoded) = decode_auto(raw, &raster_budget).map_err(|e| e.to_string())?;
     let color_info = decoded.spec.color.clone();
     let cs = color_space_label(&color_info);
     let icc = color_info.icc_profile.as_deref().map(|b| b.to_vec());
@@ -3364,25 +3406,27 @@ fn encode_scaled_jpeg_slice(
     tier: PreviewTier,
     budget: &ResourceBudget,
 ) -> Result<EncodedPreviewPart, String> {
+    let probe_budget = header_probe_budget(budget);
     let scale = match (
         tier.max_edge(),
-        PreflightedBytes::check(jpg, budget)
+        PreflightedBytes::check(jpg, &probe_budget)
             .ok()
             .and_then(|p| p.report().width.zip(p.report().height)),
     ) {
         (Some(edge), Some((w, h))) if w > 0 && h > 0 => pick_jpeg_scale_for_edge(w, h, edge),
         _ => JpegScale::Full,
     };
-    let decoded = decode_jpeg_scaled(
+    let primary_res = decode_jpeg_scaled(
         jpg,
         JpegScaledDecodeOptions {
             scale,
             apply_orientation: true,
         },
         budget,
-    )
-    .or_else(|_| {
-        decode_jpeg_scaled(
+    );
+    let decoded = match primary_res {
+        Ok(img) => img,
+        Err(_) if scale != JpegScale::Full => decode_jpeg_scaled(
             jpg,
             JpegScaledDecodeOptions {
                 scale: JpegScale::Full,
@@ -3390,8 +3434,9 @@ fn encode_scaled_jpeg_slice(
             },
             budget,
         )
-    })
-    .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?,
+        Err(err) => return Err(err.to_string()),
+    };
     let mut color_info = decoded.spec.color.clone();
     if color_info.icc_profile.is_none()
         && let Ok(meta) = probe_container_metadata_bytes(

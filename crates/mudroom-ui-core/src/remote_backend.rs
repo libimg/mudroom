@@ -381,12 +381,27 @@ fn handle_job_post_response(
     }
 }
 
+static NEXT_REMOTE_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_remote_stream_key() -> String {
+    let seq = NEXT_REMOTE_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_arch = "wasm32"))]
+    let seed = {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64) << 32)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let seed = wasm_impl::random_stream_seed();
+    format!("remote-{seed:x}-{seq}")
+}
+
 /// Asynchronous HTTP + Server-Sent Events backend talking to `mud ui --web`.
 ///
 /// Works in the browser PWA (`wasm32-unknown-unknown` via `fetch` + `EventSource`)
 /// as well as from native desktop clients (`ureq` + background SSE stream).
-static NEXT_REMOTE_STREAM_ID: AtomicU64 = AtomicU64::new(1);
-
 pub struct RemoteHttpBackend {
     base_url: String,
     auth_token: Option<String>,
@@ -395,7 +410,7 @@ pub struct RemoteHttpBackend {
     started: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     latest_loupe_epoch: Arc<AtomicU64>,
-    stream_id: u64,
+    stream_id: String,
     #[cfg(target_arch = "wasm32")]
     sse_instance_id: u64,
 }
@@ -433,7 +448,7 @@ impl RemoteHttpBackend {
 
     fn build(raw_base: String, auth_token: Option<String>) -> Self {
         let base_url = raw_base.trim().trim_end_matches('/').to_owned();
-        let stream_id = NEXT_REMOTE_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let stream_id = next_remote_stream_key();
         #[cfg(target_arch = "wasm32")]
         let sse_instance_id = wasm_impl::next_instance_id();
         Self {
@@ -703,9 +718,9 @@ impl TransportUiBackend for RemoteHttpBackend {
 
         let seg = tier.route_segment();
         let tp = tier.query_param();
-        let stream_id = self.stream_id;
+        let stream_id = &self.stream_id;
         let url = self.endpoint(&format!(
-            "/api/media/{seg}/{clean_id}?tier={tp}&frame_epoch={frame_epoch}&stream_id=remote-{stream_id}"
+            "/api/media/{seg}/{clean_id}?tier={tp}&frame_epoch={frame_epoch}&stream_id={stream_id}"
         ));
         let token = self.auth_token.clone();
         let req_args = RemoteMediaFetchArgs {
@@ -1567,6 +1582,20 @@ mod wasm_impl {
 
     pub(super) fn next_instance_id() -> u64 {
         NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = Date, js_name = now)]
+        fn js_date_now() -> f64;
+        #[wasm_bindgen(js_namespace = Math, js_name = random)]
+        fn js_math_random() -> f64;
+    }
+
+    pub(super) fn random_stream_seed() -> u64 {
+        let ts = js_date_now().to_bits();
+        let rnd = (js_math_random() * (u32::MAX as f64)) as u64;
+        ts ^ (rnd << 16)
     }
 
     pub(super) fn close_sse(id: u64) {

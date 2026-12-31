@@ -1708,24 +1708,28 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     assert!(saw_ok, "expected RemoteHttpBackend MediaPreviewReady");
 
     // Verify HTTP 204 from /api/media/* maps to MediaPreviewStatus::Superseded (not Failed)
-    let sup_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let sup_addr = sup_listener.local_addr().unwrap();
+    let sup_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let sup_addr = sup_server.server_addr().to_ip().unwrap();
     let sup_thread = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        for mut stream in sup_listener.incoming().flatten() {
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req_txt = String::from_utf8_lossy(&buf[..n]);
-            if req_txt.contains("/api/media/") {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 204 No Content\r\nX-Mudroom-Superseded: true\r\nConnection: close\r\n\r\n",
-                );
-                let _ = stream.flush();
-                break;
-            } else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-                );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match sup_server.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(Some(req)) => {
+                    if req.url().starts_with("/api/media/") {
+                        let mut resp = tiny_http::Response::from_data(Vec::<u8>::new())
+                            .with_status_code(tiny_http::StatusCode(204));
+                        if let Ok(h) = tiny_http::Header::from_bytes("X-Mudroom-Superseded", "true")
+                        {
+                            resp.add_header(h);
+                        }
+                        let _ = req.respond(resp);
+                        break;
+                    } else {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
             }
         }
     });
@@ -1831,4 +1835,40 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     let sec_detail_body = sec_detail.body_mut().read_to_string().unwrap();
     assert!(!sec_detail_body.contains(secret_val));
     assert!(sec_detail_body.contains("[REDACTED]"));
+
+    // P2.1: failed open & search omitting pg_password_env must preserve dynamic secret in Redactor
+    let bad_open = agent
+        .post(&format!("{base_url}/api/catalog/open"))
+        .header("Authorization", &auth_header)
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "catalog_path": tmp.path().join("does_not_exist").display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(bad_open.status().as_u16(), 400);
+    let search_omitting_env = agent
+        .post(&format!("{base_url}/api/catalog/search"))
+        .header("Authorization", &auth_header)
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "catalog_path": sec_cat_dir.display().to_string(),
+                "query": "",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(search_omitting_env.status().as_u16(), 200);
+    let mut sec_detail_after = agent
+        .get(&format!("{base_url}/api/media/detail/{sec_hex}"))
+        .header("Authorization", &auth_header)
+        .call()
+        .unwrap();
+    assert_eq!(sec_detail_after.status().as_u16(), 200);
+    let sec_detail_after_body = sec_detail_after.body_mut().read_to_string().unwrap();
+    assert!(!sec_detail_after_body.contains(secret_val));
+    assert!(sec_detail_after_body.contains("[REDACTED]"));
 }

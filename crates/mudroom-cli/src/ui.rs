@@ -500,10 +500,18 @@ fn record_active_catalog_ctx(
             env_name = Some(trimmed.to_owned());
         }
     }
-    *state
+    let mut guard = state
         .active_catalog_ctx
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some((clean_path.to_owned(), env_name));
+        .unwrap_or_else(|p| p.into_inner());
+    // Preserve prior env_name for the same catalog_path when omitted by search/facets/sync.
+    if env_name.is_none()
+        && let Some((prev_path, prev_env)) = guard.as_ref()
+        && prev_path == clean_path
+    {
+        env_name = prev_env.clone();
+    }
+    *guard = Some((clean_path.to_owned(), env_name));
 }
 
 fn build_catalog_redactor(
@@ -893,11 +901,6 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(open_req) => {
-                    record_active_catalog_ctx(
-                        state,
-                        &open_req.catalog_path,
-                        open_req.pg_password_env.as_deref(),
-                    );
                     let redactor = build_catalog_redactor(
                         state,
                         open_req.pg_password_env.as_deref(),
@@ -913,6 +916,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                         };
                         match handle.open(&open_req) {
                             Ok(mut out) => {
+                                record_active_catalog_ctx(
+                                    state,
+                                    &open_req.catalog_path,
+                                    open_req.pg_password_env.as_deref(),
+                                );
                                 if let Some(st) = &mut out.checkout_status
                                     && let Some(hub) = &mut st.hub_uri
                                 {
@@ -934,11 +942,6 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogSearchRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(search_req) => {
-                    record_active_catalog_ctx(
-                        state,
-                        &search_req.catalog_path,
-                        search_req.pg_password_env.as_deref(),
-                    );
                     let redactor = build_catalog_redactor(
                         state,
                         search_req.pg_password_env.as_deref(),
@@ -955,6 +958,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                         };
                         match handle.search(&search_req) {
                             Ok(mut out) => {
+                                record_active_catalog_ctx(
+                                    state,
+                                    &search_req.catalog_path,
+                                    search_req.pg_password_env.as_deref(),
+                                );
                                 out.query = scrub_catalog_str(&redactor, &out.query);
                                 scrub_catalog_hits(&redactor, &mut out.hits);
                                 if let Some(facets) = &mut out.facets {
@@ -974,11 +982,6 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(open_req) => {
-                    record_active_catalog_ctx(
-                        state,
-                        &open_req.catalog_path,
-                        open_req.pg_password_env.as_deref(),
-                    );
                     let redactor = build_catalog_redactor(
                         state,
                         open_req.pg_password_env.as_deref(),
@@ -994,6 +997,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                         };
                         match handle.facets(&open_req) {
                             Ok(mut facets) => {
+                                record_active_catalog_ctx(
+                                    state,
+                                    &open_req.catalog_path,
+                                    open_req.pg_password_env.as_deref(),
+                                );
                                 scrub_catalog_facets(&redactor, &mut facets);
                                 json_response(200, &facets)
                             }
@@ -1030,11 +1038,6 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogSyncRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(sync_req) => {
-                    record_active_catalog_ctx(
-                        state,
-                        &sync_req.catalog_path,
-                        sync_req.pg_password_env.as_deref(),
-                    );
                     let redactor = build_catalog_redactor(
                         state,
                         sync_req.pg_password_env.as_deref(),
@@ -1050,6 +1053,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                         };
                         match handle.sync(&sync_req) {
                             Ok(mut out) => {
+                                record_active_catalog_ctx(
+                                    state,
+                                    &sync_req.catalog_path,
+                                    sync_req.pg_password_env.as_deref(),
+                                );
                                 out.sync.hub_uri = scrub_catalog_str(&redactor, &out.sync.hub_uri);
                                 if let Some(st) = &mut out.checkout_status
                                     && let Some(hub) = &mut st.hub_uri
