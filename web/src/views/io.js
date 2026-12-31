@@ -839,13 +839,13 @@ function renderReposSubtab(ctx) {
   const { store, bridge, refreshIo, rerender } = ctx;
   const cache = store.cacheInfo?.cache || store.cacheInfo?.status;
 
-  const runRepoOp = async (/** @type {string} */ label, /** @type {string | undefined} */ remote, /** @type {'sync' | 'push' | 'pull'} */ direction, /** @type {HTMLElement | null} */ btn) => {
+  const runRepoOp = async (/** @type {string} */ label, /** @type {string} */ doneLabel, /** @type {string | undefined} */ remote, /** @type {'sync' | 'push' | 'pull'} */ direction, /** @type {HTMLElement | null} */ btn) => {
     const work = beginWorking(`${label}...`, btn);
     try {
       await bridge.syncRepos(remote ? { remote, direction } : { direction });
       await refreshIo();
       rerender();
-      work.done(remote ? `${label} (${remote})` : 'Synced all remotes', 'ok');
+      work.done(remote ? `${doneLabel} ${remote}` : 'Synced all remotes', 'ok');
     } catch (err) {
       work.fail(err);
     }
@@ -865,9 +865,9 @@ function renderReposSubtab(ctx) {
         el(
           'div',
           { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing remote', r.remote_name, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync'),
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pushing remote', r.remote_name, 'push', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Push'),
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pulling remote', r.remote_name, 'pull', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Pull')
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing remote', 'Synced', r.remote_name, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync'),
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pushing remote', 'Pushed', r.remote_name, 'push', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Push'),
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pulling remote', 'Pulled', r.remote_name, 'pull', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Pull')
         )
       )
     )
@@ -883,7 +883,7 @@ function renderReposSubtab(ctx) {
         'div',
         { class: 'row-between' },
         el('strong', null, 'Git-Model Library Remotes & Sync'),
-        el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing all remotes', undefined, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync All')
+        el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing all remotes', 'Synced', undefined, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync All')
       ),
       el(
         'div',

@@ -894,7 +894,7 @@ def main():
             raise RuntimeError(f"Theme toggle failed: theme={theme_light} meta={meta_light}")
         # Verify hovered .btn-primary retains visible accent background (P1-1 regression guard)
         hover_bg = cdp.eval_js("""(() => {
-            const btn = document.querySelector('.btn-primary');
+            const btn = document.querySelector('.btn-primary:not([hidden])');
             if (!btn) return null;
             return { normal: getComputedStyle(btn).backgroundColor, btnRect: btn.getBoundingClientRect() };
         })()""")
@@ -902,9 +902,12 @@ def main():
             r = hover_bg["btnRect"]
             cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": r["left"] + r["width"] / 2, "y": r["top"] + r["height"] / 2})
             time.sleep(0.08)
-            after_hover_bg = cdp.eval_js("getComputedStyle(document.querySelector('.btn-primary')).backgroundColor")
-            if after_hover_bg != hover_bg["normal"]:
-                raise RuntimeError(f".btn-primary hover background shifted unexpectedly: {hover_bg['normal']} -> {after_hover_bg}")
+            hover_chk = cdp.eval_js("""(() => {
+                const btn = document.querySelector('.btn-primary:not([hidden])');
+                return btn ? { hovered: btn.matches(':hover'), bg: getComputedStyle(btn).backgroundColor } : null;
+            })()""")
+            if not hover_chk or not hover_chk.get("hovered") or hover_chk.get("bg") != hover_bg["normal"]:
+                raise RuntimeError(f".btn-primary hover check failed: before={hover_bg['normal']} after={hover_chk}")
         cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
         time.sleep(0.2)
