@@ -2983,9 +2983,9 @@ pub(crate) struct PublishArgs {
     pub bundle_dir: Option<PathBuf>,
 }
 
-struct MudroomIoPublishDest {
-    dest: std::sync::Arc<dyn mudroom_io::DestEndpoint>,
-    sanitized_base_uri: String,
+pub(crate) struct MudroomIoPublishDest {
+    pub(crate) dest: std::sync::Arc<dyn mudroom_io::DestEndpoint>,
+    pub(crate) sanitized_base_uri: String,
 }
 
 impl mudroom_catalog::PublishDestination for MudroomIoPublishDest {

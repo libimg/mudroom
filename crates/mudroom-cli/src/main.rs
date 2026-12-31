@@ -8,6 +8,7 @@ mod io;
 mod library;
 mod style;
 mod ui;
+mod ui_api;
 mod upgrade;
 
 use std::collections::BTreeSet;

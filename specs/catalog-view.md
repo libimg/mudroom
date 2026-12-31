@@ -55,7 +55,7 @@ Four foundational invariants govern this design:
 
 ## 2. Two Shared Canvas Components (`ContactSheetGrid` + `LoupeDetailView`)
 
-To guarantee identical rendering, keyboard/mouse feel, and `120 Hz` responsiveness across **`I/O -> Ingest`**, **`I/O -> Cull`**, **`Catalog`**, and **`Edit`**, Mudroom factors its media canvases into **exactly two** reusable components inside `mudroom-ui` (backed by pure, `wasm32`-clean state in `mudroom-ui-core`):
+To guarantee identical rendering, keyboard/mouse feel, and `120 Hz` responsiveness across **`I/O -> Ingest`**, **`I/O -> Cull`**, **`Catalog`**, and **`Edit`**, Mudroom's unified TS/Web UI (`web/`, backed by pure view-model types in `mudroom-ui-core` and `/api/media/*` + `/api/catalog/*` in `mud ui --web`) factors its media canvases into **exactly two** reusable components:
 
 | Component | Consumers | Role & Boundary |
 | :--- | :--- | :--- |

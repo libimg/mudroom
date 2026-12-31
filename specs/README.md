@@ -65,7 +65,7 @@ _No specs currently in `draft`._
 | [`io-view.md`](io-view.md) | I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component. | 2026-12-30 |
 | [`library-and-onboarding.md`](library-and-onboarding.md) | Library vs. Catalog terminology, zero-config local SQLite Library onboarding, and first-class mirror, migrate, merge, and split lifecycle operations. | 2026-12-30 |
 | [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |
-| [`ui-platforms.md`](ui-platforms.md) | Single mudroom-ui-core and egui/wgpu UI across Android, iOS, PWA, macOS, and Linux with structural anti-drift, geometry, CDP, and CI enforcement. | 2026-12-30 |
+| [`ui-platforms.md`](ui-platforms.md) | Native Rust Core (mud + libimg, Display-P3/HDR) + Unified TypeScript/JS Web UI (web/, Tauri-ready across Web, PWA, macOS, Linux, iOS, Android) with full REST/SSE APIs and Chrome CDP gates. | 2026-12-30 |
 
 ### `active`
 

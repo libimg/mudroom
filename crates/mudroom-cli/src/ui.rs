@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use mudroom_catalog::CatalogCheckout;
-use mudroom_core::{CloudConfig, MudroomConfig, NasConfig, validate_env_name};
+use mudroom_core::{CloudConfig, EndpointUri, MudroomConfig, NasConfig, validate_env_name};
 use mudroom_ui_core::{
     BackendEvent, CatalogConvertRequest, CatalogOpenRequest, CatalogSearchRequest,
     CatalogSyncRequest, DoctorRequest, DoctorSummary, LocalBackend, MediaEncodedOutcome,
@@ -28,7 +28,7 @@ use crate::config::{ConfigArgs, load_cfg};
 use crate::doctor::Redactor;
 use crate::style::Theme;
 
-const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
 const MAX_SSE_CLIENTS: usize = 64;
 const SSE_CHANNEL_CAPACITY: usize = 256;
@@ -100,6 +100,8 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
         allow_remote: args.allow_remote,
         pwa_dir: pwa_dir.clone(),
         mudroom_config: loaded.config,
+        config_path: loaded.path,
+        config_source: loaded.source.as_str().to_owned(),
         default_route,
         default_catalog: initial_catalog,
         auth_token,
@@ -209,35 +211,45 @@ pub(crate) fn resolve_pwa_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = explicit {
         return validate_pwa_dir(dir, "--pwa-dir");
     }
+    if let Some(raw) = std::env::var_os("MUDROOM_WEB_DIR").filter(|v| !v.is_empty()) {
+        return validate_pwa_dir(&PathBuf::from(raw), "$MUDROOM_WEB_DIR");
+    }
     if let Some(raw) = std::env::var_os("MUDROOM_PWA_DIR").filter(|v| !v.is_empty()) {
         return validate_pwa_dir(&PathBuf::from(raw), "$MUDROOM_PWA_DIR");
     }
 
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("web"));
         candidates.push(cwd.join("crates/mudroom-ui/pwa/dist"));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
+        candidates.push(exe_dir.join("web"));
+        candidates.push(exe_dir.join("../share/mudroom/web"));
         candidates.push(exe_dir.join("pwa/dist"));
         candidates.push(exe_dir.join("../share/mudroom/pwa"));
     }
+    candidates.push(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web"
+    )));
     candidates.push(PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../mudroom-ui/pwa/dist"
     )));
 
     for cand in &candidates {
-        if cand.is_dir() {
-            return validate_pwa_dir(cand, "default PWA dist directory");
+        if cand.is_dir() && validate_pwa_dir(cand, "default Web/PWA bundle directory").is_ok() {
+            return validate_pwa_dir(cand, "default Web/PWA bundle directory");
         }
     }
 
     let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
     bail!(
-        "Mudroom PWA dist directory not found (searched: {}). \
-         Build it with `bash crates/mudroom-ui/pwa/build-wasm.sh` or pass `--pwa-dir <DIR>` / `$MUDROOM_PWA_DIR`.",
+        "Mudroom Web/PWA bundle directory not found (searched: {}). \
+         Serve `web/` (`--pwa-dir web`) or build the legacy wasm32 PWA with `bash crates/mudroom-ui/pwa/build-wasm.sh`.",
         searched.join(", ")
     );
 }
@@ -245,20 +257,28 @@ pub(crate) fn resolve_pwa_dir(explicit: Option<&Path>) -> Result<PathBuf> {
 fn validate_pwa_dir(dir: &Path, source_label: &str) -> Result<PathBuf> {
     if !dir.is_dir() {
         bail!(
-            "PWA directory from {source_label} does not exist or is not a directory: {}",
+            "Web/PWA directory from {source_label} does not exist or is not a directory: {}",
             dir.display()
         );
     }
     let canonical = fs::canonicalize(dir)
-        .with_context(|| format!("canonicalize PWA directory {}", dir.display()))?;
-    for required in ["index.html", "mudroom_ui_bg.wasm"] {
-        if !canonical.join(required).is_file() {
-            bail!(
-                "PWA bundle in '{}' ({source_label}) is missing `{required}`. \
-                 Build the wasm32 PWA bundle with `bash crates/mudroom-ui/pwa/build-wasm.sh`.",
-                canonical.display()
-            );
-        }
+        .with_context(|| format!("canonicalize Web/PWA directory {}", dir.display()))?;
+    if !canonical.join("index.html").is_file() {
+        bail!(
+            "Web/PWA bundle in '{}' ({source_label}) is missing `index.html`.",
+            canonical.display()
+        );
+    }
+    let has_wasm = canonical.join("mudroom_ui_bg.wasm").is_file();
+    let has_web_js = canonical.join("src/app.js").is_file()
+        || canonical.join("app.js").is_file()
+        || canonical.join("assets").is_dir();
+    if !has_wasm && !has_web_js {
+        bail!(
+            "Web/PWA bundle in '{}' ({source_label}) is missing `src/app.js` / `app.js` or `mudroom_ui_bg.wasm`. \
+             Point `--pwa-dir` to `web/` or build the wasm32 PWA bundle with `bash crates/mudroom-ui/pwa/build-wasm.sh`.",
+            canonical.display()
+        );
     }
     Ok(canonical)
 }
@@ -269,6 +289,8 @@ pub(crate) struct WebServerConfig {
     pub allow_remote: bool,
     pub pwa_dir: PathBuf,
     pub mudroom_config: MudroomConfig,
+    pub config_path: Option<PathBuf>,
+    pub config_source: String,
     pub default_route: RouteBuilderState,
     pub default_catalog: Option<String>,
     pub auth_token: Option<Arc<str>>,
@@ -289,7 +311,7 @@ struct SseSubscription {
     replay_frames: Vec<Vec<u8>>,
 }
 
-struct SseHub {
+pub(crate) struct SseHub {
     next_sub_id: u64,
     next_seq: u64,
     subscribers: HashMap<u64, mpsc::SyncSender<Vec<u8>>>,
@@ -348,20 +370,24 @@ impl SseHub {
     }
 }
 
-struct ServerState {
-    bound_addr: SocketAddr,
-    allow_remote: bool,
-    pwa_root: PathBuf,
-    backend: Mutex<LocalBackend>,
-    mudroom_config: MudroomConfig,
-    default_route: RouteBuilderState,
-    default_catalog: Option<String>,
-    active_catalog_ctx: Mutex<Option<(String, Option<String>)>>,
-    auth_token: Option<Arc<str>>,
-    auth_token_env: Option<String>,
-    job_redactors: Mutex<HashMap<u64, Redactor>>,
-    sse: Mutex<SseHub>,
-    shutdown: Arc<AtomicBool>,
+pub(crate) struct ServerState {
+    pub(crate) bound_addr: SocketAddr,
+    pub(crate) allow_remote: bool,
+    pub(crate) pwa_root: PathBuf,
+    pub(crate) backend: Mutex<LocalBackend>,
+    pub(crate) mudroom_config: Mutex<MudroomConfig>,
+    pub(crate) config_path: Mutex<Option<PathBuf>>,
+    pub(crate) config_source: Mutex<String>,
+    pub(crate) default_route: RouteBuilderState,
+    pub(crate) default_catalog: Option<String>,
+    pub(crate) active_catalog_ctx: Mutex<Option<(String, Option<String>)>>,
+    pub(crate) active_library_path: Mutex<Option<PathBuf>>,
+    pub(crate) cull_sessions: Mutex<HashMap<String, crate::ui_api::CullSessionState>>,
+    pub(crate) auth_token: Option<Arc<str>>,
+    pub(crate) auth_token_env: Option<String>,
+    pub(crate) job_redactors: Mutex<HashMap<u64, Redactor>>,
+    pub(crate) sse: Mutex<SseHub>,
+    pub(crate) shutdown: Arc<AtomicBool>,
 }
 
 impl WebUiServer {
@@ -382,15 +408,27 @@ impl WebUiServer {
         );
 
         let default_catalog_for_ctx = cfg.default_catalog.clone();
+        let initial_lib_path = default_catalog_for_ctx
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
+            });
         let state = Arc::new(ServerState {
             bound_addr: addr,
             allow_remote: cfg.allow_remote || !addr.ip().is_loopback(),
             pwa_root,
             backend: Mutex::new(backend),
-            mudroom_config: cfg.mudroom_config,
+            mudroom_config: Mutex::new(cfg.mudroom_config),
+            config_path: Mutex::new(cfg.config_path),
+            config_source: Mutex::new(cfg.config_source),
             default_route: cfg.default_route,
             default_catalog: cfg.default_catalog,
             active_catalog_ctx: Mutex::new(None),
+            active_library_path: Mutex::new(initial_lib_path),
+            cull_sessions: Mutex::new(HashMap::new()),
             auth_token: cfg.auth_token,
             auth_token_env: cfg.auth_token_env,
             job_redactors: Mutex::new(HashMap::new()),
@@ -455,20 +493,19 @@ fn build_redactor(
     if let Some(auth_env) = state.auth_token_env.as_deref() {
         extra_envs.push(auth_env);
     }
+    let cfg = state
+        .mudroom_config
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     let lookup = |k: &str| std::env::var(k).ok();
-    let base = Redactor::from_parts(
-        &state.mudroom_config.cloud,
-        &state.mudroom_config.nas,
-        bearer_token_env,
-        &extra_envs,
-        &lookup,
-    );
+    let base = Redactor::from_parts(&cfg.cloud, &cfg.nas, bearer_token_env, &extra_envs, &lookup);
     match (cloud, nas) {
         (None, None) => base,
         _ => {
             let req_r = Redactor::from_parts(
-                cloud.unwrap_or(&state.mudroom_config.cloud),
-                nas.unwrap_or(&state.mudroom_config.nas),
+                cloud.unwrap_or(&cfg.cloud),
+                nas.unwrap_or(&cfg.nas),
                 bearer_token_env,
                 &extra_envs,
                 &lookup,
@@ -478,7 +515,7 @@ fn build_redactor(
     }
 }
 
-fn record_active_catalog_ctx(
+pub(crate) fn record_active_catalog_ctx(
     state: &ServerState,
     catalog_path: &str,
     pg_password_env: Option<&str>,
@@ -514,7 +551,7 @@ fn record_active_catalog_ctx(
     *guard = Some((clean_path.to_owned(), env_name));
 }
 
-fn build_catalog_redactor(
+pub(crate) fn build_catalog_redactor(
     state: &ServerState,
     pg_password_env: Option<&str>,
     catalog_path: Option<&str>,
@@ -541,17 +578,16 @@ fn build_catalog_redactor(
         extra_envs.push(m_env.to_owned());
     }
     let extra_refs: Vec<&str> = extra_envs.iter().map(String::as_str).collect();
+    let cfg = state
+        .mudroom_config
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     let lookup = |k: &str| std::env::var(k).ok();
-    Redactor::from_parts(
-        &state.mudroom_config.cloud,
-        &state.mudroom_config.nas,
-        None,
-        &extra_refs,
-        &lookup,
-    )
+    Redactor::from_parts(&cfg.cloud, &cfg.nas, None, &extra_refs, &lookup)
 }
 
-fn scrub_catalog_str(redactor: &Redactor, input: &str) -> String {
+pub(crate) fn scrub_catalog_str(redactor: &Redactor, input: &str) -> String {
     mudroom_ui_core::local_backend::scrub_uri_query_secrets(&redactor.scrub(input))
 }
 
@@ -606,7 +642,21 @@ fn event_job_id(ev: &BackendEvent) -> Option<(u64, bool)> {
         BackendEvent::Progress(snap) => Some((snap.job_id, false)),
         BackendEvent::DoctorUpdated(_)
         | BackendEvent::RouteLoaded(_)
-        | BackendEvent::CatalogConfigured { .. } => None,
+        | BackendEvent::CatalogConfigured { .. }
+        | BackendEvent::LibraryUpdated { .. }
+        | BackendEvent::IoStateUpdated { .. }
+        | BackendEvent::CatalogMutated { .. }
+        | BackendEvent::EditApplied { .. }
+        | BackendEvent::PeopleUpdated { .. }
+        | BackendEvent::SettingsUpdated { .. } => None,
+    }
+}
+
+pub(crate) fn broadcast_sse_event(state: &ServerState, mut ev: BackendEvent, redactor: &Redactor) {
+    scrub_backend_event(&mut ev, redactor);
+    if let Ok(json) = serde_json::to_string(&ev) {
+        let mut sse = state.sse.lock().unwrap_or_else(|p| p.into_inner());
+        sse.broadcast(&json, true);
     }
 }
 
@@ -796,32 +846,59 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
         }
         (Method::Post, "/api/plan") => {
             let base_redactor = build_redactor(state, None, None, None);
-            let resp = match read_json_body::<PlanBackendRequest>(&mut req, MAX_JSON_BODY_BYTES) {
-                Ok(plan_req) => {
-                    let redactor = build_redactor(
-                        state,
-                        Some(&plan_req.cloud),
-                        Some(&plan_req.nas),
-                        plan_req.bearer_token_env.as_deref(),
-                    );
-                    if let Err(msg) = validate_endpoint_configs(
-                        &plan_req.cloud,
-                        &plan_req.nas,
-                        plan_req.bearer_token_env.as_deref(),
-                    ) {
-                        error_json(400, redactor.scrub(&msg))
-                    } else {
-                        let mut backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
-                        match backend.plan(plan_req) {
-                            Ok(job_id) => {
-                                state
-                                    .job_redactors
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(job_id, redactor);
-                                json_response(202, &serde_json::json!({ "job_id": job_id }))
+            let resp = match read_json_body::<serde_json::Value>(&mut req, MAX_JSON_BODY_BYTES) {
+                Ok(mut raw_val) => {
+                    let sources: Vec<EndpointUri> = raw_val
+                        .get("sources")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    if raw_val.get("source").is_none()
+                        && let Some(first) = sources.first()
+                        && let Some(obj) = raw_val.as_object_mut()
+                    {
+                        obj.insert(
+                            "source".to_owned(),
+                            serde_json::Value::String(first.as_str().to_owned()),
+                        );
+                    }
+                    match serde_json::from_value::<PlanBackendRequest>(raw_val) {
+                        Ok(plan_req) => {
+                            let redactor = build_redactor(
+                                state,
+                                Some(&plan_req.cloud),
+                                Some(&plan_req.nas),
+                                plan_req.bearer_token_env.as_deref(),
+                            );
+                            if let Err(msg) = validate_endpoint_configs(
+                                &plan_req.cloud,
+                                &plan_req.nas,
+                                plan_req.bearer_token_env.as_deref(),
+                            ) {
+                                error_json(400, redactor.scrub(&msg))
+                            } else {
+                                let mut backend =
+                                    state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                                let job_res = if sources.len() > 1 {
+                                    backend.plan_multi(sources, plan_req)
+                                } else {
+                                    backend.plan(plan_req)
+                                };
+                                match job_res {
+                                    Ok(job_id) => {
+                                        state
+                                            .job_redactors
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .insert(job_id, redactor);
+                                        json_response(202, &serde_json::json!({ "job_id": job_id }))
+                                    }
+                                    Err(err) => error_json(400, redactor.scrub(&err)),
+                                }
                             }
-                            Err(err) => error_json(400, redactor.scrub(&err)),
+                        }
+                        Err(e) => {
+                            error_json(400, base_redactor.scrub(&format!("invalid JSON: {e}")))
                         }
                     }
                 }
@@ -831,33 +908,59 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
         }
         (Method::Post, "/api/transfers") => {
             let base_redactor = build_redactor(state, None, None, None);
-            let resp = match read_json_body::<TransferBackendRequest>(&mut req, MAX_JSON_BODY_BYTES)
-            {
-                Ok(tx_req) => {
-                    let redactor = build_redactor(
-                        state,
-                        Some(&tx_req.cloud),
-                        Some(&tx_req.nas),
-                        tx_req.bearer_token_env.as_deref(),
-                    );
-                    if let Err(msg) = validate_endpoint_configs(
-                        &tx_req.cloud,
-                        &tx_req.nas,
-                        tx_req.bearer_token_env.as_deref(),
-                    ) {
-                        error_json(400, redactor.scrub(&msg))
-                    } else {
-                        let mut backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
-                        match backend.start_transfer(tx_req) {
-                            Ok(job_id) => {
-                                state
-                                    .job_redactors
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(job_id, redactor);
-                                json_response(202, &serde_json::json!({ "job_id": job_id }))
+            let resp = match read_json_body::<serde_json::Value>(&mut req, MAX_JSON_BODY_BYTES) {
+                Ok(mut raw_val) => {
+                    let sources: Vec<EndpointUri> = raw_val
+                        .get("sources")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    if raw_val.get("source").is_none()
+                        && let Some(first) = sources.first()
+                        && let Some(obj) = raw_val.as_object_mut()
+                    {
+                        obj.insert(
+                            "source".to_owned(),
+                            serde_json::Value::String(first.as_str().to_owned()),
+                        );
+                    }
+                    match serde_json::from_value::<TransferBackendRequest>(raw_val) {
+                        Ok(tx_req) => {
+                            let redactor = build_redactor(
+                                state,
+                                Some(&tx_req.cloud),
+                                Some(&tx_req.nas),
+                                tx_req.bearer_token_env.as_deref(),
+                            );
+                            if let Err(msg) = validate_endpoint_configs(
+                                &tx_req.cloud,
+                                &tx_req.nas,
+                                tx_req.bearer_token_env.as_deref(),
+                            ) {
+                                error_json(400, redactor.scrub(&msg))
+                            } else {
+                                let mut backend =
+                                    state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                                let job_res = if sources.len() > 1 {
+                                    backend.start_transfer_multi(sources, tx_req)
+                                } else {
+                                    backend.start_transfer(tx_req)
+                                };
+                                match job_res {
+                                    Ok(job_id) => {
+                                        state
+                                            .job_redactors
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .insert(job_id, redactor);
+                                        json_response(202, &serde_json::json!({ "job_id": job_id }))
+                                    }
+                                    Err(err) => error_json(400, redactor.scrub(&err)),
+                                }
                             }
-                            Err(err) => error_json(400, redactor.scrub(&err)),
+                        }
+                        Err(e) => {
+                            error_json(400, base_redactor.scrub(&format!("invalid JSON: {e}")))
                         }
                     }
                 }
@@ -1083,7 +1186,11 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             handle_media_request(req, state, p, &raw_url);
         }
         (_, p) if p.starts_with("/api/") => {
-            let _ = req.respond(error_json(404, "unknown API endpoint"));
+            if let Some(unmatched) =
+                crate::ui_api::dispatch_extended_api(req, state, &method, p, &raw_url)
+            {
+                let _ = unmatched.respond(error_json(404, "unknown API endpoint"));
+            }
         }
         (Method::Get, _) | (Method::Head, _) => {
             let _ = req.respond(serve_static_asset(&state.pwa_root, path));
@@ -1426,7 +1533,21 @@ fn scrub_backend_event(ev: &mut BackendEvent, redactor: &Redactor) {
         | BackendEvent::PlanCancelled { .. }
         | BackendEvent::DoctorUpdated(_)
         | BackendEvent::RouteLoaded(_)
-        | BackendEvent::CatalogConfigured { .. } => {}
+        | BackendEvent::CatalogConfigured { .. }
+        | BackendEvent::CatalogMutated { .. }
+        | BackendEvent::EditApplied { .. }
+        | BackendEvent::PeopleUpdated { .. } => {}
+        BackendEvent::LibraryUpdated { library_path } => {
+            *library_path = scrub_catalog_str(redactor, library_path);
+        }
+        BackendEvent::IoStateUpdated { scope } => {
+            *scope = scrub_catalog_str(redactor, scope);
+        }
+        BackendEvent::SettingsUpdated { config_path, .. } => {
+            if let Some(p) = config_path {
+                *p = scrub_catalog_str(redactor, p);
+            }
+        }
         BackendEvent::CatalogLoaded {
             hits,
             facets,
@@ -1542,7 +1663,7 @@ fn doctor_request_from_query(raw_url: &str, defaults: &RouteBuilderState) -> Doc
     }
 }
 
-fn parse_query_params(raw_url: &str) -> HashMap<String, String> {
+pub(crate) fn parse_query_params(raw_url: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let without_frag = raw_url.split('#').next().unwrap_or(raw_url);
     let Some((_, query)) = without_frag.split_once('?') else {
@@ -1883,7 +2004,7 @@ fn handle_media_request(req: Request, state: &Arc<ServerState>, path: &str, raw_
     }
 }
 
-fn read_json_body<T: serde::de::DeserializeOwned>(
+pub(crate) fn read_json_body<T: serde::de::DeserializeOwned>(
     req: &mut Request,
     max_bytes: usize,
 ) -> std::result::Result<T, (u16, String)> {
@@ -1903,7 +2024,10 @@ fn read_json_body<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&buf).map_err(|e| (400, format!("invalid JSON: {e}")))
 }
 
-fn json_response(status: u16, payload: &impl Serialize) -> Response<std::io::Cursor<Vec<u8>>> {
+pub(crate) fn json_response(
+    status: u16,
+    payload: &impl Serialize,
+) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
     if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
@@ -1918,7 +2042,10 @@ fn json_response(status: u16, payload: &impl Serialize) -> Response<std::io::Cur
     resp
 }
 
-fn error_json(status: u16, msg: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
+pub(crate) fn error_json(
+    status: u16,
+    msg: impl Into<String>,
+) -> Response<std::io::Cursor<Vec<u8>>> {
     json_response(status, &serde_json::json!({ "error": msg.into() }))
 }
 
@@ -1944,7 +2071,23 @@ fn serve_static_asset(pwa_root: &Path, raw_path: &str) -> Response<Box<dyn Read 
     let canon = match fs::canonicalize(&candidate) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return error_json(404, "not found").boxed();
+            let has_extension = rel_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains('.'));
+            if !has_extension {
+                let spa_index = pwa_root.join("index.html");
+                if let Ok(idx_canon) = fs::canonicalize(&spa_index)
+                    && idx_canon.starts_with(pwa_root)
+                    && idx_canon.is_file()
+                {
+                    idx_canon
+                } else {
+                    return error_json(404, "not found").boxed();
+                }
+            } else {
+                return error_json(404, "not found").boxed();
+            }
         }
         Err(_) => return error_json(403, "forbidden path").boxed(),
     };
@@ -2025,6 +2168,21 @@ mod tests {
             content_type_for_path(Path::new("icon.svg")),
             "image/svg+xml"
         );
+    }
+
+    #[test]
+    fn validate_pwa_dir_accepts_web_bundle_without_wasm_and_rejects_incomplete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let web_dir = dir.path().join("web");
+        fs::create_dir_all(web_dir.join("src")).unwrap();
+        fs::write(web_dir.join("index.html"), "<html></html>").unwrap();
+        fs::write(web_dir.join("src/app.js"), "export {}").unwrap();
+        assert!(validate_pwa_dir(&web_dir, "test-web").is_ok());
+
+        let bare_dir = dir.path().join("bare");
+        fs::create_dir_all(&bare_dir).unwrap();
+        fs::write(bare_dir.join("index.html"), "<html></html>").unwrap();
+        assert!(validate_pwa_dir(&bare_dir, "test-bare").is_err());
     }
 
     #[test]

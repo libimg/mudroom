@@ -174,12 +174,12 @@ All four lifecycle operations share two safety invariants:
 
 | Lifecycle Operation | CLI (`[planned]` `mud library` + existing `mud catalog` / `mud io`) | HTTP/SSE PWA Backend (`mud ui --web`) |
 | :--- | :--- | :--- |
-| **Init / Open / Status / Doctor** | `[planned]` `mud library {init, open, status, doctor}` (`--json`; backed by existing `mud catalog {init, verify}`, `mud doctor`) | `[planned]` `GET /api/library/status`, `POST /api/library/{init,open}` |
-| **Onboard Import** | `mud catalog inspect <src>`, `mud catalog convert <src> <dst> --dry-run` | `POST /api/catalog/open`, `POST /api/catalog/convert` (dry-run preview before commit) |
-| **`mirror`** | `[planned]` `mud library mirror [--repo <name> \| --all]` & `mud catalog repo` (backed by existing `mud catalog {checkout, sync}`) | `[planned]` `GET/POST /api/catalog/repos`; `POST /api/catalog/sync` + SSE `/api/events` |
-| **`migrate`** | `[planned]` `mud library migrate --to <sqlite\|postgres\|checkout> [--rebind-prefix <from>=<to>] --dry-run` | `[planned]` `POST /api/library/migrate/{plan,apply}` (blocked if offline in PWA mode) |
-| **`merge`** | `[planned]` `mud library merge <other...> --out <target> [--edit-conflict preserve-virtual-copy\|hlc-lww] --dry-run` (upgrading existing `mud catalog merge`) | `[planned]` `POST /api/library/merge/{plan,apply}` |
-| **`split`** | `[planned]` `mud library split --query "<DSL>" --out <target> --mode <checkout-slice\|archive-extract> [--export-media <tier>] --dry-run` | `[planned]` `POST /api/library/split/{plan,apply}` |
+| **Init / Open / Status / Doctor** | `mud library {init, open, status}` (`--json`), `mud doctor` | `GET /api/library/status`, `POST /api/library/{init,open}` |
+| **Onboard Import** | `mud catalog inspect <src>`, `mud catalog convert <src> <dst> --dry-run` | `POST /api/library/import` (Lightroom/folder/catalog), `POST /api/catalog/{open,convert}` |
+| **`mirror`** | `mud library mirror {add, list, remove, sync, push, pull}` & `mud catalog {checkout, sync}` | `GET/POST /api/library/mirror`, `GET/POST /api/io/repos/sync`, `POST /api/catalog/sync` + SSE `/api/events` |
+| **`migrate`** | `mud library migrate --to <sqlite\|postgres\|checkout> [--rebind-prefix <from>=<to>] --dry-run` | `POST /api/library/migrate` (`dry_run` + apply) |
+| **`merge`** | `mud library merge <other...> --out <target> [--edit-conflict preserve-virtual-copy\|hlc-lww] --dry-run` | `POST /api/library/merge` (`dry_run` + apply) |
+| **`split`** | `mud library split --query "<DSL>" --out <target> --mode <checkout-slice\|archive-extract> --dry-run` | `POST /api/library/split` (`dry_run` + apply) |
 
 All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=/api`), `Redactor` secret scrubbing (`redact_uri_credentials`), `RelPath` path jailing, and fail-closed offline guards for destructive/migration operations in PWA mode (`specs/ui-platforms.md` §3.4–3.5).
 

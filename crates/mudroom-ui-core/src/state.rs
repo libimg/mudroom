@@ -913,7 +913,13 @@ impl UiState {
             BackendEvent::MediaPreviewReady { .. }
             | BackendEvent::MediaPreviewFailed { .. }
             | BackendEvent::AssetDetailLoaded { .. }
-            | BackendEvent::AssetDetailFailed { .. } => {}
+            | BackendEvent::AssetDetailFailed { .. }
+            | BackendEvent::LibraryUpdated { .. }
+            | BackendEvent::IoStateUpdated { .. }
+            | BackendEvent::CatalogMutated { .. }
+            | BackendEvent::EditApplied { .. }
+            | BackendEvent::PeopleUpdated { .. }
+            | BackendEvent::SettingsUpdated { .. } => {}
         }
     }
 }

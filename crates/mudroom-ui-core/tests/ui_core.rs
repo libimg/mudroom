@@ -1716,3 +1716,294 @@ fn local_backend_search_dsl_parity_and_inline_parse_errors() {
     assert!(ui.catalog.query_parse_error().is_some());
     assert!(ui.catalog.build_search_request().is_err());
 }
+
+#[test]
+fn layout_class_safe_area_keyboard_and_region_state_contracts() {
+    use mudroom_ui_core::{
+        KeyboardInset, LayoutClass, PlatformCapabilities, RegionState, SafeAreaInsets, WebView,
+        is_short_height,
+    };
+
+    assert_eq!(
+        LayoutClass::from_safe_viewport(390.0, 844.0),
+        LayoutClass::CompactMobile
+    );
+    assert_eq!(
+        LayoutClass::from_safe_viewport(844.0, 390.0),
+        LayoutClass::CompactLandscape
+    );
+    assert_eq!(
+        LayoutClass::from_safe_viewport(768.0, 1024.0),
+        LayoutClass::Tablet
+    );
+    assert_eq!(
+        LayoutClass::from_safe_viewport(1280.0, 800.0),
+        LayoutClass::Desktop
+    );
+    assert_eq!(LayoutClass::CompactMobile.button_min_height(false), 44.0);
+    assert_eq!(LayoutClass::Desktop.button_min_height(false), 28.0);
+    assert_eq!(LayoutClass::Desktop.button_min_height(true), 44.0);
+
+    let safe = SafeAreaInsets {
+        top: 47.0,
+        bottom: 34.0,
+        left: 0.0,
+        right: 0.0,
+    };
+    let kb_hidden = KeyboardInset {
+        visible: false,
+        height_pt: 300.0,
+    };
+    let kb_shown = KeyboardInset {
+        visible: true,
+        height_pt: 310.0,
+    };
+    assert_eq!(safe.effective_bottom(kb_hidden), 34.0);
+    assert_eq!(safe.effective_bottom(kb_shown), 310.0);
+    assert!(!is_short_height(800.0, kb_hidden));
+    assert!(is_short_height(800.0, kb_shown));
+    assert!(is_short_height(480.0, kb_hidden));
+
+    assert_eq!(WebView::ALL.len(), 6);
+    assert_eq!(WebView::Edit.route(), "/edit");
+
+    let region = RegionState::OfflineStale {
+        pending_ops: 3,
+        as_of_label: "2m ago".to_owned(),
+    };
+    let json = serde_json::to_string(&region).unwrap();
+    let decoded: RegionState = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, region);
+
+    let caps = PlatformCapabilities {
+        has_local_backend: true,
+        supports_hdr_edr: true,
+        ..Default::default()
+    };
+    let caps_rt: PlatformCapabilities =
+        serde_json::from_str(&serde_json::to_string(&caps).unwrap()).unwrap();
+    assert_eq!(caps_rt, caps);
+}
+
+#[test]
+fn local_backend_multi_source_plan_and_deduped_transfer() {
+    use mudroom_core::{EndpointUri, PathTransformConfig, TransferMode, TransportConfig};
+    use mudroom_ui_core::{PlanBackendRequest, TransferBackendRequest, TransferRunState};
+    use std::fs;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_a = tmp.path().join("card_a");
+    let src_b = tmp.path().join("card_b");
+    let dst = tmp.path().join("archive");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::create_dir_all(&src_b).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+
+    // Shared duplicate payload across src_a and src_b + unique file in src_b.
+    let shared_bytes = b"MUDROOM_MULTI_SOURCE_DUP_PAYLOAD_123456";
+    fs::write(src_a.join("IMG_0001.JPG"), shared_bytes).unwrap();
+    fs::write(src_b.join("IMG_0001_DUP.JPG"), shared_bytes).unwrap();
+    fs::write(src_b.join("IMG_0002.JPG"), b"UNIQUE_FRAME_B_789").unwrap();
+
+    let uri_a = EndpointUri::parse(&format!("file://{}", src_a.display())).unwrap();
+    let uri_b = EndpointUri::parse(&format!("file://{}", src_b.display())).unwrap();
+    let uri_dst = EndpointUri::parse(&format!("file://{}", dst.display())).unwrap();
+
+    let mut backend = LocalBackend::new();
+    let plan_job = backend
+        .plan_multi(
+            vec![uri_a.clone(), uri_b.clone()],
+            PlanBackendRequest {
+                source: uri_a.clone(),
+                destinations: vec![uri_dst.clone()],
+                mode: TransferMode::Copy,
+                transform: PathTransformConfig {
+                    template: "{stem}.{ext_lower}".to_owned(),
+                    ..Default::default()
+                },
+                transport: TransportConfig::default(),
+                cloud: Default::default(),
+                nas: Default::default(),
+                bearer_token_env: None,
+                db_path: None,
+                resume: true,
+                probe_headers: false,
+            },
+        )
+        .unwrap();
+
+    let mut planned = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in backend.poll_progress() {
+            if let BackendEvent::Planned { job_id, plan, .. } = ev
+                && job_id == plan_job
+            {
+                planned = Some(plan);
+            }
+        }
+        if planned.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let plan = planned.expect("multi-source plan");
+    assert_eq!(plan.items.len(), 3);
+
+    let tx_job = backend
+        .start_transfer_multi(
+            vec![uri_a.clone(), uri_b],
+            TransferBackendRequest {
+                source: uri_a,
+                destinations: vec![uri_dst],
+                mode: TransferMode::Copy,
+                transform: PathTransformConfig {
+                    template: "{stem}.{ext_lower}".to_owned(),
+                    ..Default::default()
+                },
+                transport: TransportConfig::default(),
+                cloud: Default::default(),
+                nas: Default::default(),
+                bearer_token_env: None,
+                db_path: Some(tmp.path().join("seen.db").to_string_lossy().into_owned()),
+                resume: true,
+                entries: None,
+            },
+        )
+        .unwrap();
+
+    let mut finished = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for ev in backend.poll_progress() {
+            if let BackendEvent::Finished { job_id, snapshot } = ev
+                && job_id == tx_job
+            {
+                finished = Some(snapshot);
+            }
+        }
+        if finished.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let snap = finished.expect("multi-source finished");
+    assert_eq!(snap.state, TransferRunState::Completed);
+    assert!(snap.status_message.contains("2 source(s)"));
+    assert!(snap.status_message.contains("1 deduped"));
+    assert!(dst.join("IMG_0001.jpg").is_file());
+    assert!(dst.join("IMG_0002.jpg").is_file());
+}
+
+#[test]
+fn catalog_engine_render_edited_preview_preserves_display_p3_and_histogram() {
+    use mudroom_catalog::{
+        ActorId, CatalogOp, CatalogState, EditDelta, LibraryStore, LocationBinding, LocationRole,
+    };
+    use mudroom_core::{AssetId, EndpointUri, RelPath};
+    use mudroom_ui_core::{
+        PreviewOutputFormat, encode_rgba8_to_png_with_icc, icc_looks_like_display_p3,
+    };
+    use std::fs;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+
+    let mut p3_icc = vec![0u8; 160];
+    p3_icc[0..4].copy_from_slice(&(160u32).to_be_bytes());
+    p3_icc[36..40].copy_from_slice(b"acsp");
+    p3_icc[128..138].copy_from_slice(b"Display P3");
+
+    let mut rgba = vec![0u8; 64 * 48 * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = 180;
+        px[1] = 120;
+        px[2] = 60;
+        px[3] = 255;
+    }
+    let png_bytes = encode_rgba8_to_png_with_icc(64, 48, &rgba, true, Some(&p3_icc)).unwrap();
+    let img_path = media_dir.join("p3_sample.png");
+    fs::write(&img_path, &png_bytes).unwrap();
+
+    let lib_path = tmp.path().join("library.sqlite");
+    let lib = LibraryStore::open(&lib_path).unwrap();
+    let aid = AssetId::from_bytes([7u8; 32]);
+    let (mut clock, ms) = lib.next_clock().unwrap();
+    let mut state = CatalogState::new(lib.catalog_id().unwrap()).unwrap();
+    let ep = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+    let events = vec![
+        mudroom_catalog::CatalogEvent::new(
+            clock.tick(ms),
+            CatalogOp::UpsertAsset {
+                asset_id: aid,
+                byte_len: Some(png_bytes.len() as u64),
+                format: Some("png".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        mudroom_catalog::CatalogEvent::new(
+            clock.tick(ms),
+            CatalogOp::UpsertLocation {
+                asset_id: aid,
+                binding: LocationBinding {
+                    endpoint_uri: ep,
+                    rel_path: RelPath::parse("p3_sample.png").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(png_bytes.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    state.apply_events(&events).unwrap();
+    lib.append_events(&events).unwrap();
+
+    let backend = LocalBackend::new();
+    let handle = backend.catalog_handle();
+    handle.refresh_from_library(&lib_path, &lib).unwrap();
+
+    let delta = EditDelta {
+        ev_delta: Some(0.5),
+        ..Default::default()
+    };
+    let rendered = handle
+        .render_edited_preview(
+            &aid.to_hex(),
+            None,
+            Some(&delta),
+            PreviewOutputFormat::Jpeg,
+            Some(48),
+            false,
+        )
+        .unwrap();
+    assert_eq!(rendered.color_space, "Display P3");
+    assert_eq!(rendered.content_type, "image/jpeg");
+    assert_eq!(rendered.histogram.bins, 64);
+    let total_r: u32 = rendered.histogram.r.iter().sum();
+    assert_eq!(total_r, rendered.width * rendered.height);
+
+    let probed = libimg_codec::probe_container_metadata_bytes(
+        &rendered.bytes,
+        libimg_codec::MetadataProbeOptions {
+            exif: false,
+            icc: true,
+            xmp: false,
+        },
+        &libimg_core::ResourceBudget::default(),
+    )
+    .unwrap();
+    assert!(
+        probed
+            .icc_profile
+            .as_deref()
+            .is_some_and(icc_looks_like_display_p3),
+        "expected Display-P3 ICC preserved on live edited JPEG preview"
+    );
+    let _ = ActorId::parse("unused-check");
+}

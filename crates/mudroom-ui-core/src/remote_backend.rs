@@ -175,7 +175,13 @@ fn event_job_id(ev: &BackendEvent) -> Option<u64> {
         BackendEvent::Progress(snap) => Some(snap.job_id),
         BackendEvent::DoctorUpdated(_)
         | BackendEvent::RouteLoaded(_)
-        | BackendEvent::CatalogConfigured { .. } => None,
+        | BackendEvent::CatalogConfigured { .. }
+        | BackendEvent::LibraryUpdated { .. }
+        | BackendEvent::IoStateUpdated { .. }
+        | BackendEvent::CatalogMutated { .. }
+        | BackendEvent::EditApplied { .. }
+        | BackendEvent::PeopleUpdated { .. }
+        | BackendEvent::SettingsUpdated { .. } => None,
     }
 }
 

@@ -1108,6 +1108,7 @@ status = "implemented"
 priority = 1
 paths = [
   "crates/mudroom-cli/src/ui.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
   "crates/mudroom-ui/src/web.rs",
   "crates/mudroom-ui/pwa/index.html",
   "crates/mudroom-ui/pwa/manifest.webmanifest",
@@ -1115,7 +1116,7 @@ paths = [
 ]
 owner_ref = "crates/mudroom-cli"
 route = "/"
-notes = "Binds 127.0.0.1:7878 by default; jails static PWA reads, omits raw secrets, exposes /api/{auth,config,doctor,plan,transfers,events,catalog/*}, and streams BackendEvents over GET /api/events SSE."
+notes = "Binds 127.0.0.1:7878 by default; resolves web/ before legacy pwa/dist, jails static reads, omits raw secrets, exposes /api/{auth,capabilities,config,doctor,plan,transfers,events,library/*,io/*,catalog/*,edit/*,people/*,settings,media/*}, and streams BackendEvents over GET /api/events SSE."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/ui.rs"]
 l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
@@ -1401,7 +1402,7 @@ l3_e2e = "missing"
 
 [[feature]]
 id = "catalog.inspector_actions"
-title = "Interactive batch Asset Inspector (rating, flag, color label, tag, collection editing) and /api/catalog/{tags,collections}"
+title = "Interactive batch Asset Inspector (rating, flag, color label, tag, collection editing) and /api/catalog/{rate-flag-label,metadata,tags,collections}"
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
@@ -1411,17 +1412,18 @@ paths = [
   "specs/catalog-view.md",
   "crates/mudroom-ui/src/catalog_panel.rs",
   "crates/mudroom-cli/src/ui.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
 ]
 owner_ref = "crates/mudroom-ui"
-notes = "Specified in specs/catalog-view.md §3 & §9."
+notes = "Backend /api/catalog/{rate-flag-label,metadata,tag-tree,tags,collections,publish,variants/*} landed in Wave 3A; Web UI inspector wired in Wave 3B."
 [feature.test_layers]
 l1_unit = "missing"
-l2_ui = "missing"
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = "missing"
 
 [[feature]]
 id = "ui.catalog_links"
-title = "CatalogWorkspaceState.pending_links badge, side-by-side CompareView LinkSuggestion triage UI, and GET/POST /api/catalog/links*"
+title = "CatalogWorkspaceState.pending_links badge, side-by-side CompareView LinkSuggestion triage UI, and GET/POST /api/library/link-suggestions*"
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
@@ -1432,12 +1434,13 @@ paths = [
   "crates/mudroom-ui-core/src/catalog.rs",
   "crates/mudroom-ui/src/catalog_panel.rs",
   "crates/mudroom-cli/src/ui.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
 ]
 owner_ref = "crates/mudroom-ui"
-notes = "catalog.matching backend landed; UI/PWA LinkSuggestion triage planned in Wave 2C."
+notes = "Backend GET/POST /api/library/link-suggestions* landed in Wave 3A; Web UI LinkSuggestion triage wired in Wave 3B."
 [feature.test_layers]
 l1_unit = "missing"
-l2_ui = "missing"
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = "missing"
 
 [[feature]]
@@ -1563,7 +1566,7 @@ l3_e2e = "missing"
 
 [[feature]]
 id = "ui.platform_shells"
-title = "Unified 5-platform UI shells (LayoutClass, SafeAreaInsets, KeyboardInset, Android/iOS/macOS/Linux native hosts)"
+title = "Unified 6-target Web/PWA/Tauri UI shells (WebView, LayoutClass, SafeAreaInsets, KeyboardInset, PlatformCapabilities)"
 surface = "mobile"
 category = "ui_surface"
 tier = "core_keep"
@@ -1572,13 +1575,13 @@ priority = 2
 paths = [
   "specs/ui-platforms.md",
   "crates/mudroom-ui-core/src/layout.rs",
-  "crates/mudroom-ui/src/app.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
 ]
-owner_ref = "crates/mudroom-ui"
-notes = "Specified in specs/ui-platforms.md."
+owner_ref = "crates/mudroom-ui-core"
+notes = "Native Rust Core + Unified TS/JS Web UI split specified in specs/ui-platforms.md; layout contracts & GET /api/capabilities landed in Wave 3A; web/ + Tauri shells in Wave 3B."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
+l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = "missing"
 
 [[feature]]

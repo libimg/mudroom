@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use libimg_codec::{
     JpegEncodeOptions, JpegScale, JpegScaledDecodeOptions, MetadataProbeOptions, PreflightedBytes,
     check_container_prefix_preflight, decode_auto, decode_jpeg_scaled, embed_jpeg_icc,
-    encode_jpeg_with_options, encode_png, probe_container_metadata_bytes,
+    encode_jpeg_with_options, encode_png, encode_webp, probe_container_metadata_bytes,
 };
 use libimg_core::{
     BitDepth, ChannelLayout, Cicp, ColorInfo, ImageSpec, ImgResult, Orientation, PixelFormat,
@@ -22,20 +22,21 @@ use libimg_io::{ByteSink, ByteSource, CancellationToken, SlabPoolStats};
 use mudroom_catalog::{
     ActorId, Asset, CatalogCheckout, CatalogCheckoutStatus, CatalogFormat, CatalogPredicateQuery,
     CatalogSearchHit, CatalogState, CatalogStore, CheckoutMode, CollectionKind, ColorLabel,
-    ConversionDirection, ConversionReport, ExportOptions, FidelityTier, Flag, ImportOptions,
-    PostgresCatalogStore, PostgresHubConfig, Rating, SearchSort, SmartPredicate,
-    SqliteCatalogStore, TagPath, TransportCatalogStore, convert_catalog as run_convert_catalog,
-    import_with_format, redact_uri_credentials, sync_with_events,
+    ConversionDirection, ConversionReport, EditDelta, ExportOptions, FidelityTier, Flag,
+    ImportOptions, LibraryStore, PostgresCatalogStore, PostgresHubConfig, Rating, SearchSort,
+    SmartPredicate, SqliteCatalogStore, TagPath, TransportCatalogStore, VariantId,
+    convert_catalog as run_convert_catalog, import_with_format, redact_uri_credentials,
+    sync_with_events,
 };
 use mudroom_core::{
     AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig,
-    PathTransform, RelPath, Result as MudroomResult, TransferError, TransferStatus, parse_query,
-    validate_env_name,
+    PathTransform, PlannedTransfer, RelPath, Result as MudroomResult, TransferError, TransferPlan,
+    TransferStatus, parse_query, validate_env_name,
 };
 use mudroom_io::{
     BatchTransferRequest, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig, ListingResult,
-    OpenedRandom, OpenedStream, SeenStore, SourceEndpoint, StagedSink, TransportEngine,
-    open_dest_with, open_source_with,
+    MultiSourceInput, MultiSourceTransferRequest, OpenedRandom, OpenedStream, SeenStore,
+    SourceEndpoint, StagedSink, TransportEngine, open_dest_with, open_source_with,
 };
 
 use crate::backend::{
@@ -49,6 +50,7 @@ use crate::catalog::{
     CatalogFidelityTier, CatalogFormatUi, CatalogJudgmentCallRow, CatalogLocationSummary,
     CatalogOpenRequest, CatalogOpenResponse, CatalogSearchRequest, CatalogSearchResponse,
     CatalogSyncRequest, CatalogSyncResponse, CatalogSyncSummary, CatalogVariantSummary,
+    EditHistogramPayload, RenderedEditPreview,
 };
 use crate::doctor::{
     DoctorRequest, DoctorSummary, EnvVarPresence, check_endpoint_credential_isolation,
@@ -56,9 +58,9 @@ use crate::doctor::{
 };
 use crate::media::{
     AssetDetailSnapshot, CachedPreviewEntry, MediaExifPill, MediaPreviewCache, MediaPreviewImage,
-    MediaPreviewStatus, PreviewTier, color_space_label, decode_preview_bytes_with_libimg,
-    decoded_image_to_rgba8, downscale_rgba8, extract_embedded_jpeg_from_bytes,
-    extract_jpeg_app1_ifd1_thumb, looks_like_lossless_sof3,
+    MediaPreviewStatus, PreviewOutputFormat, PreviewTier, color_space_label,
+    decode_preview_bytes_with_libimg, decoded_image_to_rgba8, downscale_rgba8,
+    extract_embedded_jpeg_from_bytes, extract_jpeg_app1_ifd1_thumb, looks_like_lossless_sof3,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -269,6 +271,63 @@ impl TransportUiBackend for LocalBackend {
         Ok(job_id)
     }
 
+    fn plan_multi(
+        &mut self,
+        sources: Vec<EndpointUri>,
+        req: PlanBackendRequest,
+    ) -> Result<u64, String> {
+        if sources.is_empty() {
+            return Err("specify at least one source endpoint".to_owned());
+        }
+        if sources.len() == 1 {
+            let mut single = req;
+            single.source = sources.into_iter().next().unwrap();
+            return self.plan(single);
+        }
+        let transform =
+            Arc::new(PathTransform::compile(req.transform.clone()).map_err(|e| e.to_string())?);
+        req.transport.validate().map_err(|e| e.to_string())?;
+        for src in &sources {
+            check_endpoint_credential_isolation(
+                src,
+                &req.destinations,
+                &req.cloud,
+                &req.nas,
+                req.bearer_token_env.as_deref(),
+                env_is_set,
+            )?;
+        }
+
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let tx = self.tx.clone();
+        let open_source = Arc::clone(&self.open_source);
+        let cancel_handle = Arc::new(JobCancelHandle::default());
+        let cancellations = Arc::clone(&self.cancellations);
+        cancellations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id, Arc::clone(&cancel_handle));
+
+        thread::spawn(move || {
+            let ev = run_plan_multi_job(
+                job_id,
+                sources,
+                req,
+                transform,
+                &cancel_handle,
+                &open_source,
+            );
+            cancellations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&job_id);
+            let _ = tx.send(ev);
+        });
+
+        Ok(job_id)
+    }
+
     fn start_transfer(&mut self, req: TransferBackendRequest) -> Result<u64, String> {
         let transform =
             Arc::new(PathTransform::compile(req.transform.clone()).map_err(|e| e.to_string())?);
@@ -303,6 +362,58 @@ impl TransportUiBackend for LocalBackend {
         };
 
         thread::spawn(move || run_transfer_job(ctx));
+
+        Ok(job_id)
+    }
+
+    fn start_transfer_multi(
+        &mut self,
+        sources: Vec<EndpointUri>,
+        req: TransferBackendRequest,
+    ) -> Result<u64, String> {
+        if sources.is_empty() {
+            return Err("specify at least one source endpoint".to_owned());
+        }
+        if sources.len() == 1 {
+            let mut single = req;
+            single.source = sources.into_iter().next().unwrap();
+            return self.start_transfer(single);
+        }
+        let transform =
+            Arc::new(PathTransform::compile(req.transform.clone()).map_err(|e| e.to_string())?);
+        req.transport.validate().map_err(|e| e.to_string())?;
+        for src in &sources {
+            check_endpoint_credential_isolation(
+                src,
+                &req.destinations,
+                &req.cloud,
+                &req.nas,
+                req.bearer_token_env.as_deref(),
+                env_is_set,
+            )?;
+        }
+
+        self.next_id += 1;
+        let job_id = self.next_id;
+        let cancel_handle = Arc::new(JobCancelHandle::default());
+        self.cancellations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id, Arc::clone(&cancel_handle));
+
+        let ctx = TransferJobCtx {
+            job_id,
+            req,
+            transform,
+            cancel_handle,
+            cancellations: Arc::clone(&self.cancellations),
+            tx: self.tx.clone(),
+            latest_progress: Arc::clone(&self.latest_progress),
+            open_source: Arc::clone(&self.open_source),
+            open_dest: Arc::clone(&self.open_dest),
+        };
+
+        thread::spawn(move || run_transfer_multi_job(sources, ctx));
 
         Ok(job_id)
     }
@@ -912,6 +1023,316 @@ fn run_transfer_job(ctx: TransferJobCtx) {
         &lane_states,
         batch_res,
     );
+    finish_job(&ctx, final_snap);
+}
+
+fn run_plan_multi_job(
+    job_id: u64,
+    sources: Vec<EndpointUri>,
+    req: PlanBackendRequest,
+    transform: Arc<PathTransform>,
+    cancel_handle: &JobCancelHandle,
+    open_source: &SourceOpener,
+) -> BackendEvent {
+    if cancel_handle.is_cancelled() {
+        return BackendEvent::PlanCancelled { job_id };
+    }
+    let store = match open_seen_store(req.db_path.as_deref(), false) {
+        Ok(s) => s,
+        Err(e) => {
+            return BackendEvent::PlanFailed {
+                job_id,
+                error: e.to_string(),
+            };
+        }
+    };
+    let engine = match TransportEngine::new(req.transport.clone(), store) {
+        Ok(e) => e,
+        Err(e) => {
+            return BackendEvent::PlanFailed {
+                job_id,
+                error: e.to_string(),
+            };
+        }
+    };
+    cancel_handle.attach(engine.cancel_token());
+    let http = HttpConfig {
+        bearer_token_env: req.bearer_token_env,
+        ..Default::default()
+    };
+    let mut multi_inputs = Vec::with_capacity(sources.len());
+    for uri in &sources {
+        if cancel_handle.is_cancelled() {
+            return BackendEvent::PlanCancelled { job_id };
+        }
+        let ep = match open_source(uri, &http, &req.cloud, &req.nas) {
+            Ok(s) => s,
+            Err(e) => {
+                return BackendEvent::PlanFailed {
+                    job_id,
+                    error: e.to_string(),
+                };
+            }
+        };
+        multi_inputs.push(MultiSourceInput {
+            source: ep,
+            entries: None,
+        });
+    }
+    let multi_plan = match engine.plan_multi_source(
+        &multi_inputs,
+        &req.destinations,
+        &transform,
+        req.mode,
+        req.resume,
+        req.probe_headers,
+    ) {
+        Ok(p) => p,
+        Err(TransferError::Cancelled(_)) => return BackendEvent::PlanCancelled { job_id },
+        Err(e) => {
+            return BackendEvent::PlanFailed {
+                job_id,
+                error: e.to_string(),
+            };
+        }
+    };
+    if cancel_handle.is_cancelled() {
+        return BackendEvent::PlanCancelled { job_id };
+    }
+    let mut entries = Vec::with_capacity(multi_plan.items.len() + multi_plan.skipped.len());
+    let items: Vec<PlannedTransfer> = multi_plan
+        .items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            entries.push((item.source_entry.clone(), None));
+            PlannedTransfer {
+                source_entry: item.source_entry,
+                sequence: (idx + 1) as u64,
+                destinations: item.destinations,
+            }
+        })
+        .collect();
+    for skip in &multi_plan.skipped {
+        entries.push((EntryMeta::new(skip.key.clone()), None));
+    }
+    let primary_source = multi_plan.sources.into_iter().next().unwrap_or(req.source);
+    BackendEvent::Planned {
+        job_id,
+        plan: TransferPlan {
+            source: primary_source,
+            mode: multi_plan.mode,
+            items,
+            skipped: multi_plan.skipped,
+            total_known_bytes: multi_plan.total_known_bytes,
+        },
+        entries,
+        is_sample: false,
+    }
+}
+
+fn run_transfer_multi_job(sources: Vec<EndpointUri>, ctx: TransferJobCtx) {
+    if ctx.cancel_handle.is_cancelled() {
+        finish_job(
+            &ctx,
+            TransferSnapshot {
+                job_id: ctx.job_id,
+                state: TransferRunState::Cancelled,
+                status_message: "Cancelled before start".to_owned(),
+                ..Default::default()
+            },
+        );
+        return;
+    }
+    let store = match open_seen_store(ctx.req.db_path.as_deref(), true) {
+        Ok(s) => s,
+        Err(e) => {
+            finish_job(&ctx, failed_snapshot(ctx.job_id, e.to_string()));
+            return;
+        }
+    };
+    let engine = match TransportEngine::new(ctx.req.transport.clone(), store) {
+        Ok(e) => Arc::new(e),
+        Err(e) => {
+            finish_job(&ctx, failed_snapshot(ctx.job_id, e.to_string()));
+            return;
+        }
+    };
+    let cancel = engine.cancel_token();
+    ctx.cancel_handle.attach(cancel.clone());
+
+    let http = HttpConfig {
+        bearer_token_env: ctx.req.bearer_token_env.clone(),
+        ..Default::default()
+    };
+    let mut multi_inputs = Vec::with_capacity(sources.len());
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    for uri in &sources {
+        let ep = match (ctx.open_source)(uri, &http, &ctx.req.cloud, &ctx.req.nas) {
+            Ok(s) => s,
+            Err(e) => {
+                finish_job(&ctx, failed_snapshot(ctx.job_id, e.to_string()));
+                return;
+            }
+        };
+        let listed = match ep.list(None) {
+            Ok(ListingResult::Entries { entries, .. }) => entries,
+            Ok(ListingResult::NotModified) => Vec::new(),
+            Err(e) => {
+                finish_job(&ctx, failed_snapshot(ctx.job_id, e.to_string()));
+                return;
+            }
+        };
+        total_files = total_files.saturating_add(listed.len());
+        total_bytes =
+            total_bytes.saturating_add(listed.iter().filter_map(|e| e.size_bytes).sum::<u64>());
+        multi_inputs.push(MultiSourceInput {
+            source: ep,
+            entries: Some(listed),
+        });
+    }
+
+    let mut raw_dests = Vec::with_capacity(ctx.req.destinations.len());
+    let mut lane_states = Vec::with_capacity(ctx.req.destinations.len());
+    for d in &ctx.req.destinations {
+        match (ctx.open_dest)(d, &http, &ctx.req.cloud, &ctx.req.nas) {
+            Ok(ep) => {
+                let counters = Arc::new(LaneCounters::new(
+                    d.to_string(),
+                    Some(d.scheme()),
+                    total_files,
+                    total_bytes,
+                ));
+                raw_dests.push(Arc::new(ObservedDest {
+                    inner: ep,
+                    lane: Arc::clone(&counters),
+                }) as Arc<dyn DestEndpoint>);
+                lane_states.push(counters);
+            }
+            Err(e) => {
+                finish_job(&ctx, failed_snapshot(ctx.job_id, e.to_string()));
+                return;
+            }
+        }
+    }
+
+    let meta = SnapshotMeta {
+        job_id: ctx.job_id,
+        max_ram: ctx.req.transport.max_ram_bytes,
+        total_files,
+        total_bytes,
+        s0: engine.slab_stats(),
+    };
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let multi_engine = Arc::clone(&engine);
+    let multi_req = MultiSourceTransferRequest {
+        sources: multi_inputs,
+        destinations: raw_dests,
+        transform: Arc::clone(&ctx.transform),
+        mode: ctx.req.mode,
+        resume: ctx.req.resume,
+    };
+    let worker = thread::spawn(move || {
+        let res = multi_engine.transfer_multi_source(multi_req);
+        let _ = done_tx.send(res);
+    });
+
+    let started = Instant::now();
+    let cadence = Duration::from_millis(PROGRESS_COALESCE_INTERVAL_MS);
+    let multi_res = loop {
+        match done_rx.recv_timeout(cadence) {
+            Ok(res) => break res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let snap =
+                    build_live_snapshot(&meta, &cancel, &engine, started.elapsed(), &lane_states);
+                *ctx.latest_progress
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(snap);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(TransferError::Io(
+                    "multi-source transfer worker thread terminated unexpectedly".into(),
+                    true,
+                ));
+            }
+        }
+    };
+    let _ = worker.join();
+
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    let cancelled = cancel.is_cancelled();
+    let final_snap = match multi_res {
+        Ok(rep) => {
+            let mut recent_errors = Vec::new();
+            for f in &rep.files {
+                if let Some(err) = &f.error
+                    && recent_errors.len() < MAX_RECENT_ERRORS
+                {
+                    recent_errors.push(TransferErrorEntry {
+                        source_key: f.source_key.clone(),
+                        dest_uri: String::new(),
+                        message: err.clone(),
+                        retryable: false,
+                    });
+                }
+                for d in &f.destinations {
+                    if let Some(err) = &d.error
+                        && recent_errors.len() < MAX_RECENT_ERRORS
+                    {
+                        recent_errors.push(TransferErrorEntry {
+                            source_key: f.source_key.clone(),
+                            dest_uri: d.dest_uri.to_string(),
+                            message: err.clone(),
+                            retryable: d.retryable,
+                        });
+                    }
+                }
+            }
+            let state = if cancelled {
+                TransferRunState::Cancelled
+            } else if rep.files_failed > 0 {
+                TransferRunState::Failed
+            } else {
+                TransferRunState::Completed
+            };
+            let lane_snaps: Vec<DestLaneProgress> = lane_states
+                .iter()
+                .map(|l| l.snapshot(secs, cancelled, true, rep.files_failed > 0))
+                .collect();
+            let s1 = engine.slab_stats();
+            let r1 = engine.rate_stats();
+            TransferSnapshot {
+                job_id: meta.job_id,
+                state,
+                files_succeeded: rep.files_succeeded,
+                files_failed: rep.files_failed,
+                files_ignored: rep.files_ignored,
+                files_total: total_files,
+                bytes_read: rep.total_bytes_read,
+                total_bytes: total_bytes.max(rep.total_bytes_read),
+                throughput_mb_s: (rep.total_bytes_read as f64 / 1_000_000.0) / secs,
+                lanes: lane_snaps,
+                telemetry: telemetry_from_stats(&meta.s0, &s1, meta.max_ram, &r1, Some(&rep.stats)),
+                recent_errors,
+                status_message: format!(
+                    "{} source(s): {} succeeded ({} deduped), {} failed",
+                    rep.sources_scanned,
+                    rep.files_succeeded,
+                    rep.deduped_duplicates,
+                    rep.files_failed
+                ),
+            }
+        }
+        Err(TransferError::Cancelled(_)) => TransferSnapshot {
+            job_id: meta.job_id,
+            state: TransferRunState::Cancelled,
+            status_message: "Multi-source transfer cancelled".to_owned(),
+            ..Default::default()
+        },
+        Err(e) => failed_snapshot(meta.job_id, e.to_string()),
+    };
     finish_job(&ctx, final_snap);
 }
 
@@ -2125,6 +2546,18 @@ impl CatalogEngineHandle {
                         .filter(|s| !s.is_empty()),
                 );
                 (state, store, "sqlite_fts5".to_owned(), Some(ui_st))
+            } else if is_mudroom_library_sqlite(path) {
+                let lib = LibraryStore::open_existing(path)
+                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                let state = lib
+                    .load_state()
+                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                let store = SqliteCatalogStore::open_in_memory()
+                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                store
+                    .rebuild_from_state(&state)
+                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                (state, store, "library (sqlite_fts5)".to_owned(), None)
             } else {
                 let fmt = CatalogFormat::infer_from_path(path)
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
@@ -2602,6 +3035,222 @@ impl CatalogEngineHandle {
             checkout_status: Some(ui_status),
             hits,
             facets,
+        })
+    }
+
+    /// Replaces the cached catalog state from an updated [`LibraryStore`] and invalidates stale previews.
+    pub fn refresh_from_library(
+        &self,
+        library_path: &Path,
+        lib: &LibraryStore,
+    ) -> Result<CatalogOpenResponse, String> {
+        let state = lib
+            .load_state()
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let store = SqliteCatalogStore::open_in_memory()
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        store
+            .rebuild_from_state(&state)
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let facets = build_facets_from_state(&state);
+        let hits = hits_from_state(&state, 200);
+        let assets_by_id = build_assets_index(&state);
+        let raw_path = library_path.to_string_lossy().to_string();
+        let key = cache_key_for(&raw_path, None, Some(&state.catalog_id));
+        let entry = Arc::new(CachedCatalog {
+            key,
+            state: state.clone(),
+            assets_by_id,
+            store,
+            checkout_status: None,
+            preview_cache: Mutex::new(MediaPreviewCache::default()),
+        });
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(Arc::clone(&entry));
+        }
+        self.stream_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        Ok(CatalogOpenResponse {
+            catalog_id: state.catalog_id,
+            backend: "library (sqlite_fts5)".to_owned(),
+            hits,
+            facets,
+            checkout_status: None,
+        })
+    }
+
+    /// Replaces the cached catalog state from an in-memory [`CatalogState`] snapshot (e.g. after mutations).
+    pub fn refresh_from_state(
+        &self,
+        path_hint: &str,
+        state: CatalogState,
+        backend: &str,
+    ) -> Result<(), String> {
+        let store = SqliteCatalogStore::open_in_memory()
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        store
+            .rebuild_from_state(&state)
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let assets_by_id = build_assets_index(&state);
+        let key = cache_key_for(path_hint, None, Some(&state.catalog_id));
+        let entry = Arc::new(CachedCatalog {
+            key,
+            state,
+            assets_by_id,
+            store,
+            checkout_status: None,
+            preview_cache: Mutex::new(MediaPreviewCache::default()),
+        });
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(Arc::clone(&entry));
+        }
+        self.stream_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let _ = backend;
+        Ok(())
+    }
+
+    /// Renders a live edited preview frame (`EditDelta` applied in linear RGBA_F32 via `mudroom_catalog::edit`)
+    /// with Display-P3 ICC preservation + 64-bin RGB/luma histogram.
+    pub fn render_edited_preview(
+        &self,
+        asset_id: &str,
+        variant_id: Option<&str>,
+        delta_override: Option<&EditDelta>,
+        format: PreviewOutputFormat,
+        max_edge_px: Option<u32>,
+        proxy_only: bool,
+    ) -> Result<RenderedEditPreview, String> {
+        let catalog = {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().cloned()
+        }
+        .ok_or_else(|| "no catalog is currently loaded".to_owned())?;
+
+        let parsed_id = AssetId::from_hex(asset_id.trim())
+            .map_err(|_| format!("invalid asset_id '{asset_id}' (expected 64-hex blake3)"))?;
+        let canonical_id = parsed_id.to_hex();
+        let asset = catalog
+            .assets_by_id
+            .get(&parsed_id)
+            .cloned()
+            .ok_or_else(|| format!("asset '{asset_id}' not found in loaded catalog"))?;
+
+        let resolved_vid = match variant_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => VariantId::parse(v).map_err(|e| e.to_string())?,
+            None => VariantId::master(),
+        };
+        let effective_delta = match delta_override {
+            Some(d) => d.clone(),
+            None => asset
+                .variants
+                .get(&resolved_vid)
+                .map(|v| v.edit_delta.clone())
+                .unwrap_or_default(),
+        };
+
+        let resolved_sources = resolve_asset_preview_sources(&asset);
+        let candidate_paths: Vec<PathBuf> = if proxy_only {
+            resolved_sources
+                .surrogates
+                .into_iter()
+                .chain(resolved_sources.originals)
+                .map(|(p, _)| p)
+                .collect()
+        } else {
+            resolved_sources
+                .originals
+                .into_iter()
+                .chain(resolved_sources.surrogates)
+                .map(|(p, _)| p)
+                .collect()
+        };
+        let source_path = candidate_paths
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| format!("no readable local media file for asset '{canonical_id}'"))?;
+
+        let budget = ResourceBudget {
+            max_live_bytes: 256 * 1024 * 1024,
+            max_total_bytes: 512 * 1024 * 1024,
+            max_pixels: 100_000_000,
+            ..ResourceBudget::default()
+        };
+        let probed_color = probe_source_color_info(&source_path, &budget);
+        let mut frame =
+            mudroom_catalog::edit::decode_path_to_linear(&source_path, &budget, proxy_only)
+                .map_err(|e| e.to_string())?;
+        mudroom_catalog::edit::apply_mudroom_edit_to_frame(
+            &mut frame,
+            &effective_delta,
+            None,
+            None,
+            &budget,
+        )
+        .map_err(|e| e.to_string())?;
+        let srgb = frame.to_decoded_srgb_rgba8().map_err(|e| e.to_string())?;
+        let (mut w, mut h, mut rgba) = decoded_image_to_rgba8(&srgb)?;
+        if let Some(edge) = max_edge_px.filter(|&e| e > 0)
+            && (w > edge || h > edge)
+        {
+            let (dw, dh, scaled) = downscale_rgba8(w, h, rgba, edge);
+            w = dw;
+            h = dh;
+            rgba = scaled;
+        }
+        let histogram = compute_rgba8_histogram_64(&rgba);
+        let fmt = PixelFormat::new(ChannelLayout::Rgba, SampleType::U8, BitDepth::B8, false)
+            .map_err(|e| e.to_string())?;
+        let mut spec = ImageSpec::new(w, h, fmt).map_err(|e| e.to_string())?;
+        let mut is_p3 = false;
+        let mut icc_bytes: Option<Vec<u8>> = None;
+        let color_space = if let Some(color) = probed_color {
+            is_p3 = color_space_label(&color) == "Display P3";
+            icc_bytes = color.icc_profile.as_deref().map(|s| s.to_vec());
+            spec.color = color;
+            color_space_label(&spec.color)
+        } else {
+            "sRGB".to_owned()
+        };
+        if is_p3 {
+            spec.color.primaries = Primaries::DisplayP3;
+            if spec.color.cicp.is_none() {
+                spec.color.cicp = Some(Cicp::DISPLAY_P3);
+            }
+        }
+
+        let bytes = match format {
+            PreviewOutputFormat::Png => encode_png(&spec, &rgba).map_err(|e| e.to_string())?,
+            PreviewOutputFormat::Webp => encode_webp(&spec, &rgba).map_err(|e| e.to_string())?,
+            PreviewOutputFormat::Jpeg => {
+                let opts = JpegEncodeOptions {
+                    quality: 90,
+                    ..JpegEncodeOptions::default()
+                };
+                let mut jpg =
+                    encode_jpeg_with_options(&spec, &rgba, opts).map_err(|e| e.to_string())?;
+                if let Some(icc) = icc_bytes.as_deref() {
+                    jpg = embed_jpeg_icc(&jpg, icc, &budget).map_err(|e| e.to_string())?;
+                }
+                jpg
+            }
+        };
+
+        Ok(RenderedEditPreview {
+            asset_id: canonical_id,
+            variant_id: resolved_vid.as_str().to_owned(),
+            width: w,
+            height: h,
+            color_space,
+            content_type: format.content_type().to_owned(),
+            bytes,
+            histogram,
         })
     }
 
@@ -3643,4 +4292,80 @@ fn read_tiff_embedded_jpeg_via_seek(
         }
     }
     None
+}
+
+fn is_mudroom_library_sqlite(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if CatalogFormat::infer_from_path(path).is_ok() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext != "sqlite" && name != "library.sqlite" {
+        return false;
+    }
+    let mut header = [0u8; 16];
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
+}
+
+fn probe_source_color_info(path: &Path, budget: &ResourceBudget) -> Option<ColorInfo> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let probed = probe_container_metadata_bytes(
+        &buf,
+        MetadataProbeOptions {
+            exif: true,
+            icc: true,
+            xmp: false,
+        },
+        budget,
+    )
+    .ok()?;
+    let mut color = ColorInfo::srgb();
+    if let Some(prim) = probed.primaries {
+        color.primaries = prim;
+    }
+    color.cicp = probed.cicp;
+    color.icc_profile = probed.icc_profile.map(Arc::from);
+    Some(color)
+}
+
+fn compute_rgba8_histogram_64(rgba: &[u8]) -> EditHistogramPayload {
+    const BINS: usize = 64;
+    let mut r = vec![0u32; BINS];
+    let mut g = vec![0u32; BINS];
+    let mut b = vec![0u32; BINS];
+    let mut luma = vec![0u32; BINS];
+    for px in rgba.chunks_exact(4) {
+        let rv = px[0] as usize;
+        let gv = px[1] as usize;
+        let bv = px[2] as usize;
+        r[rv >> 2] += 1;
+        g[gv >> 2] += 1;
+        b[bv >> 2] += 1;
+        let y = ((54 * rv + 183 * gv + 19 * bv) >> 8).min(255);
+        luma[y >> 2] += 1;
+    }
+    EditHistogramPayload {
+        bins: BINS,
+        r,
+        g,
+        b,
+        luma,
+    }
 }

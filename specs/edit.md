@@ -407,21 +407,13 @@ Before locking Mudroom's Stock Visual Editor layout, this section surveys the **
 | **Local / Masking Model** | Separate Masking drawer (AI Subject/Sky/Person + brush/grad + intersect) | **Layers + Opacity + Luma Range** across normal tools | **Per-module parametric + drawn masks** + multiple instances | AI Subject/Sky masks (Photomator) or minimal | **U-Point** chroma/luma control points (DxO) | `[P2]` Deferred beyond core global+geometry `EditDelta` (`RegionRect` + `Auto` overlays first; U-Point/Luma layers later) |
 | **Bulk Sync & Variants** | `Sync...` modal + `Auto Sync` + Virtual Copies | **Adjustments Clipboard tree** + **Variants** + Sessions | `.xmp` style apply + **Duplicate Manager** | Basic copy/paste adjustments | Partial `.pp3` profiles (additive/absolute) | **First-class:** `SEARCH_DSL` bulk CLI + **1-to-N Filmstrip Sync bar** + `batch_id` undo + `Variant` switcher |
 | **Keyboard / Speed Ergonomics** | Good (`J`, `\`, `R`, `Tab`, `+`/`-` on active slider) | **Best (`Speed-Edit` hold-key + drag)** | Shortcut-mappable sliders + dynamic key-scroll | Excellent casual & touch scrubbing | Keyboard basic; mouse-heavy | **Capture-One-style `Speed-Edit` hold-key+drag** + full CLI parity |
-| **Mobile / PWA Parity** | Separate Lightroom Mobile app | Separate iPad app | Desktop only | **Best-in-class shared responsive drawer** | Desktop only | **Single `mudroom-ui` binary (`wgpu` + `wasm32` PWA)** switching cleanly at `<720px` |
+| **Mobile / PWA Parity** | Separate Lightroom Mobile app | Separate iPad app | Desktop only | **Best-in-class shared responsive drawer** | Desktop only | **Unified TS/Web UI (`web/`, Tauri-ready across 6 targets) + Native Rust/Display-P3 Core (`mud ui --web`)** switching cleanly at `<720px` |
 
 ---
 
-## 7. Proposed Stock Mudroom Edit View (`mudroom-ui` + `mudroom-ui-core`)
+## 7. Stock Mudroom Edit View (`web/` + `mudroom-ui-core` + `/api/edit/*`)
 
-Grounded in `crates/mudroom-ui` (`eframe` / `egui` + `wgpu`, `MudroomPalette` in `crates/mudroom-ui/src/theme.rs`) and `crates/mudroom-ui-core/src/layout.rs` (`LayoutMode`, `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`), Mudroom adds `Edit` alongside `Io` (`"I/O"`) and `Catalog`:
-
-```rust
-pub enum UiMode {
-    Io,
-    Catalog,
-    Edit, // Proposed [P2] Stock Visual Editor
-}
-```
+Grounded in `web/` (unified TypeScript/JS UI over `TransportBridge`), `crates/mudroom-cli/src/ui.rs` (`/api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}`), and `crates/mudroom-ui-core/src/layout.rs` (`LayoutClass`, `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`), Mudroom surfaces `Edit` alongside `I/O` and `Catalog` across Web, PWA, macOS, Linux, iOS, and Android:
 
 ### 7.1 Desktop & Tablet Workspace Layout (`>= 720px`)
 
@@ -490,7 +482,7 @@ Every slider uses double-click-to-reset, numeric entry on click, and right-click
    - Below `MOBILE_BREAKPOINT_PX` (`720.0`, `crates/mudroom-ui-core/src/layout.rs:5`), Mudroom switches automatically to a touch-first single-column workspace inspired by Apple Photos / Photomator / Nitro:
      - **Top 55%:** Pinned Loupe Canvas (pinch-zoom, double-tap `1:1`, two-finger tap `Before|After`, `>= 44px` (`TOUCH_TARGET_MIN_PX`) top pill bar for `Undo`, `Clip`, `Fit`).
      - **Bottom 45% Drawer:** Touch tab strip (`Adjust | Scopes | Filmstrip | Variants`). Under `Adjust`, horizontally scrollable **knob chips** (`Exp`, `Temp`, `Tint`, `Con`, `Hi`, `Sh`, `Sat`, `Crop`) select one active parameter into a full-width, `>= 44px`-tall **scrub slider track** for effortless one-thumb grading.
-   - For `wasm32` PWA builds (`crates/mudroom-ui/Cargo.toml`), pixel decoding and `StyleProfile`/`LookProfile` solves delegate over HTTP/SSE to the native `mud ui --web` host backend (`crates/mudroom-ui-core/src/remote_backend.rs`) while keeping `UiState` layout and `EditPatch` validation pure.
+   - In the unified Web/Tauri UI (`web/`), heavy RAW decoding, 6-stage `StyleProfile`/`LookProfile` solves, and Display-P3 ICC JPEG/WebP/PNG preview rendering execute in native Rust (`mud ui --web` via `POST /api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}`), while `<canvas>` / WebGL2-WebGPU provides 60–120 Hz local loupe pan/zoom/histogram interaction (`EditPatch` validation stays pure).
 
 ---
 

@@ -448,6 +448,29 @@ pub struct CatalogSyncResponse {
     pub facets: CatalogFacets,
 }
 
+/// 64-bin RGB + luminance histogram computed from rendered sRGB preview pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditHistogramPayload {
+    pub bins: usize,
+    pub r: Vec<u32>,
+    pub g: Vec<u32>,
+    pub b: Vec<u32>,
+    pub luma: Vec<u32>,
+}
+
+/// Live rendered preview frame + histogram for `POST /api/edit/preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderedEditPreview {
+    pub asset_id: String,
+    pub variant_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub color_space: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub histogram: EditHistogramPayload,
+}
+
 /// Complete `wasm32`-clean Catalog UI state held inside [`crate::state::UiState`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogUiState {

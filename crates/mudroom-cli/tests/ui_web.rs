@@ -1219,14 +1219,26 @@ fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
         fs::set_permissions(&installed_bin, perms).unwrap();
     }
 
-    let mut child = Command::new(&installed_bin)
-        .current_dir(&empty_cwd)
-        .env_remove("MUDROOM_PWA_DIR")
-        .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = {
+        let mut attempts = 0;
+        loop {
+            match Command::new(&installed_bin)
+                .current_dir(&empty_cwd)
+                .env_remove("MUDROOM_PWA_DIR")
+                .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => panic!("spawn installed_bin failed: {e}"),
+            }
+        }
+    };
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -1871,4 +1883,478 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     let sec_detail_after_body = sec_detail_after.body_mut().read_to_string().unwrap();
     assert!(!sec_detail_after_body.contains(secret_val));
     assert!(sec_detail_after_body.contains("[REDACTED]"));
+}
+
+#[test]
+fn cli_ui_web_wave_3a_library_io_catalog_edit_people_and_settings_endpoints() {
+    use mudroom_ui_core::{encode_rgba8_to_png_with_icc, icc_looks_like_display_p3};
+    use std::io::Read;
+
+    fn read_json_val(mut resp: ureq::http::Response<ureq::Body>) -> serde_json::Value {
+        let s = resp.body_mut().read_to_string().unwrap();
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON ({e}): {s}"))
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+    let lib_path = tmp.path().join("mudroom.sqlite");
+    let src_dir = tmp.path().join("card_src");
+    let dst_dir = tmp.path().join("archive_dst");
+    let publish_dir = tmp.path().join("publish_out");
+    let cfg_path = tmp.path().join("mudroom.toml");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    fs::create_dir_all(&publish_dir).unwrap();
+
+    // Create a Display-P3 PNG sample image in card_src so ingest/cull + edit preview + publish work on real pixels.
+    let mut p3_icc = vec![0u8; 160];
+    p3_icc[0..4].copy_from_slice(&(160u32).to_be_bytes());
+    p3_icc[36..40].copy_from_slice(b"acsp");
+    p3_icc[128..138].copy_from_slice(b"Display P3");
+    let mut rgba = vec![0u8; 64 * 48 * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = 150;
+        px[1] = 100;
+        px[2] = 80;
+        px[3] = 255;
+    }
+    let png_bytes = encode_rgba8_to_png_with_icc(64, 48, &rgba, true, Some(&p3_icc)).unwrap();
+    fs::write(src_dir.join("HERO_001.png"), &png_bytes).unwrap();
+    fs::write(src_dir.join("SKIP_002.png"), &png_bytes).unwrap();
+
+    let (_guard, base_url) = spawn_web_ui(tmp.path(), &pwa_dir, &[], &[]);
+    let agent = ureq::Agent::new_with_config(ureq::config::Config::builder().build());
+
+    // 1. Capabilities + SPA history fallback vs 404/403
+    let caps = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/capabilities"))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(caps["platform"], "web");
+    assert_eq!(caps["capabilities"]["has_local_backend"], true);
+
+    let mut spa_edit = agent.get(&format!("{base_url}/edit")).call().unwrap();
+    assert_eq!(spa_edit.status().as_u16(), 200);
+    assert!(
+        spa_edit
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("mudroom")
+    );
+    let missing_js = agent.get(&format!("{base_url}/missing_bundle.js")).call();
+    match missing_js {
+        Ok(r) => assert_eq!(r.status().as_u16(), 404),
+        Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 404),
+        Err(e) => panic!("unexpected err: {e}"),
+    }
+
+    // 2. Library init, status, locations register + scan + link-suggestions
+    let missing_st = read_json_val(
+        agent
+            .get(&format!(
+                "{base_url}/api/library/status?path={}",
+                lib_path.display()
+            ))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(missing_st["exists"], false);
+
+    let init_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/init"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "path": lib_path.display().to_string(),
+                    "catalog_id": "wave3a-cat",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(init_res["status"]["catalog_id"], "wave3a-cat");
+
+    let reg_src = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/register"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "name": "card-a",
+                    "uri": format!("file://{}", src_dir.display()),
+                    "role": "source_only",
+                    "scan": true,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(reg_src["scan_report"]["scanned_entries"], 2);
+    let src_loc_id = reg_src["location"]["id"].as_str().unwrap().to_owned();
+
+    let reg_dst = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/register"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "name": "archive",
+                    "uri": format!("file://{}", dst_dir.display()),
+                    "role": "archive",
+                    "scan": false,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let dst_loc_id = reg_dst["location"]["id"].as_str().unwrap().to_owned();
+
+    // 3. Watchers CRUD + enable/disable/run-once + Cull decide & commit into Library
+    let w_upsert = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/io/watchers"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "name": "Card A Auto",
+                    "sources": [{ "location_id": src_loc_id }],
+                    "dest_location_ids": [dst_loc_id],
+                    "filter_mode": "cull_before_copy",
+                    "template": "{stem}.{ext_lower}",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let wid = w_upsert["watcher"]["id"].as_str().unwrap().to_owned();
+    let w_run = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/io/watchers/{wid}/run-once"))
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .unwrap(),
+    );
+    assert_eq!(w_run["queued_for_filter"].as_array().unwrap().len(), 2);
+
+    let cull_sessions = read_json_val(
+        agent
+            .get(&format!(
+                "{base_url}/api/io/cull/sessions?source=file://{}",
+                src_dir.display()
+            ))
+            .call()
+            .unwrap(),
+    );
+    assert!(!cull_sessions["sessions"].as_array().unwrap().is_empty());
+
+    let sess_id = format!("source:file://{}", src_dir.display());
+    let _decide = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/io/cull/decide"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "session_id": sess_id,
+                    "source_uri": format!("file://{}", src_dir.display()),
+                    "destinations": [format!("file://{}", dst_dir.display())],
+                    "decisions": [
+                        { "key": "HERO_001.png", "flag": "pick", "rating": 5, "color_label": "green", "copy": true },
+                        { "key": "SKIP_002.png", "flag": "reject", "rating": 1, "copy": false },
+                    ],
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+
+    let cull_commit = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/io/cull/commit"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "session_id": sess_id,
+                    "template": "{stem}.{ext_lower}",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(cull_commit["committed_count"], 1);
+    assert_eq!(cull_commit["skipped_count"], 1);
+    assert!(dst_dir.join("HERO_001.png").is_file());
+    assert!(!dst_dir.join("SKIP_002.png").exists());
+
+    // 4. Cache & Repo status + Watcher delete
+    let cache_st = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/io/cache/status"))
+            .call()
+            .unwrap(),
+    );
+    assert!(cache_st["cache"]["cache_root"].as_str().is_some());
+
+    let repo_st = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/io/repo/status"))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(repo_st["catalog_id"], "wave3a-cat");
+
+    let w_del = read_json_val(
+        agent
+            .delete(&format!("{base_url}/api/io/watchers/{wid}"))
+            .header("Content-Type", "application/json")
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(w_del["removed"], true);
+
+    // 5. Catalog search, rate-flag-label, metadata, tags, collections, variants/fork, publish
+    let search_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/search"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "catalog_path": lib_path.display().to_string(),
+                    "query": "",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let asset_id = search_res["hits"][0]["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let meta_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/metadata"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_ids": [asset_id],
+                    "title": "Hero Frame",
+                    "description": "Wave 3A test frame",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(meta_res["events_emitted"], 2);
+
+    let tag_add = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/tags"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "action": "add",
+                    "asset_ids": [asset_id],
+                    "tag": "Place|Kyoto",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert!(!tag_add["nodes"].as_array().unwrap().is_empty());
+
+    let col_upsert = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/collections"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "action": "upsert",
+                    "id": "col-selects",
+                    "name": "Selects",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(col_upsert["collection_id"], "col-selects");
+
+    let vc_fork = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/variants/fork"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": asset_id,
+                    "variant_id": "vc-bw",
+                    "name": "B&W Print",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(vc_fork["variant_id"], "vc-bw");
+
+    // 6. Edit apply, auto-level, crop, batches, undo-batch, live preview (Display-P3 + histogram)
+    let edit_apply = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/edit/apply"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_ids": [asset_id],
+                    "patch": {
+                        "ev": { "op": "set", "value": 0.6 },
+                        "contrast": { "op": "set", "value": 12.0 }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let batch_id = edit_apply["report"]["batch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let preview_json = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/edit/preview"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": asset_id,
+                    "format": "json",
+                    "max_edge_px": 48,
+                    "proxy_only": false,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(preview_json["color_space"], "Display P3");
+    assert_eq!(preview_json["histogram"]["bins"], 64);
+
+    let mut preview_jpg = agent
+        .post(&format!("{base_url}/api/edit/preview"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "asset_id": asset_id,
+                "format": "jpeg",
+                "max_edge_px": 48,
+                "proxy_only": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        preview_jpg
+            .headers()
+            .get("X-Mudroom-Color-Space")
+            .and_then(|v| v.to_str().ok()),
+        Some("Display P3")
+    );
+    let mut jpg_bytes = Vec::new();
+    preview_jpg
+        .body_mut()
+        .as_reader()
+        .read_to_end(&mut jpg_bytes)
+        .unwrap();
+    let probed = libimg_codec::probe_container_metadata_bytes(
+        &jpg_bytes,
+        libimg_codec::MetadataProbeOptions {
+            exif: false,
+            icc: true,
+            xmp: false,
+        },
+        &libimg_core::ResourceBudget::default(),
+    )
+    .unwrap();
+    assert!(
+        probed
+            .icc_profile
+            .as_deref()
+            .is_some_and(icc_looks_like_display_p3)
+    );
+
+    let undo_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/edit/undo-batch"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "batch_id": batch_id }).to_string())
+            .unwrap(),
+    );
+    let restored = undo_res["restored_variants"].as_u64().unwrap_or(0);
+    let removed = undo_res["removed_variants"].as_u64().unwrap_or(0);
+    assert_eq!(restored + removed, 1);
+
+    let pub_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/publish"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "destination_uri": format!("file://{}", publish_dir.display()),
+                    "asset_ids": [asset_id],
+                    "format": "jpeg",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(pub_res["report"]["published"], 1);
+
+    // 7. People regions + confirm + merge + list
+    let _p1 = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/regions"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": asset_id,
+                    "region_id": "reg-1",
+                    "rect": { "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3 },
+                    "person_id": "alice",
+                    "display_name": "Alice",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let people_list = read_json_val(agent.get(&format!("{base_url}/api/people")).call().unwrap());
+    assert_eq!(people_list["people"].as_array().unwrap().len(), 1);
+
+    // 8. Settings GET & PUT persistence
+    let settings_get = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/settings"))
+            .call()
+            .unwrap(),
+    );
+    let mut cfg = settings_get["config"].clone();
+    cfg["io"]["max_iops"] = serde_json::json!(123);
+    let settings_put = read_json_val(
+        agent
+            .put(&format!("{base_url}/api/settings"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "config": cfg,
+                    "config_path": cfg_path.display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(settings_put["saved"], true);
+    assert!(
+        fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("max_iops = 123")
+    );
 }

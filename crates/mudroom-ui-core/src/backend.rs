@@ -268,6 +268,33 @@ pub enum BackendEvent {
         asset_id: String,
         error: String,
     },
+    LibraryUpdated {
+        library_path: String,
+    },
+    IoStateUpdated {
+        scope: String,
+    },
+    CatalogMutated {
+        catalog_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_id: Option<String>,
+        events_emitted: usize,
+    },
+    EditApplied {
+        catalog_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_id: Option<String>,
+        dry_run: bool,
+    },
+    PeopleUpdated {
+        catalog_id: String,
+        events_emitted: usize,
+    },
+    SettingsUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_path: Option<String>,
+        saved: bool,
+    },
 }
 
 /// Non-blocking backend boundary for planning, executing, cancelling, and diagnosing
@@ -276,8 +303,32 @@ pub trait TransportUiBackend: Send {
     /// Starts an asynchronous scan/plan job and returns its `job_id`.
     fn plan(&mut self, req: PlanBackendRequest) -> Result<u64, String>;
 
+    /// Starts an asynchronous `M -> N` scan/plan job across multiple sources and returns its `job_id`.
+    fn plan_multi(
+        &mut self,
+        sources: Vec<EndpointUri>,
+        mut req: PlanBackendRequest,
+    ) -> Result<u64, String> {
+        if let Some(first) = sources.into_iter().next() {
+            req.source = first;
+        }
+        self.plan(req)
+    }
+
     /// Starts an asynchronous transfer job and returns its `job_id`.
     fn start_transfer(&mut self, req: TransferBackendRequest) -> Result<u64, String>;
+
+    /// Starts an asynchronous `M -> N` deduplicated transfer job across multiple sources.
+    fn start_transfer_multi(
+        &mut self,
+        sources: Vec<EndpointUri>,
+        mut req: TransferBackendRequest,
+    ) -> Result<u64, String> {
+        if let Some(first) = sources.into_iter().next() {
+            req.source = first;
+        }
+        self.start_transfer(req)
+    }
 
     /// Requests immediate cancellation of `job_id`.
     fn cancel(&mut self, job_id: u64);
