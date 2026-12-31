@@ -9,6 +9,7 @@ let cullSurface = 'grid';
 function formatReachability(r) {
   if (!r) return 'unknown';
   if (typeof r === 'string') return r;
+  if (typeof r.status === 'string') return r.status.replace('_', ' ');
   if (r.Online) return 'online';
   if (r.Offline) return 'offline';
   if (r.Degraded) return 'degraded';
