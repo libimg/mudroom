@@ -7,7 +7,7 @@ use std::{
 };
 
 pub use mudroom_core::redact_uri_credentials;
-use mudroom_core::{AssetId, parse_timestamp_utc_ms};
+use mudroom_core::{AssetId, EndpointUri, LocationId, parse_timestamp_utc_ms};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, functions::FunctionFlags,
     params, types::Value,
@@ -18,18 +18,18 @@ pub use crate::model::tokenize_search_text;
 use crate::{
     crdt::{
         AssetCrdt, CatalogEvent, CatalogOp, CatalogState, CollectionCrdt, HlcTimestamp,
-        LinkSuggestionCrdt, LwwRegister, PersonCrdt, PublishKey,
+        LinkSuggestionCrdt, LocationDefCrdt, LwwRegister, PersonCrdt, PublishKey,
     },
     error::{CatalogError, Result},
     model::{
         ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, BatchId, BatchMeta, ClusterId,
-        CollectionId, CollectionKind, ColorLabel, Flag, KeywordMatchMode, NumberOp, PersonId,
-        ProvenanceKind, PublishRecord, Rating, SmartPredicate, TagPath, TagValue,
-        build_asset_search_haystack, haversine_meters, project_asset_typed_tags,
+        CollectionId, CollectionKind, ColorLabel, Flag, KeywordMatchMode, LocationBinding,
+        LocationDef, NumberOp, PersonId, ProvenanceKind, PublishRecord, Rating, SmartPredicate,
+        TagPath, TagValue, build_asset_search_haystack, haversine_meters, project_asset_typed_tags,
     },
 };
 
-const STORE_SCHEMA_VERSION: &str = "4";
+const STORE_SCHEMA_VERSION: &str = "5";
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 10_000;
 
@@ -80,6 +80,29 @@ CREATE TABLE IF NOT EXISTS locations (
     sidecar_blake3 TEXT,
     PRIMARY KEY (asset_id, endpoint_uri, rel_path)
 );
+CREATE TABLE IF NOT EXISTS location_defs (
+    location_id TEXT PRIMARY KEY,
+    active INTEGER NOT NULL,
+    display_name TEXT,
+    canonical_uri TEXT,
+    trust TEXT NOT NULL,
+    wanted TEXT NOT NULL,
+    location_crdt_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS asset_replicas (
+    asset_id TEXT NOT NULL,
+    location_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    role TEXT NOT NULL,
+    presence TEXT NOT NULL,
+    byte_len INTEGER,
+    mtime_ns INTEGER,
+    sidecar_path TEXT,
+    sidecar_blake3 TEXT,
+    PRIMARY KEY (asset_id, location_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_replicas_loc_presence
+    ON asset_replicas (location_id, presence);
 CREATE TABLE IF NOT EXISTS tags (
     asset_id TEXT NOT NULL,
     tag_path TEXT NOT NULL,
@@ -428,7 +451,7 @@ impl SqliteCatalogStore {
             )
             .optional()?;
         match cur.as_deref() {
-            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") | Some("3") => {}
+            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") | Some("3") | Some("4") => {}
             Some(other) => {
                 return Err(CatalogError::Storage(format!(
                     "unsupported catalog cache schema_version '{other}' (expected {STORE_SCHEMA_VERSION})"
@@ -490,7 +513,7 @@ impl SqliteCatalogStore {
                     [STORE_SCHEMA_VERSION],
                 )?;
             }
-            Some("1") | Some("2") | Some("3") => {
+            Some("1") | Some("2") | Some("3") | Some("4") => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let has_cat_id: Option<String> = tx
                     .query_row(
@@ -988,6 +1011,10 @@ pub(crate) fn op_kind_name(op: &CatalogOp) -> &'static str {
         CatalogOp::RemoveTag { .. } => "remove_tag",
         CatalogOp::UpsertLocation { .. } => "upsert_location",
         CatalogOp::RemoveLocation { .. } => "remove_location",
+        CatalogOp::UpsertLocationDef { .. } => "upsert_location_def",
+        CatalogOp::RemoveLocationDef { .. } => "remove_location_def",
+        CatalogOp::UpsertReplica { .. } => "upsert_replica",
+        CatalogOp::RemoveReplica { .. } => "remove_replica",
         CatalogOp::UpsertVariant { .. } => "upsert_variant",
         CatalogOp::RemoveVariant { .. } => "remove_variant",
         CatalogOp::SetVariantForeignPassthrough { .. } => "set_variant_foreign_passthrough",
@@ -1032,6 +1059,8 @@ pub(crate) struct CatalogStateExt {
     pub publish_retracts: Vec<(PublishKey, LwwRegister<i64>)>,
     #[serde(default)]
     pub batch_max_ts: BTreeMap<BatchId, HlcTimestamp>,
+    #[serde(default)]
+    pub covered_watermarks: BTreeMap<ActorId, HlcTimestamp>,
 }
 
 impl CatalogStateExt {
@@ -1052,6 +1081,7 @@ impl CatalogStateExt {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             batch_max_ts: state.batch_max_ts.clone(),
+            covered_watermarks: state.covered_watermarks.clone(),
         }
     }
 
@@ -1063,6 +1093,7 @@ impl CatalogStateExt {
         state.publish_records = self.publish_records.into_iter().collect();
         state.publish_retracts = self.publish_retracts.into_iter().collect();
         state.batch_max_ts = self.batch_max_ts;
+        state.covered_watermarks = self.covered_watermarks;
     }
 }
 
@@ -1210,6 +1241,17 @@ fn load_state_tx(conn: &Connection) -> Result<CatalogState> {
             let (sid, json) = row?;
             let ls: LinkSuggestionCrdt = serde_json::from_str(&json)?;
             state.link_suggestions.insert(sid, ls);
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare("SELECT location_id, location_crdt_json FROM location_defs")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (lid_str, json) = row?;
+            let lid = LocationId::parse(&lid_str)?;
+            let crdt: LocationDefCrdt = serde_json::from_str(&json)?;
+            state.locations.insert(lid, crdt);
         }
     }
 
@@ -1377,11 +1419,64 @@ fn upsert_single_collection_tx(
     Ok(())
 }
 
+fn upsert_location_def_tx(
+    conn: &Connection,
+    id: &LocationId,
+    crdt: &LocationDefCrdt,
+) -> Result<()> {
+    let json = serde_json::to_string(crdt)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO location_defs (location_id, active, display_name, canonical_uri, trust, wanted, location_crdt_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    if let Some(def) = crdt.resolve(id.clone()) {
+        let trust_str = serde_json::to_string(&def.trust)?;
+        let wanted_str = serde_json::to_string(&def.wanted)?;
+        stmt.execute(params![
+            id.as_str(),
+            1i64,
+            def.label,
+            def.canonical_uri,
+            trust_str,
+            wanted_str,
+            json,
+        ])?;
+    } else {
+        stmt.execute(params![
+            id.as_str(),
+            0i64,
+            Option::<String>::None,
+            Option::<String>::None,
+            "\"ephemeral\"",
+            "\"none\"",
+            json,
+        ])?;
+    }
+    Ok(())
+}
+
+fn load_location_defs_tx(conn: &Connection) -> Result<BTreeMap<LocationId, LocationDef>> {
+    let mut defs = BTreeMap::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT location_id, location_crdt_json FROM location_defs WHERE active = 1",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (lid_str, json) = row?;
+        let lid = LocationId::parse(&lid_str)?;
+        let crdt: LocationDefCrdt = serde_json::from_str(&json)?;
+        if let Some(def) = crdt.resolve(lid.clone()) {
+            defs.insert(lid, def);
+        }
+    }
+    Ok(defs)
+}
+
 fn upsert_single_asset_tx(
     conn: &Connection,
     key: AssetKey,
     ac: &AssetCrdt,
     col_vec: &[String],
+    location_defs: &BTreeMap<LocationId, LocationDef>,
 ) -> Result<()> {
     let aid = key.as_asset_id();
     let aid_hex = aid.to_hex();
@@ -1396,6 +1491,8 @@ fn upsert_single_asset_tx(
             .execute([rid])?;
     }
     conn.prepare_cached("DELETE FROM locations WHERE asset_id = ?1")?
+        .execute([&aid_hex])?;
+    conn.prepare_cached("DELETE FROM asset_replicas WHERE asset_id = ?1")?
         .execute([&aid_hex])?;
     conn.prepare_cached("DELETE FROM tags WHERE asset_id = ?1")?
         .execute([&aid_hex])?;
@@ -1431,6 +1528,9 @@ fn upsert_single_asset_tx(
         let mut loc_stmt = conn.prepare_cached(
             "INSERT INTO locations (asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
+        let mut rep_stmt = conn.prepare_cached(
+            "INSERT INTO asset_replicas (asset_id, location_id, rel_path, role, presence, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
         let mut tag_stmt =
             conn.prepare_cached("INSERT INTO tags (asset_id, tag_path) VALUES (?1, ?2)")?;
         let mut typed_tag_stmt = conn.prepare_cached(
@@ -1443,9 +1543,47 @@ fn upsert_single_asset_tx(
             "INSERT INTO catalog_fts (rowid, asset_id, asset_hex, filenames, title, description, tags, collections, locations, camera_lens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
 
+        let mut effective_locations = asset.locations.clone();
+        for rep in &asset.replicas {
+            let role_str = rep.state.role.as_str();
+            let pres_str = rep.state.presence.as_str();
+            rep_stmt.execute(params![
+                aid_hex,
+                rep.location_id.as_str(),
+                rep.rel_path.as_str(),
+                role_str,
+                pres_str,
+                rep.state
+                    .byte_len
+                    .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+                rep.state.mtime_ns,
+                rep.state.sidecar_path.as_ref().map(|p| p.as_str()),
+                rep.state.sidecar_blake3.map(|h| h.to_hex()),
+            ])?;
+            if rep.state.presence.is_alive()
+                && let Some(def) = location_defs.get(&rep.location_id)
+                && let Some(ref raw_uri) = def.canonical_uri
+                && let Ok(ep) = EndpointUri::parse(raw_uri)
+                && !effective_locations
+                    .iter()
+                    .any(|l| l.endpoint_uri == ep && l.rel_path == rep.rel_path)
+            {
+                effective_locations.push(LocationBinding {
+                    endpoint_uri: ep,
+                    rel_path: rep.rel_path.clone(),
+                    role: rep.state.role,
+                    present: rep.state.presence.is_available(),
+                    byte_len: rep.state.byte_len,
+                    mtime_ns: rep.state.mtime_ns,
+                    sidecar_path: rep.state.sidecar_path.clone(),
+                    sidecar_blake3: rep.state.sidecar_blake3,
+                });
+            }
+        }
+
         let mut filenames = BTreeSet::new();
         let mut locs = Vec::new();
-        for loc in &asset.locations {
+        for loc in &effective_locations {
             let rel = loc.rel_path.as_str();
             if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
                 filenames.insert(fname.to_owned());
@@ -1645,6 +1783,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     let mut collection_ids: BTreeSet<CollectionId> = BTreeSet::new();
     let mut collection_meta_ops: BTreeSet<CollectionId> = BTreeSet::new();
     let mut collection_item_assets: HashSet<AssetId> = HashSet::new();
+    let mut location_ids: BTreeSet<LocationId> = BTreeSet::new();
     let mut suggestion_ids: BTreeSet<String> = BTreeSet::new();
     let mut actors: BTreeSet<ActorId> = BTreeSet::new();
     let mut promote_pairs: Vec<(AssetId, AssetId)> = Vec::new();
@@ -1671,6 +1810,8 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
             | CatalogOp::RemoveTag { asset_id, .. }
             | CatalogOp::UpsertLocation { asset_id, .. }
             | CatalogOp::RemoveLocation { asset_id, .. }
+            | CatalogOp::UpsertReplica { asset_id, .. }
+            | CatalogOp::RemoveReplica { asset_id, .. }
             | CatalogOp::UpsertVariant { asset_id, .. }
             | CatalogOp::RemoveVariant { asset_id, .. }
             | CatalogOp::SetVariantForeignPassthrough { asset_id, .. }
@@ -1682,6 +1823,12 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
             | CatalogOp::AssignRegionPerson { asset_id, .. }
             | CatalogOp::RejectRegion { asset_id, .. } => {
                 raw_assets.insert(*asset_id);
+            }
+            CatalogOp::UpsertLocationDef { def } => {
+                location_ids.insert(def.location_id.clone());
+            }
+            CatalogOp::RemoveLocationDef { location_id } => {
+                location_ids.insert(location_id.clone());
             }
             CatalogOp::UpsertCollection { id, .. } | CatalogOp::RemoveCollection { id } => {
                 collection_ids.insert(id.clone());
@@ -1893,6 +2040,22 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
         }
     }
 
+    // Load only touched location definitions.
+    if !location_ids.is_empty() {
+        let mut loc_stmt = conn.prepare_cached(
+            "SELECT location_crdt_json FROM location_defs WHERE location_id = ?1",
+        )?;
+        for lid in &location_ids {
+            if let Some(json) = loc_stmt
+                .query_row([lid.as_str()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let crdt: LocationDefCrdt = serde_json::from_str(&json)?;
+                sparse.locations.insert(lid.clone(), crdt);
+            }
+        }
+    }
+
     if needs_ext
         && let Some(raw) = conn
             .query_row(
@@ -1928,6 +2091,19 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     }
     for (sid, ls_crdt) in &sparse.link_suggestions {
         upsert_link_suggestion_tx(conn, sid, ls_crdt)?;
+    }
+    for (lid, loc_crdt) in &sparse.locations {
+        upsert_location_def_tx(conn, lid, loc_crdt)?;
+    }
+    if !location_ids.is_empty() {
+        let mut rep_asset_stmt = conn.prepare_cached(
+            "SELECT DISTINCT asset_id FROM asset_replicas WHERE location_id = ?1",
+        )?;
+        for lid in &location_ids {
+            for r in rep_asset_stmt.query_map([lid.as_str()], |r| r.get::<_, String>(0))? {
+                dirty_member_assets.insert(AssetKey::from_hex(&r?)?);
+            }
+        }
     }
 
     for (cid, cc) in &sparse.collections {
@@ -1969,6 +2145,8 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
                 }
                 conn.prepare_cached("DELETE FROM locations WHERE asset_id = ?1")?
                     .execute([&aid_hex])?;
+                conn.prepare_cached("DELETE FROM asset_replicas WHERE asset_id = ?1")?
+                    .execute([&aid_hex])?;
                 conn.prepare_cached("DELETE FROM tags WHERE asset_id = ?1")?
                     .execute([&aid_hex])?;
                 conn.prepare_cached("DELETE FROM typed_tags WHERE asset_id = ?1")?
@@ -1999,10 +2177,11 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
         }
     }
 
+    let loc_defs = load_location_defs_tx(conn)?;
     for (key, ac) in &sparse.assets {
         let aid_hex = key.as_asset_id().to_hex();
         let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
-        upsert_single_asset_tx(conn, *key, ac, &cols)?;
+        upsert_single_asset_tx(conn, *key, ac, &cols, &loc_defs)?;
     }
 
     Ok(())
@@ -2096,6 +2275,15 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             }
         }
     }
+    for (act, ts) in &incoming.covered_watermarks {
+        match ext_state.covered_watermarks.get_mut(act) {
+            Some(cur) if ts > cur => *cur = ts.clone(),
+            Some(_) => {}
+            None => {
+                ext_state.covered_watermarks.insert(act.clone(), ts.clone());
+            }
+        }
+    }
     let ext_json = serde_json::to_string(&CatalogStateExt::from_state(&ext_state))?;
     conn.execute(
         "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('state_ext_v1', ?1)",
@@ -2142,6 +2330,30 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
     }
 
     let mut dirty_assets: BTreeSet<AssetKey> = incoming.assets.keys().copied().collect();
+    if !incoming.locations.is_empty() {
+        let mut loc_stmt = conn.prepare_cached(
+            "SELECT location_crdt_json FROM location_defs WHERE location_id = ?1",
+        )?;
+        let mut rep_asset_stmt = conn.prepare_cached(
+            "SELECT DISTINCT asset_id FROM asset_replicas WHERE location_id = ?1",
+        )?;
+        for (lid, other_loc) in &incoming.locations {
+            for r in rep_asset_stmt.query_map([lid.as_str()], |r| r.get::<_, String>(0))? {
+                dirty_assets.insert(AssetKey::from_hex(&r?)?);
+            }
+            let mut merged = other_loc.clone();
+            if let Some(json) = loc_stmt
+                .query_row([lid.as_str()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let mut cur: LocationDefCrdt = serde_json::from_str(&json)?;
+                cur.merge(other_loc);
+                merged = cur;
+            }
+            upsert_location_def_tx(conn, lid, &merged)?;
+        }
+    }
+    let loc_defs = load_location_defs_tx(conn)?;
     {
         let mut col_stmt = conn.prepare_cached(
             "SELECT collection_crdt_json FROM collections WHERE collection_id = ?1",
@@ -2193,7 +2405,7 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
                 (None, None) => continue,
             };
             let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
-            upsert_single_asset_tx(conn, key, &merged, &cols)?;
+            upsert_single_asset_tx(conn, key, &merged, &cols, &loc_defs)?;
         }
     }
 
@@ -2353,6 +2565,8 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
                 }
                 conn.prepare_cached("DELETE FROM locations WHERE asset_id = ?1")?
                     .execute([&fh])?;
+                conn.prepare_cached("DELETE FROM asset_replicas WHERE asset_id = ?1")?
+                    .execute([&fh])?;
                 conn.prepare_cached("DELETE FROM tags WHERE asset_id = ?1")?
                     .execute([&fh])?;
                 conn.prepare_cached("DELETE FROM typed_tags WHERE asset_id = ?1")?
@@ -2370,7 +2584,7 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             }
             for (&akey, ac) in &alias_state.assets {
                 let cols = load_asset_collections_sqlite(conn, &akey.as_asset_id().to_hex())?;
-                upsert_single_asset_tx(conn, akey, ac, &cols)?;
+                upsert_single_asset_tx(conn, akey, ac, &cols, &loc_defs)?;
             }
             ext_state.publish_records = alias_state.publish_records;
             ext_state.publish_retracts = alias_state.publish_retracts;
@@ -2403,11 +2617,18 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
     conn.execute("DELETE FROM variants", [])?;
     conn.execute("DELETE FROM typed_tags", [])?;
     conn.execute("DELETE FROM tags", [])?;
+    conn.execute("DELETE FROM asset_replicas", [])?;
     conn.execute("DELETE FROM locations", [])?;
+    conn.execute("DELETE FROM location_defs", [])?;
     conn.execute("DELETE FROM assets", [])?;
     conn.execute("DELETE FROM asset_aliases", [])?;
     conn.execute("DELETE FROM link_suggestions", [])?;
     conn.execute("DELETE FROM actor_watermarks", [])?;
+
+    for (lid, loc_crdt) in &state.locations {
+        upsert_location_def_tx(conn, lid, loc_crdt)?;
+    }
+    let loc_defs = state.active_location_defs();
 
     for (from_key, reg) in &state.aliases {
         upsert_alias_tx(conn, *from_key, reg)?;
@@ -2441,7 +2662,7 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
             .get(key)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
-        upsert_single_asset_tx(conn, *key, ac, &col_vec)?;
+        upsert_single_asset_tx(conn, *key, ac, &col_vec, &loc_defs)?;
     }
 
     Ok(())

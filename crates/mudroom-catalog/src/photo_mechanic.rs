@@ -451,7 +451,11 @@ fn apply_pm_fields(
         let ev = make_event(
             ctx.clock,
             ctx.now_ms,
-            CatalogOp::UpsertVariant { asset_id, variant },
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            },
         )?;
         ctx.state.apply_event(&ev)?;
     }

@@ -1196,9 +1196,10 @@ impl LocationId {
 }
 str_newtype!(LocationId, LocationId::parse, as_str);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocationKind {
+    #[default]
     LocalDisk,
     RemovableMedia,
     Nas,
@@ -1356,6 +1357,203 @@ impl LocationPresence {
     }
 }
 serde_from_str!(LocationPresence => "location_presence");
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationTrust {
+    #[default]
+    Trusted,
+    SemiTrusted,
+    Untrusted,
+    Dead,
+}
+
+impl LocationTrust {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::SemiTrusted => "semi_trusted",
+            Self::Untrusted => "untrusted",
+            Self::Dead => "dead",
+        }
+    }
+
+    pub const fn is_non_dead(self) -> bool {
+        !matches!(self, Self::Dead)
+    }
+}
+serde_from_str!(LocationTrust => "location_trust");
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LocationWanted {
+    Full,
+    Partial {
+        query: String,
+    },
+    #[default]
+    Manual,
+}
+
+impl LocationWanted {
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Partial { query } = self {
+            let _ = check_clean_id("location_def.wanted.query", query, 2048)?;
+        }
+        Ok(())
+    }
+}
+
+const fn default_location_min_copies() -> u32 {
+    1
+}
+
+/// Synced storage location definition (`LocationDef`), keyed by stable `LocationId`.
+///
+/// Device-local mount paths stay in `config.toml` (`[library.location_aliases]`) and `local.sqlite`
+/// so remounting or moving a drive on one machine emits zero CRDT events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationDef {
+    pub location_id: LocationId,
+    pub label: String,
+    #[serde(default)]
+    pub kind: LocationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_actor: Option<String>,
+    #[serde(default)]
+    pub role: LocationUsageRole,
+    #[serde(default)]
+    pub trust: LocationTrust,
+    #[serde(default)]
+    pub wanted: LocationWanted,
+    #[serde(default = "default_location_min_copies")]
+    pub min_copies: u32,
+    #[serde(default)]
+    pub retired: bool,
+}
+
+impl LocationDef {
+    pub fn validate(&mut self) -> Result<()> {
+        self.label = check_clean_id("location_def.label", &self.label, 256)?;
+        if let Some(ref vol) = self.volume_identity {
+            let norm = normalize_volume_identity(vol).ok_or_else(|| {
+                TransferError::InvalidConfig(
+                    "location_def.volume_identity must be non-empty without control characters"
+                        .into(),
+                )
+            })?;
+            self.volume_identity = Some(norm);
+        }
+        if let Some(ref uri) = self.canonical_uri {
+            let trimmed = uri.trim();
+            if trimmed.is_empty() {
+                self.canonical_uri = None;
+            } else {
+                let norm = normalize_location_uri_prefix(trimmed)?;
+                self.canonical_uri = Some(redact_uri_credentials(&norm));
+            }
+        }
+        if let Some(ref owner) = self.owner_actor {
+            self.owner_actor = Some(check_clean_id("location_def.owner_actor", owner, 128)?);
+        }
+        self.wanted.validate()?;
+        if self.min_copies > 100 {
+            return Err(TransferError::InvalidConfig(
+                "location_def.min_copies must be <= 100".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub const fn is_non_dead(&self) -> bool {
+        !self.retired && self.trust.is_non_dead()
+    }
+}
+
+/// Synced availability state of a single physical replica `(asset_id, location_id, rel_path)`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaPresence {
+    #[default]
+    Present,
+    PresentLastScan,
+    Missing,
+    Dead,
+}
+
+impl ReplicaPresence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::PresentLastScan => "present_last_scan",
+            Self::Missing => "missing",
+            Self::Dead => "dead",
+        }
+    }
+
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Present | Self::PresentLastScan)
+    }
+
+    pub const fn is_alive(self) -> bool {
+        !matches!(self, Self::Dead)
+    }
+}
+serde_from_str!(ReplicaPresence => "replica_presence");
+
+/// Unique per-asset key identifying a synced physical replica `(location_id, rel_path)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ReplicaKey {
+    pub location_id: LocationId,
+    pub rel_path: RelPath,
+}
+
+/// Synced per-copy replica ledger entry keyed by `(asset_id, location_id, rel_path)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaState {
+    #[serde(default)]
+    pub role: crate::LocationRole,
+    #[serde(default)]
+    pub presence: ReplicaPresence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<RelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<RelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_blake3: Option<AssetId>,
+}
+
+impl ReplicaState {
+    pub fn validate(&self) -> Result<()> {
+        if self.role == crate::LocationRole::PreviewCache {
+            return Err(TransferError::InvalidConfig(
+                "replica role cannot be preview_cache (local cache only)".into(),
+            ));
+        }
+        if let Some(ref vb) = self.verified_by {
+            let _ = check_clean_id("replica.verified_by", vb, 128)?;
+        }
+        Ok(())
+    }
+}
 
 /// Offline-browsable file/path inventory entry persisted in `location_index`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

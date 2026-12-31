@@ -1099,6 +1099,7 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
                     edit_delta: edit_a,
                     foreign_passthrough: Default::default(),
                 },
+                base_revs: Vec::new(),
             },
         )
         .unwrap(),

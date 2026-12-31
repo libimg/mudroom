@@ -138,6 +138,7 @@ fn edit_patch_algebra_clamping_auto_ops_and_undo_conflict_policies() {
                 CatalogOp::UpsertVariant {
                     asset_id: a_id,
                     variant: master_a,
+                    base_revs: state.winning_variant_base_revs(a_id, &VariantId::master()),
                 },
             )
             .unwrap(),
@@ -231,6 +232,7 @@ fn edit_patch_algebra_clamping_auto_ops_and_undo_conflict_policies() {
                 edit_delta: b_edit,
                 foreign_passthrough: BTreeMap::new(),
             },
+            base_revs: state.winning_variant_base_revs(b_id, &VariantId::master()),
         },
     )
     .unwrap();

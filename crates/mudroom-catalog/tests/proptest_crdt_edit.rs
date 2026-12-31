@@ -2,14 +2,16 @@ use std::collections::BTreeMap;
 
 use mudroom_catalog::{
     ActorId, BatchExecOptions, CatalogEvent, CatalogOp, CatalogState, ClusterId, CollectionId,
-    CollectionRole, ColorLabel, ConflictPolicy, CropRect, EditDelta, EditPatch, EditSelector,
-    FaceRegion, Flag, HlcClock, LibraryInitOptions, LibrarySplitOptions, LibraryStore, PersonId,
-    PublishRecord, PublishSourceTier, PublishStatus, Rating, RegionId, RegionKind, RegionRect,
-    RegionSplit, RegionSubject, RejectReason, ScalarOp, SplitMode, TagKey, TagPath, TagProvenance,
-    TagValue, TypedTagProvenanceAction, Variant, VariantId, VariantRef, commit_edit_plan,
-    mudroom_delta_to_libimg, plan_edit_patch, resolve_edit_patch, undo_batch,
+    CollectionRole, ColorLabel, ConflictPolicy, ConflictResolutionChoice, CropRect, EditDelta,
+    EditPatch, EditSelector, FaceRegion, Flag, HlcClock, LibraryInitOptions, LibrarySplitOptions,
+    LibraryStore, LocationDef, LocationTrust, LocationWanted, PersonId, PublishRecord,
+    PublishSourceTier, PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit,
+    RegionSubject, RejectReason, ReplicaKey, ReplicaPresence, ReplicaState, ScalarOp, SplitMode,
+    TagKey, TagPath, TagProvenance, TagValue, TypedTagProvenanceAction, Variant, VariantId,
+    VariantRef, commit_edit_plan, mudroom_delta_to_libimg, plan_edit_patch, resolve_edit_patch,
+    undo_batch,
 };
-use mudroom_core::AssetId;
+use mudroom_core::{AssetId, LocationId, LocationKind, LocationUsageRole, RelPath};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
@@ -244,6 +246,7 @@ fn build_events(actor_name: &str, base_ms: i64, kinds: &[GenOpKind]) -> Vec<Cata
                         },
                         foreign_passthrough: BTreeMap::new(),
                     },
+                    base_revs: Vec::new(),
                 }
             }
             GenOpKind::AssignRegion(r, p) => CatalogOp::AssignRegionPerson {
@@ -506,6 +509,7 @@ proptest! {
                         },
                         foreign_passthrough: BTreeMap::new(),
                     },
+                    base_revs: Vec::new(),
                 },
             ).unwrap(),
         ]).unwrap();
@@ -645,6 +649,7 @@ proptest! {
                         edit_delta: EditDelta { ev_delta: Some(rounded_ev), ..Default::default() },
                         foreign_passthrough: BTreeMap::new(),
                     },
+                    base_revs: Vec::new(),
                 },
             ).unwrap(),
         ]).unwrap();
@@ -667,5 +672,366 @@ proptest! {
         prop_assert!(a.metadata.tags.contains(&TagPath::parse("Field|Select").unwrap()));
         prop_assert_eq!(a.variants.get(&VariantId::master()).unwrap().edit_delta.ev_delta, Some(rounded_ev));
         prop_assert_eq!(b.metadata.rating, Rating::new(parent_rating).unwrap());
+    }
+
+    #[test]
+    fn prop_crdt_v2_edit_recipe_mvr_op_permutation_and_concurrent_branches(
+        ev_a1 in -2.0f64..=2.0,
+        ev_a2 in -2.0f64..=2.0,
+        ev_b in -2.0f64..=2.0,
+        identical_c in any::<bool>(),
+        delete_a_concurrently in any::<bool>(),
+        resolve_choice in 0u8..=2,
+        perm in prop::collection::vec(0usize..64, 16..32),
+    ) {
+        let aid = AssetId(blake3::hash(b"crdt-v2-edit-mvr-prop"));
+        let r_a1 = (ev_a1 * 100.0).round() / 100.0;
+        let r_a2 = (ev_a2 * 100.0).round() / 100.0;
+        let r_b = if identical_c { r_a2 } else { (ev_b * 100.0).round() / 100.0 + 0.05 };
+
+        let actor_a = ActorId::parse("laptop-a").unwrap();
+        let actor_b = ActorId::parse("desktop-b").unwrap();
+        let mut clk_a = HlcClock::new(actor_a, 1_700_000_000_000);
+        let mut clk_b = HlcClock::new(actor_b, 1_700_000_000_000);
+
+        let e_asset = CatalogEvent::new(
+            clk_a.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: aid,
+                byte_len: Some(2048),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap();
+
+        // Base v1 written by A, synced to B.
+        let t_v1 = clk_a.tick(1_700_000_000_010);
+        let e_v1 = CatalogEvent::new(
+            t_v1.clone(),
+            CatalogOp::UpsertVariant {
+                asset_id: aid,
+                variant: Variant {
+                    id: VariantId::master(),
+                    name: Some("Master".to_owned()),
+                    is_master: true,
+                    look_profile_id: Some("neutral".to_owned()),
+                    edit_delta: EditDelta {
+                        ev_delta: Some(r_a1),
+                        ..Default::default()
+                    },
+                    foreign_passthrough: BTreeMap::from([("crs".to_owned(), "v1".to_owned())]),
+                },
+                base_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // Sequential edit by A (supersedes v1).
+        let t_a2 = clk_a.tick(1_700_000_000_020);
+        let e_a2 = CatalogEvent::new(
+            t_a2.clone(),
+            CatalogOp::UpsertVariant {
+                asset_id: aid,
+                variant: Variant {
+                    id: VariantId::master(),
+                    name: Some("Master".to_owned()),
+                    is_master: true,
+                    look_profile_id: Some("mono-a".to_owned()),
+                    edit_delta: EditDelta {
+                        ev_delta: Some(r_a2),
+                        contrast: Some(12.0),
+                        ..Default::default()
+                    },
+                    foreign_passthrough: BTreeMap::from([("crs".to_owned(), "a2".to_owned())]),
+                },
+                base_revs: vec![t_v1.clone()],
+            },
+        )
+        .unwrap();
+
+        // Concurrent branch by B (citing only v1 as parent).
+        let t_b = clk_b.tick(1_700_000_000_025);
+        let e_b = if delete_a_concurrently {
+            CatalogEvent::new(
+                t_b,
+                CatalogOp::RemoveVariant {
+                    asset_id: aid,
+                    variant_id: VariantId::master(),
+                    base_revs: vec![t_v1],
+                },
+            )
+            .unwrap()
+        } else {
+            CatalogEvent::new(
+                t_b,
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: Variant {
+                        id: VariantId::master(),
+                        name: Some("Master".to_owned()),
+                        is_master: true,
+                        look_profile_id: Some(if identical_c { "mono-a" } else { "warm-b" }.to_owned()),
+                        edit_delta: EditDelta {
+                            ev_delta: Some(r_b),
+                            contrast: Some(if identical_c { 12.0 } else { -5.0 }),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::from([(
+                            "crs".to_owned(),
+                            if identical_c { "a2" } else { "b" }.to_owned(),
+                        )]),
+                    },
+                    base_revs: vec![t_v1],
+                },
+            )
+            .unwrap()
+        };
+
+        // Sequential-only check: v1 -> a2 produces 0 conflicts and full atomic recipe.
+        let mut seq_state = CatalogState::new("v2-prop").unwrap();
+        seq_state.apply_events(&[e_asset.clone(), e_v1.clone(), e_a2.clone()]).unwrap();
+        prop_assert!(seq_state.variant_conflicts().is_empty());
+        let seq_m = seq_state.get_asset(aid).unwrap().variants.get(&VariantId::master()).unwrap().clone();
+        prop_assert_eq!(seq_m.edit_delta.ev_delta, Some(r_a2));
+        prop_assert_eq!(seq_m.look_profile_id.as_deref(), Some("mono-a"));
+
+        // Replay [e_asset, e_v1, e_a2, e_b] in canonical order vs random permutation.
+        let all = [e_asset, e_v1, e_a2, e_b];
+        let mut s_canon = CatalogState::new("v2-prop").unwrap();
+        s_canon.apply_events(&all).unwrap();
+
+        let mut indices: Vec<usize> = (0..all.len()).collect();
+        for (i, &p) in perm.iter().enumerate() {
+            let a = i % all.len();
+            let b = p % all.len();
+            indices.swap(a, b);
+        }
+        let mut s_perm = CatalogState::new("v2-prop").unwrap();
+        for &idx in &indices {
+            s_perm.apply_event(&all[idx]).unwrap();
+        }
+
+        let a_canon = s_canon.get_asset(aid).unwrap();
+        let a_perm = s_perm.get_asset(aid).unwrap();
+        prop_assert_eq!(&a_canon.variants, &a_perm.variants);
+        prop_assert_eq!(&a_canon.variant_conflicts, &a_perm.variant_conflicts);
+
+        if delete_a_concurrently {
+            // Concurrent edit (a2) wins over delete citing only v1; zero conflicts.
+            prop_assert!(a_canon.variants.contains_key(&VariantId::master()));
+            prop_assert!(a_canon.variant_conflicts.is_empty());
+        } else if identical_c {
+            // Identical concurrent recipes collapse with zero conflicts.
+            prop_assert!(a_canon.variant_conflicts.is_empty());
+        } else {
+            // Differing concurrent recipes yield 1 conflict with zero Frankenstein field mixing.
+            prop_assert_eq!(a_canon.variant_conflicts.len(), 1);
+            let master = a_canon.variants.get(&VariantId::master()).unwrap();
+            prop_assert_eq!(master.look_profile_id.as_deref(), Some("warm-b"));
+            prop_assert_eq!(master.foreign_passthrough.get("crs").map(String::as_str), Some("b"));
+            prop_assert_eq!(master.edit_delta.ev_delta, Some(r_b));
+
+            // Resolving via KeepA / KeepB / KeepBoth clears pending conflicts.
+            let choice = match resolve_choice {
+                0 => ConflictResolutionChoice::KeepA,
+                1 => ConflictResolutionChoice::KeepB,
+                _ => ConflictResolutionChoice::KeepBoth,
+            };
+            let res_evs = s_canon
+                .resolve_variant_conflict_events(
+                    &VariantRef::master(aid),
+                    None,
+                    choice,
+                    Some("Field Alt".to_owned()),
+                    &mut clk_a,
+                    1_700_000_000_100,
+                )
+                .unwrap();
+            s_canon.apply_events(&res_evs).unwrap();
+            prop_assert!(s_canon.variant_conflicts().is_empty());
+            if choice == ConflictResolutionChoice::KeepBoth {
+                prop_assert_eq!(s_canon.get_asset(aid).unwrap().variants.len(), 2);
+            } else {
+                prop_assert_eq!(s_canon.get_asset(aid).unwrap().variants.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn prop_crdt_v2_location_def_and_multi_path_replica_convergence(
+        nas_dead in any::<bool>(),
+        move_second_path in any::<bool>(),
+        perm in prop::collection::vec(0usize..64, 16..32),
+    ) {
+        let aid = AssetId(blake3::hash(b"crdt-v2-location-ledger-prop"));
+        let loc_nas = LocationId::parse("loc-nas-home").unwrap();
+        let loc_s3 = LocationId::parse("loc-s3-cold").unwrap();
+        let mut clk_a = HlcClock::new(ActorId::parse("laptop-a").unwrap(), 1_700_000_000_000);
+        let mut clk_b = HlcClock::new(ActorId::parse("desktop-b").unwrap(), 1_700_000_000_000);
+
+        let mut events = vec![
+            CatalogEvent::new(
+                clk_a.tick(1_700_000_000_001),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(4096),
+                    format: Some("CR3".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_a.tick(1_700_000_000_002),
+                CatalogOp::UpsertLocationDef {
+                    def: LocationDef {
+                        location_id: loc_nas.clone(),
+                        label: "Home NAS".to_owned(),
+                        kind: LocationKind::Nas,
+                        volume_identity: Some("vol-nas-1".to_owned()),
+                        canonical_uri: Some("smb://nas.local/archive".to_owned()),
+                        owner_actor: None,
+                        role: LocationUsageRole::Archive,
+                        trust: if nas_dead {
+                            LocationTrust::Dead
+                        } else {
+                            LocationTrust::Trusted
+                        },
+                        wanted: LocationWanted::Full,
+                        min_copies: 1,
+                        retired: false,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_b.tick(1_700_000_000_003),
+                CatalogOp::UpsertLocationDef {
+                    def: LocationDef {
+                        location_id: loc_s3.clone(),
+                        label: "S3 Cold".to_owned(),
+                        kind: LocationKind::Cloud,
+                        volume_identity: None,
+                        canonical_uri: Some("s3://studio-cold/raw".to_owned()),
+                        owner_actor: None,
+                        role: LocationUsageRole::Mirror,
+                        trust: LocationTrust::Trusted,
+                        wanted: LocationWanted::Full,
+                        min_copies: 1,
+                        retired: false,
+                    },
+                },
+            )
+            .unwrap(),
+            // Two distinct paths on the SAME loc_nas location_id.
+            CatalogEvent::new(
+                clk_a.tick(1_700_000_000_004),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_nas.clone(),
+                        rel_path: RelPath::parse("2026/a.dng").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: mudroom_catalog::LocationRole::BackupCopy,
+                        presence: ReplicaPresence::PresentLastScan,
+                        byte_len: Some(4096),
+                        mtime_ns: Some(100),
+                        last_seen_ms: Some(1_700_000_000_004),
+                        last_verified_ms: Some(1_700_000_000_004),
+                        verified_by: Some("laptop-a".to_owned()),
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_a.tick(1_700_000_000_005),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_nas.clone(),
+                        rel_path: RelPath::parse("selects/a.dng").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: mudroom_catalog::LocationRole::BackupCopy,
+                        presence: ReplicaPresence::Present,
+                        byte_len: Some(4096),
+                        mtime_ns: Some(100),
+                        last_seen_ms: Some(1_700_000_000_005),
+                        last_verified_ms: None,
+                        verified_by: None,
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_b.tick(1_700_000_000_006),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_s3.clone(),
+                        rel_path: RelPath::parse("a.dng").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: mudroom_catalog::LocationRole::BackupCopy,
+                        presence: ReplicaPresence::PresentLastScan,
+                        byte_len: Some(4096),
+                        mtime_ns: None,
+                        last_seen_ms: Some(1_700_000_000_006),
+                        last_verified_ms: Some(1_700_000_000_006),
+                        verified_by: Some("desktop-b".to_owned()),
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+        ];
+        if move_second_path {
+            events.push(
+                CatalogEvent::new(
+                    clk_a.tick(1_700_000_000_007),
+                    CatalogOp::RemoveReplica {
+                        asset_id: aid,
+                        key: ReplicaKey {
+                            location_id: loc_nas.clone(),
+                            rel_path: RelPath::parse("selects/a.dng").unwrap(),
+                        },
+                        moved_to: Some(RelPath::parse("picks/a.dng").unwrap()),
+                    },
+                )
+                .unwrap(),
+            );
+        }
+
+        let mut s_canon = CatalogState::new("loc-prop").unwrap();
+        s_canon.apply_events(&events).unwrap();
+
+        let mut order: Vec<usize> = (0..events.len()).collect();
+        for (i, &p) in perm.iter().enumerate() {
+            order.swap(i % events.len(), p % events.len());
+        }
+        let mut s_perm = CatalogState::new("loc-prop").unwrap();
+        for &idx in &order {
+            s_perm.apply_event(&events[idx]).unwrap();
+        }
+
+        prop_assert_eq!(s_canon.active_location_defs(), s_perm.active_location_defs());
+        let a_c = s_canon.get_asset(aid).unwrap();
+        let a_p = s_perm.get_asset(aid).unwrap();
+        prop_assert_eq!(&a_c.replicas, &a_p.replicas);
+
+        // Two paths on loc_nas + 1 path on loc_s3 => at most 2 distinct locations (1 if loc_nas is Dead).
+        let expected_copies = if nas_dead { 1 } else { 2 };
+        let defs = s_canon.active_location_defs();
+        prop_assert_eq!(a_c.distinct_non_dead_copy_locations(&defs), expected_copies);
+        prop_assert_eq!(s_canon.backup_satisfied_for_asset(aid, 2), !nas_dead);
     }
 }

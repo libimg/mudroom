@@ -145,6 +145,17 @@ pub struct CatalogVariantSummary {
     pub edit_summary: Option<String>,
 }
 
+/// Summary of an unresolved concurrent edit conflict (`VariantRecipeMvr` head pair).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogVariantConflictSummary {
+    pub variant_id: String,
+    pub conflict_variant_id: String,
+    pub winning_actor: String,
+    pub conflict_actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+}
+
 /// Single asset row displayed in the Catalog grid/table and Asset Inspector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogAssetRow {
@@ -169,6 +180,8 @@ pub struct CatalogAssetRow {
     pub locations: Vec<CatalogLocationSummary>,
     #[serde(default)]
     pub variants: Vec<CatalogVariantSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_conflicts: Vec<CatalogVariantConflictSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_make: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

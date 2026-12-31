@@ -2112,6 +2112,18 @@ fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAsset
         });
     }
 
+    let variant_conflicts: Vec<crate::catalog::CatalogVariantConflictSummary> = asset
+        .variant_conflicts
+        .iter()
+        .map(|c| crate::catalog::CatalogVariantConflictSummary {
+            variant_id: c.variant_id.to_string(),
+            conflict_variant_id: c.conflict_variant_id.to_string(),
+            winning_actor: c.winning_rev.actor_id.to_string(),
+            conflict_actor: c.conflict_rev.actor_id.to_string(),
+            batch_id: c.conflict_batch_id.as_ref().map(|b| b.to_string()),
+        })
+        .collect();
+
     CatalogAssetRow {
         asset_id: asset.id.to_hex(),
         short_id,
@@ -2135,6 +2147,7 @@ fn asset_to_row(asset: &Asset, col_names: &[String], score: f64) -> CatalogAsset
         collections: col_names.to_vec(),
         locations,
         variants,
+        variant_conflicts,
         camera_make: asset.metadata.camera_make.clone(),
         camera_model: asset.metadata.camera_model.clone(),
         lens: asset.metadata.lens.clone(),
@@ -2203,6 +2216,7 @@ fn hit_to_row(
             look_profile_id: None,
             edit_summary: None,
         }],
+        variant_conflicts: Vec::new(),
         camera_make: hit.camera_make.clone(),
         camera_model: hit.camera_model.clone(),
         lens: hit.lens.clone(),

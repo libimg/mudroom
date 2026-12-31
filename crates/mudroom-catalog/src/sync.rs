@@ -8,8 +8,8 @@ use std::{
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use mudroom_core::{
-    AssetId, CollisionPolicy, EndpointScheme, EndpointUri, MudroomConfig, RelPath, RepoRemote,
-    RepoRole, RepoSyncStatus, SyncHealth, TransferError, redact_uri_credentials,
+    AssetId, CollisionPolicy, EndpointScheme, EndpointUri, LocationId, MudroomConfig, RelPath,
+    RepoRemote, RepoRole, RepoSyncStatus, SyncHealth, TransferError, redact_uri_credentials,
 };
 use mudroom_io::{
     DestEndpoint, HttpConfig, ListingResult, SourceEndpoint, open_dest_with, open_source_with,
@@ -20,7 +20,7 @@ use crate::{
     common::now_unix_ms,
     crdt::{
         AssetCrdt, CatalogEvent, CatalogState, CollectionCrdt, DEFAULT_MAX_NDJSON_BYTES,
-        DEFAULT_MAX_SNAPSHOT_BYTES, HlcTimestamp, LinkSuggestionCrdt, LwwRegister,
+        DEFAULT_MAX_SNAPSHOT_BYTES, HlcTimestamp, LinkSuggestionCrdt, LocationDefCrdt, LwwRegister,
         decode_events_ndjson, encode_events_ndjson,
     },
     error::{CatalogError, Result},
@@ -94,6 +94,10 @@ enum GlobalLine {
     Collection {
         id: CollectionId,
         crdt: Box<CollectionCrdt>,
+    },
+    LocationDef {
+        id: LocationId,
+        crdt: Box<LocationDefCrdt>,
     },
     Alias {
         from_id: AssetId,
@@ -416,6 +420,7 @@ fn fetch_latest_checkpoint(
         }
         let mut state = CatalogState::new(&manifest.catalog_id)?;
         state.actor_watermarks = manifest.covered_watermarks.clone();
+        state.covered_watermarks = manifest.covered_watermarks.clone();
 
         let Some(globals_gz) = read_endpoint_bytes(
             src,
@@ -444,6 +449,9 @@ fn fetch_latest_checkpoint(
             match serde_json::from_str::<GlobalLine>(line)? {
                 GlobalLine::Collection { id, crdt } => {
                     state.collections.insert(id, *crdt);
+                }
+                GlobalLine::LocationDef { id, crdt } => {
+                    state.locations.insert(id, *crdt);
                 }
                 GlobalLine::Alias { from_id, reg } => {
                     state.aliases.insert(AssetKey(from_id), reg);
@@ -513,29 +521,54 @@ fn write_checkpoint(
     covered_seq: BTreeMap<ActorId, u64>,
 ) -> Result<(String, usize)> {
     let prefix = format!("{STORE_CKPT_DIR}/{actor}/{ts_ms}");
+    let mut covered_watermarks = state.covered_watermarks.clone();
+    for (act, wm) in &state.actor_watermarks {
+        if covered_seq.get(act).copied().unwrap_or(0) > 0 {
+            match covered_watermarks.get_mut(act) {
+                Some(cur) if wm > cur => *cur = wm.clone(),
+                Some(_) => {}
+                None => {
+                    covered_watermarks.insert(act.clone(), wm.clone());
+                }
+            }
+        }
+    }
+    let mut ckpt_state = state.clone();
+    ckpt_state.compact_covered_watermarks(&covered_watermarks);
+
     let mut g_lines = Vec::with_capacity(
-        state.collections.len() + state.aliases.len() + state.link_suggestions.len() + 1,
+        ckpt_state.collections.len()
+            + ckpt_state.locations.len()
+            + ckpt_state.aliases.len()
+            + ckpt_state.link_suggestions.len()
+            + 1,
     );
-    for (id, crdt) in &state.collections {
+    for (id, crdt) in &ckpt_state.collections {
         g_lines.push(serde_json::to_string(&GlobalLine::Collection {
             id: id.clone(),
             crdt: Box::new(crdt.clone()),
         })?);
     }
-    for (k, reg) in &state.aliases {
+    for (id, crdt) in &ckpt_state.locations {
+        g_lines.push(serde_json::to_string(&GlobalLine::LocationDef {
+            id: id.clone(),
+            crdt: Box::new(crdt.clone()),
+        })?);
+    }
+    for (k, reg) in &ckpt_state.aliases {
         g_lines.push(serde_json::to_string(&GlobalLine::Alias {
             from_id: k.as_asset_id(),
             reg: reg.clone(),
         })?);
     }
-    for (id, crdt) in &state.link_suggestions {
+    for (id, crdt) in &ckpt_state.link_suggestions {
         g_lines.push(serde_json::to_string(&GlobalLine::LinkSuggestion {
             id: id.clone(),
             crdt: Box::new(crdt.clone()),
         })?);
     }
     g_lines.push(serde_json::to_string(&GlobalLine::Ext {
-        ext: Box::new(CatalogStateExt::from_state(state)),
+        ext: Box::new(CatalogStateExt::from_state(&ckpt_state)),
     })?);
     let globals_gz = gzip_bytes(format!("{}\n", g_lines.join("\n")).as_bytes())?;
     let globals_blake3 = blake3_hex(&globals_gz);
@@ -547,7 +580,7 @@ fn write_checkpoint(
     )?;
 
     let mut sharded: [Vec<String>; 256] = std::array::from_fn(|_| Vec::new());
-    for (key, ac) in &state.assets {
+    for (key, ac) in &ckpt_state.assets {
         let aid = key.as_asset_id();
         sharded[usize::from(aid.0.as_bytes()[0])].push(serde_json::to_string(
             &CheckpointAssetRow {
@@ -574,11 +607,11 @@ fn write_checkpoint(
     }
     let manifest = CheckpointManifest {
         schema: STORE_REMOTE_SCHEMA,
-        catalog_id: state.catalog_id.clone(),
+        catalog_id: ckpt_state.catalog_id.clone(),
         actor_id: actor.clone(),
         created_at_ms: ts_ms,
         covered_seq,
-        covered_watermarks: state.actor_watermarks.clone(),
+        covered_watermarks: ckpt_state.actor_watermarks.clone(),
         globals_blake3,
         shards,
     };
@@ -762,6 +795,7 @@ pub fn push_to_remote(
             let state = lib.load_state()?;
             let has_state = !state.assets.is_empty()
                 || !state.collections.is_empty()
+                || !state.locations.is_empty()
                 || !state.people.is_empty()
                 || !state.aliases.is_empty()
                 || !state.link_suggestions.is_empty()

@@ -1030,7 +1030,11 @@ fn import_lrcat_conn(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
         }
@@ -2605,7 +2609,11 @@ fn apply_crs_for_xmp_file(
         let ev = make_event(
             clock,
             now_ms,
-            CatalogOp::UpsertVariant { asset_id, variant },
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            },
         )?;
         state.apply_event(&ev)?;
     }
@@ -5631,7 +5639,11 @@ fn import_lrlibrary_dir(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
         }
@@ -6781,7 +6793,11 @@ fn apply_crs_for_downloader_item(
         let ev = make_event(
             clock,
             now_ms,
-            CatalogOp::UpsertVariant { asset_id, variant },
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            },
         )?;
         state.apply_event(&ev)?;
     }

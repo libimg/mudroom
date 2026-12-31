@@ -1126,10 +1126,8 @@ fn apply_managed_scalar(
             })?;
             sidecar.metadata.rating = r;
         }
-        (Some(NS_XMP), "Label") => {
-            if !val.trim().is_empty() {
-                sidecar.metadata.color_label = Some(ColorLabel::parse(val)?);
-            }
+        (Some(NS_XMP), "Label") if !val.trim().is_empty() => {
+            sidecar.metadata.color_label = Some(ColorLabel::parse(val)?);
         }
         (Some(NS_DC), "title") => {
             sidecar.metadata.title = Some(val.to_owned());
@@ -1140,25 +1138,17 @@ fn apply_managed_scalar(
         (Some(NS_DC), "rights") => {
             sidecar.metadata.rights = Some(val.to_owned());
         }
-        (Some(NS_DC), "creator") => {
-            if !val.trim().is_empty() {
-                sidecar.metadata.creator = vec![val.to_owned()];
-            }
+        (Some(NS_DC), "creator") if !val.trim().is_empty() => {
+            sidecar.metadata.creator = vec![val.to_owned()];
         }
-        (Some(NS_DC), "subject") => {
-            if !val.trim().is_empty() {
-                raw_flat_subjects.push(val.to_owned());
-            }
+        (Some(NS_DC), "subject") if !val.trim().is_empty() => {
+            raw_flat_subjects.push(val.to_owned());
         }
-        (Some(NS_LR), "hierarchicalSubject") => {
-            if !val.trim().is_empty() {
-                raw_hierarchical_tags.push(val.to_owned());
-            }
+        (Some(NS_LR), "hierarchicalSubject") if !val.trim().is_empty() => {
+            raw_hierarchical_tags.push(val.to_owned());
         }
-        (Some(NS_EXIF), "DateTimeOriginal") => {
-            if !val.trim().is_empty() {
-                sidecar.metadata.capture_time = Some(val.to_owned());
-            }
+        (Some(NS_EXIF), "DateTimeOriginal") if !val.trim().is_empty() => {
+            sidecar.metadata.capture_time = Some(val.to_owned());
         }
         (Some(NS_TIFF), "Orientation") => {
             let o: Orientation = val.parse().map_err(|_| {
@@ -1181,10 +1171,8 @@ fn apply_managed_scalar(
             })?;
             sidecar.metadata.flag = flag;
         }
-        (Some(NS_MUDROOM), "LookProfileId") => {
-            if !val.trim().is_empty() {
-                sidecar.look_profile_id = Some(val.to_owned());
-            }
+        (Some(NS_MUDROOM), "LookProfileId") if !val.trim().is_empty() => {
+            sidecar.look_profile_id = Some(val.to_owned());
         }
         (Some(NS_MUDROOM), "EditDelta") => {
             let ed: EditDelta = serde_json::from_str(val).map_err(|e| {

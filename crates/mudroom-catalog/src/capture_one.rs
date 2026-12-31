@@ -922,7 +922,11 @@ fn import_eip_file(
         let ev = make_event(
             &mut clock,
             now_ms,
-            CatalogOp::UpsertVariant { asset_id, variant },
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            },
         )?;
         state.apply_event(&ev)?;
     }
@@ -992,7 +996,11 @@ fn import_eip_bytes(
         let ev = make_event(
             &mut clock,
             now_ms,
-            CatalogOp::UpsertVariant { asset_id, variant },
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            },
         )?;
         state.apply_event(&ev)?;
     }
@@ -1058,7 +1066,11 @@ fn import_single_cos_xml(
     let ev = make_event(
         &mut clock,
         now_ms,
-        CatalogOp::UpsertVariant { asset_id, variant },
+        CatalogOp::UpsertVariant {
+            asset_id,
+            variant,
+            base_revs: Vec::new(),
+        },
     )?;
     state.apply_event(&ev)?;
 
@@ -1177,7 +1189,11 @@ fn import_c1_session_or_dir(
                 let ev = make_event(
                     &mut clock,
                     now_ms,
-                    CatalogOp::UpsertVariant { asset_id, variant },
+                    CatalogOp::UpsertVariant {
+                        asset_id,
+                        variant,
+                        base_revs: Vec::new(),
+                    },
                 )?;
                 state.apply_event(&ev)?;
             }
@@ -1282,7 +1298,11 @@ fn import_c1_session_or_dir(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
         }
@@ -1779,7 +1799,11 @@ fn import_c1_db_conn(
                 let ev = make_event(
                     &mut clock,
                     now_ms,
-                    CatalogOp::UpsertVariant { asset_id, variant },
+                    CatalogOp::UpsertVariant {
+                        asset_id,
+                        variant,
+                        base_revs: Vec::new(),
+                    },
                 )?;
                 state.apply_event(&ev)?;
             }
@@ -1789,7 +1813,11 @@ fn import_c1_db_conn(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
         }

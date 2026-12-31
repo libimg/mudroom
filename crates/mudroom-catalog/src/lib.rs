@@ -39,9 +39,9 @@ pub use capture_one::{
 };
 pub use crdt::{
     CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState,
-    HlcClock, HlcTimestamp, LwwRegister, TypedTagProvenanceAction, append_actor_event_ndjson,
-    decode_events_ndjson, decode_events_ndjson_with_limit, encode_events_ndjson, read_actor_shards,
-    write_actor_shard,
+    HlcClock, HlcTimestamp, LocationDefCrdt, LwwRegister, TypedTagProvenanceAction,
+    VariantRecipeMvr, append_actor_event_ndjson, decode_events_ndjson,
+    decode_events_ndjson_with_limit, encode_events_ndjson, read_actor_shards, write_actor_shard,
 };
 pub use darktable::{
     DarktableAdapter, NS_DARKTABLE, darktable_code_from_color, darktable_color_from_code,
@@ -82,14 +82,16 @@ pub use matching::{
 };
 pub use model::{
     ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, AssetMetadata, BatchId, BatchMeta,
-    ClusterId, Collection, CollectionId, CollectionKind, CollectionRole, ColorLabel, CropRect,
-    CurvePoint, DeleteTagMode, EditDelta, FaceRegion, Flag, GpsCoords, IptcCore, KeywordMatchMode,
-    LinkActionKind, LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey,
-    LocationRole, NumberOp, Orientation, PairKey, PairKind, PersonId, PersonRecord,
+    ClusterId, Collection, CollectionId, CollectionKind, CollectionRole, ColorLabel,
+    ConflictResolutionChoice, CropRect, CurvePoint, DeleteTagMode, EditDelta, EditRecipe,
+    FaceRegion, Flag, GpsCoords, IptcCore, KeywordMatchMode, LinkActionKind, LinkSuggestion,
+    LinkSuggestionStatus, LocationBinding, LocationDef, LocationKey, LocationRole, LocationTrust,
+    LocationWanted, NumberOp, Orientation, PairKey, PairKind, PersonId, PersonRecord,
     ProjectedTagSource, ProjectedTypedTag, ProvenanceKind, PublishRecord, PublishSourceTier,
     PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit, RegionSubject,
-    RejectReason, SmartPredicate, TagCollisionPolicy, TagKey, TagKind, TagPath, TagProvenance,
-    TagTreeNode, TagValue, TypedTagEntry, Variant, VariantId, VariantRef, project_asset_typed_tags,
+    RejectReason, ReplicaEntry, ReplicaKey, ReplicaPresence, ReplicaState, SmartPredicate,
+    TagCollisionPolicy, TagKey, TagKind, TagPath, TagProvenance, TagTreeNode, TagValue,
+    TypedTagEntry, Variant, VariantConflict, VariantId, VariantRef, project_asset_typed_tags,
     sanitize_publish_uri,
 };
 pub use people::{

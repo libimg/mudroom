@@ -5,19 +5,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mudroom_core::{AssetId, CaptureFingerprint, EndpointUri, LocationRole, RelPath};
+use mudroom_core::{
+    AssetId, CaptureFingerprint, EndpointUri, LocationDef, LocationId, LocationKind, LocationRole,
+    LocationTrust, LocationUsageRole, LocationWanted, RelPath, ReplicaKey, ReplicaPresence,
+    ReplicaState,
+};
 use serde::{Deserialize, Serialize};
 
+pub use crate::model::{HlcClock, HlcTimestamp};
 use crate::{
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
         ActorId, Asset, AssetAlias, AssetKey, AssetMetadata, BatchId, BatchMeta, ClusterId,
-        Collection, CollectionId, CollectionKind, CollectionRole, ColorLabel, DeleteTagMode,
-        EditDelta, FaceRegion, Flag, GpsCoords, IptcCore, LinkSuggestion, LinkSuggestionStatus,
-        LocationBinding, LocationKey, Orientation, PairKey, PersonId, PersonRecord, PublishRecord,
-        PublishSourceTier, PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit,
-        RegionSubject, RejectReason, SmartPredicate, TagCollisionPolicy, TagKey, TagPath,
-        TagProvenance, TagTreeNode, TagValue, TypedTagEntry, Variant, VariantId, VariantRef,
+        Collection, CollectionId, CollectionKind, CollectionRole, ColorLabel,
+        ConflictResolutionChoice, DeleteTagMode, EditDelta, EditRecipe, FaceRegion, Flag,
+        GpsCoords, IptcCore, LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey,
+        Orientation, PairKey, PersonId, PersonRecord, PublishRecord, PublishSourceTier,
+        PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit, RegionSubject,
+        RejectReason, ReplicaEntry, SmartPredicate, TagCollisionPolicy, TagKey, TagPath,
+        TagProvenance, TagTreeNode, TagValue, TypedTagEntry, Variant, VariantConflict, VariantId,
+        VariantRef,
     },
 };
 
@@ -73,88 +80,6 @@ mod serde_map_entries {
             }
         }
         Ok(map)
-    }
-}
-
-/// Hybrid Logical Clock timestamp `(wall_ms, logical, actor_id)` with a strict total order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct HlcTimestamp {
-    /// Physical wall clock milliseconds since Unix epoch.
-    pub wall_ms: i64,
-    /// Logical monotonic sub-millisecond counter.
-    pub logical: u32,
-    /// Globally unique actor/device identifier breaking ties deterministically.
-    pub actor_id: ActorId,
-}
-
-impl HlcTimestamp {
-    /// Constructs a new HLC timestamp.
-    pub const fn new(wall_ms: i64, logical: u32, actor_id: ActorId) -> Self {
-        Self {
-            wall_ms,
-            logical,
-            actor_id,
-        }
-    }
-}
-
-/// Monotonic Hybrid Logical Clock generator for a single actor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HlcClock {
-    last: HlcTimestamp,
-}
-
-impl HlcClock {
-    /// Initializes an actor clock at `initial_wall_ms`.
-    pub const fn new(actor_id: ActorId, initial_wall_ms: i64) -> Self {
-        Self {
-            last: HlcTimestamp::new(initial_wall_ms, 0, actor_id),
-        }
-    }
-
-    /// Returns the most recently emitted timestamp.
-    pub const fn last(&self) -> &HlcTimestamp {
-        &self.last
-    }
-
-    fn advance_logical(&mut self) {
-        if let Some(next) = self.last.logical.checked_add(1) {
-            self.last.logical = next;
-        } else if let Some(next_wall) = self.last.wall_ms.checked_add(1) {
-            self.last.wall_ms = next_wall;
-            self.last.logical = 0;
-        }
-    }
-
-    /// Advances the clock for a local event at `now_ms`.
-    pub fn tick(&mut self, now_ms: i64) -> HlcTimestamp {
-        if now_ms > self.last.wall_ms {
-            self.last.wall_ms = now_ms;
-            self.last.logical = 0;
-        } else {
-            self.advance_logical();
-        }
-        self.last.clone()
-    }
-
-    /// Advances the clock upon observing a `remote` HLC timestamp at local `now_ms`.
-    pub fn receive(&mut self, now_ms: i64, remote: &HlcTimestamp) -> HlcTimestamp {
-        let max_wall = now_ms.max(self.last.wall_ms).max(remote.wall_ms);
-        if max_wall == self.last.wall_ms && max_wall == remote.wall_ms {
-            let max_log = self.last.logical.max(remote.logical);
-            self.last.logical = max_log;
-            self.advance_logical();
-        } else if max_wall == self.last.wall_ms {
-            self.advance_logical();
-        } else if max_wall == remote.wall_ms {
-            self.last.wall_ms = max_wall;
-            self.last.logical = remote.logical;
-            self.advance_logical();
-        } else {
-            self.last.wall_ms = max_wall;
-            self.last.logical = 0;
-        }
-        self.last.clone()
     }
 }
 
@@ -517,6 +442,201 @@ impl IptcCoreCrdt {
     }
 }
 
+/// Computes an idempotent deterministic [`VariantId`] for a displaced concurrent edit conflict.
+pub fn deterministic_conflict_variant_id(
+    original_vid: &VariantId,
+    displaced_ts: &HlcTimestamp,
+) -> VariantId {
+    let input = format!(
+        "{}:{}:{}:{}",
+        original_vid.as_str(),
+        displaced_ts.wall_ms,
+        displaced_ts.logical,
+        displaced_ts.actor_id.as_str()
+    );
+    let hex = blake3::hash(input.as_bytes()).to_hex();
+    VariantId::parse(&format!("vc-{}", &hex[..16])).expect("valid deterministic variant id")
+}
+
+/// Causal Multi-Value Register (MVR) over atomic [`EditRecipe`]s.
+///
+/// Tracks unsuperseded concurrent `heads` (`len == 1` normally, `len >= 2` only on true
+/// concurrent offline edits) plus `superseded` revision timestamps explicitly replaced by `base_revs`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VariantRecipeMvr {
+    /// Unsuperseded concurrent tips keyed by their HLC timestamp.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
+    pub heads: BTreeMap<HlcTimestamp, EditRecipe>,
+    /// Revisions explicitly replaced by a later op's `base_revs`
+    /// (prunable on checkpoint GC for revs <= `covered_watermarks[actor_id]`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub superseded: BTreeSet<HlcTimestamp>,
+    /// Optional batch IDs associated with active heads.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
+    pub head_batches: BTreeMap<HlcTimestamp, BatchId>,
+}
+
+impl VariantRecipeMvr {
+    /// Returns `true` when both `heads` and `superseded` are empty.
+    pub fn is_empty(&self) -> bool {
+        self.heads.is_empty() && self.superseded.is_empty() && self.head_batches.is_empty()
+    }
+
+    /// Applies an atomic recipe upsert with causal `base_revs` (idempotent in any replay order).
+    pub fn apply_upsert(
+        &mut self,
+        ts: HlcTimestamp,
+        recipe: EditRecipe,
+        base_revs: &[HlcTimestamp],
+        batch_id: Option<&BatchId>,
+        covered_watermarks: &BTreeMap<ActorId, HlcTimestamp>,
+    ) {
+        for base in base_revs {
+            self.superseded.insert(base.clone());
+            self.heads.remove(base);
+            self.head_batches.remove(base);
+        }
+        // Same-actor causal ordering: an actor's own HLC clock is totally ordered, so a newer
+        // revision from the same actor always causally supersedes older revisions from that actor.
+        let older_same_actor: Vec<HlcTimestamp> = self
+            .heads
+            .keys()
+            .filter(|hts| hts.actor_id == ts.actor_id && *hts < &ts)
+            .cloned()
+            .collect();
+        for old_ts in older_same_actor {
+            self.superseded.insert(old_ts.clone());
+            self.heads.remove(&old_ts);
+            self.head_batches.remove(&old_ts);
+        }
+        let superseded_by_newer_same_actor = self
+            .heads
+            .keys()
+            .chain(self.superseded.iter())
+            .any(|hts| hts.actor_id == ts.actor_id && hts > &ts);
+        if superseded_by_newer_same_actor {
+            self.superseded.insert(ts);
+            return;
+        }
+        if (self.heads.contains_key(&ts)
+            || covered_watermarks.get(&ts.actor_id).is_none_or(|w| &ts > w))
+            && !self.superseded.contains(&ts)
+        {
+            self.heads.insert(ts.clone(), recipe);
+            if let Some(bid) = batch_id {
+                self.head_batches.insert(ts, bid.clone());
+            }
+        }
+    }
+
+    /// Applies a variant removal with causal `base_revs`.
+    ///
+    /// When `base_revs` is non-empty, ONLY the cited revisions are superseded (so concurrent edits
+    /// survive — edit wins over concurrent delete). When `base_revs` is empty (legacy op),
+    /// any head with `head_ts <= ts` is superseded.
+    pub fn apply_remove(&mut self, ts: &HlcTimestamp, base_revs: &[HlcTimestamp]) {
+        if base_revs.is_empty() {
+            let to_supersede: Vec<HlcTimestamp> = self
+                .heads
+                .keys()
+                .filter(|hts| *hts <= ts)
+                .cloned()
+                .collect();
+            for hts in to_supersede {
+                self.superseded.insert(hts.clone());
+                self.heads.remove(&hts);
+                self.head_batches.remove(&hts);
+            }
+        } else {
+            for base in base_revs {
+                self.superseded.insert(base.clone());
+                self.heads.remove(base);
+                self.head_batches.remove(base);
+            }
+        }
+    }
+
+    /// Merges `other` with state-based checkpoint non-resurrection against `covered_watermarks`.
+    pub fn merge_with_watermarks(
+        &mut self,
+        other: &Self,
+        self_covered: &BTreeMap<ActorId, HlcTimestamp>,
+        other_covered: &BTreeMap<ActorId, HlcTimestamp>,
+    ) {
+        self.superseded.extend(other.superseded.iter().cloned());
+        self.heads.retain(|ts, _| {
+            (other.heads.contains_key(ts) || other_covered.get(&ts.actor_id).is_none_or(|w| ts > w))
+                && !self.superseded.contains(ts)
+        });
+        for (ts, recipe) in &other.heads {
+            if self.superseded.contains(ts) {
+                continue;
+            }
+            if self_covered.get(&ts.actor_id).is_some_and(|w| ts <= w)
+                && !self.heads.contains_key(ts)
+            {
+                continue;
+            }
+            self.heads
+                .entry(ts.clone())
+                .or_insert_with(|| recipe.clone());
+        }
+        for (ts, bid) in &other.head_batches {
+            if self.heads.contains_key(ts) {
+                self.head_batches
+                    .entry(ts.clone())
+                    .or_insert_with(|| bid.clone());
+            }
+        }
+        // Enforce same-actor causal monotonicity across merged heads + superseded revisions.
+        let mut max_by_actor: BTreeMap<ActorId, HlcTimestamp> = BTreeMap::new();
+        for ts in self.heads.keys().chain(self.superseded.iter()) {
+            match max_by_actor.get_mut(&ts.actor_id) {
+                Some(cur) if ts > cur => *cur = ts.clone(),
+                Some(_) => {}
+                None => {
+                    max_by_actor.insert(ts.actor_id.clone(), ts.clone());
+                }
+            }
+        }
+        let stale_same_actor: Vec<HlcTimestamp> = self
+            .heads
+            .keys()
+            .filter(|ts| max_by_actor.get(&ts.actor_id).is_some_and(|m| *ts < m))
+            .cloned()
+            .collect();
+        for ts in stale_same_actor {
+            self.heads.remove(&ts);
+            self.head_batches.remove(&ts);
+            self.superseded.insert(ts);
+        }
+        self.head_batches
+            .retain(|ts, _| self.heads.contains_key(ts));
+    }
+
+    /// Prunes `superseded` entries covered by `covered_watermarks`.
+    pub fn prune_covered_superseded(&mut self, covered: &BTreeMap<ActorId, HlcTimestamp>) {
+        self.superseded
+            .retain(|ts| covered.get(&ts.actor_id).is_none_or(|w| ts > w));
+    }
+
+    fn validate(&self) -> Result<()> {
+        for recipe in self.heads.values() {
+            recipe.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// Per-field CRDT registers for an asset [`Variant`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -528,11 +648,16 @@ pub struct VariantCrdt {
     pub name: Option<LwwRegister<Option<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_master: Option<LwwRegister<bool>>,
+    /// Causal atomic recipe Multi-Value Register (`CRDT v2`).
+    #[serde(default, skip_serializing_if = "VariantRecipeMvr::is_empty")]
+    pub recipe: VariantRecipeMvr,
+    /// Legacy pre-v2 `look_profile_id` register (kept for backward-compat deserialization only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub look_profile_id: Option<LwwRegister<Option<String>>>,
+    /// Legacy pre-v2 `edit_delta` register (kept for backward-compat deserialization only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_delta: Option<LwwRegister<EditDelta>>,
-    /// Per-namespace foreign adjustment passthrough map with tombstone support.
+    /// Legacy per-namespace foreign adjustment passthrough map (for `SetVariantForeignPassthrough` backward compat).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub foreign_passthrough: BTreeMap<String, LwwRegister<Option<String>>>,
 }
@@ -540,13 +665,21 @@ pub struct VariantCrdt {
 impl VariantCrdt {
     /// Merges `other` register-wise into `self`.
     pub fn merge_variant(&mut self, other: &Self) {
-        self.merge(other);
+        let empty = BTreeMap::new();
+        self.merge_with_watermarks(other, &empty, &empty);
     }
 
-    fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge_with_watermarks(
+        &mut self,
+        other: &Self,
+        self_covered: &BTreeMap<ActorId, HlcTimestamp>,
+        other_covered: &BTreeMap<ActorId, HlcTimestamp>,
+    ) {
         merge_opt_reg(&mut self.active, &other.active);
         merge_opt_reg(&mut self.name, &other.name);
         merge_opt_reg(&mut self.is_master, &other.is_master);
+        self.recipe
+            .merge_with_watermarks(&other.recipe, self_covered, other_covered);
         merge_opt_reg(&mut self.look_profile_id, &other.look_profile_id);
         merge_opt_reg(&mut self.edit_delta, &other.edit_delta);
         for (ns, reg) in &other.foreign_passthrough {
@@ -560,7 +693,32 @@ impl VariantCrdt {
     }
 
     fn is_active(&self) -> bool {
+        if !self.recipe.heads.is_empty() {
+            return true;
+        }
         self.active.as_ref().is_some_and(|r| r.value)
+    }
+
+    /// Returns the winning (highest-HLC) active recipe head timestamp, if any.
+    pub fn winning_head_ts(&self) -> Option<HlcTimestamp> {
+        self.recipe.heads.keys().max().cloned()
+    }
+
+    /// Returns all active head timestamps sharing the winning recipe (so identical concurrent edits collapse).
+    pub fn winning_base_revs(&self) -> Vec<HlcTimestamp> {
+        let Some((win_ts, win_recipe)) = self.recipe.heads.iter().max_by(|(a, _), (b, _)| a.cmp(b))
+        else {
+            return Vec::new();
+        };
+        let mut revs: Vec<HlcTimestamp> = self
+            .recipe
+            .heads
+            .iter()
+            .filter(|(ts, r)| *ts == win_ts || *r == win_recipe)
+            .map(|(ts, _)| ts.clone())
+            .collect();
+        revs.sort();
+        revs
     }
 
     pub(crate) fn max_ts(&self) -> Option<HlcTimestamp> {
@@ -575,6 +733,7 @@ impl VariantCrdt {
         .into_iter()
         .flatten()
         .chain(self.foreign_passthrough.values().map(|r| &r.ts))
+        .chain(self.recipe.heads.keys())
         {
             if best.as_ref().is_none_or(|b| ts > b) {
                 best = Some(ts.clone());
@@ -613,28 +772,227 @@ impl VariantCrdt {
         if let Some(ed) = &self.edit_delta {
             ed.value.validate()?;
         }
+        self.recipe.validate()?;
         Ok(())
     }
 
-    pub(crate) fn resolve(&self, id: VariantId) -> Option<Variant> {
+    pub(crate) fn resolve_with_conflicts(
+        &self,
+        asset_id: AssetId,
+        id: VariantId,
+    ) -> (Option<Variant>, Vec<VariantConflict>) {
+        if !self.recipe.heads.is_empty() {
+            let Some((win_ts, win_recipe)) =
+                self.recipe.heads.iter().max_by(|(a, _), (b, _)| a.cmp(b))
+            else {
+                return (None, Vec::new());
+            };
+            let mut effective_win_recipe = win_recipe.clone();
+            // Overlay SetVariantForeignPassthrough writes (any write newer than `win_ts`, or any
+            // preserved namespace when the recipe omitted foreign_passthrough e.g. commit_edit_plan).
+            for (ns, reg) in &self.foreign_passthrough {
+                if &reg.ts > win_ts
+                    || (win_recipe.foreign_passthrough.is_empty() && reg.value.is_some())
+                {
+                    match &reg.value {
+                        Some(payload) => {
+                            effective_win_recipe
+                                .foreign_passthrough
+                                .insert(ns.clone(), payload.clone());
+                        }
+                        None => {
+                            effective_win_recipe.foreign_passthrough.remove(ns);
+                        }
+                    }
+                }
+            }
+            let primary = Variant {
+                id: id.clone(),
+                name: self.name.as_ref().and_then(|r| r.value.clone()),
+                is_master: self.is_master.as_ref().map_or(id.is_master(), |r| r.value),
+                look_profile_id: effective_win_recipe.look_profile_id.clone(),
+                edit_delta: effective_win_recipe.edit_delta.clone(),
+                foreign_passthrough: effective_win_recipe.foreign_passthrough.clone(),
+            };
+            // Deduplicate alternate heads by EditRecipe (keeping highest-HLC representative per distinct recipe).
+            let mut distinct_alts: Vec<(&HlcTimestamp, &EditRecipe)> = Vec::new();
+            for (ts, recipe) in self.recipe.heads.iter().rev() {
+                if ts == win_ts || recipe == win_recipe {
+                    continue;
+                }
+                if distinct_alts.iter().any(|(_, r)| *r == recipe) {
+                    continue;
+                }
+                distinct_alts.push((ts, recipe));
+            }
+            let win_batch = self.recipe.head_batches.get(win_ts).cloned();
+            let conflicts = distinct_alts
+                .into_iter()
+                .map(|(alt_ts, alt_recipe)| VariantConflict {
+                    asset_id,
+                    variant_id: id.clone(),
+                    winning_rev: win_ts.clone(),
+                    winning_recipe: effective_win_recipe.clone(),
+                    winning_batch_id: win_batch.clone(),
+                    conflict_variant_id: deterministic_conflict_variant_id(&id, alt_ts),
+                    conflict_rev: alt_ts.clone(),
+                    conflict_recipe: alt_recipe.clone(),
+                    conflict_batch_id: self.recipe.head_batches.get(alt_ts).cloned(),
+                })
+                .collect();
+            return (Some(primary), conflicts);
+        }
+
+        // Legacy fallback when deserializing pre-v2 VariantCrdt without `recipe.heads`.
         if !self.is_active() {
-            return None;
+            return (None, Vec::new());
         }
         let foreign_passthrough = self
             .foreign_passthrough
             .iter()
             .filter_map(|(k, r)| r.value.as_ref().map(|v| (k.clone(), v.clone())))
             .collect();
-        Some(Variant {
-            id,
-            name: self.name.as_ref().and_then(|r| r.value.clone()),
-            is_master: self.is_master.as_ref().is_some_and(|r| r.value),
-            look_profile_id: self.look_profile_id.as_ref().and_then(|r| r.value.clone()),
-            edit_delta: self
-                .edit_delta
+        (
+            Some(Variant {
+                id,
+                name: self.name.as_ref().and_then(|r| r.value.clone()),
+                is_master: self.is_master.as_ref().is_some_and(|r| r.value),
+                look_profile_id: self.look_profile_id.as_ref().and_then(|r| r.value.clone()),
+                edit_delta: self
+                    .edit_delta
+                    .as_ref()
+                    .map_or_else(EditDelta::default, |r| r.value.clone()),
+                foreign_passthrough,
+            }),
+            Vec::new(),
+        )
+    }
+}
+
+/// Per-field CRDT registers for a synced [`LocationDef`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocationDefCrdt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<LwwRegister<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<LwwRegister<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<LwwRegister<LocationKind>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_identity: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_uri: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_actor: Option<LwwRegister<Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<LwwRegister<LocationUsageRole>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust: Option<LwwRegister<LocationTrust>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<LwwRegister<LocationWanted>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_copies: Option<LwwRegister<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retired: Option<LwwRegister<bool>>,
+}
+
+impl LocationDefCrdt {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.active, &other.active);
+        merge_opt_reg(&mut self.label, &other.label);
+        merge_opt_reg(&mut self.kind, &other.kind);
+        merge_opt_reg(&mut self.volume_identity, &other.volume_identity);
+        merge_opt_reg(&mut self.canonical_uri, &other.canonical_uri);
+        merge_opt_reg(&mut self.owner_actor, &other.owner_actor);
+        merge_opt_reg(&mut self.role, &other.role);
+        merge_opt_reg(&mut self.trust, &other.trust);
+        merge_opt_reg(&mut self.wanted, &other.wanted);
+        merge_opt_reg(&mut self.min_copies, &other.min_copies);
+        merge_opt_reg(&mut self.retired, &other.retired);
+    }
+
+    fn apply(&mut self, def: &LocationDef, ts: &HlcTimestamp) {
+        set_reg(&mut self.active, true, ts.clone());
+        set_reg(&mut self.label, def.label.clone(), ts.clone());
+        set_reg(&mut self.kind, def.kind, ts.clone());
+        set_reg(
+            &mut self.volume_identity,
+            def.volume_identity.clone(),
+            ts.clone(),
+        );
+        set_reg(
+            &mut self.canonical_uri,
+            def.canonical_uri.clone(),
+            ts.clone(),
+        );
+        set_reg(&mut self.owner_actor, def.owner_actor.clone(), ts.clone());
+        set_reg(&mut self.role, def.role, ts.clone());
+        set_reg(&mut self.trust, def.trust, ts.clone());
+        set_reg(&mut self.wanted, def.wanted.clone(), ts.clone());
+        set_reg(&mut self.min_copies, def.min_copies, ts.clone());
+        set_reg(&mut self.retired, def.retired, ts.clone());
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(id) = self.label.as_ref().map(|r| &r.value)
+            && (id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+        {
+            return Err(CatalogError::invalid_field(
+                "location_def.label",
+                "must be 1..=256 bytes without control characters",
+            ));
+        }
+        if let Some(w) = &self.wanted {
+            w.value
+                .validate()
+                .map_err(|e| CatalogError::invalid_field("location_def.wanted", e.to_string()))?;
+        }
+        if let Some(mc) = &self.min_copies
+            && mc.value > 100
+        {
+            return Err(CatalogError::invalid_field(
+                "location_def.min_copies",
+                "must be <= 100",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self, location_id: LocationId) -> Option<LocationDef> {
+        if !self.active.as_ref().is_some_and(|r| r.value) {
+            return None;
+        }
+        let label = self
+            .label
+            .as_ref()
+            .map(|r| r.value.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| location_id.as_str().to_owned());
+        Some(LocationDef {
+            location_id,
+            label,
+            kind: self
+                .kind
                 .as_ref()
-                .map_or_else(EditDelta::default, |r| r.value.clone()),
-            foreign_passthrough,
+                .map_or(LocationKind::LocalDisk, |r| r.value),
+            volume_identity: self.volume_identity.as_ref().and_then(|r| r.value.clone()),
+            canonical_uri: self.canonical_uri.as_ref().and_then(|r| r.value.clone()),
+            owner_actor: self.owner_actor.as_ref().and_then(|r| r.value.clone()),
+            role: self
+                .role
+                .as_ref()
+                .map_or(LocationUsageRole::WorkingStore, |r| r.value),
+            trust: self
+                .trust
+                .as_ref()
+                .map_or(LocationTrust::Trusted, |r| r.value),
+            wanted: self
+                .wanted
+                .as_ref()
+                .map_or_else(LocationWanted::default, |r| r.value.clone()),
+            min_copies: self.min_copies.as_ref().map_or(1, |r| r.value),
+            retired: self.retired.as_ref().is_some_and(|r| r.value),
         })
     }
 }
@@ -946,6 +1304,13 @@ pub struct AssetCrdt {
         with = "serde_map_entries"
     )]
     pub locations: BTreeMap<LocationKey, LwwRegister<Option<LocationState>>>,
+    /// Synced multi-path replica ledger keyed by `(location_id, rel_path)`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
+    pub replicas: BTreeMap<ReplicaKey, LwwRegister<ReplicaState>>,
     /// Non-destructive edit variants keyed by [`VariantId`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub variants: BTreeMap<VariantId, VariantCrdt>,
@@ -1217,7 +1582,7 @@ impl FaceRegionCrdt {
         {
             return false;
         }
-        !latest_approve.is_some_and(|app_ts| app_ts > rej_ts)
+        latest_approve.is_none_or(|app_ts| app_ts <= rej_ts)
     }
 
     fn resolve_with_shadow(&self, id: &RegionId) -> (Option<FaceRegion>, Option<RegionRect>, bool) {
@@ -1432,19 +1797,144 @@ impl AssetCrdt {
                 }
             }
         }
-        for (vid, vc) in &other.variants {
-            match self.variants.get_mut(vid) {
-                Some(cur) => cur.merge(vc),
+        for (k, reg) in &other.replicas {
+            match self.replicas.get_mut(k) {
+                Some(cur) => cur.merge(reg.clone()),
                 None => {
-                    self.variants.insert(vid.clone(), vc.clone());
+                    self.replicas.insert(k.clone(), reg.clone());
                 }
             }
         }
+        self.merge_variants_with_watermarks(other, &BTreeMap::new(), &BTreeMap::new());
         for (rid, fc) in &other.face_regions {
             match self.face_regions.get_mut(rid) {
                 Some(cur) => cur.merge(fc),
                 None => {
                     self.face_regions.insert(rid.clone(), fc.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn merge_with_watermarks(
+        &mut self,
+        other: &Self,
+        self_covered: &BTreeMap<ActorId, HlcTimestamp>,
+        other_covered: &BTreeMap<ActorId, HlcTimestamp>,
+    ) {
+        let mut copy_without_variants = Self {
+            active: other.active.clone(),
+            byte_len: other.byte_len.clone(),
+            format: other.format.clone(),
+            pair_key: other.pair_key.clone(),
+            rating: other.rating.clone(),
+            flag: other.flag.clone(),
+            color_label: other.color_label.clone(),
+            title: other.title.clone(),
+            description: other.description.clone(),
+            creator: other.creator.clone(),
+            rights: other.rights.clone(),
+            capture_time: other.capture_time.clone(),
+            camera_make: other.camera_make.clone(),
+            camera_model: other.camera_model.clone(),
+            lens: other.lens.clone(),
+            orientation: other.orientation.clone(),
+            gps: other.gps.clone(),
+            iptc: other.iptc.clone(),
+            is_surrogate: other.is_surrogate.clone(),
+            fingerprint: other.fingerprint.clone(),
+            tags: other.tags.clone(),
+            typed_tags: other.typed_tags.clone(),
+            locations: other.locations.clone(),
+            replicas: other.replicas.clone(),
+            variants: BTreeMap::new(),
+            face_regions: other.face_regions.clone(),
+        };
+        let _ = &mut copy_without_variants;
+        merge_opt_reg(&mut self.active, &other.active);
+        merge_opt_reg(&mut self.byte_len, &other.byte_len);
+        merge_opt_reg(&mut self.format, &other.format);
+        merge_opt_reg(&mut self.pair_key, &other.pair_key);
+        merge_opt_reg(&mut self.rating, &other.rating);
+        merge_opt_reg(&mut self.flag, &other.flag);
+        merge_opt_reg(&mut self.color_label, &other.color_label);
+        merge_opt_reg(&mut self.title, &other.title);
+        merge_opt_reg(&mut self.description, &other.description);
+        merge_opt_reg(&mut self.creator, &other.creator);
+        merge_opt_reg(&mut self.rights, &other.rights);
+        merge_opt_reg(&mut self.capture_time, &other.capture_time);
+        merge_opt_reg(&mut self.camera_make, &other.camera_make);
+        merge_opt_reg(&mut self.camera_model, &other.camera_model);
+        merge_opt_reg(&mut self.lens, &other.lens);
+        merge_opt_reg(&mut self.orientation, &other.orientation);
+        merge_opt_reg(&mut self.gps, &other.gps);
+        self.iptc.merge(&other.iptc);
+        merge_surrogate_reg(&mut self.is_surrogate, &other.is_surrogate);
+        self.fingerprint.merge(&other.fingerprint);
+        for (tag, reg) in &other.tags {
+            match self.tags.get_mut(tag) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.tags.insert(tag.clone(), reg.clone());
+                }
+            }
+        }
+        for (k, tc) in &other.typed_tags {
+            match self.typed_tags.get_mut(k) {
+                Some(cur) => cur.merge(tc),
+                None => {
+                    self.typed_tags.insert(k.clone(), tc.clone());
+                }
+            }
+        }
+        for (k, reg) in &other.locations {
+            match self.locations.get_mut(k) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.locations.insert(k.clone(), reg.clone());
+                }
+            }
+        }
+        for (k, reg) in &other.replicas {
+            match self.replicas.get_mut(k) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.replicas.insert(k.clone(), reg.clone());
+                }
+            }
+        }
+        self.merge_variants_with_watermarks(other, self_covered, other_covered);
+        for (rid, fc) in &other.face_regions {
+            match self.face_regions.get_mut(rid) {
+                Some(cur) => cur.merge(fc),
+                None => {
+                    self.face_regions.insert(rid.clone(), fc.clone());
+                }
+            }
+        }
+    }
+
+    fn merge_variants_with_watermarks(
+        &mut self,
+        other: &Self,
+        self_covered: &BTreeMap<ActorId, HlcTimestamp>,
+        other_covered: &BTreeMap<ActorId, HlcTimestamp>,
+    ) {
+        let empty_vc = VariantCrdt::default();
+        for (vid, cur) in &mut self.variants {
+            let other_vc = other.variants.get(vid).unwrap_or(&empty_vc);
+            cur.merge_with_watermarks(other_vc, self_covered, other_covered);
+        }
+        for (vid, other_vc) in &other.variants {
+            if !self.variants.contains_key(vid) {
+                let mut merged = VariantCrdt::default();
+                merged.merge_with_watermarks(other_vc, self_covered, other_covered);
+                if !merged.recipe.is_empty()
+                    || merged.active.is_some()
+                    || merged.edit_delta.is_some()
+                    || !merged.foreign_passthrough.is_empty()
+                {
+                    self.variants.insert(vid.clone(), merged);
                 }
             }
         }
@@ -1462,6 +1952,11 @@ impl AssetCrdt {
             g.validate()?;
         }
         self.fingerprint.validate()?;
+        for reg in self.replicas.values() {
+            reg.value
+                .validate()
+                .map_err(|e| CatalogError::invalid_field("replica", e.to_string()))?;
+        }
         for v in self.variants.values() {
             v.validate()?;
         }
@@ -1511,11 +2006,36 @@ impl AssetCrdt {
                 })
             })
             .collect();
-        let variants: BTreeMap<VariantId, Variant> = self
-            .variants
+        let replicas: Vec<ReplicaEntry> = self
+            .replicas
             .iter()
-            .filter_map(|(vid, vc)| vc.resolve(vid.clone()).map(|v| (vid.clone(), v)))
+            .map(|(k, r)| ReplicaEntry {
+                location_id: k.location_id.clone(),
+                rel_path: k.rel_path.clone(),
+                state: r.value.clone(),
+            })
             .collect();
+        let mut variants: BTreeMap<VariantId, Variant> = BTreeMap::new();
+        let mut variant_conflicts: Vec<VariantConflict> = Vec::new();
+        for (vid, vc) in &self.variants {
+            let (primary, conflicts) = vc.resolve_with_conflicts(id, vid.clone());
+            if let Some(v) = primary {
+                variants.insert(vid.clone(), v);
+            }
+            variant_conflicts.extend(conflicts);
+        }
+        for c in &variant_conflicts {
+            variants
+                .entry(c.conflict_variant_id.clone())
+                .or_insert_with(|| {
+                    Variant::from_recipe(
+                        c.conflict_variant_id.clone(),
+                        Some(format!("Conflict ({})", c.conflict_rev.actor_id)),
+                        false,
+                        c.conflict_recipe.clone(),
+                    )
+                });
+        }
         let mut human_shadow_rects: Vec<RegionRect> = Vec::new();
         let mut resolved_regions: Vec<(FaceRegion, bool)> = Vec::new();
         for (rid, fc) in &self.face_regions {
@@ -1569,7 +2089,9 @@ impl AssetCrdt {
                 face_regions,
             },
             locations,
+            replicas,
             variants,
+            variant_conflicts,
         })
     }
 }
@@ -1822,33 +2344,68 @@ pub enum CatalogOp {
         /// Tag path.
         tag: TagPath,
     },
-    /// Binds or updates a physical replica location for an asset.
+    /// Binds or updates a physical replica location for an asset (legacy URI-keyed op).
     UpsertLocation {
         /// Target asset ID.
         asset_id: AssetId,
         /// Physical binding.
         binding: LocationBinding,
     },
-    /// Removes (tombstones) a physical replica location binding.
+    /// Removes (tombstones) a physical replica location binding (legacy URI-keyed op).
     RemoveLocation {
         /// Target asset ID.
         asset_id: AssetId,
         /// Location key `(endpoint_uri, rel_path)`.
         key: LocationKey,
     },
-    /// Creates or updates a non-destructive edit variant on an asset.
+    /// Creates or updates a synced [`LocationDef`] in the library location registry.
+    UpsertLocationDef {
+        /// Synced location definition.
+        def: LocationDef,
+    },
+    /// Tombstones a synced [`LocationDef`].
+    RemoveLocationDef {
+        /// Location identifier.
+        location_id: LocationId,
+    },
+    /// Creates or updates a synced replica entry keyed by `(asset_id, location_id, rel_path)`.
+    UpsertReplica {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Replica key `(location_id, rel_path)`.
+        key: ReplicaKey,
+        /// Replica availability, verification, and sidecar state.
+        replica: ReplicaState,
+    },
+    /// Marks a synced replica entry as `Dead` (e.g. deleted or moved to `moved_to`).
+    RemoveReplica {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Replica key `(location_id, rel_path)`.
+        key: ReplicaKey,
+        /// Optional relative path this replica moved to on the same location.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<RelPath>,
+    },
+    /// Creates or updates a non-destructive edit variant on an asset with causal `base_revs`.
     UpsertVariant {
         /// Target asset ID.
         asset_id: AssetId,
         /// Variant payload.
         variant: Variant,
+        /// Causal parent head revisions superseded by this edit.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        base_revs: Vec<HlcTimestamp>,
     },
-    /// Tombstones a virtual-copy variant.
+    /// Tombstones a virtual-copy variant with causal `base_revs`.
     RemoveVariant {
         /// Target asset ID.
         asset_id: AssetId,
         /// Variant ID.
         variant_id: VariantId,
+        /// Causal parent head revisions superseded by this delete.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        base_revs: Vec<HlcTimestamp>,
     },
     /// Sets or clears a foreign-namespace adjustment passthrough blob on a variant.
     SetVariantForeignPassthrough {
@@ -2100,6 +2657,14 @@ impl CatalogOp {
                 }
                 Ok(())
             }
+            Self::UpsertLocationDef { def } => {
+                let mut copy = def.clone();
+                copy.validate()
+                    .map_err(|e| CatalogError::invalid_field("location_def", e.to_string()))
+            }
+            Self::UpsertReplica { replica, .. } => replica
+                .validate()
+                .map_err(|e| CatalogError::invalid_field("replica", e.to_string())),
             Self::UpsertVariant { variant, .. } => variant.validate(),
             Self::SetTypedTag {
                 value, provenance, ..
@@ -2282,9 +2847,16 @@ pub struct CatalogState {
     /// Highest observed [`HlcTimestamp`] per [`BatchId`] (preserved across log compaction for `undo-batch`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub batch_max_ts: BTreeMap<BatchId, HlcTimestamp>,
+    /// Synced storage location definitions keyed by stable [`LocationId`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub locations: BTreeMap<LocationId, LocationDefCrdt>,
     /// Highest observed [`HlcTimestamp`] per actor.
     #[serde(default)]
     pub actor_watermarks: BTreeMap<ActorId, HlcTimestamp>,
+    /// Contiguous per-actor HLC watermarks covered by a compacted checkpoint (used for
+    /// state-based checkpoint-merge non-resurrection of pruned `superseded` variant heads).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub covered_watermarks: BTreeMap<ActorId, HlcTimestamp>,
 }
 
 impl CatalogState {
@@ -2310,7 +2882,9 @@ impl CatalogState {
             publish_records: BTreeMap::new(),
             publish_retracts: BTreeMap::new(),
             batch_max_ts: BTreeMap::new(),
+            locations: BTreeMap::new(),
             actor_watermarks: BTreeMap::new(),
+            covered_watermarks: BTreeMap::new(),
         })
     }
 
@@ -2362,6 +2936,9 @@ impl CatalogState {
         }
         for pr in self.publish_records.values() {
             pr.value.validate()?;
+        }
+        for l in self.locations.values() {
+            l.validate()?;
         }
         for (actor, ts) in &self.actor_watermarks {
             if actor != &ts.actor_id {
@@ -2650,38 +3227,90 @@ impl CatalogState {
                     }
                 }
             }
-            CatalogOp::UpsertVariant { asset_id, variant } => {
+            CatalogOp::UpsertLocationDef { def } => {
+                let mut norm = def.clone();
+                norm.validate()
+                    .map_err(|e| CatalogError::invalid_field("location_def", e.to_string()))?;
+                let lc = self.locations.entry(norm.location_id.clone()).or_default();
+                lc.apply(&norm, &ts);
+            }
+            CatalogOp::RemoveLocationDef { location_id } => {
+                let lc = self.locations.entry(location_id.clone()).or_default();
+                set_reg(&mut lc.active, false, ts);
+            }
+            CatalogOp::UpsertReplica {
+                asset_id,
+                key,
+                replica,
+            } => {
                 let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                set_map_reg(&mut a.replicas, key.clone(), replica.clone(), ts);
+            }
+            CatalogOp::RemoveReplica {
+                asset_id,
+                key,
+                moved_to,
+            } => {
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
+                let dead = ReplicaState {
+                    role: LocationRole::Original,
+                    presence: ReplicaPresence::Dead,
+                    byte_len: None,
+                    mtime_ns: None,
+                    last_seen_ms: None,
+                    last_verified_ms: None,
+                    verified_by: None,
+                    moved_to: moved_to.clone(),
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                };
+                set_map_reg(&mut a.replicas, key.clone(), dead, ts);
+            }
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs,
+            } => {
+                let target_id = self.resolve_alias_id(*asset_id);
+                let covered = self.covered_watermarks.clone();
+                let batch_id = event.batch_id.clone();
                 let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 let vc = a.variants.entry(variant.id.clone()).or_default();
                 set_reg(&mut vc.active, true, ts.clone());
                 set_reg(&mut vc.name, variant.name.clone(), ts.clone());
                 set_reg(&mut vc.is_master, variant.is_master, ts.clone());
-                set_reg(
-                    &mut vc.look_profile_id,
-                    variant.look_profile_id.clone(),
-                    ts.clone(),
-                );
-                set_reg(&mut vc.edit_delta, variant.edit_delta.clone(), ts.clone());
                 for (ns, payload) in &variant.foreign_passthrough {
-                    let inc = LwwRegister::new(Some(payload.clone()), ts.clone());
-                    match vc.foreign_passthrough.get_mut(ns) {
-                        Some(cur) => cur.merge(inc),
-                        None => {
-                            vc.foreign_passthrough.insert(ns.clone(), inc);
-                        }
-                    }
+                    set_map_reg(
+                        &mut vc.foreign_passthrough,
+                        ns.clone(),
+                        Some(payload.clone()),
+                        ts.clone(),
+                    );
                 }
+                vc.recipe.apply_upsert(
+                    ts,
+                    variant.recipe(),
+                    base_revs,
+                    batch_id.as_ref(),
+                    &covered,
+                );
             }
             CatalogOp::RemoveVariant {
                 asset_id,
                 variant_id,
+                base_revs,
             } => {
                 let target_id = self.resolve_alias_id(*asset_id);
                 let a = self.assets.entry(AssetKey(target_id)).or_default();
                 let vc = a.variants.entry(variant_id.clone()).or_default();
-                set_reg(&mut vc.active, false, ts);
+                vc.recipe.apply_remove(&ts, base_revs);
+                if vc.recipe.heads.is_empty() {
+                    set_reg(&mut vc.active, false, ts);
+                }
             }
             CatalogOp::SetVariantForeignPassthrough {
                 asset_id,
@@ -3330,9 +3959,27 @@ impl CatalogState {
 
         for (id, other_asset) in &other.assets {
             match self.assets.get_mut(id) {
-                Some(cur) => cur.merge(other_asset),
+                Some(cur) => cur.merge_with_watermarks(
+                    other_asset,
+                    &self.covered_watermarks,
+                    &other.covered_watermarks,
+                ),
                 None => {
-                    self.assets.insert(*id, other_asset.clone());
+                    let mut merged = AssetCrdt::default();
+                    merged.merge_with_watermarks(
+                        other_asset,
+                        &self.covered_watermarks,
+                        &other.covered_watermarks,
+                    );
+                    self.assets.insert(*id, merged);
+                }
+            }
+        }
+        for (lid, other_loc) in &other.locations {
+            match self.locations.get_mut(lid) {
+                Some(cur) => cur.merge(other_loc),
+                None => {
+                    self.locations.insert(lid.clone(), other_loc.clone());
                 }
             }
         }
@@ -3421,7 +4068,36 @@ impl CatalogState {
             self.record_watermark(ts);
             let _ = actor;
         }
+        for (actor, ts) in &other.covered_watermarks {
+            match self.covered_watermarks.get_mut(actor) {
+                Some(cur) if ts > cur => *cur = ts.clone(),
+                Some(_) => {}
+                None => {
+                    self.covered_watermarks.insert(actor.clone(), ts.clone());
+                }
+            }
+        }
         self.normalize_aliases_after_merge();
+    }
+
+    /// Marks `covered` as compacted checkpoint watermarks and prunes covered `superseded` variant
+    /// revision history (safe because `merge_with_watermarks` uses `covered_watermarks` to prevent
+    /// resurrection of pruned heads).
+    pub fn compact_covered_watermarks(&mut self, covered: &BTreeMap<ActorId, HlcTimestamp>) {
+        for (actor, ts) in covered {
+            match self.covered_watermarks.get_mut(actor) {
+                Some(cur) if ts > cur => *cur = ts.clone(),
+                Some(_) => {}
+                None => {
+                    self.covered_watermarks.insert(actor.clone(), ts.clone());
+                }
+            }
+        }
+        for ac in self.assets.values_mut() {
+            for vc in ac.variants.values_mut() {
+                vc.recipe.prune_covered_superseded(&self.covered_watermarks);
+            }
+        }
     }
 
     /// Pure functional merge returning a new combined [`CatalogState`].
@@ -3642,7 +4318,227 @@ impl CatalogState {
                 RegionSubject::Unassigned => {}
             }
         }
+        // Project synced non-dead replicas with known canonical_uri into `asset.locations`
+        // when no legacy LocationBinding already covers the same `(endpoint_uri, rel_path)`.
+        for rep in &asset.replicas {
+            if !rep.state.presence.is_alive() {
+                continue;
+            }
+            let Some(def) = self.get_location_def(&rep.location_id) else {
+                continue;
+            };
+            let Some(ref raw_uri) = def.canonical_uri else {
+                continue;
+            };
+            let Ok(ep) = EndpointUri::parse(raw_uri) else {
+                continue;
+            };
+            let already = asset
+                .locations
+                .iter()
+                .any(|l| l.endpoint_uri == ep && l.rel_path == rep.rel_path);
+            if !already {
+                asset.locations.push(LocationBinding {
+                    endpoint_uri: ep,
+                    rel_path: rep.rel_path.clone(),
+                    role: rep.state.role,
+                    present: rep.state.presence.is_available(),
+                    byte_len: rep.state.byte_len,
+                    mtime_ns: rep.state.mtime_ns,
+                    sidecar_path: rep.state.sidecar_path.clone(),
+                    sidecar_blake3: rep.state.sidecar_blake3,
+                });
+            }
+        }
         asset
+    }
+
+    /// Resolves a single synced [`LocationDef`] by [`LocationId`].
+    pub fn get_location_def(&self, id: &LocationId) -> Option<LocationDef> {
+        self.locations.get(id)?.resolve(id.clone())
+    }
+
+    /// Resolves all active synced [`LocationDef`]s keyed by [`LocationId`].
+    pub fn active_location_defs(&self) -> BTreeMap<LocationId, LocationDef> {
+        self.locations
+            .iter()
+            .filter_map(|(id, crdt)| crdt.resolve(id.clone()).map(|def| (id.clone(), def)))
+            .collect()
+    }
+
+    /// Returns the winning head timestamp for `(asset_id, variant_id)`, if present.
+    pub fn winning_variant_head(
+        &self,
+        asset_id: AssetId,
+        variant_id: &VariantId,
+    ) -> Option<HlcTimestamp> {
+        let canon = self.resolve_alias_id(asset_id);
+        self.assets
+            .get(&AssetKey(canon))?
+            .variants
+            .get(variant_id)?
+            .winning_head_ts()
+    }
+
+    /// Returns `base_revs` for an ordinary sequential edit on `(asset_id, variant_id)`
+    /// (winning head + any identical-recipe duplicate heads; never supersedes distinct conflict heads).
+    pub fn winning_variant_base_revs(
+        &self,
+        asset_id: AssetId,
+        variant_id: &VariantId,
+    ) -> Vec<HlcTimestamp> {
+        let canon = self.resolve_alias_id(asset_id);
+        self.assets
+            .get(&AssetKey(canon))
+            .and_then(|ac| ac.variants.get(variant_id))
+            .map_or_else(Vec::new, VariantCrdt::winning_base_revs)
+    }
+
+    /// Returns all active [`VariantConflict`] entries across all active assets.
+    pub fn variant_conflicts(&self) -> Vec<VariantConflict> {
+        let mut out = Vec::new();
+        for (key, ac) in &self.assets {
+            if let Some(asset) = ac.resolve(key.as_asset_id()) {
+                out.extend(asset.variant_conflicts);
+            }
+        }
+        out
+    }
+
+    /// Emits CRDT events resolving a concurrent [`VariantConflict`] using `KeepA`, `KeepB`, or `KeepBoth`.
+    pub fn resolve_variant_conflict_events(
+        &self,
+        target_variant: &VariantRef,
+        conflict_rev: Option<&HlcTimestamp>,
+        choice: ConflictResolutionChoice,
+        copy_name: Option<String>,
+        clock: &mut HlcClock,
+        now_ms: i64,
+    ) -> Result<Vec<CatalogEvent>> {
+        let canon = self.resolve_alias_id(target_variant.asset_id);
+        let variant_id = &target_variant.variant_id;
+        let asset = self
+            .get_asset(canon)
+            .ok_or_else(|| CatalogError::NotFound(format!("asset '{canon}'")))?;
+        let conflicts: Vec<&VariantConflict> = asset
+            .variant_conflicts
+            .iter()
+            .filter(|c| &c.variant_id == variant_id)
+            .collect();
+        let target = match conflict_rev {
+            Some(rev) => conflicts
+                .into_iter()
+                .find(|c| &c.conflict_rev == rev)
+                .ok_or_else(|| {
+                    CatalogError::NotFound(format!(
+                        "variant conflict ({canon}, {variant_id}, {rev:?})"
+                    ))
+                })?,
+            None => conflicts.into_iter().next().ok_or_else(|| {
+                CatalogError::NotFound(format!(
+                    "no pending variant conflict for ({canon}, {variant_id})"
+                ))
+            })?,
+        };
+        let vc = self
+            .assets
+            .get(&AssetKey(canon))
+            .and_then(|ac| ac.variants.get(variant_id))
+            .ok_or_else(|| CatalogError::NotFound(format!("variant ({canon}, {variant_id})")))?;
+        let mut base_revs: Vec<HlcTimestamp> = vc
+            .recipe
+            .heads
+            .iter()
+            .filter(|(ts, r)| {
+                *ts == &target.winning_rev
+                    || *ts == &target.conflict_rev
+                    || *r == &target.winning_recipe
+                    || *r == &target.conflict_recipe
+            })
+            .map(|(ts, _)| ts.clone())
+            .collect();
+        base_revs.sort();
+        base_revs.dedup();
+
+        let existing_primary = asset.variants.get(variant_id);
+        let primary_name = existing_primary.and_then(|v| v.name.clone());
+        let primary_is_master = existing_primary.map_or(variant_id.is_master(), |v| v.is_master);
+
+        let mut events = Vec::new();
+        match choice {
+            ConflictResolutionChoice::KeepA => {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertVariant {
+                        asset_id: canon,
+                        variant: Variant::from_recipe(
+                            variant_id.clone(),
+                            primary_name,
+                            primary_is_master,
+                            target.winning_recipe.clone(),
+                        ),
+                        base_revs,
+                    },
+                )?);
+            }
+            ConflictResolutionChoice::KeepB => {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertVariant {
+                        asset_id: canon,
+                        variant: Variant::from_recipe(
+                            variant_id.clone(),
+                            primary_name,
+                            primary_is_master,
+                            target.conflict_recipe.clone(),
+                        ),
+                        base_revs,
+                    },
+                )?);
+            }
+            ConflictResolutionChoice::KeepBoth => {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertVariant {
+                        asset_id: canon,
+                        variant: Variant::from_recipe(
+                            variant_id.clone(),
+                            primary_name,
+                            primary_is_master,
+                            target.winning_recipe.clone(),
+                        ),
+                        base_revs,
+                    },
+                )?);
+                let label = copy_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("From {}", target.conflict_rev.actor_id));
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertVariant {
+                        asset_id: canon,
+                        variant: Variant::from_recipe(
+                            target.conflict_variant_id.clone(),
+                            Some(label),
+                            false,
+                            target.conflict_recipe.clone(),
+                        ),
+                        base_revs: Vec::new(),
+                    },
+                )?);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Computes how many distinct non-dead `location_id`s hold an available original-tier copy
+    /// and whether `required_copies` is satisfied.
+    pub fn backup_satisfied_for_asset(&self, asset_id: AssetId, required_copies: u32) -> bool {
+        let Some(asset) = self.get_asset(asset_id) else {
+            return false;
+        };
+        let defs = self.active_location_defs();
+        asset.satisfies_min_copies(&defs, required_copies)
     }
 
     /// Resolves a single active [`Asset`] by [`AssetId`], following any promotion aliases.
@@ -3698,7 +4594,7 @@ impl CatalogState {
         cols
     }
 
-    /// Finds an active asset bound to `(endpoint_uri, rel_path)`.
+    /// Finds an active asset bound to `(endpoint_uri, rel_path)` (checking legacy locations and active replicas).
     pub fn find_by_location(
         &self,
         endpoint_uri: &EndpointUri,
@@ -3708,9 +4604,32 @@ impl CatalogState {
             endpoint_uri: endpoint_uri.clone(),
             rel_path: rel_path.clone(),
         };
+        let matching_loc_ids: BTreeSet<LocationId> = self
+            .active_location_defs()
+            .into_iter()
+            .filter_map(|(id, def)| {
+                def.canonical_uri
+                    .as_deref()
+                    .and_then(|u| EndpointUri::parse(u).ok())
+                    .filter(|ep| ep == endpoint_uri)
+                    .map(|_| id)
+            })
+            .collect();
         self.assets.iter().find_map(|(aid, ac)| {
-            if ac.locations.get(&key).is_some_and(|r| r.value.is_some()) {
+            let legacy_hit = ac.locations.get(&key).is_some_and(|r| r.value.is_some());
+            let replica_hit = !matching_loc_ids.is_empty()
+                && matching_loc_ids.iter().any(|lid| {
+                    let rk = ReplicaKey {
+                        location_id: lid.clone(),
+                        rel_path: rel_path.clone(),
+                    };
+                    ac.replicas
+                        .get(&rk)
+                        .is_some_and(|r| r.value.presence.is_alive())
+                });
+            if legacy_hit || replica_hit {
                 ac.resolve(aid.as_asset_id())
+                    .map(|a| self.enrich_resolved_asset(a))
             } else {
                 None
             }
@@ -3757,6 +4676,12 @@ impl CatalogState {
             clock.receive(now_ms, wm);
         }
         let mut events = Vec::new();
+        for def in self.active_location_defs().into_values() {
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertLocationDef { def },
+            )?);
+        }
         for asset in self.active_assets() {
             events.push(CatalogEvent::new(
                 clock.tick(now_ms),
@@ -3909,21 +4834,52 @@ impl CatalogState {
                     },
                 )?);
             }
-            for binding in &asset.locations {
+            for rep in &asset.replicas {
                 events.push(CatalogEvent::new(
                     clock.tick(now_ms),
-                    CatalogOp::UpsertLocation {
+                    CatalogOp::UpsertReplica {
                         asset_id: asset.id,
-                        binding: binding.clone(),
+                        key: ReplicaKey {
+                            location_id: rep.location_id.clone(),
+                            rel_path: rep.rel_path.clone(),
+                        },
+                        replica: rep.state.clone(),
                     },
                 )?);
             }
+            for binding in &asset.locations {
+                let already_from_replica = asset.replicas.iter().any(|r| {
+                    r.rel_path == binding.rel_path
+                        && self
+                            .get_location_def(&r.location_id)
+                            .and_then(|d| d.canonical_uri)
+                            .is_some_and(|u| u == binding.endpoint_uri.as_str())
+                });
+                if !already_from_replica {
+                    events.push(CatalogEvent::new(
+                        clock.tick(now_ms),
+                        CatalogOp::UpsertLocation {
+                            asset_id: asset.id,
+                            binding: binding.clone(),
+                        },
+                    )?);
+                }
+            }
+            let conflict_vids: BTreeSet<&VariantId> = asset
+                .variant_conflicts
+                .iter()
+                .map(|c| &c.conflict_variant_id)
+                .collect();
             for variant in asset.variants.values() {
+                if conflict_vids.contains(&variant.id) {
+                    continue;
+                }
                 events.push(CatalogEvent::new(
                     clock.tick(now_ms),
                     CatalogOp::UpsertVariant {
                         asset_id: asset.id,
                         variant: variant.clone(),
+                        base_revs: Vec::new(),
                     },
                 )?);
             }

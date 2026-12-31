@@ -3,15 +3,17 @@ use std::{collections::BTreeMap, fs, time::Instant};
 use mudroom_catalog::{
     ActorId, AssetKey, CatalogError, CatalogEvent, CatalogOp, CatalogPredicateQuery,
     CatalogSearchQuery, CatalogState, CatalogStore, CollectionId, CollectionRole, ColorLabel, Flag,
-    GpsCoords, HlcClock, LibraryInitOptions, LibraryStore, LocationBinding, Rating, RejectReason,
-    STORE_CKPT_DIR, STORE_MANIFEST_NAME, STORE_OPS_DIR, SearchSort, SmartPredicate,
-    SqliteCatalogStore, TagKey, TagPath, TagProvenance, TagValue, Variant, VariantId, VariantRef,
-    XmpSidecar, build_sqlite_predicate_sql, clone_from_remote, gc_store, local_sqlite_path_for,
-    pull_from_remote, push_to_remote, redact_uri_credentials, search_catalog_state,
-    search_catalog_state_with_predicate, sync_with_remote,
+    GpsCoords, HlcClock, LibraryInitOptions, LibraryStore, LocationBinding, LocationRole, Rating,
+    RejectReason, ReplicaKey, ReplicaPresence, ReplicaState, STORE_CKPT_DIR, STORE_MANIFEST_NAME,
+    STORE_OPS_DIR, SearchSort, SmartPredicate, SqliteCatalogStore, TagKey, TagPath, TagProvenance,
+    TagValue, Variant, VariantId, VariantRef, XmpSidecar, build_sqlite_predicate_sql,
+    clone_from_remote, gc_store, local_sqlite_path_for, pull_from_remote, push_to_remote,
+    redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate,
+    sync_with_remote,
 };
 use mudroom_core::{
-    AssetId, CollisionPolicy, EndpointUri, LocationId, MudroomConfig, PathTransformConfig, RelPath,
+    AssetId, CollisionPolicy, EndpointUri, LocationDef, LocationId, LocationKind, LocationTrust,
+    LocationUsageRole, LocationWanted, MudroomConfig, PathTransformConfig, RelPath,
     RepoBackendKind, RepoRemote, RepoRole, TransferMode, WatcherId, WatcherSource, WatcherSpec,
 };
 use mudroom_io::EnqueueWalUpload;
@@ -127,6 +129,7 @@ fn sample_events(act: &str) -> (Vec<CatalogEvent>, AssetId, AssetId) {
             CatalogOp::UpsertVariant {
                 asset_id: aid1,
                 variant: Variant::master(),
+                base_revs: Vec::new(),
             },
         )
         .unwrap(),
@@ -142,6 +145,7 @@ fn sample_events(act: &str) -> (Vec<CatalogEvent>, AssetId, AssetId) {
                     edit_delta: Default::default(),
                     foreign_passthrough: BTreeMap::new(),
                 },
+                base_revs: Vec::new(),
             },
         )
         .unwrap(),
@@ -2606,4 +2610,396 @@ fn v1_to_v2_migration_preserves_wal_cache_and_seen_tables() {
         .query_row("SELECT COUNT(*) FROM transfers", [], |r| r.get(0))
         .unwrap();
     assert_eq!((rt_cnt, sc_cnt, se_cnt, tx_cnt), (1, 1, 1, 1));
+}
+
+#[test]
+fn crdt_v2_checkpoint_gc_non_resurrection_and_location_def_sync() {
+    let dir = TempDir::new().unwrap();
+    let remote_dir = dir.path().join("remote-store");
+    fs::create_dir_all(&remote_dir).unwrap();
+    let remote_uri = format!("file://{}", remote_dir.display());
+    let cfg = MudroomConfig::default();
+
+    let lib_a_path = dir.path().join("a.sqlite");
+    let lib_a = LibraryStore::init(
+        &lib_a_path,
+        LibraryInitOptions {
+            catalog_id: Some("v2-sync".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("actor-a")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let origin = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "v2-sync".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: remote_uri.clone(),
+        auth_env: None,
+        role: RepoRole::ReadWriteMirror,
+        auto_sync: false,
+        priority: 100,
+    };
+    lib_a.upsert_repo_remote(&origin).unwrap();
+
+    let aid = asset_id(b"v2-non-resurrection-photo");
+    let loc_nas = LocationId::parse("loc-nas").unwrap();
+    let mut clk_a = HlcClock::new(actor("actor-a"), 1_700_000_000_000);
+    let t_v1 = clk_a.tick(1_700_000_000_010);
+    lib_a
+        .append_events(&[
+            CatalogEvent::new(
+                clk_a.tick(1_700_000_000_001),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(8192),
+                    format: Some("ARW".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_a.tick(1_700_000_000_002),
+                CatalogOp::UpsertLocationDef {
+                    def: LocationDef {
+                        location_id: loc_nas.clone(),
+                        label: "Studio NAS".to_owned(),
+                        kind: LocationKind::Nas,
+                        volume_identity: Some("nas-uuid-1".to_owned()),
+                        canonical_uri: Some("smb://nas.local/studio".to_owned()),
+                        owner_actor: None,
+                        role: LocationUsageRole::Archive,
+                        trust: LocationTrust::Trusted,
+                        wanted: LocationWanted::Full,
+                        min_copies: 2,
+                        retired: false,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_a.tick(1_700_000_000_003),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_nas.clone(),
+                        rel_path: RelPath::parse("2026/a.arw").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: LocationRole::Original,
+                        presence: ReplicaPresence::PresentLastScan,
+                        byte_len: Some(8192),
+                        mtime_ns: Some(42),
+                        last_seen_ms: Some(1_700_000_000_003),
+                        last_verified_ms: Some(1_700_000_000_003),
+                        verified_by: Some("actor-a".to_owned()),
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                t_v1.clone(),
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: Variant {
+                        id: VariantId::master(),
+                        name: Some("Master".to_owned()),
+                        is_master: true,
+                        look_profile_id: Some("look-v1".to_owned()),
+                        edit_delta: mudroom_catalog::EditDelta {
+                            ev_delta: Some(0.5),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    push_to_remote(&lib_a, &origin, &cfg).unwrap();
+
+    // Clone into B, edit v2 superseding v1, push and compact checkpoint (`gc_store`).
+    let lib_b_path = dir.path().join("b.sqlite");
+    let (lib_b, _) = clone_from_remote(
+        &remote_uri,
+        &lib_b_path,
+        LibraryInitOptions {
+            catalog_id: Some("v2-sync".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("actor-b")),
+            force: true,
+        },
+        "origin",
+        &cfg,
+    )
+    .unwrap();
+    let st_b = lib_b.load_state().unwrap();
+    assert_eq!(st_b.active_location_defs().len(), 1);
+    assert!(st_b.variant_conflicts().is_empty());
+
+    let mut clk_b = HlcClock::new(actor("actor-b"), 1_700_000_001_000);
+    let base_revs = st_b.winning_variant_base_revs(aid, &VariantId::master());
+    assert_eq!(base_revs, vec![t_v1]);
+    lib_b
+        .append_events(&[CatalogEvent::new(
+            clk_b.tick(1_700_000_001_010),
+            CatalogOp::UpsertVariant {
+                asset_id: aid,
+                variant: Variant {
+                    id: VariantId::master(),
+                    name: Some("Master".to_owned()),
+                    is_master: true,
+                    look_profile_id: Some("look-v2".to_owned()),
+                    edit_delta: mudroom_catalog::EditDelta {
+                        ev_delta: Some(1.25),
+                        ..Default::default()
+                    },
+                    foreign_passthrough: BTreeMap::new(),
+                },
+                base_revs,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    push_to_remote(&lib_b, &origin, &cfg).unwrap();
+    gc_store(&lib_b, Some(&origin), 0, &cfg).unwrap();
+
+    // State-based checkpoint merge: merging stale A (still holding v1) into compacted B
+    // (whose superseded was pruned up to covered_watermarks[actor-a]) must NOT resurrect v1!
+    let (lib_cold, _) = clone_from_remote(
+        &remote_uri,
+        dir.path().join("b-cold.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("v2-sync".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("actor-c")),
+            force: true,
+        },
+        "origin",
+        &cfg,
+    )
+    .unwrap();
+    let mut b_compacted = lib_cold.load_state().unwrap();
+    let a_stale = lib_a.load_state().unwrap();
+    b_compacted.merge(&a_stale);
+    assert!(
+        b_compacted.variant_conflicts().is_empty(),
+        "stale v1 must not resurrect after checkpoint GC: {:?}",
+        b_compacted.variant_conflicts()
+    );
+    let resolved_m = b_compacted
+        .get_asset(aid)
+        .unwrap()
+        .variants
+        .get(&VariantId::master())
+        .unwrap()
+        .clone();
+    assert_eq!(resolved_m.look_profile_id.as_deref(), Some("look-v2"));
+    assert_eq!(resolved_m.edit_delta.ev_delta, Some(1.25));
+    assert_eq!(
+        b_compacted.get_location_def(&loc_nas).unwrap().label,
+        "Studio NAS"
+    );
+}
+
+#[test]
+fn crdt_v2_local_location_alias_zero_crdt_events_and_no_cross_laptop_collision() {
+    let dir = TempDir::new().unwrap();
+    let mount_a = dir.path().join("mnt_a");
+    let mount_b = dir.path().join("mnt_b");
+    fs::create_dir_all(mount_a.join("2026")).unwrap();
+    fs::create_dir_all(mount_b.join("2026")).unwrap();
+    let bytes = b"raw-bytes-shared-nas";
+    fs::write(mount_a.join("2026/a.dng"), bytes).unwrap();
+    fs::write(mount_b.join("2026/a.dng"), bytes).unwrap();
+    let aid = AssetId(blake3::hash(bytes));
+
+    let lib_path = dir.path().join("lib.sqlite");
+    let lib = LibraryStore::init(
+        &lib_path,
+        LibraryInitOptions {
+            catalog_id: Some("alias-test".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("laptop-a")),
+            force: true,
+        },
+    )
+    .unwrap();
+
+    let loc_laptop_a = LocationId::parse("loc-laptop-a").unwrap();
+    let loc_laptop_b = LocationId::parse("loc-laptop-b").unwrap();
+    let loc_nas = LocationId::parse("loc-nas-home").unwrap();
+
+    let mut clk = HlcClock::new(actor("laptop-a"), 1_700_000_000_000);
+    lib.append_events(&[
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_001),
+            CatalogOp::UpsertAsset {
+                asset_id: aid,
+                byte_len: Some(bytes.len() as u64),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_002),
+            CatalogOp::UpsertLocationDef {
+                def: LocationDef {
+                    location_id: loc_nas.clone(),
+                    label: "Home NAS".to_owned(),
+                    kind: LocationKind::Nas,
+                    volume_identity: Some("nas-vol-1".to_owned()),
+                    canonical_uri: Some("smb://nas.local/archive".to_owned()),
+                    owner_actor: None,
+                    role: LocationUsageRole::Archive,
+                    trust: LocationTrust::Trusted,
+                    wanted: LocationWanted::Full,
+                    min_copies: 1,
+                    retired: false,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_003),
+            CatalogOp::UpsertReplica {
+                asset_id: aid,
+                key: ReplicaKey {
+                    location_id: loc_laptop_a.clone(),
+                    rel_path: RelPath::parse("2026/a.dng").unwrap(),
+                },
+                replica: ReplicaState {
+                    role: LocationRole::Original,
+                    presence: ReplicaPresence::PresentLastScan,
+                    byte_len: Some(bytes.len() as u64),
+                    mtime_ns: None,
+                    last_seen_ms: Some(1_700_000_000_003),
+                    last_verified_ms: None,
+                    verified_by: None,
+                    moved_to: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_004),
+            CatalogOp::UpsertReplica {
+                asset_id: aid,
+                key: ReplicaKey {
+                    location_id: loc_laptop_b.clone(),
+                    rel_path: RelPath::parse("2026/a.dng").unwrap(),
+                },
+                replica: ReplicaState {
+                    role: LocationRole::Original,
+                    presence: ReplicaPresence::PresentLastScan,
+                    byte_len: Some(bytes.len() as u64),
+                    mtime_ns: None,
+                    last_seen_ms: Some(1_700_000_000_004),
+                    last_verified_ms: None,
+                    verified_by: None,
+                    moved_to: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk.tick(1_700_000_000_005),
+            CatalogOp::UpsertReplica {
+                asset_id: aid,
+                key: ReplicaKey {
+                    location_id: loc_nas.clone(),
+                    rel_path: RelPath::parse("2026/a.dng").unwrap(),
+                },
+                replica: ReplicaState {
+                    role: LocationRole::BackupCopy,
+                    presence: ReplicaPresence::PresentLastScan,
+                    byte_len: Some(bytes.len() as u64),
+                    mtime_ns: None,
+                    last_seen_ms: Some(1_700_000_000_005),
+                    last_verified_ms: None,
+                    verified_by: None,
+                    moved_to: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+
+    // Deleting Laptop B's replica leaves Laptop A's identical rel_path untouched.
+    lib.remove_replica(
+        aid,
+        ReplicaKey {
+            location_id: loc_laptop_b.clone(),
+            rel_path: RelPath::parse("2026/a.dng").unwrap(),
+        },
+        None,
+    )
+    .unwrap();
+    let asset = lib.load_state().unwrap().get_asset(aid).unwrap();
+    assert!(
+        asset
+            .replicas
+            .iter()
+            .any(|r| r.location_id == loc_laptop_a && r.state.presence.is_available())
+    );
+    assert!(
+        asset
+            .replicas
+            .iter()
+            .any(|r| r.location_id == loc_laptop_b && r.state.presence == ReplicaPresence::Dead)
+    );
+
+    // Count unflushed CRDT events before binding local alias in config.toml + local.sqlite.
+    let events_before = lib.pending_local_events_count().unwrap();
+    let cfg_path = dir.path().join(".mudroom.toml");
+    let rec1 = lib
+        .bind_local_location_alias(
+            &loc_nas,
+            &format!("file://{}", mount_a.display()),
+            Some(&cfg_path),
+        )
+        .unwrap();
+    assert_eq!(lib.pending_local_events_count().unwrap(), events_before);
+    assert_eq!(rec1.redacted_uri, format!("file://{}", mount_a.display()));
+
+    // Remounting loc_nas to mount_b emits 0 CRDT events!
+    let rec2 = lib
+        .bind_local_location_alias(
+            &loc_nas,
+            &format!("file://{}", mount_b.display()),
+            Some(&cfg_path),
+        )
+        .unwrap();
+    assert_eq!(lib.pending_local_events_count().unwrap(), events_before);
+    assert_eq!(rec2.redacted_uri, format!("file://{}", mount_b.display()));
+
+    let parsed_cfg = MudroomConfig::from_toml_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let resolved_ep = lib
+        .resolve_location_mount_uri(&loc_nas, &parsed_cfg)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved_ep.as_str(),
+        format!("file://{}", mount_b.display())
+    );
+
+    let probed = lib.probe_location_presence(&loc_nas, &parsed_cfg).unwrap();
+    assert!(matches!(
+        probed.reachability,
+        mudroom_core::ReachabilityState::Online { .. }
+    ));
 }

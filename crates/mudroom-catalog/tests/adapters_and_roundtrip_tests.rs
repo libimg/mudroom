@@ -1097,6 +1097,7 @@ fn regression_edge_cases_for_c1_lr_smart_collections_spaces_and_variants() {
                 },
                 foreign_passthrough: Default::default(),
             },
+            base_revs: Vec::new(),
         },
         mudroom_catalog::CatalogOp::UpsertVariant {
             asset_id: space_id,
@@ -1108,6 +1109,7 @@ fn regression_edge_cases_for_c1_lr_smart_collections_spaces_and_variants() {
                 edit_delta: Default::default(),
                 foreign_passthrough: Default::default(),
             },
+            base_revs: Vec::new(),
         },
     ] {
         let ev = mudroom_catalog::CatalogEvent::new(clock.tick(2_001), op).unwrap();

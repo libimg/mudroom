@@ -734,7 +734,11 @@ fn import_darktable_sidecars(
         let ev = make_event(
             &mut clock,
             now_ms,
-            CatalogOp::UpsertVariant { asset_id, variant },
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            },
         )?;
         state.apply_event(&ev)?;
     }
@@ -1284,7 +1288,11 @@ fn import_darktable_db(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
             film_roll_items

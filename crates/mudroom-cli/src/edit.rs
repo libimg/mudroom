@@ -1122,6 +1122,7 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool, ndjson: bool) -> Result<()> {
                     CatalogOp::UpsertVariant {
                         asset_id: asset.id,
                         variant: forked,
+                        base_revs: Vec::new(),
                     },
                 )?);
             }
@@ -1162,12 +1163,14 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool, ndjson: bool) -> Result<()> {
             );
             let mut events = Vec::new();
             for (asset, _, _) in &targets {
+                let base_revs = state.winning_variant_base_revs(asset.id, &vid);
                 events.push(CatalogEvent::with_batch(
                     clock.tick(now_ms),
                     batch_id.clone(),
                     CatalogOp::RemoveVariant {
                         asset_id: asset.id,
                         variant_id: vid.clone(),
+                        base_revs,
                     },
                 )?);
             }
@@ -1219,12 +1222,14 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool, ndjson: bool) -> Result<()> {
                     edit_delta: src.edit_delta.clone(),
                     foreign_passthrough: BTreeMap::new(),
                 };
+                let base_revs = state.winning_variant_base_revs(asset.id, &promoted.id);
                 events.push(CatalogEvent::with_batch(
                     clock.tick(now_ms),
                     batch_id.clone(),
                     CatalogOp::UpsertVariant {
                         asset_id: asset.id,
                         variant: promoted,
+                        base_revs,
                     },
                 )?);
             }

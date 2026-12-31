@@ -1,9 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::domain::serde_from_str;
-use crate::{EndpointUri, PathTransform, PathTransformConfig, Result, TransferError};
+use crate::{
+    EndpointUri, LocationId, PathTransform, PathTransformConfig, Result, TransferError,
+    normalize_location_uri_prefix, uri_has_inline_password,
+};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_DEFAULT_THREADS: usize = 16;
@@ -718,6 +722,10 @@ pub struct LibraryConfig {
     pub read_through_cache_max_bytes: Option<u64>,
     /// Credential-free Git-model remotes (`auth_env` / OS Keychain bindings only).
     pub repo_remotes: Vec<crate::RepoRemote>,
+    /// Per-device local mount URI bindings (`location_id -> local URI or path`).
+    /// Updating this table emits zero CRDT events and avoids cross-device `file://` collisions.
+    #[serde(default, alias = "mounts", skip_serializing_if = "BTreeMap::is_empty")]
+    pub location_aliases: BTreeMap<LocationId, String>,
 }
 
 fn de_opt_bytes_u64<'de, D>(de: D) -> std::result::Result<Option<u64>, D::Error>
@@ -745,8 +753,63 @@ impl LibraryConfig {
             let mut copy = remote.clone();
             copy.validate()?;
         }
+        for (loc_id, raw_uri) in &self.location_aliases {
+            if uri_has_inline_password(raw_uri) {
+                return Err(bad_cfg(format!(
+                    "library.location_aliases['{}'] must not embed inline credentials",
+                    loc_id.as_str()
+                )));
+            }
+            let _ = normalize_location_uri_prefix(raw_uri)?;
+        }
         Ok(())
     }
+
+    /// Resolves validated per-device mount aliases (`LocationId -> EndpointUri`).
+    pub fn resolved_location_aliases(&self) -> Result<BTreeMap<LocationId, EndpointUri>> {
+        let mut out = BTreeMap::new();
+        for (loc_id, raw_uri) in &self.location_aliases {
+            let norm = normalize_location_uri_prefix(raw_uri)?;
+            let ep = EndpointUri::parse(&norm)?;
+            out.insert(loc_id.clone(), ep);
+        }
+        Ok(out)
+    }
+}
+
+/// Pure TOML updater for `[library.location_aliases]`, preserving unrelated config sections.
+pub fn upsert_location_alias_toml(
+    existing_toml: &str,
+    location_id: &LocationId,
+    local_uri: &str,
+) -> Result<String> {
+    if uri_has_inline_password(local_uri) {
+        return Err(bad_cfg(format!(
+            "library.location_aliases['{}'] must not embed inline credentials",
+            location_id.as_str()
+        )));
+    }
+    let norm = normalize_location_uri_prefix(local_uri)?;
+    let _ = EndpointUri::parse(&norm)?;
+    let mut doc: toml::Table = if existing_toml.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(existing_toml).map_err(|e| bad_cfg(format!("parse config TOML: {e}")))?
+    };
+    let lib_tbl = doc
+        .entry("library")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let lib_map = lib_tbl
+        .as_table_mut()
+        .ok_or_else(|| bad_cfg("[library] in config must be a table"))?;
+    let aliases_val = lib_map
+        .entry("location_aliases")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let aliases_map = aliases_val
+        .as_table_mut()
+        .ok_or_else(|| bad_cfg("[library.location_aliases] in config must be a table"))?;
+    aliases_map.insert(location_id.as_str().to_owned(), toml::Value::String(norm));
+    toml::to_string_pretty(&doc).map_err(|e| bad_cfg(format!("serialize config TOML: {e}")))
 }
 
 /// Pure, zero-I/O library DB path precedence resolver (`specs/library-and-onboarding.md` §2.1):

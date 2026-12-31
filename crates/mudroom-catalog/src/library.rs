@@ -10,11 +10,12 @@ use std::{
 };
 
 use mudroom_core::{
-    AssetId, CommittedTransfer, EndpointScheme, EndpointUri, IndexedFileRecord, LocationId,
-    LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
+    AssetId, CommittedTransfer, EndpointScheme, EndpointUri, IndexedFileRecord, LocationDef,
+    LocationId, LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
     ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth,
     TransferError, TransferMode, WatcherId, WatcherSpec, normalize_location_uri_prefix,
     normalize_volume_identity, parse_query, redact_uri_credentials, resolve_library_path_pure,
+    upsert_location_alias_toml,
 };
 use mudroom_io::{
     HttpConfig, ListingResult, ReadThroughMediaCache, SeenStore, TransferCommitObserver,
@@ -23,19 +24,21 @@ use mudroom_io::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+pub use crate::crdt::deterministic_conflict_variant_id;
 use crate::{
     adapter::{CatalogFormat, ImportOptions, import_with_format},
     common::{hash_file_blake3, make_event, now_unix_ms},
-    crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp, VariantCrdt},
+    crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp},
     error::{CatalogError, Result},
     matching::{
         IngestActionKind, MatchOptions, MatchOutcome, ProbedMediaFile,
         match_fingerprint_against_state, probe_media_file,
     },
     model::{
-        ActorId, AssetKey, CollectionId, CollectionKind, CollectionRole, LinkActionKind,
-        LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey, LocationRole,
-        SmartPredicate, TagKey, TagProvenance, TagValue, Variant, VariantId,
+        ActorId, AssetKey, CollectionId, CollectionKind, CollectionRole, ConflictResolutionChoice,
+        LinkActionKind, LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey,
+        LocationRole, ReplicaKey, ReplicaState, SmartPredicate, TagKey, TagProvenance, TagValue,
+        VariantConflict, VariantId, VariantRef,
     },
     store::{CatalogStore, SqliteCatalogStore},
     sync::{pull_from_remote, push_to_remote, remote_sync_status_opfile, sync_with_remote},
@@ -1283,7 +1286,14 @@ impl LibraryStore {
             .ok_or_else(|| CatalogError::NotFound(format!("location '{}'", id.as_str())))?;
         let checked_ms = now_unix_ms();
 
-        if loc.redacted_uri.contains("[REDACTED]") && loc.auth_binding.is_none() {
+        let effective_uri = cfg
+            .library
+            .location_aliases
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(&loc.redacted_uri);
+
+        if effective_uri.contains("[REDACTED]") && loc.auth_binding.is_none() {
             loc.reachability = ReachabilityState::AuthNeeded {
                 hint: "credentials redacted; configure auth_binding env var or keychain alias"
                     .to_owned(),
@@ -1292,7 +1302,7 @@ impl LibraryStore {
             return Ok(loc);
         }
 
-        let Ok(ep) = EndpointUri::parse(&loc.redacted_uri) else {
+        let Ok(ep) = EndpointUri::parse(effective_uri) else {
             loc.reachability = ReachabilityState::Offline {
                 last_seen_ms: loc.last_online_ms,
                 reason: "invalid endpoint URI".to_owned(),
@@ -1656,6 +1666,215 @@ impl LibraryStore {
             limit,
             entries,
         })
+    }
+
+    /// Lists all active synced [`LocationDef`]s in this library.
+    pub fn list_location_defs(&self) -> Result<Vec<LocationDef>> {
+        let state = self.load_state()?;
+        Ok(state.active_location_defs().into_values().collect())
+    }
+
+    /// Upserts a synced [`LocationDef`] CRDT entry (`UpsertLocationDef`).
+    pub fn upsert_location_def(&self, mut def: LocationDef) -> Result<CatalogEvent> {
+        def.validate()
+            .map_err(|e| CatalogError::invalid_field("location_def", e.to_string()))?;
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let ev = make_event(&mut clock, now_ms, CatalogOp::UpsertLocationDef { def })?;
+        self.append_events(std::slice::from_ref(&ev))?;
+        Ok(ev)
+    }
+
+    /// Removes (tombstones) a synced [`LocationDef`] CRDT entry (`RemoveLocationDef`).
+    pub fn remove_location_def(&self, location_id: &LocationId) -> Result<CatalogEvent> {
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let ev = make_event(
+            &mut clock,
+            now_ms,
+            CatalogOp::RemoveLocationDef {
+                location_id: location_id.clone(),
+            },
+        )?;
+        self.append_events(std::slice::from_ref(&ev))?;
+        Ok(ev)
+    }
+
+    /// Upserts a synced multi-path [`ReplicaState`] keyed by `(asset_id, location_id, rel_path)`.
+    pub fn upsert_replica(
+        &self,
+        asset_id: AssetId,
+        key: ReplicaKey,
+        replica: ReplicaState,
+    ) -> Result<CatalogEvent> {
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let ev = make_event(
+            &mut clock,
+            now_ms,
+            CatalogOp::UpsertReplica {
+                asset_id,
+                key,
+                replica,
+            },
+        )?;
+        self.append_events(std::slice::from_ref(&ev))?;
+        Ok(ev)
+    }
+
+    /// Marks a synced [`ReplicaState`] as `Dead` (deleted or moved to `moved_to`).
+    pub fn remove_replica(
+        &self,
+        asset_id: AssetId,
+        key: ReplicaKey,
+        moved_to: Option<RelPath>,
+    ) -> Result<CatalogEvent> {
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let ev = make_event(
+            &mut clock,
+            now_ms,
+            CatalogOp::RemoveReplica {
+                asset_id,
+                key,
+                moved_to,
+            },
+        )?;
+        self.append_events(std::slice::from_ref(&ev))?;
+        Ok(ev)
+    }
+
+    /// Lists all pending concurrent [`VariantConflict`] entries across active assets.
+    pub fn list_variant_conflicts(&self) -> Result<Vec<VariantConflict>> {
+        let state = self.load_state()?;
+        Ok(state.variant_conflicts())
+    }
+
+    /// Resolves a concurrent [`VariantConflict`] using `KeepA`, `KeepB`, or `KeepBoth`.
+    pub fn resolve_variant_conflict(
+        &self,
+        asset_id: AssetId,
+        variant_id: &VariantId,
+        conflict_rev: Option<&HlcTimestamp>,
+        choice: ConflictResolutionChoice,
+        copy_name: Option<String>,
+    ) -> Result<Vec<CatalogEvent>> {
+        let state = self.load_state()?;
+        let actor_id = self.actor_id()?;
+        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let events = state.resolve_variant_conflict_events(
+            &VariantRef {
+                asset_id,
+                variant_id: variant_id.clone(),
+            },
+            conflict_rev,
+            choice,
+            copy_name,
+            &mut clock,
+            now_ms,
+        )?;
+        self.append_events(&events)?;
+        Ok(events)
+    }
+
+    /// Updates the local device mount URI for `location_id` in `local.sqlite` (and optionally
+    /// `[library.location_aliases]` in `config.toml`) while emitting **0 CRDT events**.
+    pub fn bind_local_location_alias(
+        &self,
+        location_id: &LocationId,
+        local_uri: &str,
+        config_path: Option<&Path>,
+    ) -> Result<LocationRecord> {
+        let ep = EndpointUri::parse(local_uri)
+            .map_err(|e| CatalogError::invalid_field("local_uri", e.to_string()))?;
+        let norm_uri = redact_uri_credentials(ep.as_str());
+        if let Some(cfg_path) = config_path {
+            let existing = if cfg_path.exists() {
+                fs::read_to_string(cfg_path)
+                    .map_err(|e| CatalogError::Io(format!("read {}: {e}", cfg_path.display())))?
+            } else {
+                String::new()
+            };
+            let serialized = upsert_location_alias_toml(&existing, location_id, &norm_uri)
+                .map_err(|e| CatalogError::Storage(e.to_string()))?;
+            if let Some(parent) = cfg_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CatalogError::Io(format!("create dir {}: {e}", parent.display()))
+                })?;
+            }
+            fs::write(cfg_path, serialized)
+                .map_err(|e| CatalogError::Io(format!("write {}: {e}", cfg_path.display())))?;
+        }
+        let rec = if let Some(existing) = self.get_location(location_id)? {
+            let mut updated = existing;
+            updated.redacted_uri = norm_uri;
+            if !(updated.kind == LocationKind::RemovableMedia
+                && ep.scheme() == EndpointScheme::File)
+            {
+                updated.kind = LocationKind::from_scheme(ep.scheme());
+            }
+            updated
+        } else {
+            let state = self.load_state()?;
+            let def = state.get_location_def(location_id);
+            LocationRecord {
+                id: location_id.clone(),
+                name: def
+                    .as_ref()
+                    .map_or_else(|| location_id.as_str().to_owned(), |d| d.label.clone()),
+                kind: def
+                    .as_ref()
+                    .map_or_else(|| LocationKind::from_scheme(ep.scheme()), |d| d.kind),
+                redacted_uri: norm_uri,
+                role: def
+                    .as_ref()
+                    .map_or_else(LocationUsageRole::default, |d| d.role),
+                volume_identity: def.as_ref().and_then(|d| d.volume_identity.clone()),
+                auth_binding: None,
+                reachability: ReachabilityState::Offline {
+                    last_seen_ms: None,
+                    reason: "unprobed local alias".to_owned(),
+                },
+                last_online_ms: None,
+                indexed_file_count: 0,
+                indexed_total_bytes: 0,
+            }
+        };
+        self.upsert_location(&rec)?;
+        Ok(rec)
+    }
+
+    /// Resolves the best endpoint URI for `location_id` on this device (`config.toml` local
+    /// alias -> `local.sqlite` registry -> synced `LocationDef.canonical_uri`).
+    pub fn resolve_location_mount_uri(
+        &self,
+        location_id: &LocationId,
+        cfg: &MudroomConfig,
+    ) -> Result<Option<EndpointUri>> {
+        if let Some(raw) = cfg.library.location_aliases.get(location_id) {
+            return EndpointUri::parse(raw)
+                .map(Some)
+                .map_err(|e| CatalogError::invalid_field("location_aliases", e.to_string()));
+        }
+        if let Some(rec) = self.get_location(location_id)?
+            && let Ok(ep) = EndpointUri::parse(&rec.redacted_uri)
+        {
+            return Ok(Some(ep));
+        }
+        let state = self.load_state()?;
+        if let Some(def) = state.get_location_def(location_id)
+            && let Some(ref raw) = def.canonical_uri
+            && let Ok(ep) = EndpointUri::parse(raw)
+        {
+            return Ok(Some(ep));
+        }
+        Ok(None)
     }
 
     /// Rebinds a Location URI prefix and/or OS volume UUID (`volume_identity`) in place,
@@ -2982,14 +3201,11 @@ impl LibraryStore {
             let other_is_slice = other.split_parent_library_id()?.is_some();
             let other_actor = other.actor_id()?;
 
-            let (conflict_evs, preserved_count) = collect_virtual_copy_conflict_events(
-                &working,
-                &other_state,
-                opts.policy,
-                &mut clock,
-                now_ms,
-            )?;
-            virtual_copies_preserved += preserved_count;
+            let before_conflicts: BTreeSet<(AssetKey, VariantId, HlcTimestamp)> = working
+                .variant_conflicts()
+                .into_iter()
+                .map(|c| (AssetKey(c.asset_id), c.variant_id, c.conflict_rev))
+                .collect();
 
             let col_events = if opts.merge_collections_by_name {
                 merge_collections_by_name_into(&mut working, &other_state, &mut clock, now_ms)?
@@ -2997,10 +3213,41 @@ impl LibraryStore {
                 Vec::new()
             };
 
-            // Merge states via CRDT registers without clobbering un-touched parent items.
+            // Merge states via CRDT v2 registers (VariantRecipeMvr preserves concurrent branches
+            // non-destructively without synthetic merge events or false positives on sequential edits).
             working.merge(&other_state);
-            for ev in &conflict_evs {
-                working.apply_event(ev)?;
+
+            let newly_conflicted: Vec<VariantConflict> = working
+                .variant_conflicts()
+                .into_iter()
+                .filter(|c| {
+                    !before_conflicts.contains(&(
+                        AssetKey(c.asset_id),
+                        c.variant_id.clone(),
+                        c.conflict_rev.clone(),
+                    ))
+                })
+                .collect();
+
+            let mut resolution_events = Vec::new();
+            if opts.policy == EditConflictPolicy::HlcLww {
+                for c in newly_conflicted {
+                    let evs = working.resolve_variant_conflict_events(
+                        &VariantRef {
+                            asset_id: c.asset_id,
+                            variant_id: c.variant_id.clone(),
+                        },
+                        Some(&c.conflict_rev),
+                        ConflictResolutionChoice::KeepA,
+                        None,
+                        &mut clock,
+                        now_ms,
+                    )?;
+                    working.apply_events(&evs)?;
+                    resolution_events.extend(evs);
+                }
+            } else {
+                virtual_copies_preserved += newly_conflicted.len();
             }
 
             let other_events = other.pull_events_since(&BTreeMap::new())?;
@@ -3012,7 +3259,7 @@ impl LibraryStore {
                     collected_events.push(ev);
                 }
             }
-            for ev in col_events.into_iter().chain(conflict_evs) {
+            for ev in col_events.into_iter().chain(resolution_events) {
                 if seen_event_ts.insert(ev.ts.clone()) {
                     collected_events.push(ev);
                 }
@@ -4192,146 +4439,6 @@ fn reconcile_ingest_into_state_inner(
     ))
 }
 
-/// Computes an idempotent deterministic [`VariantId`] for a displaced concurrent edit conflict.
-pub fn deterministic_conflict_variant_id(
-    original_vid: &VariantId,
-    displaced_ts: &HlcTimestamp,
-) -> VariantId {
-    let input = format!(
-        "{}:{}:{}:{}",
-        original_vid.as_str(),
-        displaced_ts.wall_ms,
-        displaced_ts.logical,
-        displaced_ts.actor_id.as_str()
-    );
-    let hex = blake3::hash(input.as_bytes()).to_hex();
-    VariantId::parse(&format!("vc-{}", &hex[..16])).expect("valid deterministic variant id")
-}
-
-fn variant_edit_hlc(vc: &VariantCrdt) -> Option<HlcTimestamp> {
-    let mut best: Option<HlcTimestamp> = None;
-    let mut consider = |ts: Option<&HlcTimestamp>| {
-        if let Some(t) = ts
-            && best.as_ref().is_none_or(|b| t > b)
-        {
-            best = Some(t.clone());
-        }
-    };
-    consider(vc.edit_delta.as_ref().map(|r| &r.ts));
-    consider(vc.look_profile_id.as_ref().map(|r| &r.ts));
-    for reg in vc.foreign_passthrough.values() {
-        consider(Some(&reg.ts));
-    }
-    best
-}
-
-fn variant_effective_hlc(vc: &VariantCrdt) -> Option<HlcTimestamp> {
-    let mut best = variant_edit_hlc(vc);
-    for ts in [
-        vc.active.as_ref().map(|r| &r.ts),
-        vc.name.as_ref().map(|r| &r.ts),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if best.as_ref().is_none_or(|b| ts > b) {
-            best = Some(ts.clone());
-        }
-    }
-    best
-}
-
-fn variant_edits_differ(a: &Variant, b: &Variant) -> bool {
-    a.edit_delta != b.edit_delta
-        || a.look_profile_id != b.look_profile_id
-        || a.foreign_passthrough != b.foreign_passthrough
-}
-
-fn collect_virtual_copy_conflict_events(
-    base: &CatalogState,
-    other: &CatalogState,
-    policy: EditConflictPolicy,
-    clock: &mut HlcClock,
-    now_ms: i64,
-) -> Result<(Vec<CatalogEvent>, usize)> {
-    if policy != EditConflictPolicy::PreserveAsVirtualCopy {
-        return Ok((Vec::new(), 0));
-    }
-    let mut events = Vec::new();
-    let mut preserved = 0usize;
-    let mut seen_preserved: BTreeSet<(AssetKey, VariantId)> = BTreeSet::new();
-
-    for (raw_other_key, other_ac) in &other.assets {
-        let aid = base.resolve_alias_id(other.resolve_alias_id(raw_other_key.as_asset_id()));
-        let Some(base_ac) = base.assets.get(&AssetKey(aid)) else {
-            continue;
-        };
-        for (vid, other_vc) in &other_ac.variants {
-            let Some(base_vc) = base_ac.variants.get(vid) else {
-                continue;
-            };
-            let Some(base_v) = base_vc.resolve(vid.clone()) else {
-                continue;
-            };
-            let Some(other_v) = other_vc.resolve(vid.clone()) else {
-                continue;
-            };
-            if !variant_edits_differ(&base_v, &other_v) {
-                continue;
-            }
-
-            let mut merged_vc = base_vc.clone();
-            merged_vc.merge_variant(other_vc);
-            let Some(merged_v) = merged_vc.resolve(vid.clone()) else {
-                continue;
-            };
-
-            for (side_vc, side_v) in [(base_vc, base_v), (other_vc, other_v)] {
-                if !variant_edits_differ(&merged_v, &side_v) {
-                    continue;
-                }
-                let Some(side_ts) =
-                    variant_edit_hlc(side_vc).or_else(|| variant_effective_hlc(side_vc))
-                else {
-                    continue;
-                };
-                let conflict_vid = deterministic_conflict_variant_id(vid, &side_ts);
-                let already_preserved = [&base_ac, &other_ac].iter().any(|ac| {
-                    ac.variants
-                        .get(&conflict_vid)
-                        .and_then(|vc| vc.resolve(conflict_vid.clone()))
-                        .is_some_and(|existing| !variant_edits_differ(&existing, &side_v))
-                });
-                if already_preserved
-                    || !seen_preserved.insert((AssetKey(aid), conflict_vid.clone()))
-                {
-                    continue;
-                }
-
-                let vc_variant = Variant {
-                    id: conflict_vid,
-                    name: Some(format!("Merged ({})", side_ts.actor_id)),
-                    is_master: false,
-                    look_profile_id: side_v.look_profile_id,
-                    edit_delta: side_v.edit_delta,
-                    foreign_passthrough: side_v.foreign_passthrough,
-                };
-                events.push(make_event(
-                    clock,
-                    now_ms,
-                    CatalogOp::UpsertVariant {
-                        asset_id: aid,
-                        variant: vc_variant,
-                    },
-                )?);
-                preserved += 1;
-            }
-        }
-    }
-
-    Ok((events, preserved))
-}
-
 fn merge_collections_by_name_into(
     base: &mut CatalogState,
     other: &CatalogState,
@@ -4382,7 +4489,7 @@ fn max_state_hlc(state: &CatalogState) -> Option<HlcTimestamp> {
         consider(ac.rating.as_ref().map(|r| &r.ts));
         consider(ac.flag.as_ref().map(|r| &r.ts));
         for vc in ac.variants.values() {
-            if let Some(t) = variant_effective_hlc(vc) {
+            if let Some(t) = vc.max_ts() {
                 consider(Some(&t));
             }
         }

@@ -363,6 +363,7 @@ fn split_checkout_slice_edits_and_merge_roundtrip_without_clobber() {
                     },
                     foreign_passthrough: BTreeMap::new(),
                 },
+                base_revs: Vec::new(),
             },
         ),
         ev(
@@ -507,6 +508,7 @@ fn split_checkout_slice_edits_and_merge_roundtrip_without_clobber() {
                     },
                     foreign_passthrough: BTreeMap::new(),
                 },
+                base_revs: Vec::new(),
             },
         )
         .unwrap(),
@@ -541,6 +543,7 @@ fn split_checkout_slice_edits_and_merge_roundtrip_without_clobber() {
                     },
                     foreign_passthrough: BTreeMap::new(),
                 },
+                base_revs: Vec::new(),
             },
         ),
         ev(
@@ -944,6 +947,7 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
                 CatalogOp::UpsertVariant {
                     asset_id: m_aid,
                     variant: base_v,
+                    base_revs: Vec::new(),
                 },
             ),
             ev(
@@ -993,6 +997,7 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
                 CatalogOp::UpsertVariant {
                     asset_id: m_aid,
                     variant: other_v,
+                    base_revs: Vec::new(),
                 },
             ),
             ev(
@@ -1039,8 +1044,9 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
             },
         )
         .unwrap();
-    // Both partial sides differ from merged master (ev=1.5, crs="x"), so both are preserved.
-    assert_eq!(m_rep.virtual_copies_preserved, 2);
+    // Under CRDT v2 atomic EditRecipe + MVR, the older concurrent edit (ev=0.5) is preserved
+    // cleanly as a pending conflict copy while the winning master (ev=1.5) carries the newer crs overlay.
+    assert_eq!(m_rep.virtual_copies_preserved, 1);
     let merged_asset = m_base.load_state().unwrap().get_asset(m_aid).unwrap();
     assert_eq!(
         merged_asset
@@ -1067,9 +1073,7 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
             .values()
             .any(|v| !v.is_master && v.edit_delta.ev_delta == Some(0.5))
     );
-    assert!(merged_asset.variants.values().any(|v| !v.is_master
-        && v.edit_delta.ev_delta == Some(1.5)
-        && v.foreign_passthrough.is_empty()));
+    assert_eq!(merged_asset.variant_conflicts.len(), 1);
 
     // Idempotent second merge produces 0 new virtual copies.
     let m_rep2 = m_base

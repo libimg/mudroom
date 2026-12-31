@@ -961,7 +961,11 @@ pub(crate) fn apply_sidecar_to_state(
                     serde_json::to_string(&env)?,
                 );
             }
-            apply(CatalogOp::UpsertVariant { asset_id, variant })?;
+            apply(CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            })?;
         }
     } else {
         let foreign_env = XmpForeignEnvelope::from_sidecar(sidecar).filter(|e| !e.is_empty());
@@ -985,7 +989,11 @@ pub(crate) fn apply_sidecar_to_state(
                     serde_json::to_string(&env)?,
                 );
             }
-            apply(CatalogOp::UpsertVariant { asset_id, variant })?;
+            apply(CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs: Vec::new(),
+            })?;
         }
     }
 

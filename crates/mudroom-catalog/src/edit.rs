@@ -2037,10 +2037,13 @@ pub fn commit_edit_plan(
             c.foreign_passthrough = BTreeMap::new();
             c
         });
+        let prior_rev = state.winning_variant_head(asset.id, &item.variant_id);
         prior_variants.push(BatchPriorVariant {
             asset_id: asset.id,
             variant_id: item.variant_id.clone(),
             prior: prior_clean,
+            prior_rev,
+            emitted_rev: None,
         });
 
         let mut next_var = existing.unwrap_or_else(|| Variant {
@@ -2062,7 +2065,25 @@ pub fn commit_edit_plan(
         pending_ops.push((asset.id, next_var));
     }
 
-    let mut events = Vec::with_capacity(pending_ops.len() + 1);
+    let mut batch_events = Vec::with_capacity(pending_ops.len());
+    for (idx, (asset_id, variant)) in pending_ops.into_iter().enumerate() {
+        let base_revs = state.winning_variant_base_revs(asset_id, &variant.id);
+        let ts = clock.tick(now_ms);
+        if let Some(pv) = prior_variants.get_mut(idx) {
+            pv.emitted_rev = Some(ts.clone());
+        }
+        batch_events.push(CatalogEvent::with_batch(
+            ts,
+            batch_id.clone(),
+            CatalogOp::UpsertVariant {
+                asset_id,
+                variant,
+                base_revs,
+            },
+        )?);
+    }
+
+    let mut events = Vec::with_capacity(batch_events.len() + 1);
     let meta = BatchMeta {
         batch_id: batch_id.clone(),
         actor_id,
@@ -2071,7 +2092,7 @@ pub fn commit_edit_plan(
         query,
         target_variant: Some(plan.target_variant.clone()),
         reverted_batch_id: None,
-        target_count: pending_ops.len(),
+        target_count: batch_events.len(),
         prior_variants,
     };
     events.push(CatalogEvent::with_batch(
@@ -2079,14 +2100,7 @@ pub fn commit_edit_plan(
         batch_id.clone(),
         CatalogOp::RecordBatchMeta { meta },
     )?);
-
-    for (asset_id, variant) in pending_ops {
-        events.push(CatalogEvent::with_batch(
-            clock.tick(now_ms),
-            batch_id.clone(),
-            CatalogOp::UpsertVariant { asset_id, variant },
-        )?);
-    }
+    events.extend(batch_events);
 
     state.apply_events(&events)?;
 
@@ -2146,13 +2160,16 @@ pub fn undo_batch(
             global_batch_max_ts = Some(ev.ts.clone());
         }
         match &ev.op {
-            CatalogOp::UpsertVariant { asset_id, variant } => {
+            CatalogOp::UpsertVariant {
+                asset_id, variant, ..
+            } => {
                 let canon = state.resolve_alias_id(*asset_id);
                 batch_max_ts_by_target.insert((AssetKey(canon), variant.id.clone()), ev.ts.clone());
             }
             CatalogOp::RemoveVariant {
                 asset_id,
                 variant_id,
+                ..
             } => {
                 let canon = state.resolve_alias_id(*asset_id);
                 batch_max_ts_by_target.insert((AssetKey(canon), variant_id.clone()), ev.ts.clone());
@@ -2193,7 +2210,9 @@ pub fn undo_batch(
                     }
                 }
             }
-            CatalogOp::UpsertVariant { asset_id, variant } => {
+            CatalogOp::UpsertVariant {
+                asset_id, variant, ..
+            } => {
                 let canon = state.resolve_alias_id(*asset_id);
                 let key = (AssetKey(canon), variant.id.clone());
                 if touched_keys.contains(&key)
@@ -2211,6 +2230,7 @@ pub fn undo_batch(
             CatalogOp::RemoveVariant {
                 asset_id,
                 variant_id,
+                ..
             } => {
                 let canon = state.resolve_alias_id(*asset_id);
                 let key = (AssetKey(canon), variant_id.clone());
@@ -2307,25 +2327,44 @@ pub fn undo_batch(
                 v.foreign_passthrough = BTreeMap::new();
                 v
             });
+        let prior_rev = state.winning_variant_head(canon_id, &pv.variant_id);
         undo_prior_variants.push(BatchPriorVariant {
             asset_id: canon_id,
             variant_id: pv.variant_id.clone(),
             prior: current_before_undo,
+            prior_rev,
+            emitted_rev: None,
         });
+        let overwrite_heads = || -> Vec<HlcTimestamp> {
+            if conflict_policy == ConflictPolicy::Force {
+                state
+                    .assets
+                    .get(&AssetKey(canon_id))
+                    .and_then(|ac| ac.variants.get(&pv.variant_id))
+                    .map(|vc| vc.recipe.heads.keys().cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                state.winning_variant_base_revs(canon_id, &pv.variant_id)
+            }
+        };
         match &pv.prior {
             Some(prior_var) => {
                 let mut restored = prior_var.clone();
                 restored.foreign_passthrough = BTreeMap::new();
+                let base_revs = overwrite_heads();
                 ops.push(CatalogOp::UpsertVariant {
                     asset_id: canon_id,
                     variant: restored,
+                    base_revs,
                 });
                 restored_variants += 1;
             }
             None => {
+                let base_revs = overwrite_heads();
                 ops.push(CatalogOp::RemoveVariant {
                     asset_id: canon_id,
                     variant_id: pv.variant_id.clone(),
+                    base_revs,
                 });
                 removed_variants += 1;
             }

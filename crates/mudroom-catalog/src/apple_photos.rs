@@ -435,7 +435,11 @@ fn import_apple_xmp_pairs(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
             report.push_diagnostic(FieldDiagnostic {
@@ -744,7 +748,11 @@ fn import_manifest(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
             report.push_diagnostic(FieldDiagnostic {
@@ -1126,7 +1134,11 @@ fn import_photos_sqlite(
             let ev = make_event(
                 &mut clock,
                 now_ms,
-                CatalogOp::UpsertVariant { asset_id, variant },
+                CatalogOp::UpsertVariant {
+                    asset_id,
+                    variant,
+                    base_revs: Vec::new(),
+                },
             )?;
             state.apply_event(&ev)?;
             report.push_diagnostic(FieldDiagnostic {

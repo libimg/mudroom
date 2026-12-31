@@ -254,6 +254,7 @@ fn three_way_model_decouples_locations_tags_collections_and_variants() {
                         "<crs:Version>16.2</crs:Version>".to_owned(),
                     )]),
                 },
+                base_revs: Vec::new(),
             },
         ),
         ev(
@@ -1198,6 +1199,7 @@ fn canonical_snapshot_full_roundtrip_with_locations_items_variants_and_tombstone
                     },
                     foreign_passthrough: BTreeMap::from([("crs".to_owned(), "raw".to_owned())]),
                 },
+                base_revs: Vec::new(),
             },
         ),
         ev(
@@ -1353,6 +1355,7 @@ fn tombstone_only_events_do_not_materialize_phantoms_and_clear_does_not_resurrec
                 CatalogOp::RemoveVariant {
                     asset_id: id,
                     variant_id: vid.clone(),
+                    base_revs: Vec::new(),
                 },
             ),
         ])
@@ -1378,6 +1381,7 @@ fn tombstone_only_events_do_not_materialize_phantoms_and_clear_does_not_resurrec
                             "payload".to_owned(),
                         )]),
                     },
+                    base_revs: Vec::new(),
                 },
             ),
             ev(
@@ -1385,6 +1389,7 @@ fn tombstone_only_events_do_not_materialize_phantoms_and_clear_does_not_resurrec
                 CatalogOp::RemoveVariant {
                     asset_id: id,
                     variant_id: vid.clone(),
+                    base_revs: Vec::new(),
                 },
             ),
             ev(
@@ -1455,10 +1460,12 @@ fn crdt_seeded_multi_actor_property_and_ndjson_traversal_rejection() {
                     edit_delta: EditDelta::default(),
                     foreign_passthrough: BTreeMap::from([("crs".into(), format!("v{step}"))]),
                 },
+                base_revs: Vec::new(),
             },
             4 => CatalogOp::RemoveVariant {
                 asset_id,
                 variant_id: vid,
+                base_revs: Vec::new(),
             },
             5 => CatalogOp::SetVariantForeignPassthrough {
                 asset_id,

@@ -3252,4 +3252,146 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
             .unwrap(),
     );
     assert_eq!(sync_other_status["remotes"].as_array().unwrap().len(), 1);
+
+    // CRDT v2 endpoints: synced LocationDef, zero-event local location alias, and variant conflict resolution.
+    let loc_def_id = "loc-crdt-v2-nas";
+    let upsert_def = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/defs"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "def": {
+                        "location_id": loc_def_id,
+                        "label": "CRDT v2 NAS",
+                        "kind": "nas",
+                        "canonical_uri": "smb://nas.local/v2",
+                        "role": "archive",
+                        "trust": "trusted",
+                        "wanted": {"mode": "full"},
+                        "min_copies": 2
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(upsert_def["location_id"].as_str(), Some(loc_def_id));
+    assert_eq!(upsert_def["events_emitted"].as_u64(), Some(1));
+
+    let list_defs = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/library/locations/defs"))
+            .call()
+            .unwrap(),
+    );
+    assert!(
+        list_defs["location_defs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["location_id"].as_str() == Some(loc_def_id))
+    );
+
+    let local_mount = tmp.path().join("nas_local_mount");
+    fs::create_dir_all(&local_mount).unwrap();
+    let alias_resp = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/alias"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "location_id": loc_def_id,
+                    "uri": format!("file://{}", local_mount.display()),
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(alias_resp["events_emitted"].as_u64(), Some(0));
+
+    // Seed a concurrent variant conflict in lib_other and resolve via /api/catalog/conflicts/resolve.
+    let conflict_aid = mudroom_core::AssetId(blake3::hash(b"ui-web-conflict-photo"));
+    {
+        let lib2 = mudroom_catalog::LibraryStore::open_existing(&lib_other).unwrap();
+        let mut c1 = mudroom_catalog::HlcClock::new(
+            mudroom_catalog::ActorId::parse("node-1").unwrap(),
+            1_700_000_000_000,
+        );
+        let mut c2 = mudroom_catalog::HlcClock::new(
+            mudroom_catalog::ActorId::parse("node-2").unwrap(),
+            1_700_000_000_000,
+        );
+        lib2.append_events(&[
+            mudroom_catalog::CatalogEvent::new(
+                c1.tick(1_700_000_000_001),
+                mudroom_catalog::CatalogOp::UpsertAsset {
+                    asset_id: conflict_aid,
+                    byte_len: Some(128),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            mudroom_catalog::CatalogEvent::new(
+                c1.tick(1_700_000_000_010),
+                mudroom_catalog::CatalogOp::UpsertVariant {
+                    asset_id: conflict_aid,
+                    variant: mudroom_catalog::Variant {
+                        id: mudroom_catalog::VariantId::master(),
+                        name: Some("Master".to_owned()),
+                        is_master: true,
+                        look_profile_id: Some("look-1".to_owned()),
+                        edit_delta: Default::default(),
+                        foreign_passthrough: Default::default(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+            mudroom_catalog::CatalogEvent::new(
+                c2.tick(1_700_000_000_015),
+                mudroom_catalog::CatalogOp::UpsertVariant {
+                    asset_id: conflict_aid,
+                    variant: mudroom_catalog::Variant {
+                        id: mudroom_catalog::VariantId::master(),
+                        name: Some("Master".to_owned()),
+                        is_master: true,
+                        look_profile_id: Some("look-2".to_owned()),
+                        edit_delta: Default::default(),
+                        foreign_passthrough: Default::default(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    }
+    let conflicts_list = read_json_val(
+        agent
+            .get(&format!(
+                "{base_url}/api/catalog/conflicts?path={}",
+                lib_other.display()
+            ))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(conflicts_list["count"].as_u64(), Some(1));
+    let resolved = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/conflicts/resolve"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "path": lib_other.display().to_string(),
+                    "asset_id": conflict_aid.to_hex(),
+                    "choice": "keep_both",
+                    "copy_name": "Node 1 Alt",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(resolved["remaining_conflicts"].as_u64(), Some(0));
 }

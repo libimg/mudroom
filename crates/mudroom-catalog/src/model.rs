@@ -4,7 +4,11 @@ use std::{
     str::FromStr,
 };
 
-pub use mudroom_core::{ArtifactRole, CaptureFingerprint, LocationRole};
+pub use mudroom_core::{
+    ArtifactRole, CaptureFingerprint, LocationDef, LocationId, LocationKind, LocationRole,
+    LocationTrust, LocationUsageRole, LocationWanted, ReachabilityState, ReplicaKey,
+    ReplicaPresence, ReplicaState,
+};
 use mudroom_core::{
     AssetId, CmpOp, EndpointUri, ProvenanceQual, RelPath, parse_timestamp_utc_ms,
     redact_uri_credentials, strip_uri_credentials, uri_has_inline_password,
@@ -70,6 +74,88 @@ macro_rules! validated_str_newtype {
             }
         }
     };
+}
+
+/// Hybrid Logical Clock timestamp `(wall_ms, logical, actor_id)` with a strict total order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HlcTimestamp {
+    /// Physical wall clock milliseconds since Unix epoch.
+    pub wall_ms: i64,
+    /// Logical monotonic sub-millisecond counter.
+    pub logical: u32,
+    /// Globally unique actor/device identifier breaking ties deterministically.
+    pub actor_id: ActorId,
+}
+
+impl HlcTimestamp {
+    /// Constructs a new HLC timestamp.
+    pub const fn new(wall_ms: i64, logical: u32, actor_id: ActorId) -> Self {
+        Self {
+            wall_ms,
+            logical,
+            actor_id,
+        }
+    }
+}
+
+/// Monotonic Hybrid Logical Clock generator for a single actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlcClock {
+    last: HlcTimestamp,
+}
+
+impl HlcClock {
+    /// Initializes an actor clock at `initial_wall_ms`.
+    pub const fn new(actor_id: ActorId, initial_wall_ms: i64) -> Self {
+        Self {
+            last: HlcTimestamp::new(initial_wall_ms, 0, actor_id),
+        }
+    }
+
+    /// Returns the most recently emitted timestamp.
+    pub const fn last(&self) -> &HlcTimestamp {
+        &self.last
+    }
+
+    fn advance_logical(&mut self) {
+        if let Some(next) = self.last.logical.checked_add(1) {
+            self.last.logical = next;
+        } else if let Some(next_wall) = self.last.wall_ms.checked_add(1) {
+            self.last.wall_ms = next_wall;
+            self.last.logical = 0;
+        }
+    }
+
+    /// Advances the clock for a local event at `now_ms`.
+    pub fn tick(&mut self, now_ms: i64) -> HlcTimestamp {
+        if now_ms > self.last.wall_ms {
+            self.last.wall_ms = now_ms;
+            self.last.logical = 0;
+        } else {
+            self.advance_logical();
+        }
+        self.last.clone()
+    }
+
+    /// Advances the clock upon observing a `remote` HLC timestamp at local `now_ms`.
+    pub fn receive(&mut self, now_ms: i64, remote: &HlcTimestamp) -> HlcTimestamp {
+        let max_wall = now_ms.max(self.last.wall_ms).max(remote.wall_ms);
+        if max_wall == self.last.wall_ms && max_wall == remote.wall_ms {
+            let max_log = self.last.logical.max(remote.logical);
+            self.last.logical = max_log;
+            self.advance_logical();
+        } else if max_wall == self.last.wall_ms {
+            self.advance_logical();
+        } else if max_wall == remote.wall_ms {
+            self.last.wall_ms = max_wall;
+            self.last.logical = remote.logical;
+            self.advance_logical();
+        } else {
+            self.last.wall_ms = max_wall;
+            self.last.logical = 0;
+        }
+        self.last.clone()
+    }
 }
 
 /// Ordered, validated wrapper around [`AssetId`] suitable for `BTreeMap` keys and sorted sets.
@@ -383,6 +469,11 @@ impl VariantId {
     /// Default primary variant identifier (`"master"`).
     pub fn master() -> Self {
         Self("master".to_owned())
+    }
+
+    /// Returns true if this is the canonical `"master"` variant.
+    pub fn is_master(&self) -> bool {
+        self.0 == "master"
     }
 
     /// Validates a variant identifier (`1..=128` bytes, no slashes or control chars).
@@ -829,6 +920,34 @@ impl EditDelta {
     }
 }
 
+/// Atomic non-destructive edit recipe bundled across causal revisions so concurrent edits
+/// never interleave `look_profile_id`, `edit_delta`, and `foreign_passthrough` into a Frankenstein grade.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditRecipe {
+    /// Optional `LookProfile` identifier applied before `edit_delta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_profile_id: Option<String>,
+    /// Parametric edit adjustments.
+    #[serde(default)]
+    pub edit_delta: EditDelta,
+    /// Verbatim foreign-namespace adjustment payloads keyed by namespace/tool (e.g. `"crs"`, `"darktable"`, `"cos"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub foreign_passthrough: BTreeMap<String, String>,
+}
+
+impl EditRecipe {
+    /// Validates recipe fields, passthrough namespace keys, and nested `EditDelta`.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(lp) = &self.look_profile_id {
+            check_clean_text("edit_recipe.look_profile_id", lp, 256)?;
+        }
+        for ns in self.foreign_passthrough.keys() {
+            check_clean_text("edit_recipe.foreign_passthrough.namespace", ns, 128)?;
+        }
+        self.edit_delta.validate()
+    }
+}
+
 /// Non-destructive edit variant (master or virtual copy) sharing one underlying `blake3` asset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Variant {
@@ -864,6 +983,32 @@ impl Variant {
         }
     }
 
+    /// Extracts an atomic [`EditRecipe`] from this variant.
+    pub fn recipe(&self) -> EditRecipe {
+        EditRecipe {
+            look_profile_id: self.look_profile_id.clone(),
+            edit_delta: self.edit_delta.clone(),
+            foreign_passthrough: self.foreign_passthrough.clone(),
+        }
+    }
+
+    /// Constructs a [`Variant`] from an atomic [`EditRecipe`].
+    pub fn from_recipe(
+        id: VariantId,
+        name: Option<String>,
+        is_master: bool,
+        recipe: EditRecipe,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            is_master,
+            look_profile_id: recipe.look_profile_id,
+            edit_delta: recipe.edit_delta,
+            foreign_passthrough: recipe.foreign_passthrough,
+        }
+    }
+
     /// Validates variant fields, passthrough namespace keys, and nested `EditDelta`.
     pub fn validate(&self) -> Result<()> {
         if let Some(name) = &self.name {
@@ -877,6 +1022,55 @@ impl Variant {
         }
         self.edit_delta.validate()
     }
+}
+
+/// User choice when resolving a concurrent [`VariantConflict`] head pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolutionChoice {
+    /// Keep the winning/primary recipe (`A`) and supersede the conflicting alternate (`B`).
+    KeepA,
+    /// Replace the primary recipe with the conflicting alternate (`B`) and supersede `A`.
+    KeepB,
+    /// Keep `A` on the primary variant and promote `B` to a permanent non-conflict Virtual Copy.
+    KeepBoth,
+}
+
+/// Projected concurrent edit conflict on a `(asset_id, variant_id)` from `VariantRecipeMvr`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariantConflict {
+    /// Target asset ID.
+    pub asset_id: AssetId,
+    /// Primary variant ID (`"master"`, etc.).
+    pub variant_id: VariantId,
+    /// Winning (highest-HLC) head revision currently rendered as `variant_id`.
+    pub winning_rev: HlcTimestamp,
+    /// Winning atomic recipe (`A`).
+    pub winning_recipe: EditRecipe,
+    /// Optional batch ID associated with `winning_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_batch_id: Option<BatchId>,
+    /// Deterministic virtual copy ID projecting the conflicting alternate head.
+    pub conflict_variant_id: VariantId,
+    /// Conflicting concurrent head revision (`B`).
+    pub conflict_rev: HlcTimestamp,
+    /// Conflicting atomic recipe (`B`).
+    pub conflict_recipe: EditRecipe,
+    /// Optional batch ID associated with `conflict_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_batch_id: Option<BatchId>,
+}
+
+/// Resolved synced replica entry keyed by `(location_id, rel_path)` on [`Asset`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaEntry {
+    /// Stable synced storage location ID.
+    pub location_id: LocationId,
+    /// Traversal-jailed relative path under the location.
+    pub rel_path: RelPath,
+    /// Synced replica availability, verification, and sidecar state.
+    #[serde(flatten)]
+    pub state: ReplicaState,
 }
 
 /// Stable reference to a specific `(asset_id, variant_id)` in a collection.
@@ -1498,23 +1692,130 @@ pub struct Asset {
     /// Known physical replica bindings across endpoints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<LocationBinding>,
+    /// Synced multi-path location ledger entries keyed by `(location_id, rel_path)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<ReplicaEntry>,
     /// Non-destructive edit variants keyed by [`VariantId`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variants: BTreeMap<VariantId, Variant>,
+    /// Unresolved concurrent edit conflict heads projected from `VariantRecipeMvr`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_conflicts: Vec<VariantConflict>,
 }
 
 impl Asset {
+    /// Returns `true` when at least one `Original` or `BackupCopy` replica/location is known to exist globally.
+    pub fn has_known_original(&self) -> bool {
+        let from_replicas = self
+            .replicas
+            .iter()
+            .any(|r| r.state.role.is_original_tier() && r.state.presence.is_available());
+        from_replicas
+            || self
+                .locations
+                .iter()
+                .any(|loc| loc.present && loc.role.is_original_tier())
+    }
+
+    /// Returns `true` when at least one `Original` or `BackupCopy` replica/location is known on a non-dead [`LocationDef`].
+    pub fn has_known_original_with_defs(&self, defs: &BTreeMap<LocationId, LocationDef>) -> bool {
+        let from_replicas = self.replicas.iter().any(|r| {
+            r.state.role.is_original_tier()
+                && r.state.presence.is_available()
+                && defs
+                    .get(&r.location_id)
+                    .is_none_or(LocationDef::is_non_dead)
+        });
+        from_replicas
+            || self
+                .locations
+                .iter()
+                .any(|loc| loc.present && loc.role.is_original_tier())
+    }
+
+    /// Returns `true` when at least one `Original` or `BackupCopy` is reachable on *this* device right now.
+    pub fn is_reachable_here(
+        &self,
+        local_reachability: &BTreeMap<LocationId, ReachabilityState>,
+        local_aliases: &BTreeMap<LocationId, EndpointUri>,
+    ) -> bool {
+        let replica_reachable = self.replicas.iter().any(|r| {
+            if !r.state.role.is_original_tier() || !r.state.presence.is_available() {
+                return false;
+            }
+            match local_reachability.get(&r.location_id) {
+                Some(ReachabilityState::Online { .. }) => true,
+                Some(_) => false,
+                None => local_aliases.contains_key(&r.location_id),
+            }
+        });
+        if replica_reachable {
+            return true;
+        }
+        self.locations.iter().any(|loc| {
+            loc.present && loc.role.is_original_tier() && {
+                let lid = LocationId::from_uri(&loc.endpoint_uri);
+                !matches!(
+                    local_reachability.get(&lid),
+                    Some(
+                        ReachabilityState::Offline { .. }
+                            | ReachabilityState::AuthNeeded { .. }
+                            | ReachabilityState::Degraded { .. }
+                    )
+                )
+            }
+        })
+    }
+
+    /// Counts distinct non-dead `location_id`s holding an available `Original` or `BackupCopy`.
+    /// Multiple paths on the same `location_id` count as 1 location for `min_copies` redundancy.
+    pub fn distinct_non_dead_copy_locations(
+        &self,
+        defs: &BTreeMap<LocationId, LocationDef>,
+    ) -> usize {
+        let mut distinct: BTreeSet<LocationId> = BTreeSet::new();
+        for r in &self.replicas {
+            if r.state.role.is_original_tier()
+                && r.state.presence.is_available()
+                && defs
+                    .get(&r.location_id)
+                    .is_none_or(LocationDef::is_non_dead)
+            {
+                distinct.insert(r.location_id.clone());
+            }
+        }
+        if self.replicas.is_empty() {
+            for loc in &self.locations {
+                if loc.present && loc.role.is_original_tier() {
+                    let lid = LocationId::from_uri(&loc.endpoint_uri);
+                    if defs.get(&lid).is_none_or(LocationDef::is_non_dead) {
+                        distinct.insert(lid);
+                    }
+                }
+            }
+        }
+        distinct.len()
+    }
+
+    /// Returns `true` when at least `required_copies` distinct non-dead locations hold an original-tier copy.
+    pub fn satisfies_min_copies(
+        &self,
+        defs: &BTreeMap<LocationId, LocationDef>,
+        required_copies: u32,
+    ) -> bool {
+        let count = u32::try_from(self.distinct_non_dead_copy_locations(defs)).unwrap_or(u32::MAX);
+        count >= required_copies
+    }
+
     /// Returns `true` when at least one `Original` or `BackupCopy` location is currently present.
     pub fn has_present_original(&self) -> bool {
-        self.locations
-            .iter()
-            .any(|loc| loc.present && loc.role.is_original_tier())
+        self.has_known_original()
     }
 
     /// Returns `true` when no full original (`Original` or `BackupCopy`) is currently present
     /// (even if `SmartPreview` / `PreviewCache` locations are attached).
     pub fn is_offline(&self) -> bool {
-        !self.has_present_original()
+        !self.has_known_original()
     }
 }
 
@@ -2626,7 +2927,17 @@ impl SmartPredicate {
                     .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
             }
             Self::CopiesCmp { op, count } => {
-                let actual = u32::try_from(asset.locations.len()).unwrap_or(u32::MAX);
+                let actual = if !asset.replicas.is_empty() {
+                    let distinct: BTreeSet<&LocationId> = asset
+                        .replicas
+                        .iter()
+                        .filter(|r| r.state.presence.is_available())
+                        .map(|r| &r.location_id)
+                        .collect();
+                    u32::try_from(distinct.len()).unwrap_or(u32::MAX)
+                } else {
+                    u32::try_from(asset.locations.len()).unwrap_or(u32::MAX)
+                };
                 op.matches_u32(actual, *count)
             }
             Self::HasField(field) => match field {
@@ -2703,14 +3014,13 @@ impl SmartPredicate {
             | Self::LensContains(s) => {
                 check_clean_text("smart_query.pattern", s, 256)?;
             }
-            Self::TextQuery(s) => {
-                if s.len() > 512 || s.chars().any(char::is_control) {
-                    return Err(CatalogError::invalid_field(
-                        "smart_query.text",
-                        "must be <= 512 bytes without control characters",
-                    ));
-                }
+            Self::TextQuery(s) if s.len() > 512 || s.chars().any(char::is_control) => {
+                return Err(CatalogError::invalid_field(
+                    "smart_query.text",
+                    "must be <= 512 bytes without control characters",
+                ));
             }
+            Self::TextQuery(_) => {}
             Self::NumberCmp { value, .. } => check_finite("smart_query.number", *value)?,
             Self::KeywordMatch { value, .. } | Self::PersonMatch { query: value, .. } => {
                 check_clean_text("smart_query.value", value, 512)?;
@@ -3341,6 +3651,12 @@ pub struct BatchPriorVariant {
     /// Exact pre-batch variant state (`None` if the variant did not exist before the batch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<Variant>,
+    /// Pre-batch winning HLC revision for causal conflict-aware `undo_batch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_rev: Option<HlcTimestamp>,
+    /// Emitted HLC revision for causal conflict-aware `undo_batch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_rev: Option<HlcTimestamp>,
 }
 
 impl BatchPriorVariant {
