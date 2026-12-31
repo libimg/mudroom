@@ -1,5 +1,6 @@
 // @ts-check
 import { beginWorking, el } from '../dom.js';
+import { icon } from '../icons.js';
 
 /** @type {string} */
 let lastImportSummary = '';
@@ -95,42 +96,44 @@ export function renderOnboardingView(ctx) {
 
   const statusCard = el(
     'div',
-    { class: 'card col', 'data-testid': 'library-status-card' },
+    { class: 'tonal-panel col', 'data-testid': 'library-status-card' },
     el(
       'div',
-      { class: 'card-title' },
-      el('span', null, 'Centralized Library Store'),
+      { class: 'panel-header' },
+      el('div', { class: 'col', style: { gap: '2px' } },
+        el('h2', { class: 'panel-title' }, 'Centralized Library'),
+        el('div', { class: 'muted' }, 'Full centralized media store & sync hub. This device holds a fast local SQLite checkout.')
+      ),
       el(
         'span',
-        { class: `badge ${store.libraryInitialized ? 'badge-ok' : 'badge-warn'}` },
+        { class: `status-chip ${store.libraryInitialized ? 'status-ok' : 'status-warn'}` },
         store.libraryInitialized ? 'Initialized' : 'Not Initialized'
       )
     ),
-    el('div', { class: 'muted' }, 'Full centralized catalog store & sync hub. This device keeps a fast local SQLite cache/checkout.'),
     st
       ? el(
           'div',
-          { class: 'grid-3' },
-          el('div', null, el('div', { class: 'muted' }, 'Library ID'), el('div', { class: 'mono truncate' }, st.library_id || '-')),
-          el('div', null, el('div', { class: 'muted' }, 'Assets'), el('strong', { class: 'num' }, String(st.assets ?? 0))),
-          el('div', null, el('div', { class: 'muted' }, 'Tags / Collections'), el('strong', { class: 'num' }, `${st.tags ?? 0} / ${st.collections ?? 0}`)),
-          el('div', null, el('div', { class: 'muted' }, 'Locations / Index'), el('strong', { class: 'num' }, `${st.locations_registered ?? 0} / ${st.location_index_entries ?? 0}`)),
-          el('div', null, el('div', { class: 'muted' }, 'Watchers / Remotes'), el('strong', { class: 'num' }, `${st.watchers ?? 0} / ${st.repo_remotes ?? 0}`)),
-          el('div', null, el('div', { class: 'muted' }, 'Variants / Events'), el('strong', { class: 'num' }, `${st.variants ?? 0} / ${st.events ?? 0}`))
+          { class: 'kpi-strip' },
+          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Library ID'), el('span', { class: 'kpi-val mono truncate' }, st.library_id || '-')),
+          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Assets'), el('span', { class: 'kpi-val num' }, String(st.assets ?? 0))),
+          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Tags / Collections'), el('span', { class: 'kpi-val num' }, `${st.tags ?? 0} / ${st.collections ?? 0}`)),
+          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Locations / Index'), el('span', { class: 'kpi-val num' }, `${st.locations_registered ?? 0} / ${st.location_index_entries ?? 0}`)),
+          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Watchers / Remotes'), el('span', { class: 'kpi-val num' }, `${st.watchers ?? 0} / ${st.repo_remotes ?? 0}`)),
+          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Variants / Events'), el('span', { class: 'kpi-val num' }, `${st.variants ?? 0} / ${st.events ?? 0}`))
         )
-      : el('div', { class: 'muted' }, 'No local Library cache loaded yet. Initialize below for zero-config Day-1 setup.'),
-    store.libraryPath ? el('div', { class: 'mono muted truncate' }, `Local cache: ${store.libraryPath}`) : null
+      : el('div', { class: 'muted' }, 'No local Library cache loaded yet. Initialize below for zero-config setup.'),
+    store.libraryPath ? el('div', { class: 'mono muted truncate', style: { fontSize: '11px' } }, `Local checkout: ${store.libraryPath}`) : null
   );
 
   const freshCard = el(
     'div',
-    { class: 'card col' },
-    el('h3', { class: 'card-title' }, 'Local Library Checkout / Init'),
+    { class: 'tonal-panel col' },
+    el('h3', { class: 'panel-title' }, 'Local Checkout'),
     el('label', { class: 'field' }, 'Library Path', pathInput),
     el('label', { class: 'field' }, 'Catalog ID (optional)', catalogIdInput),
     el(
       'div',
-      { class: 'row' },
+      { class: 'row', style: { marginTop: 'auto', paddingTop: '6px' } },
       el(
         'button',
         {
@@ -179,24 +182,25 @@ export function renderOnboardingView(ctx) {
             }
           },
         },
-        'Open & Browse Catalog'
+        'Open Catalog'
       )
     )
   );
 
   const mirrorCard = el(
     'div',
-    { class: 'card col' },
-    el('h3', { class: 'card-title' }, 'Connect Remote Mirror / Hub'),
+    { class: 'tonal-panel col' },
+    el('h3', { class: 'panel-title' }, 'Remote Mirror'),
     el('label', { class: 'field' }, 'Remote Name', mirrorName),
     el('label', { class: 'field' }, 'Mirror Kind', mirrorKind),
     el('label', { class: 'field' }, 'Remote URI', mirrorUri),
-    el('label', { class: 'field' }, 'Auth Env Var Name (optional)', mirrorEnv),
+    el('label', { class: 'field' }, 'Auth Env Var (optional)', mirrorEnv),
     el(
       'button',
       {
         type: 'button',
         class: 'btn',
+        style: { marginTop: 'auto' },
         'data-testid': 'onboard-connect-mirror-btn',
         onClick: async (/** @type {MouseEvent} */ ev) => {
           const w = beginWorking('Connecting remote mirror...', /** @type {HTMLElement} */ (ev.currentTarget));
@@ -216,22 +220,24 @@ export function renderOnboardingView(ctx) {
           }
         },
       },
-      'Connect Mirror & Sync'
+      icon('sync', 14),
+      el('span', null, 'Connect Mirror & Sync')
     )
   );
 
   const importCard = el(
     'div',
-    { class: 'card col' },
-    el('h3', { class: 'card-title' }, 'Import External Catalog or Folder'),
+    { class: 'tonal-panel col' },
+    el('h3', { class: 'panel-title' }, 'Import Catalog or Folder'),
     el('label', { class: 'field' }, 'Source Path (.lrcat, .lrlibrary, folder, XMP)', importSrc),
     el('label', { class: 'field' }, 'Format', importFmt),
-    el('label', { class: 'check' }, importDry, 'Dry Run Preview'),
+    el('label', { class: 'check' }, importDry, 'Dry run preview'),
     el(
       'button',
       {
         type: 'button',
         class: 'btn btn-primary',
+        style: { marginTop: 'auto' },
         'data-testid': 'onboard-import-btn',
         onClick: async (/** @type {MouseEvent} */ ev) => {
           const w = beginWorking('Importing catalog into Library...', /** @type {HTMLElement} */ (ev.currentTarget));
@@ -255,15 +261,18 @@ export function renderOnboardingView(ctx) {
           }
         },
       },
-      'Import into Library'
+      icon('download', 14),
+      el('span', null, 'Import into Library')
     ),
     importOut
   );
 
   return el(
     'div',
-    { class: 'col', 'data-testid': 'view-onboarding' },
-    statusCard,
-    el('div', { class: 'grid-3' }, freshCard, mirrorCard, importCard)
+    { class: 'editorial-scroll', 'data-testid': 'view-onboarding' },
+    el('div', { class: 'editorial-page col' },
+      statusCard,
+      el('div', { class: 'grid-3' }, freshCard, mirrorCard, importCard)
+    )
   );
 }

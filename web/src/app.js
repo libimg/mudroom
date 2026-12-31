@@ -1,6 +1,7 @@
 // @ts-check
 import { TransportBridge } from './bridge.js';
 import { el, mount, plural, toast } from './dom.js';
+import { icon } from './icons.js';
 import { AppStore } from './state.js';
 
 const bridge = new TransportBridge('');
@@ -20,14 +21,14 @@ async function loadViewModule(id) {
   return viewModules[id];
 }
 
-/** @type {{ id: import('./state.js').ViewId, label: string, title: string }[]} */
+/** @type {{ id: import('./state.js').ViewId, label: string, icon: string, title: string }[]} */
 const VIEWS = [
-  { id: 'onboarding', label: 'Library', title: 'Centralized Library store, local cache, remotes & catalog import' },
-  { id: 'io', label: 'I/O', title: 'Locations, watchers, M->N ingest, culling & remote sync' },
-  { id: 'catalog', label: 'Catalog', title: 'Tag hierarchy & contact sheet for organizing photos' },
-  { id: 'edit', label: 'Edit', title: 'Non-destructive Display-P3 darkroom edits' },
-  { id: 'people', label: 'People', title: 'Face regions, clusters & named people' },
-  { id: 'settings', label: 'Settings', title: 'Config, library lifecycle & shortcuts' },
+  { id: 'onboarding', label: 'Library', icon: 'library', title: 'Centralized Library store, local cache, remotes & catalog import' },
+  { id: 'io', label: 'I/O', icon: 'io', title: 'Locations, watchers, M->N ingest, culling & remote sync' },
+  { id: 'catalog', label: 'Catalog', icon: 'catalog', title: 'Tag hierarchy & contact sheet for organizing photos' },
+  { id: 'edit', label: 'Edit', icon: 'edit', title: 'Non-destructive Display-P3 darkroom edits' },
+  { id: 'people', label: 'People', icon: 'people', title: 'Face regions, clusters & named people' },
+  { id: 'settings', label: 'Settings', icon: 'settings', title: 'Config, library lifecycle & shortcuts' },
 ];
 
 function updateBreakpoint() {
@@ -204,43 +205,65 @@ function renderNav() {
   const themeBtn = document.getElementById('theme-toggle-btn');
 
   if (themeBtn) {
-    themeBtn.textContent = store.theme === 'dark' ? 'Darkroom' : 'Daylight';
+    themeBtn.replaceChildren(
+      icon(store.theme === 'dark' ? 'moon' : 'sun', 14),
+      el('span', null, store.theme === 'dark' ? 'Darkroom' : 'Daylight')
+    );
   }
 
   if (pill) {
     pill.textContent = store.libraryInitialized
       ? plural(store.libraryStatus?.assets ?? 0, 'asset')
       : 'No Library';
-    pill.className = `badge ${store.libraryInitialized ? 'badge-ok' : 'badge-warn'}`;
+    pill.className = `status-chip ${store.libraryInitialized ? 'status-ok' : 'status-warn'}`;
     pill.title = store.libraryPath
       ? `Local Library cache: ${store.libraryPath}`
       : 'Centralized Library store not initialized locally';
   }
 
-  const makeNavButtons = (/** @type {string} */ prefix) =>
+  const makePrimaryButtons = () =>
     VIEWS.map((v) =>
       el(
         'button',
         {
           type: 'button',
-          class: 'btn btn-sm nav-btn',
+          class: 'nav-btn',
           title: v.title,
           'aria-current': store.view === v.id ? 'page' : 'false',
-          'data-testid': `${prefix}-${v.id}`,
+          'data-testid': `nav-${v.id}`,
           onClick: () => navigateTo(v.id),
         },
-        v.label
+        icon(v.icon, 14),
+        el('span', null, v.label)
       )
     );
 
-  mount(primary, ...makeNavButtons('nav'));
-  mount(mobile, ...makeNavButtons('mobile-nav'));
+  const makeMobileButtons = () =>
+    VIEWS.map((v) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'nav-btn mobile-nav-btn',
+          title: v.title,
+          'aria-current': store.view === v.id ? 'page' : 'false',
+          'data-testid': `mobile-nav-${v.id}`,
+          onClick: () => navigateTo(v.id),
+        },
+        el('span', { class: 'nav-icon-pill' }, icon(v.icon, 17)),
+        el('span', { class: 'nav-label' }, v.label)
+      )
+    );
+
+  mount(primary, ...makePrimaryButtons());
+  mount(mobile, ...makeMobileButtons());
 }
 
 function renderApp() {
   renderNav();
   const main = document.getElementById('app-main');
   if (!main) return;
+  main.dataset.view = store.view;
 
   const openEdit = (/** @type {string} */ assetId) => {
     store.setSingleSelection(assetId);
@@ -250,7 +273,7 @@ function renderApp() {
   const mod = viewModules[store.view];
   if (!mod) {
     loadViewModule(store.view).then(() => renderApp());
-    mount(main, el('div', { class: 'card muted' }, 'Loading workspace...'));
+    mount(main, el('div', { class: 'empty-state muted' }, 'Loading workspace...'));
     return;
   }
 
@@ -291,8 +314,8 @@ function bindGlobalEvents() {
   const ssePill = document.getElementById('sse-indicator');
   bridge.onSseStatus((st) => {
     if (!ssePill) return;
-    ssePill.textContent = st === 'open' ? 'SSE Live' : st === 'connecting' ? 'SSE...' : 'SSE Off';
-    ssePill.className = `badge ${st === 'open' ? 'badge-ok' : st === 'connecting' ? 'badge-warn' : 'badge-err'}`;
+    ssePill.textContent = st === 'open' ? 'Live' : st === 'connecting' ? 'Syncing' : 'Offline';
+    ssePill.className = `status-chip ${st === 'open' ? 'status-ok' : st === 'connecting' ? 'status-warn' : 'status-err'}`;
   });
 
   bridge.onEvent(({ data }) => {

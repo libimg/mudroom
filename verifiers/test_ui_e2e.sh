@@ -938,12 +938,30 @@ def main():
             cdp.snap(f"11_mobile_{view_id}")
             overflow = cdp.eval_js("""(() => {
                 if (document.documentElement.scrollWidth > window.innerWidth) return 'document';
-                const bad = Array.from(document.querySelectorAll('#app-main, #app-main .card'))
+                const bad = Array.from(document.querySelectorAll('#app-main, #app-main .tonal-panel, #app-main .studio-rail, #app-main .studio-stage, #app-main .card'))
                     .find(e => e.scrollWidth > e.clientWidth + 1);
                 return bad ? (bad.className || bad.id || 'element') : null;
             })()""")
             if overflow:
                 raise RuntimeError(f"Horizontal overflow at 390x844 on view={view_id}: {overflow}")
+            if view_id == "catalog":
+                c_overlap = cdp.eval_js("""(() => {
+                    const c = document.querySelector('.catalog-center')?.getBoundingClientRect();
+                    const s = document.querySelector('.catalog-sidebar')?.getBoundingClientRect();
+                    return (c && s && c.bottom > s.top + 1) ? `center.bottom=${c.bottom} > sidebar.top=${s.top}` : null;
+                })()""")
+                if c_overlap:
+                    raise RuntimeError(f"Mobile catalog vertical overlap at 390x844: {c_overlap}")
+            if view_id == "edit":
+                v_overlap = cdp.eval_js("""(() => {
+                    const l = document.querySelector('.edit-workspace > .loupe-shell')?.getBoundingClientRect();
+                    const t = document.querySelector('.mobile-edit-tabs')?.getBoundingClientRect();
+                    if (l && t && l.bottom > t.top + 1) return `loupe.bottom=${l.bottom} > tabs.top=${t.top}`;
+                    if (t && t.height < 28) return `tabs.height=${t.height} < 28`;
+                    return null;
+                })()""")
+                if v_overlap:
+                    raise RuntimeError(f"Mobile edit vertical overlap at 390x844: {v_overlap}")
         min_touch = cdp.eval_js(
             "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"
         )

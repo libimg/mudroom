@@ -1,5 +1,6 @@
 // @ts-check
 import { beginWorking, el, toast } from '../dom.js';
+import { icon } from '../icons.js';
 import { INITIAL_EDIT_DELTA } from '../state.js';
 import { drawRgbHistogram, renderLoupeDetailView } from '../loupe.js';
 
@@ -183,158 +184,169 @@ export function renderEditView(ctx) {
     }
   };
 
-  // Card 1: Light & Color
+  // Section 1: Light & Color
   const card1 = el(
     'details',
-    { class: 'inspector-card', open: true, 'data-testid': 'edit-card-light' },
-    el('summary', null, 'Light & Color', el('button', {
-      type: 'button',
-      class: 'btn btn-sm',
-      'data-testid': 'edit-auto-level-btn',
-      onClick: async (/** @type {MouseEvent} */ e) => {
-        e.preventDefault();
-        const w = beginWorking('Computing Auto-Level & WB...', /** @type {HTMLElement} */ (e.currentTarget));
-        try {
-          await bridge.editAutoLevel({ asset_ids: targetIds, variant: store.editVariant || 'master', auto_wb: true });
-          const bRes = await bridge.listEditBatches();
-          store.editBatches = bRes.batches || [];
-          await refreshCatalog();
-          w.done('Auto-Level & WB applied', 'ok');
-        } catch (err) { w.fail(err); }
-      },
-    }, 'Auto Level')),
-    makeSlider('Exposure', 'ev_delta', -5, 5, 0.05, 0),
-    makeSlider('Temp (K)', 'wb_temp_k', 2000, 12000, 50, 5500),
-    makeSlider('Tint', 'wb_tint', -100, 100, 1, 0),
-    makeSlider('Contrast', 'contrast', -100, 100, 1, 0),
-    makeSlider('Highlights', 'highlights', -100, 100, 1, 0),
-    makeSlider('Shadows', 'shadows', -100, 100, 1, 0),
-    makeSlider('Whites', 'whites', -100, 100, 1, 0),
-    makeSlider('Blacks', 'blacks', -100, 100, 1, 0),
-    makeSlider('Clarity', 'clarity', -100, 100, 1, 0),
-    makeSlider('Vibrance', 'vibrance', -100, 100, 1, 0),
-    makeSlider('Saturation', 'saturation', -100, 100, 1, 0)
+    { class: 'inspector-accordion', open: true, 'data-testid': 'edit-card-light' },
+    el('summary', null,
+      el('span', { class: 'acc-title' }, icon('chevron', 13, { className: 'acc-chevron' }), el('span', null, 'Light & Color')),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-xs',
+        'data-testid': 'edit-auto-level-btn',
+        onClick: async (/** @type {MouseEvent} */ e) => {
+          e.preventDefault();
+          const w = beginWorking('Computing Auto-Level & WB...', /** @type {HTMLElement} */ (e.currentTarget));
+          try {
+            await bridge.editAutoLevel({ asset_ids: targetIds, variant: store.editVariant || 'master', auto_wb: true });
+            const bRes = await bridge.listEditBatches();
+            store.editBatches = bRes.batches || [];
+            await refreshCatalog();
+            w.done('Auto-Level & WB applied', 'ok');
+          } catch (err) { w.fail(err); }
+        },
+      }, icon('sparkles', 11), el('span', null, 'Auto'))
+    ),
+    el('div', { class: 'acc-body' },
+      makeSlider('Exposure', 'ev_delta', -5, 5, 0.05, 0),
+      makeSlider('Temp (K)', 'wb_temp_k', 2000, 12000, 50, 5500),
+      makeSlider('Tint', 'wb_tint', -100, 100, 1, 0),
+      makeSlider('Contrast', 'contrast', -100, 100, 1, 0),
+      makeSlider('Highlights', 'highlights', -100, 100, 1, 0),
+      makeSlider('Shadows', 'shadows', -100, 100, 1, 0),
+      makeSlider('Whites', 'whites', -100, 100, 1, 0),
+      makeSlider('Blacks', 'blacks', -100, 100, 1, 0),
+      makeSlider('Clarity', 'clarity', -100, 100, 1, 0),
+      makeSlider('Vibrance', 'vibrance', -100, 100, 1, 0),
+      makeSlider('Saturation', 'saturation', -100, 100, 1, 0)
+    )
   );
 
-  // Card 2: Tone Curve
+  // Section 2: Tone Curve
   const pts = store.editDelta.tone_curve || INITIAL_EDIT_DELTA.tone_curve;
   const curveMidY = Number(pts[1]?.y ?? 0.25);
   const card2 = el(
     'details',
-    { class: 'inspector-card', 'data-testid': 'edit-card-curve' },
-    el('summary', null, 'Tone Curve'),
-    el(
-      'div',
-      { class: 'slider-row' },
-      el('span', null, 'Shadow Lift'),
-      el('input', {
-        type: 'range',
-        min: '0.05',
-        max: '0.6',
-        step: '0.01',
-        value: String(curveMidY),
-        onInput: (/** @type {Event} */ e) => {
-          const v = Number(/** @type {HTMLInputElement} */ (e.target).value);
-          store.editDelta.tone_curve = [
-            { x: 0, y: 0 },
-            { x: 0.25, y: v },
-            { x: 0.75, y: Math.min(0.95, 0.5 + v) },
-            { x: 1, y: 1 },
-          ];
-        },
-        onChange: () => fetchPreview(false),
-      }),
-      el('span', { class: 'mono' }, curveMidY.toFixed(2))
+    { class: 'inspector-accordion', 'data-testid': 'edit-card-curve' },
+    el('summary', null, el('span', { class: 'acc-title' }, icon('chevron', 13, { className: 'acc-chevron' }), el('span', null, 'Tone Curve'))),
+    el('div', { class: 'acc-body' },
+      el(
+        'div',
+        { class: 'slider-row' },
+        el('span', null, 'Shadow Lift'),
+        el('input', {
+          type: 'range',
+          min: '0.05',
+          max: '0.6',
+          step: '0.01',
+          value: String(curveMidY),
+          onInput: (/** @type {Event} */ e) => {
+            const v = Number(/** @type {HTMLInputElement} */ (e.target).value);
+            store.editDelta.tone_curve = [
+              { x: 0, y: 0 },
+              { x: 0.25, y: v },
+              { x: 0.75, y: Math.min(0.95, 0.5 + v) },
+              { x: 1, y: 1 },
+            ];
+          },
+          onChange: () => fetchPreview(false),
+        }),
+        el('span', { class: 'mono' }, curveMidY.toFixed(2))
+      )
     )
   );
 
-  // Card 3: Crop & Straighten
+  // Section 3: Crop & Straighten
   const card3 = el(
     'details',
-    { class: 'inspector-card', 'data-testid': 'edit-card-crop' },
-    el('summary', null, 'Crop & Straighten'),
-    makeSlider('Angle (deg)', 'rotation_deg', -45, 45, 0.5, 0),
-    el(
-      'div',
-      { class: 'row', style: { marginTop: '6px' } },
-      el('button', {
-        type: 'button',
-        class: 'btn btn-sm',
-        'data-testid': 'edit-crop-apply-btn',
-        onClick: async (/** @type {MouseEvent} */ ev) => {
-          if (!active) return;
-          const w = beginWorking('Applying crop & angle...', /** @type {HTMLElement} */ (ev.currentTarget));
-          try {
-            await bridge.editCrop({
-              asset_id: active.asset_id,
-              variant: store.editVariant || 'master',
-              rotation_deg: Number(store.editDelta.rotation_deg || 0),
-              auto_crop: true,
-            });
-            const bRes = await bridge.listEditBatches();
-            store.editBatches = bRes.batches || [];
-            await refreshCatalog();
-            w.done('Crop / straighten applied', 'ok');
-          } catch (err) { w.fail(err); }
-        },
-      }, 'Apply Crop & Angle')
+    { class: 'inspector-accordion', 'data-testid': 'edit-card-crop' },
+    el('summary', null, el('span', { class: 'acc-title' }, icon('chevron', 13, { className: 'acc-chevron' }), el('span', null, 'Crop & Straighten'))),
+    el('div', { class: 'acc-body' },
+      makeSlider('Angle (deg)', 'rotation_deg', -45, 45, 0.5, 0),
+      el(
+        'div',
+        { class: 'row', style: { marginTop: '8px' } },
+        el('button', {
+          type: 'button',
+          class: 'btn btn-sm',
+          'data-testid': 'edit-crop-apply-btn',
+          onClick: async (/** @type {MouseEvent} */ ev) => {
+            if (!active) return;
+            const w = beginWorking('Applying crop & angle...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              await bridge.editCrop({
+                asset_id: active.asset_id,
+                variant: store.editVariant || 'master',
+                rotation_deg: Number(store.editDelta.rotation_deg || 0),
+                auto_crop: true,
+              });
+              const bRes = await bridge.listEditBatches();
+              store.editBatches = bRes.batches || [];
+              await refreshCatalog();
+              w.done('Crop / straighten applied', 'ok');
+            } catch (err) { w.fail(err); }
+          },
+        }, icon('crop', 13), el('span', null, 'Apply Crop & Angle'))
+      )
     )
   );
 
-  // Card 4: Looks & Styles
-  const lookInput = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'LookProfile ID (e.g. portra-warm)', 'data-testid': 'edit-look-id-input' }));
+  // Section 4: Looks & Styles
+  const lookInput = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'e.g. portra-warm', 'data-testid': 'edit-look-id-input' }));
   const card4 = el(
     'details',
-    { class: 'inspector-card', 'data-testid': 'edit-card-looks' },
-    el('summary', null, 'Looks & Styles'),
-    el('label', { class: 'field', style: { marginTop: '6px' } }, 'LookProfile ID', lookInput),
-    el(
-      'div',
-      { class: 'row', style: { marginTop: '6px' } },
-      el('button', {
-        type: 'button',
-        class: 'btn btn-sm',
-        'data-testid': 'edit-match-look-btn',
-        onClick: async (/** @type {MouseEvent} */ ev) => {
-          if (!active) return;
-          const w = beginWorking('Matching look across selection...', /** @type {HTMLElement} */ (ev.currentTarget));
-          try {
-            await bridge.editMatchLook({
-              hero_asset_id: active.asset_id,
-              asset_ids: targetIds,
-              variant: store.editVariant || 'master',
-              smooth_bursts: true,
-            });
-            const bRes = await bridge.listEditBatches();
-            store.editBatches = bRes.batches || [];
-            await refreshCatalog();
-            w.done('Matched look across selection', 'ok');
-          } catch (err) { w.fail(err); }
-        },
-      }, 'Match Look from Hero')
+    { class: 'inspector-accordion', 'data-testid': 'edit-card-looks' },
+    el('summary', null, el('span', { class: 'acc-title' }, icon('chevron', 13, { className: 'acc-chevron' }), el('span', null, 'Looks & Styles'))),
+    el('div', { class: 'acc-body col', style: { gap: '8px' } },
+      el('label', { class: 'field' }, 'Look Profile', lookInput),
+      el(
+        'div',
+        { class: 'row' },
+        el('button', {
+          type: 'button',
+          class: 'btn btn-sm',
+          'data-testid': 'edit-match-look-btn',
+          onClick: async (/** @type {MouseEvent} */ ev) => {
+            if (!active) return;
+            const w = beginWorking('Matching look across selection...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              await bridge.editMatchLook({
+                hero_asset_id: active.asset_id,
+                asset_ids: targetIds,
+                variant: store.editVariant || 'master',
+                smooth_bursts: true,
+              });
+              const bRes = await bridge.listEditBatches();
+              store.editBatches = bRes.batches || [];
+              await refreshCatalog();
+              w.done('Matched look across selection', 'ok');
+            } catch (err) { w.fail(err); }
+          },
+        }, icon('sparkles', 13), el('span', null, 'Match Look from Hero'))
+      )
     )
   );
 
-  // Card 5: History & Batch Undo
+  // Section 5: History & Batch Undo
   const batches = store.editBatches || [];
   const card5 = el(
     'details',
-    { class: 'inspector-card', open: true, 'data-testid': 'edit-card-history' },
-    el('summary', null, `History & Batch Undo (${batches.length})`),
+    { class: 'inspector-accordion', open: true, 'data-testid': 'edit-card-history' },
+    el('summary', null, el('span', { class: 'acc-title num' }, icon('chevron', 13, { className: 'acc-chevron' }), el('span', null, `History (${batches.length})`))),
     el(
       'div',
-      { class: 'col', style: { marginTop: '6px' } },
+      { class: 'acc-body col', style: { gap: '6px' } },
       ...(batches.slice(0, 6).map((b) =>
         el(
           'div',
-          { class: 'row-between', 'data-testid': `edit-batch-row-${b.batch_id}` },
-          el('span', { class: 'mono truncate', title: b.command }, `${b.batch_id} (${b.target_count})`),
+          { class: 'history-row', 'data-testid': `edit-batch-row-${b.batch_id}` },
+          el('span', { class: 'mono truncate', style: { fontSize: '11px', minWidth: '0' }, title: b.command }, `${b.batch_id} (${b.target_count})`),
           !b.reverted_batch_id
             ? el(
                 'button',
                 {
                   type: 'button',
-                  class: 'btn btn-sm btn-danger',
+                  class: 'btn btn-xs btn-danger',
                   'data-testid': `edit-undo-batch-${b.batch_id}`,
                   onClick: async (/** @type {MouseEvent} */ ev) => {
                     const w = beginWorking(`Undoing batch ${b.batch_id}...`, /** @type {HTMLElement} */ (ev.currentTarget));
@@ -347,12 +359,13 @@ export function renderEditView(ctx) {
                     } catch (err) { w.fail(err); }
                   },
                 },
-                'Undo'
+                icon('undo', 11),
+                el('span', null, 'Undo')
               )
-            : el('span', { class: 'badge badge-muted' }, 'Reverted')
+            : el('span', { class: 'status-chip status-muted' }, 'Reverted')
         )
       )),
-      !batches.length ? el('div', { class: 'muted' }, 'No edit batches recorded yet.') : null
+      !batches.length ? el('div', { class: 'muted', style: { fontSize: '12px' } }, 'No edit batches recorded yet.') : null
     )
   );
 
@@ -387,7 +400,7 @@ export function renderEditView(ctx) {
           drawRgbHistogram(histCanvas, img, activeServerHistogram);
         },
       })
-    : el('div', { class: 'card muted' }, 'Open or import photos to edit.');
+    : el('div', { class: 'empty-state muted' }, 'Open or import photos to edit.');
 
   // Speed-Edit horizontal drag on loupe
   loupe.addEventListener('pointermove', (e) => {
@@ -413,8 +426,8 @@ export function renderEditView(ctx) {
 
   const inspectorPanel = el(
     'aside',
-    { class: 'edit-panel' },
-    el('div', { class: 'card col' }, el('div', { class: 'card-title' }, 'RGB Histogram'), histCanvas),
+    { class: 'edit-panel studio-rail studio-rail-end' },
+    el('div', { class: 'rail-section col' }, el('div', { class: 'rail-header' }, el('span', { class: 'rail-title' }, 'Histogram')), histCanvas),
     card1,
     card2,
     card3,
@@ -427,12 +440,12 @@ export function renderEditView(ctx) {
     { class: 'filmstrip', 'data-testid': 'edit-filmstrip' },
     el(
       'div',
-      { class: 'row', style: { flexShrink: '0' } },
-      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, `Apply (${targetIds.length || assets.length})`),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'edit-preview-btn', onClick: () => fetchPreview(true) }, 'Render Preview'),
+      { class: 'row', style: { flexShrink: '0', gap: '6px' } },
+      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('check', 13), el('span', { class: 'num' }, `Apply (${targetIds.length || assets.length})`)),
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'edit-preview-btn', onClick: () => fetchPreview(true) }, icon('eye', 13), el('span', null, 'Preview')),
       el('button', {
         type: 'button',
-        class: 'btn btn-sm',
+        class: 'btn btn-sm btn-ghost',
         'data-testid': 'edit-reset-btn',
         onClick: () => {
           store.editDelta = { ...INITIAL_EDIT_DELTA };
@@ -441,7 +454,7 @@ export function renderEditView(ctx) {
           bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
           rerender();
         },
-      }, 'Reset')
+      }, icon('reset', 13), el('span', null, 'Reset'))
     ),
     ...assets.slice(0, 60).map((a) => {
       const fImg = el('img', { src: bridge.mediaUrl('thumb', a.asset_id), alt: a.primary_filename || a.short_id, loading: 'lazy' });
@@ -469,14 +482,14 @@ export function renderEditView(ctx) {
     const labels = /** @type {Record<string, string>} */ ({ adjust: 'Adjust', scopes: 'Scopes', filmstrip: 'Filmstrip', history: 'History' });
     const mobileTabs = el(
       'div',
-      { class: 'subtab-bar', role: 'tablist', 'aria-label': 'Edit panels' },
+      { class: 'seg-group mobile-edit-tabs', role: 'tablist', 'aria-label': 'Edit panels' },
       ...['adjust', 'scopes', 'filmstrip', 'history'].map((t) =>
-        el('button', { type: 'button', role: 'tab', class: 'btn btn-sm subtab-btn', 'aria-selected': mobileEditTab === t ? 'true' : 'false', onClick: () => { mobileEditTab = t; rerender(); } }, labels[t])
+        el('button', { type: 'button', role: 'tab', class: `seg-btn ${mobileEditTab === t ? 'is-active' : ''}`, 'aria-selected': mobileEditTab === t ? 'true' : 'false', onClick: () => { mobileEditTab = t; rerender(); } }, labels[t])
       )
     );
     const mobileDrawer =
       mobileEditTab === 'scopes'
-        ? el('div', { class: 'card' }, histCanvas)
+        ? el('div', { class: 'rail-section' }, histCanvas)
         : mobileEditTab === 'filmstrip'
           ? filmstrip
           : mobileEditTab === 'history'

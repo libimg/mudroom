@@ -1,5 +1,6 @@
 // @ts-check
 import { beginWorking, el, formatBytes, plural, toast } from '../dom.js';
+import { icon } from '../icons.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @param {any} r @returns {string} */
@@ -46,22 +47,26 @@ export function renderIoView(ctx) {
 
   const bar = el(
     'div',
-    { class: 'subtab-bar', role: 'tablist', 'aria-label': 'I/O subtabs' },
-    ...subtabs.map(([id, label]) =>
-      el(
-        'button',
-        {
-          type: 'button',
-          role: 'tab',
-          class: 'btn btn-sm subtab-btn',
-          'aria-selected': store.ioSubtab === id ? 'true' : 'false',
-          'data-testid': `io-subtab-${id}`,
-          onClick: () => {
-            store.ioSubtab = /** @type {any} */ (id);
-            rerender();
+    { class: 'subtab-bar' },
+    el(
+      'div',
+      { class: 'seg-group', role: 'tablist', 'aria-label': 'I/O subtabs' },
+      ...subtabs.map(([id, label]) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            role: 'tab',
+            class: `seg-btn ${store.ioSubtab === id ? 'is-active' : ''}`,
+            'aria-selected': store.ioSubtab === id ? 'true' : 'false',
+            'data-testid': `io-subtab-${id}`,
+            onClick: () => {
+              store.ioSubtab = /** @type {any} */ (id);
+              rerender();
+            },
           },
-        },
-        label
+          label
+        )
       )
     )
   );
@@ -79,7 +84,9 @@ export function renderIoView(ctx) {
     body = renderReposSubtab({ store, bridge, refreshIo, rerender });
   }
 
-  return el('div', { class: 'col', 'data-testid': 'view-io' }, bar, body);
+  return el('div', { class: 'editorial-scroll', 'data-testid': 'view-io' },
+    el('div', { class: 'editorial-page col' }, bar, body)
+  );
 }
 
 let locNameDraft = '';
@@ -175,10 +182,10 @@ function renderLocationsSubtab(ctx) {
         null,
         el(
           'span',
-          { class: `badge ${reach === 'online' ? 'badge-ok' : 'badge-warn'}` },
+          { class: `status-chip ${reach === 'online' ? 'status-ok' : 'status-warn'}` },
           reach
         ),
-        el('div', { class: 'muted' }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
+        el('div', { class: 'muted num', style: { fontSize: '11px' } }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
       ),
       el(
         'td',
@@ -250,8 +257,8 @@ function renderLocationsSubtab(ctx) {
       { class: 'grid-2' },
       el(
         'div',
-        { class: 'card col' },
-        el('div', { class: 'card-title' }, 'Register / Update Location'),
+        { class: 'tonal-panel col' },
+        el('h3', { class: 'panel-title' }, 'Register / Update Location'),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Name', locName), el('div', { class: 'field' }, 'Kind (Auto)', inferredKindEl)),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'URI', locUri), el('label', { class: 'field' }, 'Role', locRole)),
         el(
@@ -315,8 +322,8 @@ function renderLocationsSubtab(ctx) {
       ),
       el(
         'div',
-        { class: 'card col' },
-        el('div', { class: 'card-title' }, 'Prefix Rebind (Moved Mount / Drive)'),
+        { class: 'tonal-panel col' },
+        el('h3', { class: 'panel-title' }, 'Prefix Rebind (Moved Mount)'),
         el('label', { class: 'field' }, 'From Prefix', fromPrefix),
         el('label', { class: 'field' }, 'To Prefix', toPrefix),
         el(
@@ -344,8 +351,8 @@ function renderLocationsSubtab(ctx) {
     ),
     el(
       'div',
-      { class: 'card col' },
-      el('div', { class: 'card-title' }, `Registered Locations (${(store.locations || []).length})`),
+      { class: 'tonal-panel col' },
+      el('h3', { class: 'panel-title num' }, `Registered Locations (${(store.locations || []).length})`),
       el(
         'div',
         { class: 'table-wrap' },
@@ -359,11 +366,11 @@ function renderLocationsSubtab(ctx) {
     ),
     el(
       'div',
-      { class: 'card col' },
+      { class: 'tonal-panel col' },
       el(
         'div',
         { class: 'row-between' },
-        el('strong', null, `Offline Location Index (${store.indexTotal || indexRows.length})`),
+        el('h3', { class: 'panel-title num' }, `Offline Location Index (${store.indexTotal || indexRows.length})`),
         el(
           'div',
           { class: 'index-toolbar' },
@@ -447,7 +454,7 @@ function renderWatchersSubtab(ctx) {
       { 'data-testid': `watcher-row-${w.id}` },
       el('td', null, el('strong', null, w.name), el('div', { class: 'muted mono' }, w.id)),
       el('td', null, `${w.trigger_mode} / ${w.filter_mode}`),
-      el('td', null, el('span', { class: `badge ${w.enabled ? 'badge-ok' : 'badge-muted'}` }, w.enabled ? 'Enabled' : 'Paused')),
+      el('td', null, el('span', { class: `status-chip ${w.enabled ? 'status-ok' : 'status-muted'}` }, w.enabled ? 'Enabled' : 'Paused')),
       el(
         'td',
         null,
@@ -480,7 +487,8 @@ function renderWatchersSubtab(ctx) {
                 }
               },
           },
-          'Run Now'
+          icon('play', 12),
+          el('span', null, 'Run Now')
         ),
         el(
           'button',
@@ -524,8 +532,8 @@ function renderWatchersSubtab(ctx) {
     { class: 'col' },
     el(
       'div',
-      { class: 'card col' },
-      el('div', { class: 'card-title' }, 'Create Watcher Rule'),
+      { class: 'tonal-panel col' },
+      el('h3', { class: 'panel-title' }, 'Create Watcher Rule'),
       el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'Name', wName), el('label', { class: 'field' }, 'Trigger Mode', wTrigger), el('label', { class: 'field' }, 'Filter Mode', wFilter)),
       el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Source Location', wSrcLoc), el('label', { class: 'field' }, 'Destination Location', wDstLoc)),
       el(
@@ -564,8 +572,8 @@ function renderWatchersSubtab(ctx) {
     ),
     el(
       'div',
-      { class: 'card col' },
-      el('div', { class: 'card-title' }, `Persisted Watchers (${(store.watchers || []).length})`),
+      { class: 'tonal-panel col' },
+      el('h3', { class: 'panel-title num' }, `Persisted Watchers (${(store.watchers || []).length})`),
       el(
         'div',
         { class: 'table-wrap' },
@@ -662,8 +670,8 @@ function renderIngestSubtab(ctx) {
     { class: 'col' },
     el(
       'div',
-      { class: 'card col' },
-      el('div', { class: 'card-title' }, 'M \u2192 N Deduplicated Ingest Composer'),
+      { class: 'tonal-panel col' },
+      el('h3', { class: 'panel-title' }, 'M \u2192 N Deduplicated Ingest'),
       el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Sources (one URI per line)', sourcesInput), el('label', { class: 'field' }, 'Destinations (one URI per line)', destsInput)),
       el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'PathTransform Template', templateInput), el('label', { class: 'field' }, 'Mode', modeSelect), el('label', { class: 'field' }, 'Preset', presetSelect)),
       el(
@@ -709,10 +717,10 @@ function renderIngestSubtab(ctx) {
     store.latestPlan
       ? el(
           'div',
-          { class: 'card col', 'data-testid': 'ingest-plan-card' },
+          { class: 'tonal-panel col', 'data-testid': 'ingest-plan-card' },
           el(
             'div',
-            { class: 'card-title' },
+            { class: 'panel-title num' },
             `Plan Preview (${(store.latestPlan.items || store.latestPlan.rows || []).length} planned, ${(store.latestPlan.skipped || []).length} skipped)`
           ),
           el('div', { class: 'muted' }, store.latestPlan.is_sample ? 'Sample preview' : 'Full scan plan')
@@ -721,8 +729,8 @@ function renderIngestSubtab(ctx) {
     snap
       ? el(
           'div',
-          { class: 'card col', 'data-testid': 'ingest-telemetry-card' },
-          el('div', { class: 'row-between' }, el('strong', null, `Transfer #${snap.job_id} (${snap.state})`), el('span', { class: 'muted' }, `${snap.files_succeeded}/${snap.files_total} files · ${pct}%`)),
+          { class: 'tonal-panel col', 'data-testid': 'ingest-telemetry-card' },
+          el('div', { class: 'row-between' }, el('strong', null, `Transfer #${snap.job_id} (${snap.state})`), el('span', { class: 'muted num' }, `${snap.files_succeeded}/${snap.files_total} files · ${pct}%`)),
           el('div', { class: 'progress-track' }, el('div', { class: 'progress-fill', style: { width: `${pct}%` } })),
           el('div', { class: 'muted' }, snap.status_message || '')
         )
@@ -772,13 +780,17 @@ function renderCullSubtab(ctx) {
 
   const controls = el(
     'div',
-    { class: 'card row-between' },
+    { class: 'tonal-panel row-between', style: { padding: '10px 14px' } },
     el(
       'div',
-      { class: 'row' },
-      el('button', { type: 'button', class: `btn btn-sm ${store.cullSurface === 'grid' ? 'btn-active' : ''}`, onClick: () => { store.cullSurface = 'grid'; rerender(); } }, 'Grid (G)'),
-      el('button', { type: 'button', class: `btn btn-sm ${store.cullSurface === 'loupe' ? 'btn-active' : ''}`, onClick: () => { store.cullSurface = 'loupe'; rerender(); } }, 'Loupe (Space)'),
-      el('button', { type: 'button', class: `btn btn-sm ${store.cullSurface === 'compare' ? 'btn-active' : ''}`, onClick: () => { store.cullSurface = 'compare'; rerender(); } }, 'Compare (C)'),
+      { class: 'row', style: { gap: '10px' } },
+      el(
+        'div',
+        { class: 'seg-group', role: 'tablist', 'aria-label': 'Cull surface' },
+        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.cullSurface === 'grid' ? 'is-active' : ''}`, 'aria-selected': store.cullSurface === 'grid' ? 'true' : 'false', title: 'Grid (G)', onClick: () => { store.cullSurface = 'grid'; rerender(); } }, icon('grid', 13), el('span', null, 'Grid')),
+        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.cullSurface === 'loupe' ? 'is-active' : ''}`, 'aria-selected': store.cullSurface === 'loupe' ? 'true' : 'false', title: 'Loupe (Space)', onClick: () => { store.cullSurface = 'loupe'; rerender(); } }, icon('eye', 13), el('span', null, 'Loupe')),
+        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.cullSurface === 'compare' ? 'is-active' : ''}`, 'aria-selected': store.cullSurface === 'compare' ? 'true' : 'false', title: 'Compare (C)', onClick: () => { store.cullSurface = 'compare'; rerender(); } }, icon('compare', 13), el('span', null, 'Compare'))
+      ),
       el(
         'label',
         { class: 'check' },
@@ -789,19 +801,34 @@ function renderCullSubtab(ctx) {
             store.cullAutoAdvance = /** @type {HTMLInputElement} */ (e.target).checked;
           },
         }),
-        'AutoAdvance'
+        'Auto-advance'
       )
     ),
     el(
       'div',
-      { class: 'row' },
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cull-pick-btn', onClick: () => commitCull({ flag: 'pick' }) }, 'Pick (P)'),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cull-unflag-btn', onClick: () => commitCull({ flag: 'unflagged' }) }, 'Unflag (U)'),
-      el('button', { type: 'button', class: 'btn btn-sm btn-danger', 'data-testid': 'cull-reject-btn', onClick: () => commitCull({ flag: 'reject' }) }, 'Reject (X)'),
-      ...[1, 2, 3, 4, 5].map((r) =>
-        el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': `cull-star-${r}`, onClick: () => commitCull({ rating: r }) }, `${r}\u2605`)
+      { class: 'row', style: { gap: '8px' } },
+      el(
+        'div',
+        { class: 'seg-group', role: 'group', 'aria-label': 'Cull flag' },
+        el('button', { type: 'button', class: `seg-btn ${active?.flag === 'pick' ? 'is-active' : ''}`, 'aria-pressed': active?.flag === 'pick' ? 'true' : 'false', title: 'Pick (P)', 'data-testid': 'cull-pick-btn', onClick: () => commitCull({ flag: 'pick' }) }, icon('check', 12), el('span', null, 'Pick')),
+        el('button', { type: 'button', class: `seg-btn ${!active?.flag || active.flag === 'none' || active.flag === 'unflagged' ? 'is-active' : ''}`, 'aria-pressed': (!active?.flag || active.flag === 'none' || active.flag === 'unflagged') ? 'true' : 'false', title: 'Unflag (U)', 'data-testid': 'cull-unflag-btn', onClick: () => commitCull({ flag: 'unflagged' }) }, icon('flag', 12), el('span', null, 'Unflag')),
+        el('button', { type: 'button', class: `seg-btn ${active?.flag === 'reject' ? 'is-active is-danger' : ''}`, 'aria-pressed': active?.flag === 'reject' ? 'true' : 'false', title: 'Reject (X)', 'data-testid': 'cull-reject-btn', onClick: () => commitCull({ flag: 'reject' }) }, icon('ban', 12), el('span', null, 'Reject'))
       ),
-      active ? el('button', { type: 'button', class: 'btn btn-sm btn-primary', onClick: () => onOpenEdit(active.asset_id) }, 'Edit (E)') : null
+      el(
+        'div',
+        { class: 'star-strip', role: 'group', 'aria-label': 'Quick star rating' },
+        ...[1, 2, 3, 4, 5].map((r) =>
+          el('button', {
+            type: 'button',
+            class: `star-btn ${(active?.rating || 0) >= r ? 'is-filled' : ''}`,
+            title: `Rate ${r} star${r > 1 ? 's' : ''} (${r})`,
+            'aria-label': `Rate ${r} star${r > 1 ? 's' : ''}`,
+            'data-testid': `cull-star-${r}`,
+            onClick: () => commitCull({ rating: r }),
+          }, icon('star', 15, { filled: (active?.rating || 0) >= r }))
+        )
+      ),
+      active ? el('button', { type: 'button', class: 'btn btn-sm btn-primary', title: 'Open in Edit (E)', onClick: () => onOpenEdit(active.asset_id) }, icon('edit', 13), el('span', null, 'Edit')) : null
     )
   );
 
@@ -858,7 +885,7 @@ function renderReposSubtab(ctx) {
       el('td', null, el('strong', null, r.remote_name), el('div', { class: 'muted mono' }, r.redacted_uri)),
       el('td', null, r.role),
       el('td', null, `+${r.ahead_events ?? 0} / -${r.behind_events ?? 0}`),
-      el('td', null, el('span', { class: `badge ${r.health === 'synced' ? 'badge-ok' : 'badge-warn'}` }, r.health || 'unknown')),
+      el('td', null, el('span', { class: `status-chip ${r.health === 'synced' ? 'status-ok' : 'status-warn'}` }, r.health || 'unknown')),
       el(
         'td',
         null,
@@ -878,12 +905,12 @@ function renderReposSubtab(ctx) {
     { class: 'col' },
     el(
       'div',
-      { class: 'card col' },
+      { class: 'tonal-panel col' },
       el(
         'div',
         { class: 'row-between' },
-        el('strong', null, 'Git-Model Library Remotes & Sync'),
-        el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing all remotes', 'Synced', undefined, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync All')
+        el('h3', { class: 'panel-title' }, 'Library Remotes & Sync'),
+        el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing all remotes', 'Synced', undefined, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('sync', 13), el('span', null, 'Sync All'))
       ),
       el(
         'div',
@@ -898,11 +925,11 @@ function renderReposSubtab(ctx) {
     ),
     el(
       'div',
-      { class: 'card col' },
+      { class: 'tonal-panel col' },
       el(
         'div',
         { class: 'row-between' },
-        el('strong', null, 'Read-Through Media Cache & WAL Upload Queue'),
+        el('h3', { class: 'panel-title' }, 'Read-Through Media Cache & WAL Queue'),
         el(
           'div',
           { class: 'row' },
@@ -921,16 +948,16 @@ function renderReposSubtab(ctx) {
                 work.fail(err);
               }
             },
-          }, 'Prune Cache')
+          }, icon('trash', 13), el('span', null, 'Prune Cache'))
         )
       ),
       cache
         ? el(
             'div',
-            { class: 'grid-3' },
-            el('div', null, el('div', { class: 'muted' }, 'Used / Max'), el('strong', null, `${formatBytes(cache.used_bytes)} / ${formatBytes(cache.max_bytes)}`)),
-            el('div', null, el('div', { class: 'muted' }, 'Entries / Pinned'), el('strong', null, `${cache.entry_count} / ${cache.pinned_count}`)),
-            el('div', null, el('div', { class: 'muted' }, 'Pending WAL Uploads'), el('strong', null, String(cache.pending_uploads ?? 0)))
+            { class: 'kpi-strip' },
+            el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Used / Max'), el('span', { class: 'kpi-val num' }, `${formatBytes(cache.used_bytes)} / ${formatBytes(cache.max_bytes)}`)),
+            el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Entries / Pinned'), el('span', { class: 'kpi-val num' }, `${cache.entry_count} / ${cache.pinned_count}`)),
+            el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Pending WAL Uploads'), el('span', { class: 'kpi-val num' }, String(cache.pending_uploads ?? 0)))
           )
         : el('div', { class: 'muted' }, 'Cache status unavailable.')
     )

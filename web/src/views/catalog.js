@@ -1,5 +1,6 @@
 // @ts-check
 import { beginWorking, closeModal, colorLabelHex, el, openModal, plural, toast } from '../dom.js';
+import { icon } from '../icons.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @type {string | null} */
@@ -96,12 +97,15 @@ export function renderCatalogView(ctx) {
           }
         },
       },
-      el('span', { class: 'truncate' }, node.label || node.path),
+      el('span', { class: 'row', style: { gap: '6px', minWidth: '0', flexWrap: 'nowrap' } },
+        icon('tag', 12),
+        el('span', { class: 'truncate' }, node.label || node.path)
+      ),
       el(
         'span',
         { class: 'row', style: { gap: '4px', flexShrink: '0' } },
-        node.auto_pending_count > 0 ? el('span', { class: 'badge badge-warn' }, `${node.auto_pending_count} auto`) : null,
-        el('span', { class: 'muted' }, String(node.subtree_count ?? node.direct_count ?? 0))
+        node.auto_pending_count > 0 ? el('span', { class: 'status-chip status-warn' }, `${node.auto_pending_count} auto`) : null,
+        el('span', { class: 'muted num' }, String(node.subtree_count ?? node.direct_count ?? 0))
       )
     );
     const out = [row];
@@ -208,21 +212,21 @@ export function renderCatalogView(ctx) {
 
   const tagExplorerCard = el(
     'div',
-    { class: 'card col', 'data-testid': 'tag-explorer-card' },
+    { class: 'rail-section col', 'data-testid': 'tag-explorer-card' },
     el(
       'div',
-      { class: 'card-title' },
-      el('span', null, 'Tag Hierarchy'),
+      { class: 'rail-header' },
+      el('span', { class: 'rail-title' }, 'Tags'),
       el('div', { class: 'row', style: { gap: '4px' } },
-        store.selectedTag ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost', onClick: () => { store.selectedTag = ''; runSearch(); } }, 'Clear') : null,
-        el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'tag-crud-open-btn', onClick: openTagCrudModal }, 'Edit Tree')
+        store.selectedTag ? el('button', { type: 'button', class: 'btn btn-xs btn-ghost', onClick: () => { store.selectedTag = ''; runSearch(); } }, 'Clear') : null,
+        el('button', { type: 'button', class: 'btn btn-xs btn-ghost', 'data-testid': 'tag-crud-open-btn', title: 'Manage tag tree', onClick: openTagCrudModal }, icon('edit', 12), el('span', null, 'Edit'))
       )
     ),
     el(
       'div',
       { class: 'tree-list' },
       ...(store.tagTree || []).flatMap((n) => renderTagNode(n, 0)),
-      !(store.tagTree || []).length ? el('div', { class: 'muted' }, 'No hierarchical tags yet.') : null
+      !(store.tagTree || []).length ? el('div', { class: 'muted', style: { fontSize: '12px' } }, 'No tags yet.') : null
     )
   );
 
@@ -233,7 +237,7 @@ export function renderCatalogView(ctx) {
         'select',
         { 'data-testid': 'collection-type-select' },
         el('option', { value: 'static', selected: defaultType === 'static' }, 'Static Album'),
-        el('option', { value: 'smart', selected: defaultType === 'smart' }, 'Smart Collection (DSL)'),
+        el('option', { value: 'smart', selected: defaultType === 'smart' }, 'Smart Collection'),
         el('option', { value: 'container', selected: defaultType === 'container' }, 'Container Set')
       )
     );
@@ -276,7 +280,7 @@ export function renderCatalogView(ctx) {
   const collectionsCard = el(
     'div',
     {
-      class: 'card col',
+      class: 'rail-section col',
       'data-testid': 'collections-card',
       onDragOver: (/** @type {DragEvent} */ e) => e.preventDefault(),
       onDrop: async (/** @type {DragEvent} */ e) => {
@@ -295,9 +299,9 @@ export function renderCatalogView(ctx) {
     },
     el(
       'div',
-      { class: 'card-title' },
-      el('span', null, 'Collections'),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'collection-new-btn', onClick: () => openNewCollectionModal('static') }, '+ New')
+      { class: 'rail-header' },
+      el('span', { class: 'rail-title' }, 'Collections'),
+      el('button', { type: 'button', class: 'btn btn-xs btn-ghost', 'data-testid': 'collection-new-btn', title: 'New collection', onClick: () => openNewCollectionModal('static') }, icon('plus', 12), el('span', null, 'New'))
     ),
     el(
       'div',
@@ -335,17 +339,20 @@ export function renderCatalogView(ctx) {
               } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
             },
           },
-          el('span', { class: 'truncate' }, `${c.name}`),
+          el('span', { class: 'row', style: { gap: '6px', minWidth: '0', flexWrap: 'nowrap' } },
+            icon('folder', 12),
+            el('span', { class: 'truncate' }, `${c.name}`)
+          ),
           el(
             'span',
-            { class: 'row', style: { gap: '4px' } },
-            el('span', { class: 'muted' }, String(c.asset_count ?? 0)),
+            { class: 'row', style: { gap: '4px', flexShrink: '0' } },
+            el('span', { class: 'muted num' }, String(c.asset_count ?? 0)),
             el(
               'button',
               {
                 type: 'button',
-                class: 'btn btn-ghost btn-sm',
-                style: { minHeight: '20px', padding: '0 4px' },
+                class: 'btn btn-ghost btn-xs',
+                'aria-label': `Delete ${c.name}`,
                 onClick: async (/** @type {MouseEvent} */ ev) => {
                   ev.stopPropagation();
                   await bridge.deleteCollection(c.id);
@@ -353,23 +360,23 @@ export function renderCatalogView(ctx) {
                   await refreshCatalog();
                 },
               },
-              '\u00d7'
+              icon('x', 11)
             )
           )
         );
       }),
-      !(store.collections || []).length ? el('div', { class: 'muted' }, 'Drop tag here for Smart Collection or click + New.') : null
+      !(store.collections || []).length ? el('div', { class: 'muted', style: { fontSize: '12px' } }, 'Drop tag or click + New.') : null
     )
   );
 
-  const leftPane = el('aside', { class: 'catalog-sidebar' }, tagExplorerCard, collectionsCard);
+  const leftPane = el('aside', { class: 'catalog-sidebar studio-rail studio-rail-start' }, tagExplorerCard, collectionsCard);
 
-  // --- CENTER PANE: Search DSL + Surface + Publish ---
+  // --- CENTER PANE: Search + Surface + Publish ---
   const searchInput = /** @type {HTMLInputElement} */ (
     el('input', {
       type: 'search',
       value: store.searchQuery,
-      placeholder: 'SEARCH_DSL (e.g. rating:>=4 flag:pick tag:Japan person:Alice)',
+      placeholder: 'Search photos (e.g. rating:>=4 flag:pick tag:Japan)',
       'data-testid': 'catalog-search-input',
       onKeyDown: (/** @type {KeyboardEvent} */ e) => {
         if (e.key === 'Enter') runSearch(searchInput.value);
@@ -440,28 +447,30 @@ export function renderCatalogView(ctx) {
 
   const searchBar = el(
     'div',
-    { class: 'card col' },
+    { class: 'stage-bar col' },
     el(
       'div',
-      { class: 'row' },
-      el('div', { style: { flex: '1 1 240px', minWidth: '0' } }, searchInput),
+      { class: 'row', style: { gap: '6px' } },
+      el('div', { class: 'search-field', style: { flex: '1 1 200px', minWidth: '0' } }, icon('search', 14), searchInput),
       el('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-testid': 'catalog-search-btn', onClick: () => runSearch(searchInput.value) }, 'Search'),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'smart-collection-1click-btn', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, '+ Smart Collection'),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-publish-btn', onClick: openPublishModal }, 'Publish')
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 13), el('span', null, 'Smart')),
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 13), el('span', null, 'Publish'))
     ),
     el(
       'div',
       { class: 'row-between' },
-      el('span', { class: 'muted' }, `${plural(assets.length, 'asset')} \u00b7 ${selectedIds.length} selected`),
+      el('span', { class: 'muted num', style: { fontSize: '12px' } }, `${plural(assets.length, 'photo')} \u00b7 ${selectedIds.length} selected`),
       el(
         'div',
-        { class: 'row' },
-        el('button', { type: 'button', class: `btn btn-sm ${store.catalogSurface === 'grid' ? 'btn-active' : ''}`, 'data-testid': 'catalog-grid-tab-btn', onClick: () => { store.catalogSurface = 'grid'; rerender(); } }, 'Grid'),
-        el('button', { type: 'button', class: `btn btn-sm ${store.catalogSurface === 'loupe' ? 'btn-active' : ''}`, onClick: () => { store.catalogSurface = 'loupe'; rerender(); } }, 'Loupe'),
-        el('button', { type: 'button', class: `btn btn-sm ${store.catalogSurface === 'compare' ? 'btn-active' : ''}`, onClick: () => { store.catalogSurface = 'compare'; rerender(); } }, 'Compare'),
+        { class: 'seg-group', role: 'tablist', 'aria-label': 'Catalog view mode' },
+        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.catalogSurface === 'grid' ? 'is-active' : ''}`, 'aria-selected': store.catalogSurface === 'grid' ? 'true' : 'false', 'data-testid': 'catalog-grid-tab-btn', onClick: () => { store.catalogSurface = 'grid'; rerender(); } }, icon('grid', 13), el('span', null, 'Grid')),
+        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.catalogSurface === 'loupe' ? 'is-active' : ''}`, 'aria-selected': store.catalogSurface === 'loupe' ? 'true' : 'false', onClick: () => { store.catalogSurface = 'loupe'; rerender(); } }, icon('eye', 13), el('span', null, 'Loupe')),
+        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.catalogSurface === 'compare' ? 'is-active' : ''}`, 'aria-selected': store.catalogSurface === 'compare' ? 'true' : 'false', onClick: () => { store.catalogSurface = 'compare'; rerender(); } }, icon('compare', 13), el('span', null, 'Compare')),
         el('button', {
           type: 'button',
-          class: `btn btn-sm ${store.catalogSurface === 'links' ? 'btn-active' : ''}`,
+          role: 'tab',
+          class: `seg-btn ${store.catalogSurface === 'links' ? 'is-active' : ''}`,
+          'aria-selected': store.catalogSurface === 'links' ? 'true' : 'false',
           'data-testid': 'catalog-links-tab-btn',
           onClick: async () => {
             store.catalogSurface = 'links';
@@ -473,7 +482,7 @@ export function renderCatalogView(ctx) {
             }
             rerender();
           },
-        }, `Links (${pendingLinks.length})`)
+        }, icon('link', 13), el('span', { class: 'num' }, `Links (${pendingLinks.length})`))
       )
     )
   );
@@ -504,8 +513,8 @@ export function renderCatalogView(ctx) {
         ? list.map((s) =>
             el(
               'div',
-              { class: 'card col', 'data-testid': `link-suggestion-${s.id}` },
-              el('div', { class: 'row-between' }, el('strong', null, `${s.action} (${Math.round((s.confidence || 0) * 100)}%)`), el('span', { class: 'badge' }, s.status)),
+              { class: 'tonal-panel col', 'data-testid': `link-suggestion-${s.id}` },
+              el('div', { class: 'row-between' }, el('strong', null, `${s.action} (${Math.round((s.confidence || 0) * 100)}%)`), el('span', { class: 'status-chip status-muted' }, s.status)),
               el('div', { class: 'muted' }, s.rationale || ''),
               renderCompareView({
                 leftAsset: { asset_id: s.target_asset_id, primary_filename: String(s.target_asset_id).slice(0, 12) },
@@ -524,7 +533,7 @@ export function renderCatalogView(ctx) {
                 : null
             )
           )
-        : [el('div', { class: 'card muted' }, 'No pending Tier-3 link suggestions.')])
+        : [el('div', { class: 'empty-state muted' }, 'No pending link suggestions.')])
     );
   } else {
     centerSurface = renderContactSheetGrid({
@@ -547,13 +556,13 @@ export function renderCatalogView(ctx) {
   const bannerNode = catalogBannerError
     ? el(
         'div',
-        { class: 'card row-between', style: { borderColor: 'var(--err)', color: 'var(--err)' }, 'data-testid': 'catalog-error-banner' },
+        { class: 'inline-banner row-between', style: { borderColor: 'var(--err)', color: 'var(--err)' }, 'data-testid': 'catalog-error-banner' },
         el('span', null, catalogBannerError),
-        el('button', { type: 'button', class: 'btn btn-sm', onClick: () => { catalogBannerError = null; rerender(); } }, 'Dismiss')
+        el('button', { type: 'button', class: 'btn btn-xs', onClick: () => { catalogBannerError = null; rerender(); } }, 'Dismiss')
       )
     : null;
 
-  const centerPane = el('section', { class: 'catalog-center' }, searchBar, bannerNode, centerSurface);
+  const centerPane = el('section', { class: 'catalog-center studio-stage' }, searchBar, bannerNode, el('div', { class: 'stage-scroll' }, centerSurface));
 
   // --- RIGHT PANE: Batch Asset Inspector ---
   const mutateSelection = async (/** @type {Record<string, any>} */ body) => {
@@ -586,95 +595,129 @@ export function renderCatalogView(ctx) {
 
   const rightPane = el(
     'aside',
-    { class: 'catalog-inspector', 'data-testid': 'catalog-inspector' },
+    { class: 'catalog-inspector studio-rail studio-rail-end', 'data-testid': 'catalog-inspector' },
     el(
       'div',
-      { class: 'card col' },
-      el('div', { class: 'card-title' }, el('span', null, `Inspector (${selectedIds.length} selected)`), active ? el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'inspector-open-edit-btn', onClick: () => onOpenEdit(active.asset_id) }, 'Edit') : null),
+      { class: 'rail-section col' },
+      el('div', { class: 'rail-header' }, el('span', { class: 'rail-title num' }, `Inspector (${selectedIds.length})`), active ? el('button', { type: 'button', class: 'btn btn-xs btn-primary', 'data-testid': 'inspector-open-edit-btn', onClick: () => onOpenEdit(active.asset_id) }, icon('edit', 12), el('span', null, 'Edit')) : null),
       active
         ? el(
             'div',
-            { class: 'col' },
-            el('div', { class: 'truncate' }, el('strong', null, active.primary_filename || active.short_id)),
-            el('div', { class: 'muted mono' }, [active.camera_make, active.camera_model, active.lens].filter(Boolean).join(' · ') || 'No camera EXIF'),
-            el('div', { class: 'muted' }, 'Rating'),
-            el(
-              'div',
-              { class: 'row', style: { gap: '4px' } },
-              ...[0, 1, 2, 3, 4, 5].map((r) =>
+            { class: 'col', style: { gap: '12px' } },
+            el('div', { class: 'col', style: { gap: '2px' } },
+              el('div', { class: 'truncate', style: { fontWeight: '600', fontSize: '13px' } }, active.primary_filename || active.short_id),
+              el('div', { class: 'muted mono', style: { fontSize: '11px' } }, [active.camera_make, active.camera_model, active.lens].filter(Boolean).join(' · ') || 'No camera EXIF')
+            ),
+            el('div', { class: 'inspector-field' },
+              el('span', { class: 'field-label' }, 'Rating'),
+              el(
+                'div',
+                { class: 'star-strip', role: 'group', 'aria-label': 'Star rating' },
                 el(
                   'button',
                   {
                     type: 'button',
-                    class: `btn btn-sm ${active.rating === r ? 'btn-active' : ''}`,
-                    'data-testid': `inspector-rating-${r}`,
-                    onClick: () => mutateSelection({ rating: r }),
+                    class: `star-clear ${(active.rating || 0) === 0 ? 'is-active' : ''}`,
+                    title: 'Clear rating (0)',
+                    'aria-label': 'Clear rating',
+                    'data-testid': 'inspector-rating-0',
+                    onClick: () => mutateSelection({ rating: 0 }),
                   },
-                  r === 0 ? '0' : `${r}\u2605`
+                  icon('ban', 12)
+                ),
+                ...[1, 2, 3, 4, 5].map((r) =>
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      class: `star-btn ${(active.rating || 0) >= r ? 'is-filled' : ''}`,
+                      title: `${r} star${r > 1 ? 's' : ''} (${r})`,
+                      'aria-label': `${r} star`,
+                      'data-testid': `inspector-rating-${r}`,
+                      onClick: () => mutateSelection({ rating: r }),
+                    },
+                    icon('star', 16, { filled: (active.rating || 0) >= r })
+                  )
                 )
               )
             ),
-            el('div', { class: 'muted' }, 'Pick Flag'),
-            el(
-              'div',
-              { class: 'row', style: { gap: '4px' } },
-              el('button', { type: 'button', class: `btn btn-sm ${active.flag === 'pick' ? 'btn-active' : ''}`, 'data-testid': 'inspector-flag-pick', onClick: () => mutateSelection({ flag: 'pick' }) }, 'Pick'),
-              el('button', { type: 'button', class: `btn btn-sm ${!active.flag || active.flag === 'none' || active.flag === 'unflagged' ? 'btn-active' : ''}`, 'data-testid': 'inspector-flag-unflagged', onClick: () => mutateSelection({ flag: 'unflagged' }) }, 'Unflag'),
-              el('button', { type: 'button', class: `btn btn-sm ${active.flag === 'reject' ? 'btn-danger' : ''}`, 'data-testid': 'inspector-flag-reject', onClick: () => mutateSelection({ flag: 'reject' }) }, 'Reject')
+            el('div', { class: 'inspector-field' },
+              el('span', { class: 'field-label' }, 'Flag'),
+              el(
+                'div',
+                { class: 'seg-group seg-full', role: 'group', 'aria-label': 'Pick flag' },
+                el('button', { type: 'button', class: `seg-btn ${active.flag === 'pick' ? 'is-active' : ''}`, 'aria-pressed': active.flag === 'pick' ? 'true' : 'false', 'data-testid': 'inspector-flag-pick', onClick: () => mutateSelection({ flag: 'pick' }) }, icon('check', 12), el('span', null, 'Pick')),
+                el('button', { type: 'button', class: `seg-btn ${!active.flag || active.flag === 'none' || active.flag === 'unflagged' ? 'is-active' : ''}`, 'aria-pressed': (!active.flag || active.flag === 'none' || active.flag === 'unflagged') ? 'true' : 'false', 'data-testid': 'inspector-flag-unflagged', onClick: () => mutateSelection({ flag: 'unflagged' }) }, icon('flag', 12), el('span', null, 'Unflag')),
+                el('button', { type: 'button', class: `seg-btn ${active.flag === 'reject' ? 'is-active is-danger' : ''}`, 'aria-pressed': active.flag === 'reject' ? 'true' : 'false', 'data-testid': 'inspector-flag-reject', onClick: () => mutateSelection({ flag: 'reject' }) }, icon('ban', 12), el('span', null, 'Reject'))
+              )
             ),
-            el('div', { class: 'muted' }, 'Color Label'),
-            el(
-              'div',
-              { class: 'row', style: { gap: '6px' } },
-              ...['red', 'yellow', 'green', 'blue', 'purple'].map((lbl) =>
+            el('div', { class: 'inspector-field' },
+              el('span', { class: 'field-label' }, 'Color Label'),
+              el(
+                'div',
+                { class: 'swatch-strip', role: 'group', 'aria-label': 'Color label' },
+                ...['red', 'yellow', 'green', 'blue', 'purple'].map((lbl) =>
+                  el('button', {
+                    type: 'button',
+                    class: `swatch-btn ${active.color_label === lbl ? 'is-active' : ''}`,
+                    title: lbl,
+                    'aria-label': lbl,
+                    'aria-pressed': active.color_label === lbl ? 'true' : 'false',
+                    'data-testid': `inspector-color-${lbl}`,
+                    style: { background: colorLabelHex(lbl) },
+                    onClick: () => mutateSelection({ color_label: active.color_label === lbl ? null : lbl }),
+                  })
+                )
+              )
+            ),
+            el('div', { class: 'inspector-field' },
+              el('span', { class: 'field-label' }, 'Tags'),
+              (active.tags || []).length
+                ? el(
+                    'div',
+                    { class: 'row', style: { gap: '4px' } },
+                    ...(active.tags || []).map((/** @type {string} */ t) =>
+                      el(
+                        'span',
+                        { class: 'tag-chip' },
+                        el('span', { class: 'truncate' }, t),
+                        el('button', { type: 'button', class: 'chip-remove', 'aria-label': `Remove ${t}`, onClick: () => mutateSelection({ remove_tags: [t] }) }, icon('x', 10))
+                      )
+                    )
+                  )
+                : null,
+              el(
+                'div',
+                { class: 'row', style: { gap: '6px' } },
+                el('div', { style: { flex: '1 1 110px', minWidth: '0' } }, addTagInput),
                 el('button', {
                   type: 'button',
-                  class: `btn btn-sm ${active.color_label === lbl ? 'btn-active' : ''}`,
-                  title: lbl,
-                  'data-testid': `inspector-color-${lbl}`,
-                  onClick: () => mutateSelection({ color_label: active.color_label === lbl ? null : lbl }),
-                }, el('span', { class: 'color-dot', style: { background: colorLabelHex(lbl) } }), lbl)
+                  class: 'btn btn-sm',
+                  'data-testid': 'inspector-add-tag-btn',
+                  onClick: () => {
+                    const val = addTagInput.value.trim();
+                    if (!val) return;
+                    addTagInput.value = '';
+                    mutateSelection({ add_tags: [val] });
+                  },
+                }, icon('plus', 12), el('span', null, 'Tag'))
               )
-            ),
-            el('div', { class: 'muted' }, 'Tags'),
-            el(
-              'div',
-              { class: 'row', style: { gap: '4px' } },
-              ...(active.tags || []).map((/** @type {string} */ t) =>
-                el(
-                  'span',
-                  { class: 'badge' },
-                  t,
-                  el('button', { type: 'button', class: 'btn btn-ghost btn-sm', style: { minHeight: '16px', padding: '0 3px' }, onClick: () => mutateSelection({ remove_tags: [t] }) }, '\u00d7')
-                )
-              )
-            ),
-            el(
-              'div',
-              { class: 'row' },
-              el('div', { style: { flex: '1 1 120px' } }, addTagInput),
-              el('button', {
-                type: 'button',
-                class: 'btn btn-sm',
-                'data-testid': 'inspector-add-tag-btn',
-                onClick: () => {
-                  const val = addTagInput.value.trim();
-                  if (!val) return;
-                  addTagInput.value = '';
-                  mutateSelection({ add_tags: [val] });
-                },
-              }, '+ Tag')
             ),
             (store.collections || []).length
               ? el(
                   'div',
-                  { class: 'row' },
-                  el('div', { style: { flex: '1 1 120px' } }, colAssignSel),
-                  el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'inspector-add-col-btn', onClick: () => mutateSelection({ add_collections: [colAssignSel.value] }) }, '+ Col')
+                  { class: 'inspector-field' },
+                  el('span', { class: 'field-label' }, 'Add to Collection'),
+                  el(
+                    'div',
+                    { class: 'row', style: { gap: '6px' } },
+                    el('div', { style: { flex: '1 1 110px', minWidth: '0' } }, colAssignSel),
+                    el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'inspector-add-col-btn', onClick: () => mutateSelection({ add_collections: [colAssignSel.value] }) }, icon('plus', 12), el('span', null, 'Add'))
+                  )
                 )
               : null
           )
-        : el('div', { class: 'muted' }, 'Select an asset to inspect or mutate.')
+        : el('div', { class: 'muted', style: { fontSize: '12px' } }, 'Select a photo to inspect or rate.')
     )
   );
 

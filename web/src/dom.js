@@ -1,4 +1,5 @@
 // @ts-check
+import { icon } from './icons.js';
 
 /**
  * Safe DOM element builder. Never interpolates raw HTML; all strings become text nodes.
@@ -175,11 +176,11 @@ export function openModal(opts) {
         'button',
         {
           type: 'button',
-          class: 'btn btn-ghost btn-sm',
+          class: 'btn btn-ghost btn-icon',
           'aria-label': 'Close modal',
           onClick: () => closeModal(),
         },
-        '\u00d7'
+        icon('x', 15)
       )
     ),
     ...(Array.isArray(opts.body) ? opts.body : [opts.body])

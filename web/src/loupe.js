@@ -1,5 +1,6 @@
 // @ts-check
 import { el, colorLabelHex } from './dom.js';
+import { icon } from './icons.js';
 
 /**
  * Shared ContactSheetGrid across I/O -> Cull and Catalog.
@@ -19,10 +20,10 @@ export function renderContactSheetGrid(opts) {
   if (!assets.length) {
     return el(
       'div',
-      { class: 'card muted', 'data-testid': `${hostMode}-empty-grid` },
+      { class: 'empty-state muted', 'data-testid': `${hostMode}-empty-grid` },
       hostMode === 'io_cull'
-        ? 'No items queued for culling. Click "Run Now" on a Watcher or open Library assets.'
-        : 'No assets match the current filter or search query.'
+        ? 'No items queued for culling. Run a Watcher or open Library assets.'
+        : 'No photos match the current filter or search query.'
     );
   }
 
@@ -63,7 +64,14 @@ export function renderContactSheetGrid(opts) {
 
     const onlineCount = (asset.locations || []).filter((/** @type {any} */ l) => l.present).length;
     const dotColor = colorLabelHex(asset.color_label);
-    const stars = asset.rating > 0 ? '\u2605'.repeat(Math.min(5, asset.rating)) : '';
+    const ratingVal = Math.max(0, Math.min(5, Number(asset.rating || 0)));
+    const starEls = ratingVal > 0
+      ? el(
+          'span',
+          { class: 'stars', title: `${ratingVal} stars` },
+          ...Array.from({ length: ratingVal }, () => icon('star', 10, { filled: true }))
+        )
+      : el('span', { class: 'stars' }, '\u00a0');
 
     const tile = el(
       'div',
@@ -123,24 +131,25 @@ export function renderContactSheetGrid(opts) {
         flag === 'pick' || flag === 'reject'
           ? el(
               'span',
-              { class: `tile-pill tile-pill-right ${flag === 'reject' ? 'tile-pill-reject' : ''}` },
-              flag === 'pick' ? '\u2713 Pick' : 'Reject'
+              { class: `tile-pill tile-pill-right ${flag === 'reject' ? 'tile-pill-reject' : 'tile-pill-pick'}` },
+              icon(flag === 'pick' ? 'check' : 'ban', 10),
+              flag === 'pick' ? 'Pick' : 'Reject'
             )
           : null
       ),
       el(
         'div',
         { class: 'tile-meta' },
-        el('div', { class: 'truncate', title: asset.primary_filename || id }, asset.primary_filename || asset.short_id || id),
+        el('div', { class: 'truncate tile-title', title: asset.primary_filename || id }, asset.primary_filename || asset.short_id || id),
         el(
           'div',
           { class: 'tile-flags' },
-          el('span', { class: 'stars' }, stars || '\u00a0'),
+          starEls,
           el(
             'span',
-            { class: 'row', style: { gap: '4px' } },
+            { class: 'row', style: { gap: '5px' } },
             dotColor ? el('span', { class: 'color-dot', style: { background: dotColor }, title: asset.color_label }) : null,
-            (asset.tags || []).length > 0 ? el('span', { class: 'muted' }, `${asset.tags.length}t`) : null
+            (asset.tags || []).length > 0 ? el('span', { class: 'muted num' }, `${asset.tags.length}t`) : null
           )
         )
       )
@@ -152,8 +161,8 @@ export function renderContactSheetGrid(opts) {
     grid.appendChild(
       el(
         'div',
-        { class: 'card muted', style: { gridColumn: '1 / -1' } },
-        `Showing first ${MAX_RENDERED} of ${assets.length} matching assets. Refine SEARCH_DSL to narrow.`
+        { class: 'empty-state muted', style: { gridColumn: '1 / -1' } },
+        `Showing first ${MAX_RENDERED} of ${assets.length} matching photos. Refine your search filter to narrow.`
       )
     );
   }
@@ -335,14 +344,15 @@ export function renderLoupeDetailView(opts) {
                 'button',
                 {
                   type: 'button',
-                  class: 'btn btn-primary btn-sm',
-                  style: { minHeight: '18px', padding: '0 4px', fontSize: '10px' },
+                  class: 'btn btn-primary btn-xs',
+                  title: 'Confirm face',
+                  'aria-label': 'Confirm face',
                   onClick: (/** @type {MouseEvent} */ e) => {
                     e.stopPropagation();
                     onConfirmRegion(reg);
                   },
                 },
-                '\u2713'
+                icon('check', 10)
               )
             : null,
           onRejectRegion
@@ -350,14 +360,15 @@ export function renderLoupeDetailView(opts) {
                 'button',
                 {
                   type: 'button',
-                  class: 'btn btn-danger btn-sm',
-                  style: { minHeight: '18px', padding: '0 4px', fontSize: '10px' },
+                  class: 'btn btn-danger btn-xs',
+                  title: 'Remove face box',
+                  'aria-label': 'Remove face box',
                   onClick: (/** @type {MouseEvent} */ e) => {
                     e.stopPropagation();
                     onRejectRegion(reg);
                   },
                 },
-                '\u00d7'
+                icon('x', 10)
               )
             : null
         )
@@ -462,41 +473,93 @@ export function renderLoupeDetailView(opts) {
 
   const toolbar = el(
     'div',
-    { class: 'row-between' },
+    { class: 'loupe-bar' },
     el(
       'div',
-      { class: 'row' },
-      el('strong', { class: 'truncate' }, asset.primary_filename || asset.short_id || asset.asset_id),
-      el('span', { class: 'badge badge-accent' }, 'Display-P3')
+      { class: 'row', style: { minWidth: '0' } },
+      el('strong', { class: 'truncate', style: { fontSize: '13px' } }, asset.primary_filename || asset.short_id || asset.asset_id),
+      el('span', { class: 'status-chip status-accent' }, 'Display-P3')
     ),
     el(
       'div',
-      { class: 'row' },
-      ...(['fit', '1:1', '2:1'].map((z) =>
-        el(
-          'button',
-          {
-            type: 'button',
-            class: `btn btn-sm ${zoomMode === z ? 'btn-active' : ''}`,
-            onClick: () => onZoomChange && onZoomChange(/** @type {any} */ (z)),
-          },
-          z.toUpperCase()
-        )
-      )),
+      { class: 'row', style: { gap: '8px' } },
+      el(
+        'div',
+        { class: 'seg-group', role: 'group', 'aria-label': 'Zoom level' },
+        ...(['fit', '1:1', '2:1'].map((z) =>
+          el(
+            'button',
+            {
+              type: 'button',
+              class: `seg-btn ${zoomMode === z ? 'is-active' : ''}`,
+              'aria-pressed': zoomMode === z ? 'true' : 'false',
+              onClick: () => onZoomChange && onZoomChange(/** @type {any} */ (z)),
+            },
+            z.toUpperCase()
+          )
+        ))
+      ),
       onToggleOverlay
-        ? el('button', { type: 'button', class: `btn btn-sm ${beforeAfter ? 'btn-active' : ''}`, onClick: () => onToggleOverlay('beforeAfter') }, '\\ Before|After')
-        : null,
-      onToggleOverlay
-        ? el('button', { type: 'button', class: `btn btn-sm ${showClipping ? 'btn-active' : ''}`, onClick: () => onToggleOverlay('clipping') }, 'J Clip')
-        : null,
-      onToggleOverlay
-        ? el('button', { type: 'button', class: `btn btn-sm ${showCrop ? 'btn-active' : ''}`, onClick: () => onToggleOverlay('crop') }, 'R Crop')
-        : null,
-      onToggleOverlay
-        ? el('button', { type: 'button', class: `btn btn-sm ${showFaces ? 'btn-active' : ''}`, onClick: () => onToggleOverlay('faces') }, 'F Faces')
+        ? el(
+            'div',
+            { class: 'seg-group', role: 'group', 'aria-label': 'Darkroom overlays' },
+            el(
+              'button',
+              {
+                type: 'button',
+                class: `seg-btn ${beforeAfter ? 'is-active' : ''}`,
+                'aria-pressed': beforeAfter ? 'true' : 'false',
+                title: 'Before / After (\\)',
+                onClick: () => onToggleOverlay('beforeAfter'),
+              },
+              icon('compare', 13),
+              el('span', null, 'Compare')
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: `seg-btn ${showClipping ? 'is-active' : ''}`,
+                'aria-pressed': showClipping ? 'true' : 'false',
+                title: 'Clipping warning (J)',
+                onClick: () => onToggleOverlay('clipping'),
+              },
+              icon('alert', 13),
+              el('span', null, 'Clip')
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: `seg-btn ${showCrop ? 'is-active' : ''}`,
+                'aria-pressed': showCrop ? 'true' : 'false',
+                title: 'Crop rule-of-thirds grid (R)',
+                onClick: () => onToggleOverlay('crop'),
+              },
+              icon('crop', 13),
+              el('span', null, 'Crop')
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: `seg-btn ${showFaces ? 'is-active' : ''}`,
+                'aria-pressed': showFaces ? 'true' : 'false',
+                title: 'Face overlays (F)',
+                onClick: () => onToggleOverlay('faces'),
+              },
+              icon('faces', 13),
+              el('span', null, 'Faces')
+            )
+          )
         : null,
       onClose
-        ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, 'Grid (G)')
+        ? el(
+            'button',
+            { type: 'button', class: 'btn btn-sm', title: 'Back to contact sheet (G)', onClick: onClose },
+            icon('grid', 13),
+            el('span', null, 'Grid')
+          )
         : null
     )
   );
@@ -522,9 +585,9 @@ export function renderCompareView(opts) {
     if (!a) {
       return el(
         'div',
-        { class: 'card col' },
+        { class: 'compare-pane col' },
         el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono' }, 'None')),
-        el('div', { class: 'muted' }, 'Select a second asset to compare.')
+        el('div', { class: 'empty-state muted' }, 'Select a second photo to compare.')
       );
     }
     const cImg = el('img', {
@@ -539,8 +602,8 @@ export function renderCompareView(opts) {
     });
     return el(
       'div',
-      { class: 'card col' },
-      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono' }, a.primary_filename || a.short_id)),
+      { class: 'compare-pane col' },
+      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono truncate' }, a.primary_filename || a.short_id)),
       cImg,
       cFb
     );
@@ -548,12 +611,12 @@ export function renderCompareView(opts) {
 
   return el(
     'div',
-    { class: 'card col', 'data-testid': 'compare-view' },
+    { class: 'compare-shell col', 'data-testid': 'compare-view' },
     el(
       'div',
-      { class: 'row-between' },
-      el('strong', null, '2-Up CompareView (Synchronized)'),
-      onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, 'Close Compare') : null
+      { class: 'loupe-bar' },
+      el('strong', null, '2-Up Compare'),
+      onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, icon('grid', 13), el('span', null, 'Grid')) : null
     ),
     el('div', { class: 'compare-grid' }, pane(leftAsset, leftLabel), pane(rightAsset, rightLabel))
   );

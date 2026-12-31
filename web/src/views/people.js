@@ -1,5 +1,6 @@
 // @ts-check
 import { beginWorking, el, plural, toast } from '../dom.js';
+import { icon } from '../icons.js';
 import { renderLoupeDetailView } from '../loupe.js';
 
 let addFaceMode = false;
@@ -56,13 +57,14 @@ export function renderPeopleView(ctx) {
 
   const peopleCards = people.map((p) => {
     const pid = p.person.id;
+    const initial = (p.person.display_name || '?').trim().slice(0, 1).toUpperCase();
     const renameIn = /** @type {HTMLInputElement} */ (
       el('input', { type: 'text', value: p.person.display_name, 'data-testid': `person-name-input-${pid}` })
     );
     return el(
       'div',
       {
-        class: `card col ${selectedPersonId === pid ? 'selected' : ''}`,
+        class: `person-row col ${selectedPersonId === pid ? 'selected' : ''}`,
         'data-testid': `person-card-${pid}`,
         onClick: () => {
           selectedPersonId = pid;
@@ -70,14 +72,17 @@ export function renderPeopleView(ctx) {
       },
       el(
         'div',
-        { class: 'row-between' },
-        el('strong', null, p.person.display_name),
-        el('span', { class: 'badge badge-accent' }, `${plural(p.asset_count, 'photo')} \u00b7 ${plural(p.region_count, 'face')}`)
+        { class: 'row-between', style: { gap: '8px' } },
+        el('div', { class: 'row', style: { gap: '8px', minWidth: '0' } },
+          el('span', { class: 'avatar-dot' }, initial),
+          el('strong', { class: 'truncate' }, p.person.display_name)
+        ),
+        el('span', { class: 'muted num', style: { fontSize: '11px', flexShrink: '0' } }, `${plural(p.asset_count, 'photo')} \u00b7 ${plural(p.region_count, 'face')}`)
       ),
       el(
         'div',
-        { class: 'row' },
-        el('div', { style: { flex: '1 1 120px' } }, renameIn),
+        { class: 'row', style: { gap: '6px' } },
+        el('div', { style: { flex: '1 1 120px', minWidth: '0' } }, renameIn),
         el(
           'button',
           {
@@ -120,17 +125,17 @@ export function renderPeopleView(ctx) {
     );
     return el(
       'div',
-      { class: 'card col', 'data-testid': `cluster-card-${cid}` },
+      { class: 'person-row col', 'data-testid': `cluster-card-${cid}` },
       el(
         'div',
         { class: 'row-between' },
-        el('strong', { class: 'mono' }, cid),
-        el('span', { class: 'badge badge-warn' }, plural(c.region_count, 'face'))
+        el('strong', { class: 'mono', style: { fontSize: '12px' } }, cid),
+        el('span', { class: 'status-chip status-warn num' }, plural(c.region_count, 'face'))
       ),
       el(
         'div',
-        { class: 'row' },
-        el('div', { style: { flex: '1 1 140px' } }, nameIn),
+        { class: 'row', style: { gap: '6px' } },
+        el('div', { style: { flex: '1 1 120px', minWidth: '0' } }, nameIn),
         el(
           'button',
           {
@@ -158,6 +163,8 @@ export function renderPeopleView(ctx) {
           {
             type: 'button',
             class: 'btn btn-sm btn-danger',
+            title: 'Dismiss cluster',
+            'aria-label': 'Dismiss cluster',
             'data-testid': `cluster-dismiss-btn-${cid}`,
             onClick: async () => {
               try {
@@ -168,7 +175,7 @@ export function renderPeopleView(ctx) {
               } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
             },
           },
-          'Dismiss'
+          icon('x', 13)
         )
       )
     );
@@ -189,28 +196,32 @@ export function renderPeopleView(ctx) {
 
   const loupeSection = active
     ? el(
-        'div',
-        { class: 'col' },
+        'section',
+        { class: 'people-stage studio-stage' },
         el(
           'div',
-          { class: 'card row-between' },
-          el('strong', null, `Face Regions Inspector: ${active.primary_filename || active.short_id}`),
+          { class: 'stage-bar row-between' },
+          el('span', { class: 'row', style: { gap: '6px' } },
+            icon('faces', 14),
+            el('strong', { style: { fontSize: '13px' } }, 'Face Regions')
+          ),
           el(
             'div',
-            { class: 'row' },
-            el('div', { style: { width: '180px' } }, assignPersonIn),
+            { class: 'row', style: { gap: '6px' } },
+            el('div', { style: { width: '160px', minWidth: '0' } }, assignPersonIn),
             el(
               'button',
               {
                 type: 'button',
-                class: `btn btn-sm ${addFaceMode ? 'btn-active' : ''}`,
+                class: `btn btn-sm ${addFaceMode ? 'btn-active' : 'btn-primary'}`,
                 'data-testid': 'people-add-face-toggle',
                 onClick: () => {
                   addFaceMode = !addFaceMode;
                   rerender();
                 },
               },
-              addFaceMode ? 'Cancel Draw' : '+ Add Face Box'
+              icon(addFaceMode ? 'x' : 'plus', 13),
+              el('span', null, addFaceMode ? 'Cancel Draw' : 'Add Face Box')
             )
           )
         ),
@@ -270,21 +281,75 @@ export function renderPeopleView(ctx) {
           },
         })
       )
-    : null;
+    : el('section', { class: 'people-stage studio-stage' }, el('div', { class: 'empty-state muted' }, 'Open or import photos to label faces.'));
 
-  return el(
-    'div',
-    { class: 'col', 'data-testid': 'view-people' },
+  const directoryRail = el(
+    'aside',
+    { class: 'people-rail studio-rail studio-rail-start' },
     el(
       'div',
-      { class: 'card row-between' },
-      el('strong', null, `People (${people.length}) & Unnamed Clusters (${clusters.length})`),
-      people.length >= 2
-        ? el(
-            'div',
-            { class: 'row' },
+      { class: 'rail-section col' },
+      el('div', { class: 'rail-header' },
+        el('span', { class: 'rail-title num' }, `People (${people.length}) \u00b7 Clusters (${clusters.length})`)
+      ),
+      ...peopleCards,
+      ...clusterCards,
+      !peopleCards.length && !clusterCards.length
+        ? el('div', { class: 'muted', style: { fontSize: '12px' } }, 'No people or face clusters yet. Draw a face box on the photo to create one.')
+        : null
+    ),
+    faceRegions.length
+      ? el(
+          'div',
+          { class: 'rail-section col' },
+          el('span', { class: 'rail-title' }, 'Split Active Face'),
+          el('div', { class: 'row', style: { gap: '6px' } },
+            el('div', { style: { flex: '1 1 130px', minWidth: '0' } }, splitNameIn),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                'data-testid': 'people-split-btn',
+                onClick: async () => {
+                  if (!active || !faceRegions.length) return;
+                  const srcPid =
+                    selectedPersonId ||
+                    (faceRegions[0].subject?.Named ? String(faceRegions[0].subject.Named) : '') ||
+                    people[0]?.person?.id;
+                  if (!srcPid) {
+                    toast('Select or create a named person to split from', 'warn');
+                    return;
+                  }
+                  try {
+                    const dname = splitNameIn.value.trim() || 'Split Person';
+                    const res = await bridge.peopleSplit({
+                      source_person_id: srcPid,
+                      target_person_id: `p-split-${Date.now()}`,
+                      target_display_name: dname,
+                      regions: [{ asset_id: active.asset_id, region_id: faceRegions[0].id || faceRegions[0].region_id }],
+                    });
+                    store.peopleOverview = res.overview || store.peopleOverview;
+                    delete localRegions[active.asset_id];
+                    store.assetDetails[active.asset_id] = await bridge.assetDetail(active.asset_id);
+                    await refreshCatalog();
+                    rerender();
+                    toast('Split face to new person', 'ok');
+                  } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+                },
+              },
+              'Split'
+            )
+          )
+        )
+      : null,
+    people.length >= 2
+      ? el(
+          'div',
+          { class: 'rail-section col' },
+          el('span', { class: 'rail-title' }, 'Merge People'),
+          el('div', { class: 'col', style: { gap: '6px' } },
             mergeSrc,
-            el('span', { class: 'muted' }, '\u2192'),
             mergeDst,
             el(
               'button',
@@ -305,54 +370,9 @@ export function renderPeopleView(ctx) {
               'Merge People'
             )
           )
-        : null
-    ),
-    faceRegions.length
-      ? el(
-          'div',
-          { class: 'card row' },
-          el('div', { style: { flex: '1 1 180px' } }, splitNameIn),
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm',
-              'data-testid': 'people-split-btn',
-              onClick: async () => {
-                if (!active || !faceRegions.length) return;
-                const srcPid =
-                  selectedPersonId ||
-                  (faceRegions[0].subject?.Named ? String(faceRegions[0].subject.Named) : '') ||
-                  people[0]?.person?.id;
-                if (!srcPid) {
-                  toast('Select or create a named person to split from', 'warn');
-                  return;
-                }
-                try {
-                  const dname = splitNameIn.value.trim() || 'Split Person';
-                  const res = await bridge.peopleSplit({
-                    source_person_id: srcPid,
-                    target_person_id: `p-split-${Date.now()}`,
-                    target_display_name: dname,
-                    regions: [{ asset_id: active.asset_id, region_id: faceRegions[0].id || faceRegions[0].region_id }],
-                  });
-                  store.peopleOverview = res.overview || store.peopleOverview;
-                  delete localRegions[active.asset_id];
-                  store.assetDetails[active.asset_id] = await bridge.assetDetail(active.asset_id);
-                  await refreshCatalog();
-                  rerender();
-                  toast('Split face to new person', 'ok');
-                } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
-              },
-            },
-            'Split Active Face'
-          )
         )
-      : null,
-    el('div', { class: 'grid-3' }, ...peopleCards, ...clusterCards),
-    !peopleCards.length && !clusterCards.length
-      ? el('div', { class: 'card muted' }, 'No people or face clusters yet. Draw a face box below or import tagged assets.')
-      : null,
-    loupeSection
+      : null
   );
+
+  return el('div', { class: 'people-layout', 'data-testid': 'view-people' }, directoryRail, loupeSection);
 }
