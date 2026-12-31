@@ -2536,4 +2536,634 @@ mod tests {
             true
         ));
     }
+
+    #[test]
+    fn ui_http_auth_csrf_host_origin_and_static_routes() {
+        use std::net::Ipv4Addr;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pwa = tmp.path().join("pwa");
+        fs::create_dir_all(&pwa).unwrap();
+        fs::write(
+            pwa.join("index.html"),
+            "<!doctype html><html><body>Mudroom</body></html>",
+        )
+        .unwrap();
+        fs::write(
+            pwa.join("mudroom_ui.js"),
+            "export default async function() {}",
+        )
+        .unwrap();
+        fs::write(pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+        let srv = WebUiServer::start(WebServerConfig {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            allow_remote: false,
+            pwa_dir: pwa,
+            mudroom_config: MudroomConfig::default(),
+            config_path: None,
+            config_source: "none".to_owned(),
+            default_route: RouteBuilderState::default(),
+            default_catalog: None,
+            auth_token: Some(Arc::<str>::from("secret-ui-tok")),
+            auth_token_env: Some("MUD_TEST_UI_TOK".to_owned()),
+        })
+        .unwrap();
+        let base = format!("http://{}", srv.addr());
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        // /healthz always unauthenticated 200
+        assert_eq!(
+            agent
+                .get(&format!("{base}/healthz"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        // /api/auth/status unauthenticated
+        let mut st_resp = agent
+            .get(&format!("{base}/api/auth/status"))
+            .call()
+            .unwrap();
+        assert_eq!(st_resp.status().as_u16(), 200);
+        let st_v: serde_json::Value =
+            serde_json::from_str(&st_resp.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(st_v["auth_required"], true);
+        assert_eq!(st_v["authenticated"], false);
+
+        // Unauth /api/config -> 401
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/config"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+
+        // Wrong token / invalid JSON on /api/auth -> 401 / 400
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/auth"))
+                .header("Content-Type", "application/json")
+                .send("{bad")
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/auth"))
+                .header("Content-Type", "application/json")
+                .send(r#"{"token":"wrong"}"#)
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+
+        // Valid token -> 200 + Set-Cookie; cookie + bearer work on /api/config
+        let ok_auth = agent
+            .post(&format!("{base}/api/auth"))
+            .header("Content-Type", "application/json")
+            .send(r#"{"token":"secret-ui-tok"}"#)
+            .unwrap();
+        assert_eq!(ok_auth.status().as_u16(), 200);
+        let cookie_hdr = ok_auth
+            .headers()
+            .get("Set-Cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/config"))
+                .header("Cookie", &cookie_hdr)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/config"))
+                .header("Authorization", "Bearer secret-ui-tok")
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        // CSRF / Sec-Fetch-Site / Origin / Host / Content-Type / 404 / 405 / SPA fallback
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/doctor"))
+                .header("Authorization", "Bearer secret-ui-tok")
+                .header("Content-Type", "application/json")
+                .header("Sec-Fetch-Site", "cross-site")
+                .send("{}")
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/doctor"))
+                .header("Authorization", "Bearer secret-ui-tok")
+                .header("Content-Type", "application/json")
+                .header("Origin", "http://evil.attacker")
+                .send("{}")
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/doctor"))
+                .header("Authorization", "Bearer secret-ui-tok")
+                .header("Content-Type", "text/plain")
+                .send("{}")
+                .unwrap()
+                .status()
+                .as_u16(),
+            415
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/does-not-exist"))
+                .header("Authorization", "Bearer secret-ui-tok")
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            404
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/catalog"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/missing.js"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            404
+        );
+        assert_eq!(
+            agent
+                .delete(&format!("{base}/"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            405
+        );
+    }
+
+    #[test]
+    fn ui_http_doctor_plan_transfer_catalog_media_and_sse() {
+        use std::io::Read as _;
+        use std::net::Ipv4Addr;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pwa = tmp.path().join("pwa");
+        fs::create_dir_all(&pwa).unwrap();
+        fs::write(
+            pwa.join("index.html"),
+            "<!doctype html><html><body>Mudroom</body></html>",
+        )
+        .unwrap();
+        fs::write(
+            pwa.join("mudroom_ui.js"),
+            "export default async function() {}",
+        )
+        .unwrap();
+        fs::write(pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+        let src_a = tmp.path().join("src_a");
+        let src_b = tmp.path().join("src_b");
+        let dst = tmp.path().join("dst");
+        let conv_dst = tmp.path().join("conv_out.xmp");
+        let lib_path = tmp.path().join("lib.sqlite");
+        fs::create_dir_all(&src_a).unwrap();
+        fs::create_dir_all(&src_b).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let mut rgba = vec![0u8; 32 * 24 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = 120;
+            px[1] = 140;
+            px[2] = 180;
+            px[3] = 255;
+        }
+        let png =
+            mudroom_ui_core::encode_rgba8_to_png_with_icc(32, 24, &rgba, false, None).unwrap();
+        fs::write(src_a.join("photo_a.png"), &png).unwrap();
+        fs::write(src_b.join("photo_b.png"), &png).unwrap();
+
+        let store = mudroom_catalog::LibraryStore::init(
+            &lib_path,
+            mudroom_catalog::LibraryInitOptions::default(),
+        )
+        .unwrap();
+        let mut cat_st = store.load_state().unwrap();
+        let actor = store.actor_id().unwrap();
+        let (evs, _) = mudroom_catalog::ingest_paths_into_state(
+            &mut cat_st,
+            &actor,
+            &[src_a.join("photo_a.png")],
+            &mudroom_catalog::IngestOptions::default(),
+        )
+        .unwrap();
+        store.append_events(&evs).unwrap();
+
+        let srv = WebUiServer::start(WebServerConfig {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            allow_remote: false,
+            pwa_dir: pwa,
+            mudroom_config: MudroomConfig::default(),
+            config_path: None,
+            config_source: "none".to_owned(),
+            default_route: RouteBuilderState::default(),
+            default_catalog: Some(lib_path.display().to_string()),
+            auth_token: None,
+            auth_token_env: None,
+        })
+        .unwrap();
+        let base = format!("http://{}", srv.addr());
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+
+        // /api/catalog/config, open, search, facets, convert, sync error
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/catalog/config"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        let mut open_r = agent
+            .post(&format!("{base}/api/catalog/open"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "catalog_path": lib_path.display().to_string() }).to_string())
+            .unwrap();
+        assert_eq!(open_r.status().as_u16(), 200);
+        let open_v: serde_json::Value =
+            serde_json::from_str(&open_r.body_mut().read_to_string().unwrap()).unwrap();
+        let aid = open_v["hits"][0]["asset_id"].as_str().unwrap().to_owned();
+
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/catalog/search"))
+                .header("Content-Type", "application/json")
+                .send(serde_json::json!({ "catalog_path": lib_path.display().to_string(), "query": "" }).to_string())
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/catalog/facets"))
+                .header("Content-Type", "application/json")
+                .send(
+                    serde_json::json!({ "catalog_path": lib_path.display().to_string() })
+                        .to_string()
+                )
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/catalog/open"))
+                .header("Content-Type", "application/json")
+                .send(serde_json::json!({ "catalog_path": lib_path.display().to_string(), "pg_password_env": "bad env!" }).to_string())
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/catalog/convert"))
+                .header("Content-Type", "application/json")
+                .send(
+                    serde_json::json!({
+                        "from": "canonical",
+                        "to": "xmp",
+                        "source": lib_path.display().to_string(),
+                        "dest": conv_dst.display().to_string(),
+                    })
+                    .to_string()
+                )
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/catalog/sync"))
+                .header("Content-Type", "application/json")
+                .send(
+                    serde_json::json!({ "catalog_path": lib_path.display().to_string() })
+                        .to_string()
+                )
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+
+        // /api/doctor GET + POST + invalid env
+        assert_eq!(
+            agent
+                .get(&format!(
+                    "{base}/api/doctor?source=file://{}&dest=file://{}",
+                    src_a.display(),
+                    dst.display()
+                ))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        let valid_doc =
+            serde_json::to_string(&RouteBuilderState::default().to_doctor_request()).unwrap();
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/doctor"))
+                .header("Content-Type", "application/json")
+                .send(&valid_doc)
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/doctor"))
+                .header("Content-Type", "application/json")
+                .send(r#"{"bearer_token_env":"bad env!"}"#)
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+
+        // /api/plan + /api/transfers + cancel + errors
+        let plan_req_struct = PlanBackendRequest {
+            source: EndpointUri::parse(&format!("file://{}", src_a.display())).unwrap(),
+            destinations: vec![EndpointUri::parse(&format!("file://{}", dst.display())).unwrap()],
+            mode: mudroom_core::TransferMode::Copy,
+            transform: mudroom_core::PathTransformConfig::default(),
+            transport: mudroom_core::ResourcePreset::Balanced.config(),
+            cloud: CloudConfig::default(),
+            nas: NasConfig::default(),
+            bearer_token_env: None,
+            db_path: None,
+            resume: false,
+            probe_headers: false,
+        };
+        let mut plan_body = serde_json::to_value(&plan_req_struct).unwrap();
+        plan_body["sources"] = serde_json::json!([
+            format!("file://{}", src_a.display()),
+            format!("file://{}", src_b.display())
+        ]);
+        let mut plan_r = agent
+            .post(&format!("{base}/api/plan"))
+            .header("Content-Type", "application/json")
+            .send(plan_body.to_string())
+            .unwrap();
+        assert_eq!(plan_r.status().as_u16(), 202);
+        let plan_v: serde_json::Value =
+            serde_json::from_str(&plan_r.body_mut().read_to_string().unwrap()).unwrap();
+        let jid = plan_v["job_id"].as_u64().unwrap();
+
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/transfers/{jid}/cancel"))
+                .header("Content-Type", "application/json")
+                .send("{}")
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/transfers/notanumber/cancel"))
+                .header("Content-Type", "application/json")
+                .send("{}")
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        let mut bad_plan = plan_body.clone();
+        bad_plan["source"] = serde_json::json!(format!("file://{}", src_b.display()));
+        assert_eq!(
+            agent
+                .post(&format!("{base}/api/plan"))
+                .header("Content-Type", "application/json")
+                .send(bad_plan.to_string())
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+
+        let tx_req_struct = TransferBackendRequest {
+            source: EndpointUri::parse(&format!("file://{}", src_a.display())).unwrap(),
+            destinations: vec![EndpointUri::parse(&format!("file://{}", dst.display())).unwrap()],
+            mode: mudroom_core::TransferMode::Copy,
+            transform: mudroom_core::PathTransformConfig::default(),
+            transport: mudroom_core::ResourcePreset::Balanced.config(),
+            cloud: CloudConfig::default(),
+            nas: NasConfig::default(),
+            bearer_token_env: None,
+            db_path: None,
+            resume: false,
+            entries: None,
+        };
+        let mut tx_r = agent
+            .post(&format!("{base}/api/transfers"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_string(&tx_req_struct).unwrap())
+            .unwrap();
+        assert_eq!(tx_r.status().as_u16(), 202);
+        let _ = tx_r.body_mut().read_to_string();
+
+        // /api/media/detail, thumb, preview?format=json, full?format=jpeg + ETag 304 + errors
+        let det_r = agent
+            .get(&format!("{base}/api/media/detail/{aid}"))
+            .call()
+            .unwrap();
+        assert_eq!(det_r.status().as_u16(), 200);
+        let det_etag = det_r
+            .headers()
+            .get("ETag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/media/detail/{aid}"))
+                .header("If-None-Match", &det_etag)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            304
+        );
+
+        let prev_r = agent
+            .get(&format!("{base}/api/media/preview/{aid}?format=json"))
+            .call()
+            .unwrap();
+        assert_eq!(prev_r.status().as_u16(), 200);
+        let prev_etag = prev_r
+            .headers()
+            .get("ETag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/media/preview/{aid}?format=json"))
+                .header("If-None-Match", &prev_etag)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            304
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/media/full/{aid}?format=jpeg"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/media/thumb/{aid}?tier=bogus"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/media/thumb/{aid}?format=bmp"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/media/unknown/{aid}"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            404
+        );
+        assert_eq!(
+            agent
+                .get(&format!("{base}/api/media/thumb/..%2Fsecret"))
+                .call()
+                .unwrap()
+                .status()
+                .as_u16(),
+            400
+        );
+
+        // /api/events SSE stream with Last-Event-ID replay
+        thread::sleep(Duration::from_millis(250));
+        let mut sse_r = agent
+            .get(&format!("{base}/api/events"))
+            .header("Last-Event-ID", "0")
+            .call()
+            .unwrap();
+        assert_eq!(sse_r.status().as_u16(), 200);
+        let mut buf = [0u8; 256];
+        let n = sse_r.body_mut().as_reader().read(&mut buf).unwrap_or(0);
+        assert!(n > 0);
+    }
+
+    #[test]
+    fn ui_unit_helpers_and_validation() {
+        assert!(validate_no_inline_uri_secrets("").is_ok());
+        assert!(validate_no_inline_uri_secrets("s3://bucket/path").is_ok());
+        assert!(validate_no_inline_uri_secrets("sftp://user:[REDACTED]@host/dir").is_ok());
+        assert!(validate_no_inline_uri_secrets("sftp://user:pw@host/dir").is_err());
+        assert!(validate_no_inline_uri_secrets("https://host/obj?token=abc123").is_err());
+
+        assert_eq!(
+            browsable_url("0.0.0.0:7878".parse().unwrap()),
+            "http://127.0.0.1:7878/"
+        );
+        assert_eq!(
+            browsable_url("[::]:7878".parse().unwrap()),
+            "http://[::1]:7878/"
+        );
+
+        let err = cmd_ui(
+            UiArgs {
+                web: true,
+                bind: "0.0.0.0".parse().unwrap(),
+                port: 0,
+                pwa_dir: None,
+                open: false,
+                allow_remote: false,
+                auth_token_env: None,
+                catalog: None,
+                cfg: ConfigArgs::default(),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--allow-remote"));
+        assert!(load_auth_token(Some("invalid env name!")).is_err());
+    }
 }

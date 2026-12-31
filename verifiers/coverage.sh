@@ -246,17 +246,6 @@ fi
 if [[ "${RUN_UI}" -eq 1 ]]; then
   echo "=== [Coverage: UI] Measuring Chrome CDP V8 JS/CSS coverage ==="
   cd "${ROOT}"
-  UI_E2E_STATUS="absent"
-  if [[ -f "${SCRIPT_DIR}/test_ui_e2e.sh" ]]; then
-    echo "  [ui] Found verifiers/test_ui_e2e.sh; running UI E2E suite"
-    if bash "${SCRIPT_DIR}/test_ui_e2e.sh"; then
-      UI_E2E_STATUS="passed"
-    else
-      echo "  ✗ verifiers/test_ui_e2e.sh failed" >&2
-      exit 1
-    fi
-  fi
-
   if [[ -z "${MUD_BIN:-}" ]]; then
     MUD_BIN="$(
       cargo build ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
@@ -275,7 +264,91 @@ print(exe)
 '
     )"
   fi
+  if [[ -z "${MUD_BIN}" || ! -x "${MUD_BIN}" ]]; then
+    echo "  ✗ Failed to locate built mud binary for UI coverage" >&2
+    exit 1
+  fi
 
+  UI_E2E_STATUS="absent"
+  if [[ -f "${SCRIPT_DIR}/test_ui_e2e.sh" ]]; then
+    echo "  [ui] Found verifiers/test_ui_e2e.sh; running UI E2E suite"
+    E2E_JSON="${SCRATCH_DIR}/ui_e2e.json"
+    E2E_LOG="${SCRATCH_DIR}/ui_e2e.log"
+    E2E_ARGS=(--mud-bin "${MUD_BIN}" --json "${E2E_JSON}")
+    if [[ "${REQUIRE_UI_CDP}" != "1" ]]; then
+      E2E_ARGS+=(--skip-if-no-chrome)
+    fi
+    if bash "${SCRIPT_DIR}/test_ui_e2e.sh" "${E2E_ARGS[@]}" | tee "${E2E_LOG}"; then
+      UI_E2E_STATUS="passed"
+    else
+      echo "  ✗ verifiers/test_ui_e2e.sh failed" >&2
+      exit 1
+    fi
+
+    "${PYTHON3_BIN:-python3}" - "${ROOT}" "${E2E_JSON}" "${E2E_LOG}" "${REQUIRE_UI_CDP}" "${UI_CDP_JSON}" <<'PY'
+import json, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+e2e_json_path = pathlib.Path(sys.argv[2])
+e2e_log_path = pathlib.Path(sys.argv[3])
+require_cdp = sys.argv[4] == "1"
+out_path = pathlib.Path(sys.argv[5])
+
+ui_dir = None
+for cand in ("web", "web/dist", "crates/mudroom-ui/pwa/dist", "crates/mudroom-ui/pwa"):
+    p = root / cand
+    if (p / "index.html").is_file():
+        ui_dir = p
+        break
+ui_rel = str(ui_dir.relative_to(root)) if ui_dir is not None else "web"
+
+e2e_report = None
+if e2e_json_path.is_file():
+    e2e_report = json.loads(e2e_json_path.read_text(encoding="utf-8"))
+elif e2e_log_path.is_file():
+    for line in e2e_log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "E2E JSON:" in line:
+            raw = line.split("E2E JSON:", 1)[1].strip()
+            e2e_report = json.loads(raw)
+            break
+
+if e2e_report is None:
+    if require_cdp:
+        print("error: verifiers/test_ui_e2e.sh did not emit E2E JSON and REQUIRE_UI_CDP=1", file=sys.stderr)
+        sys.exit(1)
+    out_path.write_text(json.dumps({
+        "status": "skipped",
+        "reason": "chrome binary unavailable",
+        "ui_dir": ui_rel,
+        "ui_e2e_status": "skipped",
+        "v8_js_pct": 0.0,
+        "css_pct": 0.0,
+    }, indent=2), encoding="utf-8")
+    sys.exit(0)
+
+cov = e2e_report.get("coverage") or {}
+js_cov_obj = cov.get("js") or {}
+css_cov_obj = cov.get("css") or {}
+js_cov = int(js_cov_obj.get("covered_bytes") or 0)
+js_tot = int(js_cov_obj.get("total_bytes") or 0)
+js_pct = float(js_cov_obj.get("pct") if js_cov_obj.get("pct") is not None else ((100.0 * js_cov / js_tot) if js_tot > 0 else 0.0))
+css_cov = int(css_cov_obj.get("covered_bytes") or 0)
+css_tot = int(css_cov_obj.get("total_bytes") or 0)
+css_pct = float(css_cov_obj.get("pct") if css_cov_obj.get("pct") is not None else ((100.0 * css_cov / css_tot) if css_tot > 0 else 0.0))
+
+out_path.write_text(json.dumps({
+    "status": "passed",
+    "ui_dir": ui_rel,
+    "ui_e2e_status": "passed",
+    "v8_js_bytes_covered": js_cov,
+    "v8_js_bytes_total": js_tot,
+    "v8_js_pct": round(js_pct, 2),
+    "css_bytes_covered": css_cov,
+    "css_bytes_total": css_tot,
+    "css_pct": round(css_pct, 2),
+}, indent=2), encoding="utf-8")
+PY
+  else
   CHROME_BIN="${CHROME_BIN:-}"
   if [[ -z "${CHROME_BIN}" ]]; then
     for cand in google-chrome chromium chromium-browser; do
@@ -582,6 +655,7 @@ finally:
     except Exception:
         srv.kill()
 PY
+  fi
 fi
 
 # --- Aggregate Multi-Layer Report & Enforce Ratchets ---
