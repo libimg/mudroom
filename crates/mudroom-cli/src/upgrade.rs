@@ -866,9 +866,38 @@ fn validate_tar_entries(archive_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiBundleKind {
+    Web,
+    LegacyPwa,
+}
+
+impl UiBundleKind {
+    const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::LegacyPwa => "pwa",
+        }
+    }
+
+    const fn lkg_name(self) -> &'static str {
+        match self {
+            Self::Web => ".web.lkg",
+            Self::LegacyPwa => ".pwa.lkg",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Web => "Web UI",
+            Self::LegacyPwa => "PWA",
+        }
+    }
+}
+
 struct ExtractedArchive {
     bin_path: PathBuf,
-    pwa_dir: Option<PathBuf>,
+    ui_bundle: Option<(UiBundleKind, PathBuf)>,
 }
 
 fn extract_verified_archive(
@@ -936,66 +965,80 @@ fn extract_verified_archive(
         }
         ensure_executable(&canon)?;
 
-        let pwa_dir = find_extracted_pwa_dir(&root_dir, &extract_dir, &extract_canon)?;
+        let ui_bundle = find_extracted_ui_bundle(&root_dir, &extract_dir, &extract_canon)?;
         return Ok(ExtractedArchive {
             bin_path: canon,
-            pwa_dir,
+            ui_bundle,
         });
     }
 
     bail!("release archive did not contain a valid '{BIN_NAME}' binary")
 }
 
-fn find_extracted_pwa_dir(
+fn find_extracted_ui_bundle(
     root_dir: &Path,
     extract_dir: &Path,
     extract_canon: &Path,
-) -> Result<Option<PathBuf>> {
-    let pwa_candidates = [
-        root_dir.join("share/mudroom/pwa"),
-        extract_dir.join("share/mudroom/pwa"),
-        root_dir.join("pwa/dist"),
-        extract_dir.join("pwa/dist"),
+) -> Result<Option<(UiBundleKind, PathBuf)>> {
+    let candidates = [
+        (UiBundleKind::Web, root_dir.join("share/mudroom/web")),
+        (UiBundleKind::Web, extract_dir.join("share/mudroom/web")),
+        (UiBundleKind::Web, root_dir.join("web")),
+        (UiBundleKind::Web, extract_dir.join("web")),
+        (UiBundleKind::LegacyPwa, root_dir.join("share/mudroom/pwa")),
+        (
+            UiBundleKind::LegacyPwa,
+            extract_dir.join("share/mudroom/pwa"),
+        ),
+        (UiBundleKind::LegacyPwa, root_dir.join("pwa/dist")),
+        (UiBundleKind::LegacyPwa, extract_dir.join("pwa/dist")),
     ];
-    for pwa in pwa_candidates {
-        let Ok(meta) = fs::symlink_metadata(&pwa) else {
+    for (kind, path) in candidates {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         if meta.file_type().is_symlink() {
             bail!(
-                "refusing symlinked PWA directory in archive: '{}'",
-                pwa.display()
+                "refusing symlinked {} directory in archive: '{}'",
+                kind.label(),
+                path.display()
             );
         }
         if !meta.is_dir() {
             bail!(
-                "PWA bundle path in archive is not a directory: '{}'",
-                pwa.display()
+                "{} bundle path in archive is not a directory: '{}'",
+                kind.label(),
+                path.display()
             );
         }
-        let canon = fs::canonicalize(&pwa)?;
+        let canon = fs::canonicalize(&path)?;
         if !canon.starts_with(extract_canon) {
             bail!(
-                "extracted PWA directory escapes staging directory: '{}'",
-                pwa.display()
+                "extracted {} directory escapes staging directory: '{}'",
+                kind.label(),
+                path.display()
             );
         }
-        if !is_valid_pwa_bundle(&canon)? {
+        if !is_valid_ui_bundle(&canon, kind)? {
             bail!(
-                "PWA bundle directory in archive is incomplete or invalid: '{}'",
-                pwa.display()
+                "{} bundle directory in archive is incomplete or invalid: '{}'",
+                kind.label(),
+                path.display()
             );
         }
-        return Ok(Some(canon));
+        return Ok(Some((kind, canon)));
     }
     Ok(None)
 }
 
-fn is_valid_pwa_bundle(dir: &Path) -> Result<bool> {
-    let index = dir.join("index.html");
-    let wasm = dir.join("mudroom_ui_bg.wasm");
-    for req in [&index, &wasm] {
-        let Ok(meta) = fs::symlink_metadata(req) else {
+fn is_valid_ui_bundle(dir: &Path, kind: UiBundleKind) -> Result<bool> {
+    let required: [&Path; 2] = match kind {
+        UiBundleKind::Web => [Path::new("index.html"), Path::new("src/app.js")],
+        UiBundleKind::LegacyPwa => [Path::new("index.html"), Path::new("mudroom_ui_bg.wasm")],
+    };
+    for rel in required {
+        let full = dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&full) else {
             return Ok(false);
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1096,7 +1139,10 @@ fn stage_executable_in(dir: &Path, src: &Path) -> Result<NamedTempFile> {
     Ok(tmp)
 }
 
-fn pwa_paths_for_install_dir(install_dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+fn ui_bundle_paths_for_install_dir(
+    install_dir: &Path,
+    kind: UiBundleKind,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let canon_bin_dir = match fs::canonicalize(install_dir) {
         Ok(p) => p,
         Err(_) => {
@@ -1115,8 +1161,8 @@ fn pwa_paths_for_install_dir(install_dir: &Path) -> Result<(PathBuf, PathBuf, Pa
         .join("share/mudroom");
     Ok((
         share_dir.clone(),
-        share_dir.join("pwa"),
-        share_dir.join(".pwa.lkg"),
+        share_dir.join(kind.dir_name()),
+        share_dir.join(kind.lkg_name()),
     ))
 }
 
@@ -1127,7 +1173,7 @@ fn copy_dir_regular_files(src: &Path, dst: &Path) -> Result<()> {
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
-            bail!("refusing symlink inside PWA bundle '{}'", path.display());
+            bail!("refusing symlink inside UI bundle '{}'", path.display());
         }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
@@ -1139,7 +1185,7 @@ fn copy_dir_regular_files(src: &Path, dst: &Path) -> Result<()> {
             out_f.sync_all()?;
         } else {
             bail!(
-                "unsupported non-regular entry in PWA bundle '{}'",
+                "unsupported non-regular entry in UI bundle '{}'",
                 path.display()
             );
         }
@@ -1147,106 +1193,216 @@ fn copy_dir_regular_files(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_install_pwa_dir(src_pwa: &Path, install_dir: &Path) -> Result<PathBuf> {
-    if !is_valid_pwa_bundle(src_pwa)? {
-        bail!(
-            "PWA bundle directory is invalid or incomplete: '{}'",
-            src_pwa.display()
-        );
-    }
-    fs::create_dir_all(install_dir)
-        .with_context(|| format!("create install directory '{}'", install_dir.display()))?;
-    let (share_dir, target_pwa, lkg_pwa) = pwa_paths_for_install_dir(install_dir)?;
-    fs::create_dir_all(&share_dir)
-        .with_context(|| format!("create PWA share directory '{}'", share_dir.display()))?;
-    if let Ok(meta) = fs::symlink_metadata(&target_pwa)
-        && meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to overwrite symlinked PWA directory '{}'",
-            target_pwa.display()
-        );
-    }
-
-    let staged = tempfile::Builder::new()
-        .prefix(".pwa.tmp.")
-        .tempdir_in(&share_dir)
-        .with_context(|| format!("create staged PWA dir in '{}'", share_dir.display()))?;
-    let staged_root = staged.path().join("pwa");
-    copy_dir_regular_files(src_pwa, &staged_root)?;
-
-    let old_lkg = tempfile::Builder::new()
-        .prefix(".pwa.old_lkg.")
-        .tempdir_in(&share_dir)
-        .with_context(|| format!("create PWA backup dir in '{}'", share_dir.display()))?;
-    let old_lkg_saved = old_lkg.path().join("pwa");
-    let had_lkg = fs::symlink_metadata(&lkg_pwa).is_ok();
-    if had_lkg {
-        fs::rename(&lkg_pwa, &old_lkg_saved)
-            .with_context(|| format!("rotate previous PWA LKG '{}'", lkg_pwa.display()))?;
-    }
-
-    let had_target = fs::symlink_metadata(&target_pwa).is_ok();
-    if had_target && let Err(err) = fs::rename(&target_pwa, &lkg_pwa) {
-        if had_lkg {
-            let _ = fs::rename(&old_lkg_saved, &lkg_pwa);
+fn collect_sorted_bundle_files(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            bail!("refusing symlink inside UI bundle '{}'", path.display());
         }
-        return Err(err).with_context(|| format!("backup PWA dir '{}'", target_pwa.display()));
-    }
-
-    if let Err(err) = fs::rename(&staged_root, &target_pwa) {
-        if had_target {
-            let _ = fs::rename(&lkg_pwa, &target_pwa);
+        if meta.is_dir() {
+            collect_sorted_bundle_files(root, &path, out)?;
+        } else if meta.is_file() {
+            out.push(path);
         }
-        if had_lkg {
-            let _ = fs::rename(&old_lkg_saved, &lkg_pwa);
-        }
-        return Err(err).with_context(|| format!("install PWA dir '{}'", target_pwa.display()));
     }
-
-    Ok(target_pwa)
+    let _ = root;
+    Ok(())
 }
 
-fn rollback_pwa_dir(install_dir: &Path) -> Result<()> {
-    let (share_dir, target_pwa, lkg_pwa) = pwa_paths_for_install_dir(install_dir)?;
-    let Ok(meta) = fs::symlink_metadata(&lkg_pwa) else {
-        return Ok(());
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() || !is_valid_pwa_bundle(&lkg_pwa)? {
+fn stage_web_bundle_with_cache_hash(src_web: &Path, dst_web: &Path) -> Result<()> {
+    copy_dir_regular_files(src_web, dst_web)?;
+    let sw_path = dst_web.join("sw.js");
+    if !sw_path.is_file() {
         return Ok(());
     }
-    if let Ok(target_meta) = fs::symlink_metadata(&target_pwa)
-        && target_meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to overwrite symlinked PWA directory '{}'",
-            target_pwa.display()
-        );
+    let mut files = Vec::new();
+    collect_sorted_bundle_files(dst_web, dst_web, &mut files)?;
+    let mut hasher = Sha256::new();
+    for fp in files {
+        let rel = fp.strip_prefix(dst_web).unwrap_or(&fp);
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        let bytes = fs::read(&fp)?;
+        hasher.update(&bytes);
     }
-    let staged = tempfile::Builder::new()
-        .prefix(".pwa.rb.")
-        .tempdir_in(&share_dir)
-        .with_context(|| format!("create PWA rollback dir in '{}'", share_dir.display()))?;
-    let staged_root = staged.path().join("pwa");
-    copy_dir_regular_files(&lkg_pwa, &staged_root)?;
-
-    let old_target = staged.path().join("prev_pwa");
-    let had_target = fs::symlink_metadata(&target_pwa).is_ok();
-    if had_target {
-        fs::rename(&target_pwa, &old_target)
-            .with_context(|| format!("stage existing PWA dir '{}'", target_pwa.display()))?;
-    }
-    if let Err(err) = fs::rename(&staged_root, &target_pwa) {
-        if had_target {
-            let _ = fs::rename(&old_target, &target_pwa);
-        }
-        return Err(err)
-            .with_context(|| format!("restore PWA dir '{}' from LKG", target_pwa.display()));
+    let digest_hex: String = hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sw_raw = fs::read_to_string(&sw_path)?;
+    let marker = "mudroom-web-shell-";
+    if let Some(start) = sw_raw.find(marker) {
+        let after = start + marker.len();
+        let end = sw_raw[after..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .map_or(sw_raw.len(), |i| after + i);
+        let mut updated = String::with_capacity(sw_raw.len() + 16);
+        updated.push_str(&sw_raw[..after]);
+        updated.push_str(&digest_hex);
+        updated.push_str(&sw_raw[end..]);
+        fs::write(&sw_path, updated)?;
     }
     Ok(())
 }
 
-fn rollback_binary_after_pwa_failure(
+fn atomic_install_ui_bundle(
+    src_bundle: &Path,
+    install_dir: &Path,
+    kind: UiBundleKind,
+) -> Result<PathBuf> {
+    if !is_valid_ui_bundle(src_bundle, kind)? {
+        bail!(
+            "{} bundle directory is invalid or incomplete: '{}'",
+            kind.label(),
+            src_bundle.display()
+        );
+    }
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("create install directory '{}'", install_dir.display()))?;
+    let (share_dir, target_dir, lkg_dir) = ui_bundle_paths_for_install_dir(install_dir, kind)?;
+    fs::create_dir_all(&share_dir).with_context(|| {
+        format!(
+            "create {} share directory '{}'",
+            kind.label(),
+            share_dir.display()
+        )
+    })?;
+    if let Ok(meta) = fs::symlink_metadata(&target_dir)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to overwrite symlinked {} directory '{}'",
+            kind.label(),
+            target_dir.display()
+        );
+    }
+
+    let staged = tempfile::Builder::new()
+        .prefix(&format!(".{}.tmp.", kind.dir_name()))
+        .tempdir_in(&share_dir)
+        .with_context(|| {
+            format!(
+                "create staged {} dir in '{}'",
+                kind.label(),
+                share_dir.display()
+            )
+        })?;
+    let staged_root = staged.path().join(kind.dir_name());
+    copy_dir_regular_files(src_bundle, &staged_root)?;
+
+    let old_lkg = tempfile::Builder::new()
+        .prefix(&format!(".{}.old_lkg.", kind.dir_name()))
+        .tempdir_in(&share_dir)
+        .with_context(|| {
+            format!(
+                "create {} backup dir in '{}'",
+                kind.label(),
+                share_dir.display()
+            )
+        })?;
+    let old_lkg_saved = old_lkg.path().join(kind.dir_name());
+    let had_lkg = fs::symlink_metadata(&lkg_dir).is_ok();
+    if had_lkg {
+        fs::rename(&lkg_dir, &old_lkg_saved).with_context(|| {
+            format!(
+                "rotate previous {} LKG '{}'",
+                kind.label(),
+                lkg_dir.display()
+            )
+        })?;
+    }
+
+    let had_target = fs::symlink_metadata(&target_dir).is_ok();
+    if had_target && let Err(err) = fs::rename(&target_dir, &lkg_dir) {
+        if had_lkg {
+            let _ = fs::rename(&old_lkg_saved, &lkg_dir);
+        }
+        return Err(err)
+            .with_context(|| format!("backup {} dir '{}'", kind.label(), target_dir.display()));
+    }
+
+    if let Err(err) = fs::rename(&staged_root, &target_dir) {
+        if had_target {
+            let _ = fs::rename(&lkg_dir, &target_dir);
+        }
+        if had_lkg {
+            let _ = fs::rename(&old_lkg_saved, &lkg_dir);
+        }
+        return Err(err)
+            .with_context(|| format!("install {} dir '{}'", kind.label(), target_dir.display()));
+    }
+
+    Ok(target_dir)
+}
+
+fn rollback_ui_bundle_kind(install_dir: &Path, kind: UiBundleKind) -> Result<()> {
+    let (share_dir, target_dir, lkg_dir) = ui_bundle_paths_for_install_dir(install_dir, kind)?;
+    let Ok(meta) = fs::symlink_metadata(&lkg_dir) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || !is_valid_ui_bundle(&lkg_dir, kind)? {
+        return Ok(());
+    }
+    if let Ok(target_meta) = fs::symlink_metadata(&target_dir)
+        && target_meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to overwrite symlinked {} directory '{}'",
+            kind.label(),
+            target_dir.display()
+        );
+    }
+    let staged = tempfile::Builder::new()
+        .prefix(&format!(".{}.rb.", kind.dir_name()))
+        .tempdir_in(&share_dir)
+        .with_context(|| {
+            format!(
+                "create {} rollback dir in '{}'",
+                kind.label(),
+                share_dir.display()
+            )
+        })?;
+    let staged_root = staged.path().join(kind.dir_name());
+    copy_dir_regular_files(&lkg_dir, &staged_root)?;
+
+    let old_target = staged.path().join("prev_bundle");
+    let had_target = fs::symlink_metadata(&target_dir).is_ok();
+    if had_target {
+        fs::rename(&target_dir, &old_target).with_context(|| {
+            format!(
+                "stage existing {} dir '{}'",
+                kind.label(),
+                target_dir.display()
+            )
+        })?;
+    }
+    if let Err(err) = fs::rename(&staged_root, &target_dir) {
+        if had_target {
+            let _ = fs::rename(&old_target, &target_dir);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "restore {} dir '{}' from LKG",
+                kind.label(),
+                target_dir.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn rollback_ui_bundles(install_dir: &Path) -> Result<()> {
+    rollback_ui_bundle_kind(install_dir, UiBundleKind::Web)?;
+    rollback_ui_bundle_kind(install_dir, UiBundleKind::LegacyPwa)?;
+    Ok(())
+}
+
+fn rollback_binary_after_bundle_failure(
     had_prior_bin: bool,
     installed_bin: &Path,
     lkg_bin: &Path,
@@ -1289,7 +1445,16 @@ fn has_wasm_pwa_toolchain() -> bool {
         })
 }
 
-fn install_head_pwa_bundle(src_dir: &Path, install_dir: &Path, json: bool) -> Result<()> {
+fn install_head_ui_bundle(src_dir: &Path, install_dir: &Path, json: bool) -> Result<()> {
+    let web_src = src_dir.join("web");
+    if web_src.is_dir() && is_valid_ui_bundle(&web_src, UiBundleKind::Web)? {
+        let tmp_web = TempDir::new().context("create temp web UI staging dir")?;
+        let staged_web = tmp_web.path().join("web");
+        stage_web_bundle_with_cache_hash(&web_src, &staged_web)?;
+        atomic_install_ui_bundle(&staged_web, install_dir, UiBundleKind::Web)?;
+        return Ok(());
+    }
+
     let dist_cand = src_dir.join("crates/mudroom-ui/pwa/dist");
     let build_script = src_dir.join("crates/mudroom-ui/pwa/build-wasm.sh");
     if build_script.is_file() && has_wasm_pwa_toolchain() {
@@ -1301,8 +1466,11 @@ fn install_head_pwa_bundle(src_dir: &Path, install_dir: &Path, json: bool) -> Re
             .stdin(Stdio::null())
             .output();
         match build_out {
-            Ok(out) if out.status.success() && is_valid_pwa_bundle(tmp_pwa.path())? => {
-                atomic_install_pwa_dir(tmp_pwa.path(), install_dir)?;
+            Ok(out)
+                if out.status.success()
+                    && is_valid_ui_bundle(tmp_pwa.path(), UiBundleKind::LegacyPwa)? =>
+            {
+                atomic_install_ui_bundle(tmp_pwa.path(), install_dir, UiBundleKind::LegacyPwa)?;
             }
             Ok(out) => {
                 if !json {
@@ -1322,8 +1490,8 @@ fn install_head_pwa_bundle(src_dir: &Path, install_dir: &Path, json: bool) -> Re
         }
         return Ok(());
     }
-    if dist_cand.is_dir() && is_valid_pwa_bundle(&dist_cand)? {
-        atomic_install_pwa_dir(&dist_cand, install_dir)?;
+    if dist_cand.is_dir() && is_valid_ui_bundle(&dist_cand, UiBundleKind::LegacyPwa)? {
+        atomic_install_ui_bundle(&dist_cand, install_dir, UiBundleKind::LegacyPwa)?;
     }
     Ok(())
 }
@@ -1475,7 +1643,7 @@ fn run_rollback(
                 target_bin.display()
             )
         })?;
-    rollback_pwa_dir(install_dir)?;
+    rollback_ui_bundles(install_dir)?;
 
     let next_receipt = InstallReceipt {
         schema_version: INSTALL_RECEIPT_SCHEMA_VERSION,
@@ -1690,10 +1858,10 @@ fn run_upgrade_release(
             return Err(err);
         }
     };
-    if let Some(ref pwa_src) = extracted.pwa_dir {
-        sp.set_message("Installing mudroom PWA bundle...");
-        if let Err(err) = atomic_install_pwa_dir(pwa_src, install_dir) {
-            rollback_binary_after_pwa_failure(
+    if let Some((kind, ref bundle_src)) = extracted.ui_bundle {
+        sp.set_message(format!("Installing mudroom {} bundle...", kind.label()));
+        if let Err(err) = atomic_install_ui_bundle(bundle_src, install_dir, kind) {
+            rollback_binary_after_bundle_failure(
                 had_prior_bin,
                 &installed_bin,
                 &lkg_path,
@@ -2086,8 +2254,8 @@ fn run_upgrade_head(
             return Err(err);
         }
     };
-    if let Err(err) = install_head_pwa_bundle(&src_dir, install_dir, json) {
-        rollback_binary_after_pwa_failure(had_prior_bin, &installed_bin, &lkg_path, install_dir);
+    if let Err(err) = install_head_ui_bundle(&src_dir, install_dir, json) {
+        rollback_binary_after_bundle_failure(had_prior_bin, &installed_bin, &lkg_path, install_dir);
         sp.finish_clear();
         return Err(err);
     }
@@ -2251,28 +2419,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn extract_and_atomic_install_and_rollback_pwa_bundle() {
+    fn extract_and_atomic_install_and_rollback_web_bundle() {
         let tmp = TempDir::new().unwrap();
         let target = current_target_triple().unwrap();
         let tag = "v0.2.0";
         let pkg_name = format!("mud-{tag}-{target}");
         let pkg_root = tmp.path().join("pkg").join(&pkg_name);
         fs::create_dir_all(pkg_root.join("bin")).unwrap();
-        fs::create_dir_all(pkg_root.join("share/mudroom/pwa")).unwrap();
+        fs::create_dir_all(pkg_root.join("share/mudroom/web/src")).unwrap();
         fs::write(pkg_root.join("bin/mud"), "#!/bin/sh\necho 'mud 0.2.0'\n").unwrap();
         fs::write(
-            pkg_root.join("share/mudroom/pwa/index.html"),
+            pkg_root.join("share/mudroom/web/index.html"),
             "<html>v2</html>",
         )
         .unwrap();
         fs::write(
-            pkg_root.join("share/mudroom/pwa/mudroom_ui_bg.wasm"),
-            b"\0asm\x01\0\0\0",
+            pkg_root.join("share/mudroom/web/src/app.js"),
+            "export const v = 2;\n",
         )
         .unwrap();
         fs::write(
-            pkg_root.join("share/mudroom/pwa/sw.js"),
-            "const CACHE_NAME = 'mudroom-ui-shell-0123456789abcdef';",
+            pkg_root.join("share/mudroom/web/sw.js"),
+            "const CACHE_NAME = 'mudroom-web-shell-0123456789abcdef';",
         )
         .unwrap();
 
@@ -2289,51 +2457,53 @@ mod tests {
 
         let prefix = tmp.path().join("prefix");
         let install_dir = prefix.join("bin");
-        let existing_pwa = prefix.join("share/mudroom/pwa");
+        let existing_web = prefix.join("share/mudroom/web");
         fs::create_dir_all(&install_dir).unwrap();
-        fs::create_dir_all(&existing_pwa).unwrap();
-        fs::write(existing_pwa.join("index.html"), "<html>v1</html>").unwrap();
-        fs::write(existing_pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::create_dir_all(existing_web.join("src")).unwrap();
+        fs::write(existing_web.join("index.html"), "<html>v1</html>").unwrap();
+        fs::write(existing_web.join("src/app.js"), "export const v = 1;\n").unwrap();
 
         let stage = TempDir::new().unwrap();
         let extracted = extract_verified_archive(&archive, stage.path(), tag, target).unwrap();
-        let pwa_src = extracted.pwa_dir.expect("archive must include pwa_dir");
+        let (kind, web_src) = extracted.ui_bundle.expect("archive must include ui_bundle");
+        assert_eq!(kind, UiBundleKind::Web);
         atomic_install_binary(&extracted.bin_path, &install_dir).unwrap();
-        let installed_pwa = atomic_install_pwa_dir(&pwa_src, &install_dir).unwrap();
+        let installed_web = atomic_install_ui_bundle(&web_src, &install_dir, kind).unwrap();
         assert_eq!(
-            fs::read_to_string(installed_pwa.join("index.html")).unwrap(),
+            fs::read_to_string(installed_web.join("index.html")).unwrap(),
             "<html>v2</html>"
         );
         assert_eq!(
-            fs::read_to_string(prefix.join("share/mudroom/.pwa.lkg/index.html")).unwrap(),
+            fs::read_to_string(prefix.join("share/mudroom/.web.lkg/index.html")).unwrap(),
             "<html>v1</html>"
         );
 
-        rollback_pwa_dir(&install_dir).unwrap();
+        rollback_ui_bundles(&install_dir).unwrap();
         assert_eq!(
-            fs::read_to_string(installed_pwa.join("index.html")).unwrap(),
+            fs::read_to_string(installed_web.join("index.html")).unwrap(),
             "<html>v1</html>"
         );
 
-        // Symlink inside PWA bundle must fail closed.
-        let evil_pwa = tmp.path().join("evil-pwa");
-        fs::create_dir_all(&evil_pwa).unwrap();
-        fs::write(evil_pwa.join("index.html"), "ok").unwrap();
-        fs::write(evil_pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", evil_pwa.join("leak.txt")).unwrap();
-        let err = atomic_install_pwa_dir(&evil_pwa, &install_dir).unwrap_err();
+        // Symlink inside Web UI bundle must fail closed.
+        let evil_web = tmp.path().join("evil-web");
+        fs::create_dir_all(evil_web.join("src")).unwrap();
+        fs::write(evil_web.join("index.html"), "ok").unwrap();
+        fs::write(evil_web.join("src/app.js"), "export {};\n").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", evil_web.join("leak.txt")).unwrap();
+        let err = atomic_install_ui_bundle(&evil_web, &install_dir, UiBundleKind::Web).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
 
-        // Symlinked install_dir resolves to canonical prefix's share/mudroom/pwa (P1.3).
+        // Symlinked install_dir resolves to canonical prefix's share/mudroom/web (P1.3).
         let bin_symlink = tmp.path().join("bin_link");
         std::os::unix::fs::symlink(&install_dir, &bin_symlink).unwrap();
-        let (_share, sym_pwa, _) = pwa_paths_for_install_dir(&bin_symlink).unwrap();
+        let (_share, sym_web, _) =
+            ui_bundle_paths_for_install_dir(&bin_symlink, UiBundleKind::Web).unwrap();
         assert_eq!(
-            sym_pwa,
-            fs::canonicalize(&prefix).unwrap().join("share/mudroom/pwa")
+            sym_web,
+            fs::canonicalize(&prefix).unwrap().join("share/mudroom/web")
         );
 
-        // Failed PWA install rolls back binary to LKG (P1.2).
+        // Failed bundle install rolls back binary to LKG (P1.2).
         fs::write(install_dir.join("mud"), "#!/bin/sh\necho 'mud 0.1.0'\n").unwrap();
         let had_prior = true;
         let (inst_bin, lkg_bin) = atomic_install_binary(&extracted.bin_path, &install_dir).unwrap();
@@ -2341,12 +2511,30 @@ mod tests {
             fs::read_to_string(&inst_bin).unwrap(),
             "#!/bin/sh\necho 'mud 0.2.0'\n"
         );
-        let pwa_err = atomic_install_pwa_dir(&evil_pwa, &install_dir);
-        assert!(pwa_err.is_err());
-        rollback_binary_after_pwa_failure(had_prior, &inst_bin, &lkg_bin, &install_dir);
+        let bundle_err = atomic_install_ui_bundle(&evil_web, &install_dir, UiBundleKind::Web);
+        assert!(bundle_err.is_err());
+        rollback_binary_after_bundle_failure(had_prior, &inst_bin, &lkg_bin, &install_dir);
         assert_eq!(
             fs::read_to_string(&inst_bin).unwrap(),
             "#!/bin/sh\necho 'mud 0.1.0'\n"
+        );
+
+        // --head helper stamps deterministic cache hash into share/mudroom/web/sw.js.
+        let src_repo = tmp.path().join("src_repo");
+        fs::create_dir_all(src_repo.join("web/src")).unwrap();
+        fs::write(src_repo.join("web/index.html"), "<html>head</html>").unwrap();
+        fs::write(src_repo.join("web/src/app.js"), "export const h = 1;\n").unwrap();
+        fs::write(
+            src_repo.join("web/sw.js"),
+            "const CACHE_NAME = 'mudroom-web-shell-dev';\n",
+        )
+        .unwrap();
+        install_head_ui_bundle(&src_repo, &install_dir, true).unwrap();
+        let sw_installed = fs::read_to_string(installed_web.join("sw.js")).unwrap();
+        assert!(
+            sw_installed.contains("mudroom-web-shell-")
+                && !sw_installed.contains("mudroom-web-shell-dev"),
+            "expected hashed cache name in {sw_installed}"
         );
     }
 }

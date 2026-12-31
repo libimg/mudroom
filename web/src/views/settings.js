@@ -1,0 +1,154 @@
+// @ts-check
+import { el, toast } from '../dom.js';
+
+/**
+ * Render the Settings View:
+ * - Live TOML [io]/[library]/[watch]/[cloud]/[nas] config editor (secret-free env fields)
+ * - Settings -> Library lifecycle (mirror / migrate / merge / split)
+ * - Dark/Light theme + theme-color-meta sync
+ * - Keyboard Shortcuts reference
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshAll: () => Promise<void>,
+ *   rerender: () => void,
+ * }} ctx
+ * @returns {HTMLElement}
+ */
+export function renderSettingsView(ctx) {
+  const { store, bridge, refreshAll, rerender } = ctx;
+  const s = store.settings || { config_path: null, source: 'defaults', config: {} };
+  const initialConfigJson = s.config ? JSON.stringify(s.config, null, 2) : (s.toml || '{}');
+
+  const tomlArea = /** @type {HTMLTextAreaElement} */ (
+    el('textarea', {
+      value: initialConfigJson,
+      style: { minHeight: '240px' },
+      'data-testid': 'settings-toml-editor',
+    })
+  );
+  const pathIn = /** @type {HTMLInputElement} */ (
+    el('input', { type: 'text', value: s.config_path || '', placeholder: 'Optional config.toml save path', 'data-testid': 'settings-path-input' })
+  );
+  const configStatus = el('div', { class: 'muted mono', 'data-testid': 'settings-status' }, `Source: ${s.source || 'defaults'}${s.config_path ? ` (${s.config_path})` : ''}`);
+
+  // Settings -> Library lifecycle inputs
+  const migTarget = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: '/path/to/export.sqlite', 'data-testid': 'lib-migrate-target' }));
+  const migTo = /** @type {HTMLSelectElement} */ (
+    el('select', { 'data-testid': 'lib-migrate-to' }, el('option', { value: 'sqlite' }, 'SQLite'), el('option', { value: 'in_place' }, 'In-Place'))
+  );
+  const splitQuery = /** @type {HTMLInputElement} */ (el('input', { type: 'text', value: 'rating:>=3', placeholder: 'SEARCH_DSL query', 'data-testid': 'lib-split-query' }));
+  const splitOut = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: '/path/to/travel_slice', 'data-testid': 'lib-split-out' }));
+  const mergeOther = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: '/path/to/other_library.sqlite', 'data-testid': 'lib-merge-other' }));
+  const libOpOut = el('div', { class: 'muted mono', 'data-testid': 'lib-lifecycle-result' });
+
+  const shortcuts = [
+    ['\u2190 / \u2192 / \u2191 / \u2193', 'Navigate grid or filmstrip frames'],
+    ['P / U / X', 'Pick / Unflag / Reject (auto-advances in I/O -> Cull)'],
+    ['0 \u2013 5', 'Set star rating 0..5'],
+    ['6 \u2013 9', 'Set Red / Yellow / Green / Blue color label'],
+    ['G / Space / C', 'Switch Grid / Loupe / 2-Up Compare'],
+    ['\\ / J / R / F', 'Before|After / Clipping / Crop grid / Face boxes'],
+    ['Q/W/E/C/H/S/A/V + Drag', 'Speed-Edit Exposure, Temp, Tint, Contrast, Highlights, Shadows, Clarity, Vibrance'],
+  ];
+
+  return el(
+    'div',
+    { class: 'col', 'data-testid': 'view-settings' },
+    el(
+      'div',
+      { class: 'grid-2' },
+      el(
+        'div',
+        { class: 'card col' },
+        el(
+          'div',
+          { class: 'card-title' },
+          el('span', null, 'Configuration (.mudroom.toml · Secret-Free Env Bindings Only)'),
+          el(
+            'div',
+            { class: 'row' },
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm',
+              'data-testid': 'settings-theme-btn',
+              onClick: () => store.setTheme(store.theme === 'dark' ? 'light' : 'dark'),
+            }, `Theme: ${store.theme === 'dark' ? 'Darkroom' : 'Light'}`)
+          )
+        ),
+        configStatus,
+        el('label', { class: 'field' }, 'Config File Path (optional)', pathIn),
+        el('label', { class: 'field' }, 'MudroomConfig JSON ([io], [library], [watch], [cloud], [nas])', tomlArea),
+        el(
+          'div',
+          { class: 'row' },
+          el('button', {
+            type: 'button',
+            class: 'btn btn-primary',
+            'data-testid': 'settings-save-btn',
+            onClick: async () => {
+              try {
+                const parsedCfg = JSON.parse(tomlArea.value || '{}');
+                const res = await bridge.settingsSave({
+                  config: parsedCfg,
+                  config_path: pathIn.value.trim() || undefined,
+                });
+                store.settings = { ...store.settings, ...res };
+                tomlArea.value = JSON.stringify(res.config || parsedCfg, null, 2);
+                configStatus.textContent = `Saved=${Boolean(res.saved)} (${res.config_path || 'in-memory'})`;
+                rerender();
+                toast('Settings validated & saved', 'ok');
+              } catch (err) {
+                configStatus.textContent = `Error: ${/** @type {Error} */ (err).message}`;
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          }, 'Validate & Save Config'),
+          el('button', {
+            type: 'button',
+            class: 'btn',
+            onClick: async () => {
+              store.settings = await bridge.settingsGet();
+              rerender();
+            },
+          }, 'Reload')
+        )
+      ),
+      el(
+        'div',
+        { class: 'card col' },
+        el('div', { class: 'card-title' }, 'Settings \u2192 Library Migrate & Prefix Rebind'),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Migrate Mode', migTo), el('label', { class: 'field' }, 'Migrate Target Path', migTarget)),
+        el('div', { class: 'row' },
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-dry-btn', onClick: async () => {
+            try {
+              const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: true });
+              libOpOut.textContent = JSON.stringify(r);
+              toast('Migrate dry-run ready', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          } }, 'Migrate Dry-Run'),
+          el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'lib-migrate-apply-btn', onClick: async () => {
+            try {
+              const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: false });
+              libOpOut.textContent = JSON.stringify(r);
+              await refreshAll();
+              toast('Library migrated', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          } }, 'Apply Migrate')
+        ),
+        libOpOut
+      )
+    ),
+    el(
+      'div',
+      { class: 'card col' },
+      el('div', { class: 'card-title' }, 'Keyboard Shortcuts Reference'),
+      el(
+        'table',
+        { class: 'data-table' },
+        el('thead', null, el('tr', null, el('th', null, 'Shortcut'), el('th', null, 'Action'))),
+        el('tbody', null, ...shortcuts.map(([k, desc]) => el('tr', null, el('td', { class: 'mono' }, k), el('td', null, desc))))
+      )
+    )
+  );
+}

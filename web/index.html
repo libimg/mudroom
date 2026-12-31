@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Mudroom</title>
+  <meta id="theme-color-meta" name="theme-color" content="#0d1117">
+  <meta name="application-name" content="Mudroom">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Mudroom">
+  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="icon" href="./favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <header id="app-header" class="app-header" role="banner">
+      <div class="brand-group">
+        <img src="./icon.svg" width="22" height="22" alt="Mudroom" class="brand-icon">
+        <span class="brand-name">Mudroom</span>
+        <span id="library-pill" class="badge badge-muted">No Library</span>
+      </div>
+      <nav id="primary-nav" class="primary-nav" aria-label="Workspace views"></nav>
+      <div class="header-actions">
+        <span id="sse-indicator" class="badge badge-muted" title="Server event stream status">SSE</span>
+        <button id="theme-toggle-btn" type="button" class="btn btn-ghost btn-sm" title="Toggle Dark/Light theme">Theme</button>
+      </div>
+    </header>
+
+    <main id="app-main" class="app-main" role="main"></main>
+
+    <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation"></nav>
+
+    <div id="install-bar" class="install-bar" hidden>
+      <span>Install Mudroom as a standalone app</span>
+      <div class="install-bar-actions">
+        <button id="install-btn" type="button" class="btn btn-primary btn-sm">Install App</button>
+        <button id="install-dismiss" type="button" class="btn btn-ghost btn-sm" aria-label="Dismiss install prompt">&times;</button>
+      </div>
+    </div>
+  </div>
+
+  <form id="auth-overlay" class="auth-overlay" hidden>
+    <div class="auth-card">
+      <h2 class="auth-title">Mudroom Remote Auth</h2>
+      <p class="auth-sub">Enter the server bearer token from <code>--auth-token-env</code>.</p>
+      <input id="auth-token-input" type="password" autocomplete="current-password" placeholder="Bearer token" required>
+      <div id="auth-error" class="auth-error" role="alert"></div>
+      <button id="auth-submit" type="submit" class="btn btn-primary">Unlock Session</button>
+    </div>
+  </form>
+
+  <div id="modal-root" class="modal-root" hidden></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script>
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {});
+    }
+    let deferredInstallPrompt = null;
+    let dismissedInstall = false;
+    const installBar = document.getElementById('install-bar');
+    const installBtn = document.getElementById('install-btn');
+    const installDismiss = document.getElementById('install-dismiss');
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      if (!dismissedInstall && installBar) {
+        installBar.hidden = false;
+      }
+    });
+    if (installBtn) {
+      installBtn.addEventListener('click', async () => {
+        if (!deferredInstallPrompt) return;
+        deferredInstallPrompt.prompt();
+        await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        if (installBar) installBar.hidden = true;
+      });
+    }
+    if (installDismiss) {
+      installDismiss.addEventListener('click', () => {
+        dismissedInstall = true;
+        if (installBar) installBar.hidden = true;
+      });
+    }
+    window.addEventListener('appinstalled', () => {
+      deferredInstallPrompt = null;
+      if (installBar) installBar.hidden = true;
+    });
+  </script>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

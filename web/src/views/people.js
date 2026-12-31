@@ -1,0 +1,313 @@
+// @ts-check
+import { el, toast } from '../dom.js';
+import { renderLoupeDetailView } from '../loupe.js';
+
+let addFaceMode = false;
+/** @type {string | null} */
+let selectedPersonId = null;
+/** @type {Record<string, any[]>} */
+const localRegions = {};
+
+/**
+ * Render the People View:
+ * - Named People Grid + Unnamed Clusters Strip
+ * - Rename, Merge, Split, Dismiss actions
+ * - Shared LoupeDetailView with RegionRect overlay + Add Face drag
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshPeople: () => Promise<void>,
+ *   refreshCatalog: () => Promise<void>,
+ *   rerender: () => void,
+ * }} ctx
+ * @returns {HTMLElement}
+ */
+export function renderPeopleView(ctx) {
+  const { store, bridge, refreshPeople, refreshCatalog, rerender } = ctx;
+  const overview = store.peopleOverview || { people: [], clusters: [] };
+  const people = overview.people || [];
+  const clusters = (overview.clusters || []).filter((/** @type {any} */ c) => !c.hidden);
+
+  const assets = store.assets || [];
+  const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
+  if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
+  const activeDetail = active ? store.assetDetails[active.asset_id] : null;
+  const serverRegions = activeDetail?.face_regions || active?.face_regions || [];
+  const faceRegions = serverRegions.length ? serverRegions : (active ? (localRegions[active.asset_id] || []) : []);
+
+  const mergeSrc = /** @type {HTMLSelectElement} */ (
+    el('select', { 'data-testid': 'people-merge-src' }, ...people.map((p) => el('option', { value: p.person.id }, `${p.person.display_name} (${p.person.id})`)))
+  );
+  const mergeDst = /** @type {HTMLSelectElement} */ (
+    el('select', { 'data-testid': 'people-merge-dst' }, ...people.map((p) => el('option', { value: p.person.id }, `${p.person.display_name} (${p.person.id})`)))
+  );
+
+  const peopleCards = people.map((p) => {
+    const pid = p.person.id;
+    const renameIn = /** @type {HTMLInputElement} */ (
+      el('input', { type: 'text', value: p.person.display_name, 'data-testid': `person-name-input-${pid}` })
+    );
+    return el(
+      'div',
+      {
+        class: `card col ${selectedPersonId === pid ? 'selected' : ''}`,
+        'data-testid': `person-card-${pid}`,
+        onClick: () => {
+          selectedPersonId = pid;
+        },
+      },
+      el(
+        'div',
+        { class: 'row-between' },
+        el('strong', null, p.person.display_name),
+        el('span', { class: 'badge badge-accent' }, `${p.asset_count} photos · ${p.region_count} faces`)
+      ),
+      el(
+        'div',
+        { class: 'row' },
+        el('div', { style: { flex: '1 1 120px' } }, renameIn),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm',
+            'data-testid': `person-rename-btn-${pid}`,
+            onClick: async () => {
+              try {
+                const res = await bridge.peopleRegion({
+                  asset_id: active?.asset_id || '',
+                  region_id: `rename-${pid}`,
+                  rect: { x: 0.4, y: 0.4, w: 0.2, h: 0.2 },
+                  person_id: pid,
+                  display_name: renameIn.value.trim(),
+                });
+                store.peopleOverview = res.overview || store.peopleOverview;
+                await refreshCatalog();
+                toast('Person renamed', 'ok');
+              } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+            },
+          },
+          'Rename'
+        )
+      )
+    );
+  });
+
+  const clusterCards = clusters.map((c) => {
+    const cid = c.cluster_id;
+    const nameIn = /** @type {HTMLInputElement} */ (
+      el('input', { type: 'text', placeholder: 'Name this person...', 'data-testid': `cluster-name-input-${cid}` })
+    );
+    return el(
+      'div',
+      { class: 'card col', 'data-testid': `cluster-card-${cid}` },
+      el(
+        'div',
+        { class: 'row-between' },
+        el('strong', { class: 'mono' }, cid),
+        el('span', { class: 'badge badge-warn' }, `${c.region_count} faces`)
+      ),
+      el(
+        'div',
+        { class: 'row' },
+        el('div', { style: { flex: '1 1 140px' } }, nameIn),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm btn-primary',
+            'data-testid': `cluster-name-btn-${cid}`,
+            onClick: async () => {
+              try {
+                const res = await bridge.peopleRename({
+                  cluster_id: cid,
+                  person_id: `p-${String(cid).replace(/[^a-zA-Z0-9_-]/g, '')}`,
+                  display_name: nameIn.value.trim(),
+                });
+                store.peopleOverview = res.overview || store.peopleOverview;
+                await refreshCatalog();
+                toast('Cluster named', 'ok');
+              } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+            },
+          },
+          'Name'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm btn-danger',
+            'data-testid': `cluster-dismiss-btn-${cid}`,
+            onClick: async () => {
+              try {
+                const res = await bridge.peopleDismiss({ cluster_id: cid });
+                store.peopleOverview = res.overview || store.peopleOverview;
+                rerender();
+                toast('Cluster dismissed', 'ok');
+              } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+            },
+          },
+          'Dismiss'
+        )
+      )
+    );
+  });
+
+  const splitNameIn = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Split to new person name...', 'data-testid': 'people-split-name' }));
+  const assignPersonIn = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Person ID (optional for + Add Face)', 'data-testid': 'people-region-person-id' }));
+
+  const loupeSection = active
+    ? el(
+        'div',
+        { class: 'card col' },
+        el(
+          'div',
+          { class: 'row-between' },
+          el('strong', null, `Face Regions Inspector: ${active.primary_filename || active.short_id}`),
+          el(
+            'div',
+            { class: 'row' },
+            el('div', { style: { width: '180px' } }, assignPersonIn),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: `btn btn-sm ${addFaceMode ? 'btn-active' : ''}`,
+                'data-testid': 'people-add-face-toggle',
+                onClick: () => {
+                  addFaceMode = !addFaceMode;
+                  rerender();
+                },
+              },
+              addFaceMode ? 'Cancel Draw' : '+ Add Face Box'
+            )
+          )
+        ),
+        renderLoupeDetailView({
+          asset: active,
+          bridge,
+          showFaces: true,
+          addFaceMode,
+          faceRegions,
+          onConfirmRegion: async (reg) => {
+            try {
+              const pid = reg.subject?.Named || assignPersonIn.value.trim() || people[0]?.person?.id;
+              if (!pid) throw new Error('Specify or create a person before confirming');
+              const res = await bridge.peopleConfirm({ asset_id: active.asset_id, region_id: reg.region_id, person_id: pid });
+              store.peopleOverview = res.overview || store.peopleOverview;
+              const det = await bridge.assetDetail(active.asset_id);
+              store.assetDetails[active.asset_id] = det;
+              rerender();
+              toast('Confirmed face region', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          },
+          onRejectRegion: async (reg) => {
+            try {
+              const res = await bridge.peopleReject({ asset_id: active.asset_id, region_id: reg.region_id, reason: 'not-a-face' });
+              store.peopleOverview = res.overview || store.peopleOverview;
+              const det = await bridge.assetDetail(active.asset_id);
+              store.assetDetails[active.asset_id] = det;
+              rerender();
+              toast('Rejected face region', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          },
+          onAddFaceRect: async (rect) => {
+            try {
+              addFaceMode = false;
+              const pid = assignPersonIn.value.trim() || selectedPersonId || people[0]?.person?.id || undefined;
+              const rid = `reg-${Date.now()}`;
+              const res = await bridge.peopleRegion({
+                asset_id: active.asset_id,
+                region_id: rid,
+                person_id: pid,
+                display_name: pid || undefined,
+                rect,
+              });
+              localRegions[active.asset_id] = [
+                ...(localRegions[active.asset_id] || []),
+                { region_id: rid, rect, display_name: pid || 'Face', subject: pid ? { Named: pid } : 'Unassigned' },
+              ];
+              store.peopleOverview = res.overview || store.peopleOverview;
+              const det = await bridge.assetDetail(active.asset_id);
+              store.assetDetails[active.asset_id] = det;
+              await refreshPeople();
+              rerender();
+              toast('Added face region', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          },
+        })
+      )
+    : null;
+
+  return el(
+    'div',
+    { class: 'col', 'data-testid': 'view-people' },
+    el(
+      'div',
+      { class: 'card row-between' },
+      el('strong', null, `People (${people.length}) & Unnamed Clusters (${clusters.length})`),
+      people.length >= 2
+        ? el(
+            'div',
+            { class: 'row' },
+            mergeSrc,
+            el('span', { class: 'muted' }, '\u2192'),
+            mergeDst,
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm btn-primary',
+                'data-testid': 'people-merge-btn',
+                onClick: async () => {
+                  try {
+                    const res = await bridge.peopleMerge({ source_person_id: mergeSrc.value, target_person_id: mergeDst.value });
+                    store.peopleOverview = res.overview || store.peopleOverview;
+                    await refreshCatalog();
+                    toast('Merged people', 'ok');
+                  } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+                },
+              },
+              'Merge People'
+            )
+          )
+        : null
+    ),
+    faceRegions.length
+      ? el(
+          'div',
+          { class: 'card row' },
+          el('div', { style: { flex: '1 1 180px' } }, splitNameIn),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              'data-testid': 'people-split-btn',
+              onClick: async () => {
+                if (!active || !faceRegions.length) return;
+                try {
+                  const dname = splitNameIn.value.trim() || 'Split Person';
+                  const res = await bridge.peopleSplit({
+                    source_person_id: selectedPersonId || people[0]?.person?.id || 'person-1',
+                    target_person_id: `p-split-${Date.now()}`,
+                    target_display_name: dname,
+                    regions: [{ asset_id: active.asset_id, region_id: faceRegions[0].region_id }],
+                  });
+                  store.peopleOverview = res.overview || store.peopleOverview;
+                  await refreshCatalog();
+                  toast('Split face to new person', 'ok');
+                } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+              },
+            },
+            'Split Active Face'
+          )
+        )
+      : null,
+    el('div', { class: 'grid-3' }, ...peopleCards, ...clusterCards),
+    !peopleCards.length && !clusterCards.length
+      ? el('div', { class: 'card muted' }, 'No people or face clusters yet. Draw a face box below or import tagged assets.')
+      : null,
+    loupeSection
+  );
+}

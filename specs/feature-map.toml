@@ -1320,20 +1320,22 @@ title = "I/O View (UiMode::Io) with 5 subtabs (Locations, Watchers, Ingest, Cull
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 1
 paths = [
   "specs/io-view.md",
   "crates/mudroom-ui-core/src/layout.rs",
   "crates/mudroom-ui-core/src/state.rs",
-  "crates/mudroom-ui/src/app.rs",
+  "web/src/views/io.js",
+  "web/src/loupe.js",
+  "web/src/bridge.js",
 ]
-owner_ref = "crates/mudroom-ui"
-notes = "UiMode::Io rename landed in Wave 1B; 5-subtab workspace & I/O -> Cull planned in Wave 2B."
+owner_ref = "web"
+notes = "5-subtab Web UI I/O Workspace (Locations & Offline Index, Watchers with auto-handoff to Cull, M->N Ingest with SSE telemetry, Photo-Mechanic Cull with Loupe/Compare, Repos & Read-Through Cache) implemented in web/src/views/io.js."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
-l3_e2e = "missing"
+l1_unit = ["crates/mudroom-io/tests/wave3.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]
 
 [[feature]]
 id = "ui.shared_media_canvases"
@@ -1387,19 +1389,20 @@ title = "Tag Hierarchy Explorer CRUD/DnD matrix (CycleDetected, collision modal,
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 1
 paths = [
   "specs/catalog-view.md",
   "crates/mudroom-catalog/src/crdt.rs",
-  "crates/mudroom-ui/src/catalog_panel.rs",
+  "web/src/views/catalog.js",
+  "web/src/bridge.js",
 ]
-owner_ref = "crates/mudroom-ui"
-notes = "Specified in specs/catalog-view.md §4-6."
+owner_ref = "web"
+notes = "Tag Hierarchy Explorer with rename/reparent/merge/delete, HTML5 DnD + CycleDetected handling, Static/Smart/Container Collections CRUD, and Publish modal implemented in web/src/views/catalog.js."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
-l3_e2e = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]
 
 [[feature]]
 id = "catalog.inspector_actions"
@@ -1531,19 +1534,40 @@ title = "Stock Edit View reusing shared LoupeDetailView/CompareView + scopes, 5 
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 2
 paths = [
   "specs/edit.md",
   "crates/mudroom-ui-core/src/layout.rs",
-  "crates/mudroom-ui/src/app.rs",
+  "web/src/views/edit.js",
+  "web/src/loupe.js",
 ]
-owner_ref = "crates/mudroom-ui"
-notes = "Specified in specs/edit.md §7."
+owner_ref = "web"
+notes = "Non-destructive Edit View with live Display-P3 preview, client/server RGB histogram, 5 inspector cards, Speed-Edit hold-key scrub, 1-to-N multi-select apply, and batch undo implemented in web/src/views/edit.js."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
-l3_e2e = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/edit_tests.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]
+
+[[feature]]
+id = "ui.people_panel"
+title = "People & Face Clustering View (named person strip, cluster strip, SVG bounding-box editor, rename/merge/split/dismiss)"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 2
+paths = [
+  "specs/people-search.md",
+  "web/src/views/people.js",
+  "web/src/bridge.js",
+]
+owner_ref = "web"
+notes = "People & Face Clustering UI with SVG normalized face-region overlay, click-drag box creation, cluster naming, merge, split, and dismiss implemented in web/src/views/people.js."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-catalog/tests/people_tests.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]
 
 [[feature]]
 id = "ui.settings_panel"
@@ -1551,19 +1575,20 @@ title = "Settings View (live .mudroom.toml / config.toml editor, env bindings, t
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 1
 paths = [
   "specs/ui-platforms.md",
   "specs/library-and-onboarding.md",
-  "crates/mudroom-ui/src/app.rs",
+  "web/src/views/settings.js",
+  "web/src/views/onboarding.js",
 ]
-owner_ref = "crates/mudroom-ui"
-notes = "Specified in specs/ui-platforms.md §2.5 & specs/library-and-onboarding.md."
+owner_ref = "web"
+notes = "Settings & Onboarding Web UI (live MudroomConfig editor serialized to config.toml with secret rejection, dark/light theme sync, shortcut legend, Library init/open/mirror/migrate/import) implemented in web/src/views/{settings,onboarding}.js."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
-l3_e2e = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/library_tests.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]
 
 [[feature]]
 id = "ui.platform_shells"
@@ -1587,11 +1612,11 @@ l3_e2e = "missing"
 
 [[feature]]
 id = "ui.pwa_packaging"
-title = "Bundle/embed pwa/dist in release.yml + install.sh + upgrade.rs + mud, content-hashed sw.js, and proxy-safe Host/Secure cookie"
+title = "Bundle web/ static PWA in release.yml + install.sh + upgrade.rs + mud, content-hashed sw.js, and proxy-safe Host/Secure cookie"
 surface = "cli"
 category = "tool"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 0
 paths = [
   "specs/ui-platforms.md",
@@ -1599,12 +1624,14 @@ paths = [
   "install.sh",
   "crates/mudroom-cli/src/ui.rs",
   "crates/mudroom-cli/src/upgrade.rs",
-  "crates/mudroom-ui/pwa/build-wasm.sh",
-  "crates/mudroom-ui/pwa/sw.js",
+  "web/index.html",
+  "web/manifest.webmanifest",
+  "web/sw.js",
+  "web/src/app.js",
 ]
 owner_ref = "crates/mudroom-cli"
-notes = "Wave 1A PWA packaging & proxy security."
+notes = "Unified web/ PWA bundle staged in release.yml, installed to share/mudroom/web by install.sh & upgrade.rs, with offline SW precache & Chrome CDP E2E verification."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
-l3_e2e = "missing"
+l1_unit = ["crates/mudroom-cli/src/upgrade.rs"]
+l2_ui = ["verifiers/test_install.sh", "verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_install.sh", "verifiers/test_ui_e2e.sh"]

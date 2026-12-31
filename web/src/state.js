@@ -1,0 +1,185 @@
+// @ts-check
+
+/**
+ * @typedef {'onboarding' | 'io' | 'catalog' | 'edit' | 'people' | 'settings'} ViewId
+ * @typedef {'locations' | 'watchers' | 'ingest' | 'cull' | 'repos'} IoSubtab
+ */
+
+export const INITIAL_EDIT_DELTA = {
+  ev_delta: 0,
+  wb_temp_k: 5500,
+  wb_tint: 0,
+  contrast: 0,
+  highlights: 0,
+  shadows: 0,
+  whites: 0,
+  blacks: 0,
+  clarity: 0,
+  vibrance: 0,
+  saturation: 0,
+  rotation_deg: 0,
+  crop: null,
+  tone_curve: [
+    { x: 0, y: 0 },
+    { x: 0.25, y: 0.25 },
+    { x: 0.75, y: 0.75 },
+    { x: 1, y: 1 },
+  ],
+};
+
+export class AppStore {
+  constructor() {
+    /** @type {Set<(changedKey?: string) => void>} */
+    this.listeners = new Set();
+    /** @type {ViewId} */
+    this.view = 'catalog';
+    /** @type {IoSubtab} */
+    this.ioSubtab = 'locations';
+    /** @type {'dark' | 'light'} */
+    this.theme = 'dark';
+    /** @type {'desktop' | 'tablet' | 'mobile'} */
+    this.breakpoint = 'desktop';
+
+    // Library & Onboarding
+    this.libraryInitialized = false;
+    this.libraryPath = '';
+    /** @type {any} */
+    this.libraryStatus = null;
+
+    // I/O
+    /** @type {any[]} */
+    this.locations = [];
+    /** @type {any[]} */
+    this.indexEntries = [];
+    this.indexTotal = 0;
+    /** @type {any[]} */
+    this.watchers = [];
+    /** @type {any[]} */
+    this.repos = [];
+    /** @type {any[]} */
+    this.repoRecords = [];
+    /** @type {any} */
+    this.cacheInfo = null;
+    /** @type {any} */
+    this.defaultRoute = null;
+    /** @type {any} */
+    this.latestPlan = null;
+    /** @type {any} */
+    this.latestTransfer = null;
+    /** @type {string[]} */
+    this.queuedCullIds = [];
+    this.cullAutoAdvance = true;
+
+    // Catalog
+    /** @type {any[]} */
+    this.assets = [];
+    /** @type {any} */
+    this.facets = null;
+    /** @type {any[]} */
+    this.tagTree = [];
+    /** @type {any[]} */
+    this.collections = [];
+    /** @type {any[]} */
+    this.links = [];
+    this.searchQuery = '';
+    this.selectedTag = '';
+    this.selectedCollection = '';
+    /** @type {Set<string>} */
+    this.selectedIds = new Set();
+    /** @type {string | null} */
+    this.activeAssetId = null;
+    /** @type {Record<string, any>} */
+    this.assetDetails = {};
+    this.catalogSurface = /** @type {'grid' | 'loupe' | 'compare' | 'links'} */ ('grid');
+
+    // Edit
+    this.editDelta = /** @type {any} */ ({ ...INITIAL_EDIT_DELTA });
+    /** @type {any[]} */
+    this.editBatches = [];
+    this.editVariant = 'master';
+    this.editOverlays = {
+      clipping: false,
+      beforeAfter: false,
+      crop: false,
+      faces: true,
+    };
+
+    // People
+    /** @type {{ people: any[], clusters: any[] }} */
+    this.peopleOverview = { people: [], clusters: [] };
+
+    // Settings
+    /** @type {any} */
+    this.settings = null;
+  }
+
+  /** @param {(changedKey?: string) => void} fn */
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  /** @param {string} [key] */
+  notify(key = 'all') {
+    for (const fn of this.listeners) fn(key);
+  }
+
+  /** @param {'dark' | 'light'} theme */
+  setTheme(theme) {
+    this.theme = theme;
+    const hex = theme === 'dark' ? '#0d1117' : '#f6f8fa';
+    document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.style.background = hex;
+    const meta = document.getElementById('theme-color-meta');
+    if (meta) meta.setAttribute('content', hex);
+    try {
+      window.localStorage.setItem('mudroom.theme', theme);
+    } catch {
+      // Ignore storage failures in private contexts.
+    }
+    this.notify('theme');
+  }
+
+  /** @returns {string[]} */
+  getSelectedAssetIds() {
+    if (this.selectedIds.size > 0) return Array.from(this.selectedIds);
+    return this.activeAssetId ? [this.activeAssetId] : [];
+  }
+
+  /** @param {string} id */
+  setSingleSelection(id) {
+    this.activeAssetId = id;
+    this.selectedIds = new Set(id ? [id] : []);
+    this.notify('selection');
+  }
+
+  /**
+   * @param {string} id
+   * @param {boolean} shift
+   * @param {boolean} multi
+   * @param {any[]} list
+   */
+  selectAssetClick(id, shift, multi, list) {
+    if (shift && this.activeAssetId) {
+      const ids = list.map((a) => a.asset_id);
+      const a = ids.indexOf(this.activeAssetId);
+      const b = ids.indexOf(id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a <= b ? [a, b] : [b, a];
+        for (let i = lo; i <= hi; i++) this.selectedIds.add(ids[i]);
+        this.activeAssetId = id;
+        this.notify('selection');
+        return;
+      }
+    }
+    if (multi) {
+      if (this.selectedIds.has(id)) this.selectedIds.delete(id);
+      else this.selectedIds.add(id);
+      this.activeAssetId = id;
+    } else {
+      this.activeAssetId = id;
+      this.selectedIds = new Set([id]);
+    }
+    this.notify('selection');
+  }
+}

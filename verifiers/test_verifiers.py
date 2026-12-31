@@ -28,12 +28,13 @@ def copy_repo_subset(dst: pathlib.Path) -> None:
         src = ROOT / rel
         if src.is_file():
             shutil.copy2(src, dst / rel)
-    for folder in ("crates", "docs", "specs", "verifiers", ".github"):
-        shutil.copytree(
-            ROOT / folder,
-            dst / folder,
-            ignore=shutil.ignore_patterns(".git", "target", "__pycache__"),
-        )
+    for folder in ("crates", "docs", "specs", "verifiers", ".github", "web"):
+        if (ROOT / folder).is_dir():
+            shutil.copytree(
+                ROOT / folder,
+                dst / folder,
+                ignore=shutil.ignore_patterns(".git", "target", "__pycache__"),
+            )
 
 
 class VerifierDoctorTests(unittest.TestCase):

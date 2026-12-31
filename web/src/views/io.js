@@ -1,0 +1,756 @@
+// @ts-check
+import { el, formatBytes, toast } from '../dom.js';
+import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
+
+/** @type {'grid' | 'loupe' | 'compare'} */
+let cullSurface = 'grid';
+
+/**
+ * Render the 5-subtab I/O Workspace (Locations, Watchers, Ingest, Cull, Repos & Sync).
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshIo: () => Promise<void>,
+ *   refreshCatalog: () => Promise<void>,
+ *   rerender: () => void,
+ *   onOpenEdit: (assetId: string) => void,
+ * }} ctx
+ * @returns {HTMLElement}
+ */
+export function renderIoView(ctx) {
+  const { store, bridge, refreshIo, refreshCatalog, rerender, onOpenEdit } = ctx;
+
+  const subtabs = [
+    ['locations', 'Locations'],
+    ['watchers', 'Watchers'],
+    ['ingest', 'Ingest (M\u2192N)'],
+    ['cull', `Cull${store.queuedCullIds.length ? ` (${store.queuedCullIds.length})` : ''}`],
+    ['repos', 'Repos & Sync'],
+  ];
+
+  const bar = el(
+    'div',
+    { class: 'subtab-bar', role: 'tablist', 'aria-label': 'I/O subtabs' },
+    ...subtabs.map(([id, label]) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          class: 'btn btn-sm subtab-btn',
+          'aria-selected': store.ioSubtab === id ? 'true' : 'false',
+          'data-testid': `io-subtab-${id}`,
+          onClick: () => {
+            store.ioSubtab = /** @type {any} */ (id);
+            rerender();
+          },
+        },
+        label
+      )
+    )
+  );
+
+  let body;
+  if (store.ioSubtab === 'locations') {
+    body = renderLocationsSubtab({ store, bridge, refreshIo, rerender });
+  } else if (store.ioSubtab === 'watchers') {
+    body = renderWatchersSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
+  } else if (store.ioSubtab === 'ingest') {
+    body = renderIngestSubtab({ store, bridge, rerender });
+  } else if (store.ioSubtab === 'cull') {
+    body = renderCullSubtab({ store, bridge, refreshCatalog, rerender, onOpenEdit });
+  } else {
+    body = renderReposSubtab({ store, bridge, refreshIo, rerender });
+  }
+
+  return el('div', { class: 'col', 'data-testid': 'view-io' }, bar, body);
+}
+
+/** @param {any} ctx */
+function renderLocationsSubtab(ctx) {
+  const { store, bridge, refreshIo, rerender } = ctx;
+  const locName = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'SD Card A', 'data-testid': 'loc-name-input' }));
+  const locUri = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'file:///Volumes/EOS_DIGITAL', 'data-testid': 'loc-uri-input' }));
+  const locKind = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'loc-kind-select' },
+      ...['local_disk', 'removable_card', 'nas_share', 'cloud_bucket', 'http_endpoint'].map((k) =>
+        el('option', { value: k }, k)
+      )
+    )
+  );
+  const locRole = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'loc-role-select' },
+      ...['ingest_source', 'primary_archive', 'backup_mirror', 'proxy_cache'].map((r) =>
+        el('option', { value: r }, r)
+      )
+    )
+  );
+
+  const fromPrefix = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'file:///old/mount', 'data-testid': 'rebind-from' }));
+  const toPrefix = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'file:///new/mount', 'data-testid': 'rebind-to' }));
+
+  const indexLocFilter = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'index-loc-filter' },
+      el('option', { value: '' }, 'All Locations'),
+      ...(store.locations || []).map((/** @type {any} */ l) => el('option', { value: l.id }, l.name || l.id))
+    )
+  );
+  const indexPrefix = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Prefix filter (e.g. DCIM/)', 'data-testid': 'index-prefix-input' }));
+  const indexPresence = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'index-presence-select' },
+      el('option', { value: '' }, 'All Presence'),
+      el('option', { value: 'present' }, 'Present'),
+      el('option', { value: 'missing' }, 'Missing'),
+      el('option', { value: 'tombstoned' }, 'Tombstoned')
+    )
+  );
+
+  const locRows = (store.locations || []).map((/** @type {any} */ loc) =>
+    el(
+      'tr',
+      { 'data-testid': `location-row-${loc.id}` },
+      el('td', null, el('strong', null, loc.name || loc.id), el('div', { class: 'muted mono' }, loc.id)),
+      el('td', { class: 'mono truncate' }, loc.redacted_uri || ''),
+      el('td', null, `${loc.kind} / ${loc.role}`),
+      el(
+        'td',
+        null,
+        el(
+          'span',
+          { class: `badge ${loc.reachability === 'online' ? 'badge-ok' : 'badge-warn'}` },
+          loc.reachability || 'unknown'
+        ),
+        el('div', { class: 'muted' }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
+      ),
+      el(
+        'td',
+        { class: 'row' },
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm',
+            'data-testid': `scan-loc-${loc.id}`,
+            onClick: async () => {
+              try {
+                await bridge.scanLocation({ id: loc.id });
+                await refreshIo();
+                toast(`Scanned ${loc.name}`, 'ok');
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          'Scan'
+        )
+      )
+    )
+  );
+
+  const indexRows = (store.indexEntries || []).slice(0, 80).map((/** @type {any} */ entry) =>
+    el(
+      'tr',
+      null,
+      el('td', { class: 'mono' }, entry.locations?.[0]?.endpoint_uri || entry.location_id || '-'),
+      el('td', { class: 'mono' }, entry.primary_filename || entry.rel_path || entry.short_id),
+      el('td', null, formatBytes(entry.byte_len)),
+      el('td', null, entry.locations?.[0]?.present === false ? 'offline' : 'online'),
+      el('td', { class: 'mono' }, entry.asset_id ? String(entry.asset_id).slice(0, 12) : '-')
+    )
+  );
+
+  return el(
+    'div',
+    { class: 'col' },
+    el(
+      'div',
+      { class: 'grid-2' },
+      el(
+        'div',
+        { class: 'card col' },
+        el('div', { class: 'card-title' }, 'Register / Update Location'),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Name', locName), el('label', { class: 'field' }, 'Kind', locKind)),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'URI', locUri), el('label', { class: 'field' }, 'Role', locRole)),
+        el(
+          'div',
+          { class: 'row' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-primary',
+              'data-testid': 'loc-add-btn',
+              onClick: async () => {
+                try {
+                  await bridge.upsertLocation({
+                    name: locName.value.trim(),
+                    uri: locUri.value.trim(),
+                    role: locRole.value === 'ingest_source' ? 'source_only' : locRole.value,
+                    scan: false,
+                  });
+                  locName.value = '';
+                  locUri.value = '';
+                  await refreshIo();
+                  toast('Location saved', 'ok');
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
+            },
+            'Save Location'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn',
+              'data-testid': 'loc-probe-all-btn',
+              onClick: async () => {
+                try {
+                  await bridge.probeLocations({ all: true });
+                  await refreshIo();
+                  toast('Probed all locations', 'ok');
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
+            },
+            'Probe All'
+          )
+        )
+      ),
+      el(
+        'div',
+        { class: 'card col' },
+        el('div', { class: 'card-title' }, 'Prefix Rebind (Moved Mount / Drive)'),
+        el('label', { class: 'field' }, 'From Prefix', fromPrefix),
+        el('label', { class: 'field' }, 'To Prefix', toPrefix),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn',
+            'data-testid': 'loc-rebind-btn',
+            onClick: async () => {
+              try {
+                const rep = await bridge.rebindLocations({
+                  from_prefix: fromPrefix.value.trim(),
+                  to_prefix: toPrefix.value.trim(),
+                  verify: true,
+                });
+                await refreshIo();
+                toast(`Rebound ${rep.locations_updated ?? 0} locations`, 'ok');
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          'Rebind Prefix'
+        )
+      )
+    ),
+    el(
+      'div',
+      { class: 'card col' },
+      el('div', { class: 'card-title' }, `Registered Locations (${(store.locations || []).length})`),
+      el(
+        'table',
+        { class: 'data-table' },
+        el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'URI'), el('th', null, 'Kind / Role'), el('th', null, 'Status'), el('th', null, 'Actions'))),
+        el('tbody', null, ...(locRows.length ? locRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No locations registered yet.'))]))
+      )
+    ),
+    el(
+      'div',
+      { class: 'card col' },
+      el(
+        'div',
+        { class: 'row-between' },
+        el('strong', null, `Offline Location Index (${store.indexTotal || indexRows.length})`),
+        el(
+          'div',
+          { class: 'row' },
+          indexLocFilter,
+          indexPrefix,
+          indexPresence,
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              'data-testid': 'index-query-btn',
+              onClick: async () => {
+                try {
+                  const res = await bridge.catalogSearch({
+                    catalog_path: store.libraryPath || '',
+                    query: indexPrefix.value.trim(),
+                    limit: 100,
+                  });
+                  store.indexEntries = res.hits || [];
+                  store.indexTotal = res.total_hits ?? store.indexEntries.length;
+                  rerender();
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
+            },
+            'Browse Index'
+          )
+        )
+      ),
+      el(
+        'table',
+        { class: 'data-table' },
+        el('thead', null, el('tr', null, el('th', null, 'Location'), el('th', null, 'RelPath'), el('th', null, 'Size'), el('th', null, 'Presence'), el('th', null, 'Asset'))),
+        el('tbody', null, ...(indexRows.length ? indexRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No indexed files yet. Scan a location above.'))]))
+      )
+    )
+  );
+}
+
+/** @param {any} ctx */
+function renderWatchersSubtab(ctx) {
+  const { store, bridge, refreshIo, refreshCatalog, rerender } = ctx;
+  const wName = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Card Auto-Ingest', 'data-testid': 'watcher-name-input' }));
+  const wSrcLoc = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'watcher-src-select' },
+      ...(store.locations || []).map((/** @type {any} */ l) => el('option', { value: l.id }, `${l.name} (${l.id})`))
+    )
+  );
+  const wDstLoc = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'watcher-dst-select' },
+      ...(store.locations || []).map((/** @type {any} */ l) => el('option', { value: l.id }, `${l.name} (${l.id})`))
+    )
+  );
+  const wTrigger = /** @type {HTMLSelectElement} */ (
+    el('select', { 'data-testid': 'watcher-trigger-select' }, el('option', { value: 'continuous' }, 'Continuous'), el('option', { value: 'on_mount' }, 'OnMount'))
+  );
+  const wFilter = /** @type {HTMLSelectElement} */ (
+    el('select', { 'data-testid': 'watcher-filter-select' }, el('option', { value: 'queue_human_filter' }, 'Queue for Human Cull'), el('option', { value: 'immediate' }, 'Immediate Ingest'))
+  );
+
+  const rows = (store.watchers || []).map((/** @type {any} */ w) =>
+    el(
+      'tr',
+      { 'data-testid': `watcher-row-${w.id}` },
+      el('td', null, el('strong', null, w.name), el('div', { class: 'muted mono' }, w.id)),
+      el('td', null, `${w.trigger_mode} / ${w.filter_mode}`),
+      el('td', null, el('span', { class: `badge ${w.enabled ? 'badge-ok' : 'badge-muted'}` }, w.enabled ? 'Enabled' : 'Paused')),
+      el(
+        'td',
+        { class: 'row' },
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm btn-primary',
+            'data-testid': `watcher-run-${w.id}`,
+            onClick: async () => {
+              try {
+                const res = await bridge.runWatcher(w.id);
+                await refreshIo();
+                await refreshCatalog();
+                const queued = (res.queued_for_filter || res.queued_candidates || []).map((/** @type {any} */ c) => c.asset_id || c.key || c).filter(Boolean);
+                if (queued.length) {
+                  store.queuedCullIds = queued;
+                } else {
+                  store.queuedCullIds = (store.assets || []).map((/** @type {any} */ a) => a.asset_id);
+                }
+                store.ioSubtab = 'cull';
+                rerender();
+                toast(`Watcher "${w.name}" executed`, 'ok');
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          'Run Now'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm',
+            onClick: async () => {
+              try {
+                await bridge.upsertWatcher({ id: w.id, enabled: !w.enabled });
+                await refreshIo();
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          w.enabled ? 'Pause' : 'Enable'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm btn-danger',
+            onClick: async () => {
+              try {
+                await bridge.deleteWatcher(w.id);
+                await refreshIo();
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          'Delete'
+        )
+      )
+    )
+  );
+
+  return el(
+    'div',
+    { class: 'col' },
+    el(
+      'div',
+      { class: 'card col' },
+      el('div', { class: 'card-title' }, 'Create Watcher Rule'),
+      el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'Name', wName), el('label', { class: 'field' }, 'Trigger Mode', wTrigger), el('label', { class: 'field' }, 'Filter Mode', wFilter)),
+      el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Source Location', wSrcLoc), el('label', { class: 'field' }, 'Destination Location', wDstLoc)),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-primary',
+          'data-testid': 'watcher-add-btn',
+          onClick: async () => {
+            try {
+              await bridge.upsertWatcher({
+                name: wName.value.trim(),
+                enabled: true,
+                sources: [{ location_id: wSrcLoc.value }],
+                dest_location_ids: [wDstLoc.value],
+                trigger_mode: wTrigger.value,
+                filter_mode: wFilter.value,
+                mode: 'copy',
+                emit_initial: true,
+              });
+              wName.value = '';
+              await refreshIo();
+              toast('Watcher saved', 'ok');
+            } catch (err) {
+              toast(/** @type {Error} */ (err).message, 'err');
+            }
+          },
+        },
+        'Save Watcher'
+      )
+    ),
+    el(
+      'div',
+      { class: 'card col' },
+      el('div', { class: 'card-title' }, `Persisted Watchers (${(store.watchers || []).length})`),
+      el(
+        'table',
+        { class: 'data-table' },
+        el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'Mode'), el('th', null, 'State'), el('th', null, 'Actions'))),
+        el('tbody', null, ...(rows.length ? rows : [el('tr', null, el('td', { colspan: '4', class: 'muted' }, 'No watchers configured.'))]))
+      )
+    )
+  );
+}
+
+/** @param {any} ctx */
+function renderIngestSubtab(ctx) {
+  const { store, bridge, rerender } = ctx;
+  const rt = store.defaultRoute || {};
+  const sourcesInput = /** @type {HTMLTextAreaElement} */ (
+    el('textarea', {
+      value: rt.source_input || 'file:///photos/card',
+      'data-testid': 'ingest-sources-input',
+    })
+  );
+  const destsInput = /** @type {HTMLTextAreaElement} */ (
+    el('textarea', {
+      value: (rt.dest_inputs || ['file:///photos/raw']).join('\n'),
+      'data-testid': 'ingest-dests-input',
+    })
+  );
+  const templateInput = /** @type {HTMLInputElement} */ (
+    el('input', {
+      type: 'text',
+      value: rt.template_input || '{yyyy}/{mm}/{dd}/{camera}/{stem}.{ext_lower}',
+      'data-testid': 'ingest-template-input',
+    })
+  );
+  const modeSelect = /** @type {HTMLSelectElement} */ (
+    el('select', { 'data-testid': 'ingest-mode-select' }, el('option', { value: 'copy' }, 'Copy'), el('option', { value: 'move' }, 'Move'))
+  );
+  const presetSelect = /** @type {HTMLSelectElement} */ (
+    el('select', { 'data-testid': 'ingest-preset-select' }, el('option', { value: 'balanced' }, 'Balanced'), el('option', { value: 'quiet' }, 'Quiet'), el('option', { value: 'ludicrous' }, 'Ludicrous'))
+  );
+
+  const buildReq = () => {
+    const sources = sourcesInput.value.split('\n').map((s) => s.trim()).filter(Boolean);
+    const destinations = destsInput.value.split('\n').map((s) => s.trim()).filter(Boolean);
+    return {
+      source: sources[0] || '',
+      sources,
+      destinations,
+      mode: modeSelect.value,
+      transform: { template: templateInput.value.trim(), ignore: ['*.THM', '.DS_Store'], collision: 'skip_if_same_hash' },
+      transport: { preset: presetSelect.value },
+      cloud: rt.cloud || {},
+      nas: rt.nas || {},
+      resume: true,
+      probe_headers: false,
+    };
+  };
+
+  const snap = store.latestTransfer;
+  const pct = snap && snap.total_bytes > 0 ? Math.min(100, Math.round((snap.bytes_read / snap.total_bytes) * 100)) : 0;
+
+  return el(
+    'div',
+    { class: 'col' },
+    el(
+      'div',
+      { class: 'card col' },
+      el('div', { class: 'card-title' }, 'M \u2192 N Deduplicated Ingest Composer'),
+      el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Sources (one URI per line)', sourcesInput), el('label', { class: 'field' }, 'Destinations (one URI per line)', destsInput)),
+      el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'PathTransform Template', templateInput), el('label', { class: 'field' }, 'Mode', modeSelect), el('label', { class: 'field' }, 'Preset', presetSelect)),
+      el(
+        'div',
+        { class: 'row' },
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn',
+            'data-testid': 'ingest-plan-btn',
+            onClick: async () => {
+              try {
+                await bridge.plan(buildReq());
+                toast('Plan queued via SSE', 'ok');
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          'Dry-Run Plan'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-primary',
+            'data-testid': 'ingest-start-btn',
+            onClick: async () => {
+              try {
+                await bridge.startTransfer(buildReq());
+                toast('M \u2192 N Transfer started', 'ok');
+                rerender();
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          'Start Transfer'
+        )
+      )
+    ),
+    store.latestPlan
+      ? el(
+          'div',
+          { class: 'card col', 'data-testid': 'ingest-plan-card' },
+          el('div', { class: 'card-title' }, `Plan Preview (${(store.latestPlan.rows || []).length} rows)`),
+          el('div', { class: 'muted' }, `Sample=${Boolean(store.latestPlan.is_sample)}`)
+        )
+      : null,
+    snap
+      ? el(
+          'div',
+          { class: 'card col', 'data-testid': 'ingest-telemetry-card' },
+          el('div', { class: 'row-between' }, el('strong', null, `Transfer #${snap.job_id} (${snap.state})`), el('span', { class: 'muted' }, `${snap.files_succeeded}/${snap.files_total} files · ${pct}%`)),
+          el('div', { class: 'progress-track' }, el('div', { class: 'progress-fill', style: { width: `${pct}%` } })),
+          el('div', { class: 'muted' }, snap.status_message || '')
+        )
+      : null
+  );
+}
+
+/** @param {any} ctx */
+function renderCullSubtab(ctx) {
+  const { store, bridge, refreshCatalog, rerender, onOpenEdit } = ctx;
+  const assets = store.queuedCullIds.length
+    ? (store.assets || []).filter((/** @type {any} */ a) => store.queuedCullIds.includes(a.asset_id))
+    : (store.assets || []);
+  const active = assets.find((/** @type {any} */ a) => a.asset_id === store.activeAssetId) || assets[0] || null;
+  if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
+
+  const commitCull = async (/** @type {Record<string, any>} */ patch) => {
+    const ids = store.getSelectedAssetIds();
+    if (!ids.length) return;
+    try {
+      await bridge.cullDecide({
+        session_id: 'default',
+        decisions: ids.map((id) => ({
+          key: id,
+          asset_id: id,
+          ...patch,
+          copy: patch.flag !== 'reject',
+        })),
+        persist_to_catalog: true,
+      });
+      await refreshCatalog();
+      if (store.cullAutoAdvance && active) {
+        const idx = assets.findIndex((/** @type {any} */ a) => a.asset_id === active.asset_id);
+        if (idx >= 0 && idx + 1 < assets.length) {
+          store.setSingleSelection(assets[idx + 1].asset_id);
+        }
+      }
+      rerender();
+      toast('Cull updated', 'ok');
+    } catch (err) {
+      toast(/** @type {Error} */ (err).message, 'err');
+    }
+  };
+
+  const controls = el(
+    'div',
+    { class: 'card row-between' },
+    el(
+      'div',
+      { class: 'row' },
+      el('button', { type: 'button', class: `btn btn-sm ${cullSurface === 'grid' ? 'btn-active' : ''}`, onClick: () => { cullSurface = 'grid'; rerender(); } }, 'Grid (G)'),
+      el('button', { type: 'button', class: `btn btn-sm ${cullSurface === 'loupe' ? 'btn-active' : ''}`, onClick: () => { cullSurface = 'loupe'; rerender(); } }, 'Loupe (Space)'),
+      el('button', { type: 'button', class: `btn btn-sm ${cullSurface === 'compare' ? 'btn-active' : ''}`, onClick: () => { cullSurface = 'compare'; rerender(); } }, 'Compare (C)'),
+      el(
+        'label',
+        { class: 'check' },
+        el('input', {
+          type: 'checkbox',
+          checked: store.cullAutoAdvance,
+          onChange: (/** @type {Event} */ e) => {
+            store.cullAutoAdvance = /** @type {HTMLInputElement} */ (e.target).checked;
+          },
+        }),
+        'AutoAdvance'
+      )
+    ),
+    el(
+      'div',
+      { class: 'row' },
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cull-pick-btn', onClick: () => commitCull({ flag: 'pick' }) }, 'Pick (P)'),
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cull-unflag-btn', onClick: () => commitCull({ flag: 'unflagged' }) }, 'Unflag (U)'),
+      el('button', { type: 'button', class: 'btn btn-sm btn-danger', 'data-testid': 'cull-reject-btn', onClick: () => commitCull({ flag: 'reject' }) }, 'Reject (X)'),
+      ...[1, 2, 3, 4, 5].map((r) =>
+        el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': `cull-star-${r}`, onClick: () => commitCull({ rating: r }) }, `${r}\u2605`)
+      ),
+      active ? el('button', { type: 'button', class: 'btn btn-sm btn-primary', onClick: () => onOpenEdit(active.asset_id) }, 'Edit (E)') : null
+    )
+  );
+
+  let surface;
+  if (cullSurface === 'loupe' && active) {
+    surface = renderLoupeDetailView({
+      asset: active,
+      bridge,
+      onClose: () => { cullSurface = 'grid'; rerender(); },
+    });
+  } else if (cullSurface === 'compare') {
+    const sel = store.getSelectedAssetIds().map((id) => assets.find((/** @type {any} */ a) => a.asset_id === id)).filter(Boolean);
+    surface = renderCompareView({
+      leftAsset: sel[0] || assets[0] || null,
+      rightAsset: sel[1] || assets[1] || null,
+      bridge,
+      onClose: () => { cullSurface = 'grid'; rerender(); },
+    });
+  } else {
+    surface = renderContactSheetGrid({
+      assets,
+      store,
+      bridge,
+      hostMode: 'io_cull',
+      onOpenLoupe: () => { cullSurface = 'loupe'; rerender(); },
+      onSelectionChange: () => rerender(),
+    });
+  }
+
+  return el('div', { class: 'col', 'data-testid': 'io-cull-surface' }, controls, surface);
+}
+
+/** @param {any} ctx */
+function renderReposSubtab(ctx) {
+  const { store, bridge, refreshIo, rerender } = ctx;
+  const cache = store.cacheInfo?.cache || store.cacheInfo?.status;
+
+  const repoRows = (store.repos || []).map((/** @type {any} */ r) =>
+    el(
+      'tr',
+      null,
+      el('td', null, el('strong', null, r.remote_name), el('div', { class: 'muted mono' }, r.redacted_uri)),
+      el('td', null, r.role),
+      el('td', null, `+${r.ahead_events ?? 0} / -${r.behind_events ?? 0}`),
+      el('td', null, el('span', { class: `badge ${r.health === 'synced' ? 'badge-ok' : 'badge-warn'}` }, r.health || 'unknown')),
+      el(
+        'td',
+        { class: 'row' },
+        el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'sync' }); await refreshIo(); toast(`Synced ${r.remote_name}`, 'ok'); } }, 'Sync'),
+        el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'push' }); await refreshIo(); toast(`Pushed ${r.remote_name}`, 'ok'); } }, 'Push'),
+        el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'pull' }); await refreshIo(); toast(`Pulled ${r.remote_name}`, 'ok'); } }, 'Pull')
+      )
+    )
+  );
+
+  return el(
+    'div',
+    { class: 'col' },
+    el(
+      'div',
+      { class: 'card col' },
+      el(
+        'div',
+        { class: 'row-between' },
+        el('strong', null, 'Git-Model Library Remotes & Sync'),
+        el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: async () => { await bridge.syncRepos({ direction: 'sync' }); await refreshIo(); toast('Synced all remotes', 'ok'); } }, 'Sync All')
+      ),
+      el(
+        'table',
+        { class: 'data-table' },
+        el('thead', null, el('tr', null, el('th', null, 'Remote'), el('th', null, 'Role'), el('th', null, 'Ahead/Behind'), el('th', null, 'Health'), el('th', null, 'Actions'))),
+        el('tbody', null, ...(repoRows.length ? repoRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No remotes registered. Add one in Onboarding or Settings -> Library.'))]))
+      )
+    ),
+    el(
+      'div',
+      { class: 'card col' },
+      el(
+        'div',
+        { class: 'row-between' },
+        el('strong', null, 'Read-Through Media Cache & WAL Upload Queue'),
+        el(
+          'div',
+          { class: 'row' },
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cache-prune-btn', onClick: async () => { await bridge.mutateCache({ action: 'prune' }); await refreshIo(); rerender(); toast('Cache pruned', 'ok'); } }, 'Prune Cache'),
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cache-flush-wal-btn', onClick: async () => { await bridge.mutateCache({ action: 'flush_wal' }); await refreshIo(); rerender(); toast('Flushed WAL uploads', 'ok'); } }, 'Flush WAL Queue')
+        )
+      ),
+      cache
+        ? el(
+            'div',
+            { class: 'grid-3' },
+            el('div', null, el('div', { class: 'muted' }, 'Used / Max'), el('strong', null, `${formatBytes(cache.used_bytes)} / ${formatBytes(cache.max_bytes)}`)),
+            el('div', null, el('div', { class: 'muted' }, 'Entries / Pinned'), el('strong', null, `${cache.entry_count} / ${cache.pinned_count}`)),
+            el('div', null, el('div', { class: 'muted' }, 'Pending WAL Uploads'), el('strong', null, String(cache.pending_uploads ?? 0)))
+          )
+        : el('div', { class: 'muted' }, 'Cache status unavailable.')
+    )
+  );
+}

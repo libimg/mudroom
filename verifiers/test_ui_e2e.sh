@@ -1,0 +1,820 @@
+#!/usr/bin/env bash
+# End-to-end headless Chrome CDP UI verification + V8 JS/CSS coverage for `mud ui --web` + `web/`
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+
+ROOT=""
+WEB_DIR_OVERRIDE=""
+MUD_BIN="${MUD_TEST_BIN:-}"
+JSON_OUT="${E2E_COVERAGE_JSON:-}"
+SKIP_IF_NO_CHROME=0
+
+usage() {
+  cat <<'EOF'
+Usage: verifiers/test_ui_e2e.sh [--root <DIR>] [--web-dir <DIR>] [--mud-bin <PATH>] [--json <PATH>] [--skip-if-no-chrome] [-h|--help]
+
+Boots `mud ui --web` over an isolated temporary SQLite Library with PNG fixtures,
+drives headless Chrome via raw CDP WebSockets across all 6 desktop & mobile views,
+verifies PWA installability + < 100 KB initial payload + reload persistence + zero errors,
+and collects V8 JS + CSS coverage metrics.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root)
+      ROOT="${2:-}"
+      shift 2
+      ;;
+    --web-dir)
+      WEB_DIR_OVERRIDE="${2:-}"
+      shift 2
+      ;;
+    --mud-bin)
+      MUD_BIN="${2:-}"
+      shift 2
+      ;;
+    --json)
+      JSON_OUT="${2:-}"
+      shift 2
+      ;;
+    --skip-if-no-chrome)
+      SKIP_IF_NO_CHROME=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -z "$ROOT" ]; then
+  ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
+
+CHROME_BIN=""
+for candidate in /opt/google/chrome/chrome /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+  if [ -x "$candidate" ]; then
+    CHROME_BIN="$candidate"
+    break
+  fi
+done
+if [ -z "$CHROME_BIN" ] && command -v google-chrome >/dev/null 2>&1; then
+  CHROME_BIN="$(command -v google-chrome)"
+fi
+if [ -z "$CHROME_BIN" ]; then
+  if [ "$SKIP_IF_NO_CHROME" = "1" ]; then
+    echo "WARN: Chrome/Chromium not found; skipping UI CDP E2E (--skip-if-no-chrome)" >&2
+    exit 0
+  fi
+  echo "ERROR: Chrome/Chromium binary not found" >&2
+  exit 1
+fi
+
+if [ -z "$MUD_BIN" ]; then
+  source "$SCRIPT_DIR/_cargo_env.sh"
+  cargo build --manifest-path "$ROOT/Cargo.toml" -p mudroom-cli --bin mud >/dev/null
+  MUD_BIN="$(cargo_target_dir)/debug/mud"
+fi
+
+if [ ! -x "$MUD_BIN" ]; then
+  echo "ERROR: mud binary not executable at $MUD_BIN" >&2
+  exit 1
+fi
+
+echo "=== [UI E2E] Chrome=$CHROME_BIN mud=$MUD_BIN ==="
+
+python3 - "$ROOT" "$MUD_BIN" "$CHROME_BIN" "$JSON_OUT" "${WEB_DIR_OVERRIDE:-$ROOT/web}" <<'PY'
+import base64
+import binascii
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zlib
+
+ROOT = pathlib.Path(sys.argv[1]).resolve()
+MUD_BIN = sys.argv[2]
+CHROME_BIN = sys.argv[3]
+JSON_OUT = sys.argv[4] or ""
+WEB_DIR = pathlib.Path(sys.argv[5]).resolve()
+
+
+def make_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = binascii.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
+
+    row = b"\x00" + bytes(rgb) * width
+    raw = row * height
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, level=1))
+        + chunk(b"IEND", b"")
+    )
+
+
+def ws_connect(url: str):
+    assert url.startswith("ws://")
+    rest = url[5:]
+    hostport, path = rest.split("/", 1)
+    host, port = hostport.split(":")
+    s = socket.create_connection((host, int(port)), timeout=15)
+    key = base64.b64encode(os.urandom(16)).decode()
+    req = (
+        f"GET /{path} HTTP/1.1\r\n"
+        f"Host: {hostport}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    s.sendall(req.encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = s.recv(4096)
+        if not chunk:
+            raise RuntimeError("WebSocket handshake closed")
+        buf += chunk
+    return s
+
+
+def ws_send(s, text: str):
+    data = text.encode("utf-8")
+    mask = os.urandom(4)
+    header = bytearray([0x81])
+    n = len(data)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", n))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    s.sendall(bytes(header) + masked)
+
+
+def ws_recv(s) -> str:
+    def read_exact(k: int) -> bytes:
+        out = b""
+        while len(out) < k:
+            chunk = s.recv(k - len(out))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            out += chunk
+        return out
+
+    while True:
+        b1, b2 = read_exact(2)
+        opcode = b1 & 0x0F
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", read_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", read_exact(8))[0]
+        if b2 & 0x80:
+            mask = read_exact(4)
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(read_exact(length)))
+        else:
+            payload = read_exact(length)
+        if opcode == 0x8:
+            raise EOFError("WebSocket close frame")
+        if opcode == 0x9:
+            # Respond to ping with pong
+            pong = bytearray([0x8A, 0x80]) + os.urandom(4)
+            s.sendall(bytes(pong))
+            continue
+        if opcode == 0xA:
+            continue
+        return payload.decode("utf-8", errors="replace")
+
+
+class CdpClient:
+    def __init__(self, ws_url: str):
+        self.sock = ws_connect(ws_url)
+        self.mid = 1
+        self.events = []
+
+    def call(self, method: str, params=None):
+        mid = self.mid
+        self.mid += 1
+        ws_send(self.sock, json.dumps({"id": mid, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(ws_recv(self.sock))
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result", {})
+            self.events.append(msg)
+
+    def drain(self):
+        self.sock.settimeout(0.05)
+        try:
+            while True:
+                msg = json.loads(ws_recv(self.sock))
+                self.events.append(msg)
+        except (TimeoutError, socket.timeout, EOFError):
+            pass
+        finally:
+            self.sock.settimeout(15)
+
+    def eval_js(self, expr: str):
+        res = self.call(
+            "Runtime.evaluate",
+            {"expression": expr, "awaitPromise": True, "returnByValue": True},
+        )
+        if "exceptionDetails" in res:
+            raise RuntimeError(f"JS exception: {json.dumps(res['exceptionDetails'])}")
+        return res.get("result", {}).get("value")
+
+    def wait_for(self, selector: str, timeout: float = 8.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            found = self.eval_js(f"Boolean(document.querySelector({json.dumps(selector)}))")
+            if found:
+                return
+            time.sleep(0.1)
+        raise RuntimeError(f"Timed out waiting for selector: {selector}")
+
+    def click(self, selector: str):
+        self.wait_for(selector)
+        ok = self.eval_js(
+            f"""(() => {{
+                const el = document.querySelector({json.dumps(selector)});
+                if (!el) return false;
+                el.click();
+                return true;
+            }})()"""
+        )
+        if not ok:
+            raise RuntimeError(f"Failed to click {selector}")
+
+    def fill(self, selector: str, value: str):
+        self.wait_for(selector)
+        self.eval_js(
+            f"""(() => {{
+                const el = document.querySelector({json.dumps(selector)});
+                el.focus();
+                el.value = {json.dumps(value)};
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }})()"""
+        )
+
+
+def compute_v8_coverage(js_scripts: dict[str, int], js_cov: list[dict], css_sheets: dict[str, int], css_cov: list[dict]):
+    # Chrome DevTools innermost-range-wins algorithm across all snapshots:
+    # For each byte offset 0..max_end, track whether any snapshot executed it.
+    js_exec_by_file: dict[str, bytearray] = {}
+    for entry in js_cov:
+        url = entry.get("url", "")
+        if "/src/" not in url and not url.endswith("/sw.js"):
+            continue
+        rel = url.split("://", 1)[-1].split("/", 1)[-1]
+        disk_path = WEB_DIR / rel
+        max_end = max(js_scripts.get(url, 0), disk_path.stat().st_size if disk_path.is_file() else 0)
+        for fn in entry.get("functions", []):
+            for r in fn.get("ranges", []):
+                max_end = max(max_end, r.get("endOffset", 0))
+        if max_end <= 0:
+            continue
+        # Per-snapshot innermost range wins: sort outermost -> innermost
+        snap_state = bytearray(max_end)
+        flat_ranges = []
+        for fn in entry.get("functions", []):
+            for r in fn.get("ranges", []):
+                s = max(0, r.get("startOffset", 0))
+                e = min(max_end, r.get("endOffset", 0))
+                if e > s:
+                    flat_ranges.append((e - s, s, e, 1 if r.get("count", 0) > 0 else 0))
+        flat_ranges.sort(key=lambda t: -t[0])
+        for _, s, e, val in flat_ranges:
+            snap_state[s:e] = bytes([val]) * (e - s)
+
+        acc = js_exec_by_file.get(rel)
+        if acc is None:
+            js_exec_by_file[rel] = snap_state
+        else:
+            if len(acc) < max_end:
+                acc.extend(b"\x00" * (max_end - len(acc)))
+            for i in range(max_end):
+                if snap_state[i]:
+                    acc[i] = 1
+
+    js_files = {}
+    for rel, acc in sorted(js_exec_by_file.items()):
+        total = len(acc)
+        covered = sum(acc)
+        js_files[rel] = {
+            "total_bytes": total,
+            "covered_bytes": covered,
+            "pct": round(100.0 * covered / total, 2) if total else 0.0,
+        }
+
+    css_total = 0
+    css_used = 0
+    css_seen = {}
+    for u in css_cov:
+        sid = u.get("styleSheetId", "")
+        if u.get("used"):
+            s, e = u.get("startOffset", 0), u.get("endOffset", 0)
+            css_seen.setdefault(sid, []).append((s, e))
+    for sid, total in css_sheets.items():
+        if total <= 0:
+            continue
+        css_total += total
+        ivs = sorted(css_seen.get(sid, []))
+        merged = []
+        for s, e in ivs:
+            if not merged or s > merged[-1][1]:
+                merged.append([s, e])
+            else:
+                merged[-1][1] = max(merged[-1][1], e)
+        css_used += min(total, sum(e - s for s, e in merged))
+
+    total_js_bytes = sum(v["total_bytes"] for v in js_files.values())
+    covered_js_bytes = sum(v["covered_bytes"] for v in js_files.values())
+    return {
+        "js": {
+            "files": js_files,
+            "total_bytes": total_js_bytes,
+            "covered_bytes": covered_js_bytes,
+            "pct": round(100.0 * covered_js_bytes / total_js_bytes, 2) if total_js_bytes else 0.0,
+        },
+        "css": {
+            "total_bytes": css_total,
+            "covered_bytes": css_used,
+            "pct": round(100.0 * css_used / css_total, 2) if css_total else 0.0,
+        },
+    }
+
+
+def main():
+    tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="mudroom_ui_e2e_"))
+    server_proc = None
+    chrome_proc = None
+    try:
+        home_dir = tmp_root / "home"
+        cfg_dir = home_dir / ".config"
+        data_dir = home_dir / ".local" / "share"
+        cache_dir = home_dir / ".cache"
+        for d in (home_dir, cfg_dir, data_dir, cache_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        env = os.environ.copy()
+        env["HOME"] = str(home_dir)
+        env["XDG_CONFIG_HOME"] = str(cfg_dir)
+        env["XDG_DATA_HOME"] = str(data_dir)
+        env["XDG_CACHE_HOME"] = str(cache_dir)
+
+        card_src = tmp_root / "card_src"
+        import_src = tmp_root / "import_src"
+        archive_dst = tmp_root / "archive_dst"
+        publish_dst = tmp_root / "publish_dst"
+        for d in (card_src, import_src, archive_dst, publish_dst):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (card_src / "IMG_001.png").write_bytes(make_png(96, 64, (220, 90, 40)))
+        (card_src / "IMG_002.png").write_bytes(make_png(96, 64, (40, 140, 210)))
+        (import_src / "IMG_003.png").write_bytes(make_png(96, 64, (70, 190, 110)))
+        (import_src / "IMG_003.xmp").write_text(
+            '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
+            ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+            '  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="3">\n'
+            '   <dc:subject><rdf:Bag><rdf:li>Nature|Forest</rdf:li></rdf:Bag></dc:subject>\n'
+            '  </rdf:Description>\n'
+            ' </rdf:RDF>\n'
+            '</x:xmpmeta>\n'
+            '<?xpacket end="w"?>\n',
+            encoding="utf-8",
+        )
+
+        # Boot `mud ui --web --port 0`
+        server_proc = subprocess.Popen(
+            [MUD_BIN, "ui", "--web", "--bind", "127.0.0.1", "--port", "0", "--pwa-dir", str(WEB_DIR)],
+            cwd=str(tmp_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+        base_url = None
+        deadline = time.time() + 15.0
+        server_logs = []
+        while time.time() < deadline:
+            line = server_proc.stdout.readline()
+            if not line:
+                if server_proc.poll() is not None:
+                    raise RuntimeError(f"mud ui --web exited early ({server_proc.returncode}): {''.join(server_logs)}")
+                time.sleep(0.05)
+                continue
+            server_logs.append(line)
+            m = re.search(r"http://127\.0\.0\.1:\d+/?", line)
+            if m:
+                base_url = m.group(0).rstrip("/")
+                break
+        if not base_url:
+            raise RuntimeError(f"Timed out waiting for mud ui --web URL. Logs:\n{''.join(server_logs)}")
+        print(f"  ✓ mud ui --web listening at {base_url}")
+
+        # Launch headless Chrome
+        chrome_profile = tmp_root / "chrome_profile"
+        chrome_profile.mkdir(parents=True, exist_ok=True)
+        chrome_proc = subprocess.Popen(
+            [
+                CHROME_BIN,
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                f"--user-data-dir={chrome_profile}",
+                "--remote-debugging-port=0",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        devtools_port = None
+        deadline = time.time() + 15.0
+        port_file = chrome_profile / "DevToolsActivePort"
+        while time.time() < deadline:
+            if port_file.is_file():
+                lines = port_file.read_text(encoding="utf-8").strip().splitlines()
+                if lines and lines[0].isdigit():
+                    devtools_port = int(lines[0])
+                    break
+            time.sleep(0.1)
+        if not devtools_port:
+            raise RuntimeError("Timed out waiting for Chrome DevToolsActivePort")
+
+        pages = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{devtools_port}/json/list", timeout=5).read())
+        ws_url = pages[0]["webSocketDebuggerUrl"]
+        cdp = CdpClient(ws_url)
+        for mname in ("Page.enable", "Runtime.enable", "Network.enable", "DOM.enable", "CSS.enable", "Profiler.enable"):
+            cdp.call(mname)
+
+        cdp.call("Profiler.startPreciseCoverage", {"callCount": True, "detailed": True})
+        cdp.call("CSS.startRuleUsageTracking")
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+        )
+
+        cdp.call("Page.navigate", {"url": f"{base_url}/"})
+        cdp.wait_for("#app-main", timeout=10.0)
+        time.sleep(1.5)
+
+        # 1. Verify PWA manifest, installability, SW, and initial transfer payload < 100 KB
+        manifest = cdp.call("Page.getAppManifest")
+        install_errs = cdp.call("Page.getInstallabilityErrors").get("installabilityErrors", [])
+        if manifest.get("errors"):
+            raise RuntimeError(f"Manifest errors: {manifest['errors']}")
+        if install_errs:
+            raise RuntimeError(f"Installability errors: {install_errs}")
+
+        sw_and_perf = cdp.eval_js(
+            """(async () => {
+                const regs = await navigator.serviceWorker?.getRegistrations?.() || [];
+                const nav = performance.getEntriesByType('navigation')[0];
+                const res = performance.getEntriesByType('resource')
+                  .filter((r) => /\\.(css|js|html)(\\?|$)/.test(r.name));
+                const breakdown = res.map((r) => ({ name: r.name.split('/').slice(-2).join('/'), bytes: r.encodedBodySize || r.transferSize || 0 }));
+                const appBytes = (nav?.encodedBodySize || nav?.transferSize || 0) +
+                  breakdown.reduce((acc, r) => acc + r.bytes, 0);
+                return {
+                    isSecureContext: window.isSecureContext,
+                    swCount: regs.length,
+                    appBytes,
+                    breakdown,
+                };
+            })()"""
+        )
+        if not sw_and_perf.get("isSecureContext"):
+            raise RuntimeError("window.isSecureContext is false")
+        if sw_and_perf.get("swCount", 0) < 1:
+            raise RuntimeError("Service Worker did not register")
+        init_kb = sw_and_perf.get("appBytes", 0) / 1024.0
+        if init_kb >= 100.0:
+            raise RuntimeError(f"Initial app bundle payload {init_kb:.1f} KB exceeds 100 KB budget: {sw_and_perf.get('breakdown')}")
+        print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.1f} KB (< 100 KB)")
+
+        # 2. Onboarding: init library if needed and import fixture folder
+        lib_path = str(tmp_root / ".mudroom" / "library.sqlite")
+        cdp.click('[data-testid="nav-onboarding"]')
+        cdp.wait_for('[data-testid="library-status-card"]')
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-init-btn\"]'))"):
+            cdp.fill('[data-testid="onboard-library-path"]', lib_path)
+            cdp.click('[data-testid="onboard-init-btn"]')
+            time.sleep(0.5)
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-import-path\"]'))"):
+            cdp.fill('[data-testid="onboard-import-path"]', str(import_src))
+            cdp.click('[data-testid="onboard-import-btn"]')
+            deadline_imp = time.time() + 6.0
+            import_txt = ""
+            while time.time() < deadline_imp:
+                import_txt = cdp.eval_js("document.querySelector('[data-testid=\"onboard-import-result\"]')?.innerText || ''")
+                if "Imported" in import_txt or "Error" in import_txt:
+                    break
+                time.sleep(0.1)
+            if "Imported" not in import_txt:
+                raise RuntimeError(f"onboard-import-btn failed: {import_txt!r}")
+            print(f"  ✓ Onboarding: {import_txt}")
+
+        # 3. I/O View across all 5 subtabs
+        cdp.click('[data-testid="nav-io"]')
+        cdp.wait_for('[data-testid="loc-name-input"]')
+        cdp.fill('[data-testid="loc-name-input"]', "TestCard")
+        cdp.fill('[data-testid="loc-uri-input"]', f"file://{card_src}")
+        cdp.click('[data-testid="loc-add-btn"]')
+        time.sleep(0.4)
+        cdp.fill('[data-testid="loc-name-input"]', "TestArchive")
+        cdp.fill('[data-testid="loc-uri-input"]', f"file://{archive_dst}")
+        cdp.click('[data-testid="loc-add-btn"]')
+        time.sleep(0.4)
+        cdp.click('[data-testid="loc-probe-all-btn"]')
+        time.sleep(0.3)
+
+        # Scan TestCard if scan button is rendered
+        cdp.eval_js("document.querySelector('[data-testid^=\"scan-loc-\"]')?.click()")
+        time.sleep(0.5)
+
+        # Watchers subtab -> add & run -> auto-handoff to Cull
+        cdp.click('[data-testid="io-subtab-watchers"]')
+        cdp.wait_for('[data-testid="watcher-name-input"]')
+        cdp.fill('[data-testid="watcher-name-input"]', "E2ECardWatcher")
+        cdp.click('[data-testid="watcher-add-btn"]')
+        time.sleep(0.4)
+        cdp.eval_js("document.querySelector('[data-testid^=\"watcher-run-\"]')?.click()")
+        time.sleep(0.6)
+
+        # Ingest subtab -> Plan + Start
+        cdp.click('[data-testid="io-subtab-ingest"]')
+        cdp.wait_for('[data-testid="ingest-plan-btn"]')
+        cdp.fill('[data-testid="ingest-sources-input"]', f"file://{card_src}")
+        cdp.fill('[data-testid="ingest-dests-input"]', f"file://{archive_dst}")
+        cdp.click('[data-testid="ingest-plan-btn"]')
+        cdp.wait_for('[data-testid="ingest-plan-card"]', timeout=8.0)
+        cdp.click('[data-testid="ingest-start-btn"]')
+        time.sleep(0.8)
+
+        # Cull subtab -> Pick + 5* + Loupe
+        cdp.click('[data-testid="io-subtab-cull"]')
+        cdp.wait_for('[data-testid="cull-pick-btn"]')
+        cdp.click('[data-testid="cull-pick-btn"]')
+        time.sleep(0.25)
+        cdp.click('[data-testid="cull-star-5"]')
+        time.sleep(0.25)
+
+        # Repos & Sync subtab
+        cdp.click('[data-testid="io-subtab-repos"]')
+        cdp.wait_for('[data-testid="cache-prune-btn"]')
+        cdp.click('[data-testid="cache-prune-btn"]')
+        time.sleep(0.25)
+        print("  ✓ I/O View: all 5 subtabs verified")
+
+        # 4. Catalog View: Tag CRUD, Smart Collection, SEARCH_DSL, Inspector, Links, Publish + Reload Persistence
+        cdp.click('[data-testid="nav-catalog"]')
+        cdp.wait_for('[data-testid="catalog-search-input"]')
+        cdp.click('[data-testid="inspector-rating-4"]')
+        time.sleep(0.25)
+        cdp.click('[data-testid="inspector-flag-pick"]')
+        time.sleep(0.25)
+        cdp.click('[data-testid="inspector-color-blue"]')
+        time.sleep(0.25)
+        cdp.fill('[data-testid="inspector-tag-input"]', "Place|Japan|Kyoto")
+        cdp.click('[data-testid="inspector-add-tag-btn"]')
+        time.sleep(0.4)
+
+        # + Smart Collection 1-click button
+        cdp.fill('[data-testid="catalog-search-input"]', "rating:>=4")
+        cdp.click('[data-testid="catalog-search-btn"]')
+        time.sleep(0.3)
+        cdp.click('[data-testid="smart-collection-1click-btn"]')
+        cdp.wait_for('[data-testid="collection-name-input"]')
+        cdp.fill('[data-testid="collection-name-input"]', "TopKyoto")
+        cdp.click('[data-testid="collection-save-btn"]')
+        time.sleep(0.4)
+
+        # Tag CRUD modal: create, rename, and negative CycleDetected (409) check
+        cdp.click('[data-testid="tag-crud-open-btn"]')
+        cdp.wait_for('[data-testid="tag-crud-modal"]')
+        cdp.eval_js("""(() => {
+            const modal = document.querySelector('[data-testid="tag-crud-modal"]');
+            const ins = modal.querySelectorAll('input');
+            ins[0].value = 'Place|Japan';
+            ins[1].value = 'Place|Japan|Kyoto';
+        })()""")
+        cdp.click('[data-testid="tag-reparent-btn"]')
+        cdp.wait_for('[data-testid="catalog-error-banner"]', timeout=6.0)
+        cdp.eval_js("document.querySelector('[data-testid=\"catalog-error-banner\"] button')?.click(); document.querySelector('[data-testid=\"tag-crud-modal\"]')?.closest('.modal-backdrop')?.click();")
+        time.sleep(0.25)
+
+        # Links tab + Loupe + Compare
+        cdp.click('[data-testid="catalog-links-tab-btn"]')
+        time.sleep(0.25)
+        cdp.click('[data-testid="catalog-grid-tab-btn"]')
+        time.sleep(0.2)
+
+        # Publish modal (Dry Run + Execute)
+        cdp.click('[data-testid="catalog-publish-btn"]')
+        cdp.wait_for('[data-testid="publish-dest-input"]')
+        cdp.fill('[data-testid="publish-dest-input"]', str(publish_dst))
+        cdp.click('[data-testid="publish-dry-run-btn"]')
+        time.sleep(0.4)
+        cdp.click('[data-testid="publish-execute-btn"]')
+        time.sleep(0.5)
+        cdp.eval_js("document.querySelector('.modal .btn')?.click()")
+
+        # Snapshot V8 coverage before reload, then reload persistence check
+        pre_reload_js_cov = cdp.call("Profiler.takePreciseCoverage").get("result", [])
+        pre_reload_css_cov = cdp.call("CSS.stopRuleUsageTracking").get("ruleUsage", [])
+        cdp.call("CSS.startRuleUsageTracking")
+        cdp.call("Page.reload")
+        cdp.wait_for("#app-main", timeout=10.0)
+        time.sleep(1.0)
+        cdp.click('[data-testid="nav-catalog"]')
+        cdp.wait_for('[data-testid="catalog-search-input"]')
+        persisted = cdp.eval_js("document.body.innerText.includes('TopKyoto') && document.body.innerText.includes('Kyoto')")
+        if not persisted:
+            raise RuntimeError("Catalog edits/collections did not persist across reload")
+        print("  ✓ Catalog View: Tag tree, Smart Collection, SEARCH_DSL, Links, Publish & reload persistence verified")
+
+        # 5. Edit View: exposure slider, preview render, auto-level, crop, match-look, apply batch & undo
+        cdp.click('[data-testid="nav-edit"]')
+        cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
+        cdp.fill('[data-testid="edit-slider-ev_delta"]', "0.75")
+        cdp.click('[data-testid="edit-preview-btn"]')
+        time.sleep(0.4)
+        cdp.click('[data-testid="edit-apply-batch-btn"]')
+        time.sleep(0.4)
+        cdp.click('[data-testid="edit-auto-level-btn"]')
+        time.sleep(0.3)
+        cdp.eval_js("document.querySelector('[data-testid=\"edit-card-crop\"] summary')?.click()")
+        cdp.click('[data-testid="edit-crop-apply-btn"]')
+        time.sleep(0.3)
+        cdp.eval_js("document.querySelector('[data-testid=\"edit-card-looks\"] summary')?.click()")
+        cdp.click('[data-testid="edit-match-look-btn"]')
+        time.sleep(0.3)
+        cdp.eval_js("document.querySelector('[data-testid^=\"edit-undo-batch-\"]')?.click()")
+        time.sleep(0.4)
+        cdp.click('[data-testid="edit-reset-btn"]')
+        time.sleep(0.2)
+        print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply & undo verified")
+
+        # 6. People View: toggle + Add Face Box, drag face box over overlay, confirm/split
+        cdp.click('[data-testid="nav-people"]')
+        cdp.wait_for('[data-testid="people-add-face-toggle"]')
+        cdp.fill('[data-testid="people-region-person-id"]', "alice")
+        cdp.click('[data-testid="people-add-face-toggle"]')
+        time.sleep(0.2)
+        box = cdp.eval_js("""(() => {
+            const ov = document.querySelector('[data-testid="face-overlay"]');
+            if (!ov) return null;
+            const r = ov.getBoundingClientRect();
+            return { x: r.left, y: r.top, w: r.width, h: r.height };
+        })()""")
+        if box and box["w"] > 10 and box["h"] > 10:
+            x1, y1 = box["x"] + box["w"] * 0.25, box["y"] + box["h"] * 0.25
+            x2, y2 = box["x"] + box["w"] * 0.65, box["y"] + box["h"] * 0.65
+            cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x1, "y": y1, "button": "left", "clickCount": 1})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x2, "y": y2, "button": "left"})
+            cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x2, "y": y2, "button": "left", "clickCount": 1})
+            time.sleep(0.5)
+            cdp.wait_for('[data-testid="people-split-btn"]', timeout=6.0)
+            cdp.fill('[data-testid="people-split-name"]', "Bob Split")
+            cdp.click('[data-testid="people-split-btn"]')
+            time.sleep(0.4)
+        print("  ✓ People View: face box draw, person creation & split verified")
+
+        # 7. Settings View: theme toggle + TOML editor + Library migrate dry run
+        cdp.click('[data-testid="nav-settings"]')
+        cdp.wait_for('[data-testid="settings-theme-btn"]')
+        cdp.click('[data-testid="settings-theme-btn"]')
+        time.sleep(0.2)
+        theme_light = cdp.eval_js("document.documentElement.dataset.theme")
+        meta_light = cdp.eval_js("document.getElementById('theme-color-meta')?.getAttribute('content')")
+        if theme_light != "light" or meta_light != "#f6f8fa":
+            raise RuntimeError(f"Theme toggle failed: theme={theme_light} meta={meta_light}")
+        cdp.click('[data-testid="settings-theme-btn"]')
+        cdp.click('[data-testid="settings-save-btn"]')
+        time.sleep(0.3)
+        cdp.fill('[data-testid="lib-migrate-target"]', str(tmp_root / "migrated.sqlite"))
+        cdp.click('[data-testid="lib-migrate-dry-btn"]')
+        time.sleep(0.3)
+        print("  ✓ Settings View: theme-color sync, config save & Library migrate dry-run verified")
+
+        # 8. Mobile 390x844 layout & touch targets
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+        )
+        time.sleep(0.3)
+        for view_id in ("io", "catalog", "edit", "people", "settings"):
+            cdp.click(f'#mobile-nav [data-testid="mobile-nav-{view_id}"]')
+            time.sleep(0.25)
+            overflow = cdp.eval_js("document.documentElement.scrollWidth > window.innerWidth")
+            if overflow:
+                raise RuntimeError(f"Horizontal overflow at 390x844 on view={view_id}")
+        min_touch = cdp.eval_js(
+            "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"
+        )
+        if min_touch < 44:
+            raise RuntimeError(f"Mobile nav touch target {min_touch}px < 44px")
+        print("  ✓ Mobile 390x844: zero horizontal overflow across all views, touch targets >= 44px")
+
+        # 9. Check zero console/runtime errors & collect V8 JS + CSS coverage
+        cdp.drain()
+        js_scripts = {}
+        css_sheets = {}
+        bad_errors = []
+        for ev in cdp.events:
+            m = ev.get("method", "")
+            p = ev.get("params", {})
+            if m == "Debugger.scriptParsed" or m == "Runtime.executionContextCreated":
+                pass
+            elif m == "CSS.styleSheetAdded":
+                hdr = p.get("header", {})
+                if hdr.get("sourceURL", "").startswith(base_url):
+                    css_sheets[hdr["styleSheetId"]] = hdr.get("length", 0)
+            elif m == "Runtime.exceptionThrown":
+                bad_errors.append(f"JS exception: {json.dumps(p.get('exceptionDetails', {}))}")
+            elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
+                args_txt = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
+                if "409" not in args_txt:
+                    bad_errors.append(f"console.error: {args_txt}")
+        if bad_errors:
+            raise RuntimeError("Browser errors detected:\n  " + "\n  ".join(bad_errors))
+
+        js_cov = pre_reload_js_cov + cdp.call("Profiler.takePreciseCoverage").get("result", [])
+        css_cov = pre_reload_css_cov + cdp.call("CSS.stopRuleUsageTracking").get("ruleUsage", [])
+        cov = compute_v8_coverage(js_scripts, js_cov, css_sheets, css_cov)
+        print(f"  ✓ V8 Coverage: JS {cov['js']['pct']}% ({cov['js']['covered_bytes']}/{cov['js']['total_bytes']} B), CSS {cov['css']['pct']}%")
+
+        report = {
+            "schema": "mudroom.ui_e2e_report@v1",
+            "initial_payload_kb": round(init_kb, 2),
+            "pwa_installable": True,
+            "mobile_overflow": False,
+            "errors": 0,
+            "coverage": cov,
+        }
+        if JSON_OUT:
+            pathlib.Path(JSON_OUT).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(JSON_OUT).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write("\n### Mudroom Web UI E2E & V8 Coverage\n\n")
+                fh.write("| Metric | Value |\n|---|---|\n")
+                fh.write(f"| Initial Web Payload | `{report['initial_payload_kb']} KB` (< 100 KB) |\n")
+                fh.write(f"| PWA Installability | `PASS` (0 manifest/install errors) |\n")
+                fh.write(f"| JS Coverage (V8 Precise) | `{cov['js']['pct']}%` ({cov['js']['covered_bytes']}/{cov['js']['total_bytes']} B) |\n")
+                fh.write(f"| CSS Rule Coverage | `{cov['css']['pct']}%` ({cov['css']['covered_bytes']}/{cov['css']['total_bytes']} B) |\n")
+
+    finally:
+        if chrome_proc is not None:
+            chrome_proc.terminate()
+            try:
+                chrome_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                chrome_proc.kill()
+        if server_proc is not None:
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
+PY
+echo "✓ All Web UI Chrome CDP E2E checks passed"

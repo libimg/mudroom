@@ -1,0 +1,241 @@
+// @ts-check
+import { el, toast } from '../dom.js';
+
+/** @type {string} */
+let lastImportSummary = '';
+
+/**
+ * Onboarding & Library switcher view.
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshAll: () => Promise<void>,
+ *   onNavigate: (view: import('../state.js').ViewId) => void,
+ * }} ctx
+ * @returns {HTMLElement}
+ */
+export function renderOnboardingView(ctx) {
+  const { store, bridge, refreshAll, onNavigate } = ctx;
+  const st = store.libraryStatus;
+
+  const pathInput = /** @type {HTMLInputElement} */ (
+    el('input', {
+      type: 'text',
+      value: store.libraryPath || '',
+      placeholder: '/path/to/library.sqlite (leave blank for default XDG library)',
+      'data-testid': 'onboard-library-path',
+    })
+  );
+  const catalogIdInput = /** @type {HTMLInputElement} */ (
+    el('input', {
+      type: 'text',
+      placeholder: 'Optional catalog ID (e.g. main-2026)',
+      'data-testid': 'onboard-catalog-id',
+    })
+  );
+
+  const mirrorName = /** @type {HTMLInputElement} */ (
+    el('input', { type: 'text', placeholder: 'origin', value: 'origin', 'data-testid': 'onboard-mirror-name' })
+  );
+  const mirrorUri = /** @type {HTMLInputElement} */ (
+    el('input', { type: 'text', placeholder: 'postgres://hub.local/mudroom or file:///nas/hub', 'data-testid': 'onboard-mirror-uri' })
+  );
+  const mirrorEnv = /** @type {HTMLInputElement} */ (
+    el('input', { type: 'text', placeholder: 'PGPASSWORD (env var name only)', 'data-testid': 'onboard-mirror-env' })
+  );
+
+  const importSrc = /** @type {HTMLInputElement} */ (
+    el('input', {
+      type: 'text',
+      placeholder: '/path/to/catalog.lrcat, .lrlibrary, or photo folder',
+      'data-testid': 'onboard-import-path',
+    })
+  );
+  const importFmt = /** @type {HTMLSelectElement} */ (
+    el(
+      'select',
+      { 'data-testid': 'onboard-import-format' },
+      ...[
+        ['auto', 'Auto-detect'],
+        ['folder', 'Folder Scan (RAW/JPEG/XMP)'],
+        ['lightroom', 'Lightroom (.lrcat / .lrlibrary)'],
+        ['capture-one', 'Capture One (.cocatalogdb)'],
+        ['darktable', 'darktable (library.db)'],
+        ['digikam', 'digiKam (digikam4.db)'],
+        ['photo-mechanic', 'Photo Mechanic (XMP)'],
+        ['apple-photos', 'Apple Photos (.photoslibrary)'],
+        ['xmp', 'XMP Sidecars'],
+        ['canonical', 'Canonical (.mudroom.cat.json)'],
+      ].map(([val, lbl]) => el('option', { value: val }, lbl))
+    )
+  );
+  const importDry = /** @type {HTMLInputElement} */ (
+    el('input', { type: 'checkbox', checked: false, 'data-testid': 'onboard-import-dry' })
+  );
+  const importOut = el('div', { class: 'muted mono', 'data-testid': 'onboard-import-result' }, lastImportSummary);
+
+  const statusCard = el(
+    'div',
+    { class: 'card col', 'data-testid': 'library-status-card' },
+    el(
+      'div',
+      { class: 'card-title' },
+      el('span', null, 'Active Unified SQLite Library'),
+      el(
+        'span',
+        { class: `badge ${store.libraryInitialized ? 'badge-ok' : 'badge-warn'}` },
+        store.libraryInitialized ? 'Initialized' : 'Not Initialized'
+      )
+    ),
+    st
+      ? el(
+          'div',
+          { class: 'grid-3' },
+          el('div', null, el('div', { class: 'muted' }, 'Library ID'), el('div', { class: 'mono truncate' }, st.library_id || '-')),
+          el('div', null, el('div', { class: 'muted' }, 'Assets'), el('strong', null, String(st.assets ?? 0))),
+          el('div', null, el('div', { class: 'muted' }, 'Tags / Collections'), el('strong', null, `${st.tags ?? 0} / ${st.collections ?? 0}`)),
+          el('div', null, el('div', { class: 'muted' }, 'Locations / Index'), el('strong', null, `${st.locations_registered ?? 0} / ${st.location_index_entries ?? 0}`)),
+          el('div', null, el('div', { class: 'muted' }, 'Watchers / Remotes'), el('strong', null, `${st.watchers ?? 0} / ${st.repo_remotes ?? 0}`)),
+          el('div', null, el('div', { class: 'muted' }, 'Variants / Events'), el('strong', null, `${st.variants ?? 0} / ${st.events ?? 0}`))
+        )
+      : el('div', { class: 'muted' }, 'No SQLite Library loaded yet. Click "Initialize Library" below for zero-config Day-1 setup.'),
+    store.libraryPath ? el('div', { class: 'mono muted truncate' }, `Path: ${store.libraryPath}`) : null
+  );
+
+  const freshCard = el(
+    'div',
+    { class: 'card col' },
+    el('h3', { class: 'card-title' }, '1. Start Fresh / Open Local SQLite Library'),
+    el('label', { class: 'field' }, 'Library Path', pathInput),
+    el('label', { class: 'field' }, 'Catalog ID (optional)', catalogIdInput),
+    el(
+      'div',
+      { class: 'row' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-primary',
+          'data-testid': 'onboard-init-btn',
+          onClick: async () => {
+            try {
+              const res = await bridge.libraryInit({
+                path: pathInput.value.trim() || undefined,
+                catalog_id: catalogIdInput.value.trim() || undefined,
+              });
+              store.libraryInitialized = Boolean(res.library_path || res.status || res.initialized);
+              store.libraryPath = res.library_path || store.libraryPath;
+              store.libraryStatus = res.status || null;
+              await refreshAll();
+              toast('Library initialized', 'ok');
+            } catch (err) {
+              toast(/** @type {Error} */ (err).message, 'err');
+            }
+          },
+        },
+        'Initialize Library'
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn',
+          'data-testid': 'onboard-open-btn',
+          onClick: async () => {
+            try {
+              const res = await bridge.libraryOpen({
+                path: pathInput.value.trim() || undefined,
+              });
+              store.libraryInitialized = Boolean(res.library_path || res.status || res.initialized);
+              store.libraryPath = res.library_path || store.libraryPath;
+              store.libraryStatus = res.status || null;
+              await refreshAll();
+              toast('Opened Library', 'ok');
+              onNavigate('catalog');
+            } catch (err) {
+              toast(/** @type {Error} */ (err).message, 'err');
+            }
+          },
+        },
+        'Open & Browse Catalog'
+      )
+    )
+  );
+
+  const mirrorCard = el(
+    'div',
+    { class: 'card col' },
+    el('h3', { class: 'card-title' }, '2. Connect Remote Mirror / Hub'),
+    el('label', { class: 'field' }, 'Remote Name', mirrorName),
+    el('label', { class: 'field' }, 'Remote URI', mirrorUri),
+    el('label', { class: 'field' }, 'Auth Env Var Name (optional)', mirrorEnv),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn',
+        'data-testid': 'onboard-connect-mirror-btn',
+        onClick: async () => {
+          try {
+            await bridge.libraryMirror({
+              action: 'add',
+              name: mirrorName.value.trim() || 'origin',
+              uri: mirrorUri.value.trim(),
+              auth_env: mirrorEnv.value.trim() || undefined,
+              role: 'read_write_mirror',
+            });
+            await refreshAll();
+            toast('Remote mirror connected', 'ok');
+          } catch (err) {
+            toast(/** @type {Error} */ (err).message, 'err');
+          }
+        },
+      },
+      'Connect Mirror & Sync'
+    )
+  );
+
+  const importCard = el(
+    'div',
+    { class: 'card col' },
+    el('h3', { class: 'card-title' }, '3. Import Existing Catalog or Folder'),
+    el('label', { class: 'field' }, 'Source Path (.lrcat, .lrlibrary, folder, XMP)', importSrc),
+    el('label', { class: 'field' }, 'Format', importFmt),
+    el('label', { class: 'check' }, importDry, 'Dry Run Preview'),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-primary',
+        'data-testid': 'onboard-import-btn',
+        onClick: async () => {
+          try {
+            const res = await bridge.libraryImport({
+              source_path: importSrc.value.trim(),
+              format: importFmt.value,
+              dry_run: importDry.checked,
+            });
+            const count = res.assets_migrated ?? res.assets_imported ?? 0;
+            lastImportSummary = `${res.dry_run ? '[DRY RUN] ' : ''}Imported ${count} assets (${res.collections_migrated ?? 0} collections) via ${res.source_format}`;
+            importOut.textContent = lastImportSummary;
+            await refreshAll();
+            toast('Import finished', 'ok');
+          } catch (err) {
+            lastImportSummary = `Error: ${/** @type {Error} */ (err).message}`;
+            importOut.textContent = lastImportSummary;
+            toast(/** @type {Error} */ (err).message, 'err');
+          }
+        },
+      },
+      'Import into Library'
+    ),
+    importOut
+  );
+
+  return el(
+    'div',
+    { class: 'col', 'data-testid': 'view-onboarding' },
+    statusCard,
+    el('div', { class: 'grid-3' }, freshCard, mirrorCard, importCard)
+  );
+}
