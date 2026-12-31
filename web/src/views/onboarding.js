@@ -1,6 +1,7 @@
 // @ts-check
 import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
+import { FieldRow, InstrumentPanel, StatusBadge } from '../components/index.js';
 
 /** @type {string} */
 let lastImportSummary = '';
@@ -94,22 +95,13 @@ export function renderOnboardingView(ctx) {
   );
   const importOut = el('div', { class: 'muted mono', 'data-testid': 'onboard-import-result' }, lastImportSummary);
 
-  const statusCard = el(
-    'div',
-    { class: 'tonal-panel col', 'data-testid': 'library-status-card' },
-    el(
-      'div',
-      { class: 'panel-header' },
-      el('div', { class: 'col', style: { gap: '2px' } },
-        el('h2', { class: 'panel-title' }, 'Centralized Library'),
-        el('div', { class: 'muted' }, 'Full centralized media store & sync hub. This device holds a fast local SQLite checkout.')
-      ),
-      el(
-        'span',
-        { class: `status-chip ${store.libraryInitialized ? 'status-ok' : 'status-warn'}` },
-        store.libraryInitialized ? 'Initialized' : 'Not Initialized'
-      )
-    ),
+  const statusCard = InstrumentPanel(
+    {
+      title: 'Centralized Library',
+      subtitle: 'Full centralized media store & sync hub. This device holds a fast local SQLite checkout.',
+      testId: 'library-status-card',
+      right: StatusBadge({ text: store.libraryInitialized ? 'Initialized' : 'Not Initialized', tone: store.libraryInitialized ? 'ok' : 'warn' }),
+    },
     st
       ? el(
           'div',
@@ -125,12 +117,10 @@ export function renderOnboardingView(ctx) {
     store.libraryPath ? el('div', { class: 'mono muted truncate', style: { fontSize: '11px' } }, `Local checkout: ${store.libraryPath}`) : null
   );
 
-  const freshCard = el(
-    'div',
-    { class: 'tonal-panel col' },
-    el('h3', { class: 'panel-title' }, 'Local Checkout'),
-    el('label', { class: 'field' }, 'Library Path', pathInput),
-    el('label', { class: 'field' }, 'Catalog ID (optional)', catalogIdInput),
+  const freshCard = InstrumentPanel(
+    { title: 'Local Checkout' },
+    FieldRow('Library Path', pathInput),
+    FieldRow('Catalog ID (optional)', catalogIdInput),
     el(
       'div',
       { class: 'row', style: { marginTop: 'auto', paddingTop: '6px' } },
@@ -187,14 +177,12 @@ export function renderOnboardingView(ctx) {
     )
   );
 
-  const mirrorCard = el(
-    'div',
-    { class: 'tonal-panel col' },
-    el('h3', { class: 'panel-title' }, 'Remote Mirror'),
-    el('label', { class: 'field' }, 'Remote Name', mirrorName),
-    el('label', { class: 'field' }, 'Mirror Kind', mirrorKind),
-    el('label', { class: 'field' }, 'Remote URI', mirrorUri),
-    el('label', { class: 'field' }, 'Auth Env Var (optional)', mirrorEnv),
+  const mirrorCard = InstrumentPanel(
+    { title: 'Remote Mirror' },
+    FieldRow('Remote Name', mirrorName),
+    FieldRow('Mirror Kind', mirrorKind),
+    FieldRow('Remote URI', mirrorUri),
+    FieldRow('Auth Env Var (optional)', mirrorEnv),
     el(
       'button',
       {
@@ -225,12 +213,10 @@ export function renderOnboardingView(ctx) {
     )
   );
 
-  const importCard = el(
-    'div',
-    { class: 'tonal-panel col' },
-    el('h3', { class: 'panel-title' }, 'Import Catalog or Folder'),
-    el('label', { class: 'field' }, 'Source Path (.lrcat, .lrlibrary, folder, XMP)', importSrc),
-    el('label', { class: 'field' }, 'Format', importFmt),
+  const importCard = InstrumentPanel(
+    { title: 'Import Catalog or Folder' },
+    FieldRow('Source Path (.lrcat, .lrlibrary, folder, XMP)', importSrc),
+    FieldRow('Format', importFmt),
     el('label', { class: 'check' }, importDry, 'Dry run preview'),
     el(
       'button',

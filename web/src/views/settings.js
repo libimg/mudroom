@@ -1,6 +1,7 @@
 // @ts-check
 import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
+import { FieldRow, InstrumentPanel } from '../components/index.js';
 
 /**
  * Render the Settings View:
@@ -60,14 +61,10 @@ export function renderSettingsView(ctx) {
       el(
         'div',
         { class: 'grid-2' },
-        el(
-          'div',
-          { class: 'tonal-panel col' },
-          el(
-            'div',
-            { class: 'panel-header' },
-            el('h3', { class: 'panel-title' }, 'Configuration (.mudroom.toml)'),
-            el('button', {
+        InstrumentPanel(
+          {
+            title: 'Configuration (.mudroom.toml)',
+            right: el('button', {
               type: 'button',
               class: 'btn btn-sm',
               'data-testid': 'settings-theme-btn',
@@ -75,11 +72,11 @@ export function renderSettingsView(ctx) {
                 store.setTheme(store.theme === 'dark' ? 'light' : 'dark');
                 rerender();
               },
-            }, icon(store.theme === 'dark' ? 'moon' : 'sun', 13), el('span', null, store.theme === 'dark' ? 'Darkroom' : 'Daylight'))
-          ),
+            }, icon(store.theme === 'dark' ? 'moon' : 'sun', 13), el('span', null, store.theme === 'dark' ? 'Darkroom' : 'Daylight')),
+          },
           configStatus,
-          el('label', { class: 'field' }, 'Config File Path (optional)', pathIn),
-          el('label', { class: 'field' }, 'Secret-Free Config JSON ([io], [library], [watch], [cloud], [nas])', tomlArea),
+          FieldRow('Config File Path (optional)', pathIn),
+          FieldRow('Secret-Free Config JSON ([io], [library], [watch], [cloud], [nas])', tomlArea),
           el(
             'div',
             { class: 'row' },
@@ -192,10 +189,8 @@ export function renderSettingsView(ctx) {
           libOpOut
         )
       ),
-      el(
-        'div',
-        { class: 'tonal-panel col' },
-        el('h3', { class: 'panel-title' }, 'Keyboard Shortcuts'),
+      InstrumentPanel(
+        { title: 'Keyboard Shortcuts' },
         el(
           'div',
           { class: 'table-wrap' },

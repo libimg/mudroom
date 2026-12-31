@@ -1,6 +1,7 @@
 // @ts-check
 import { beginWorking, el, formatBytes, plural, toast } from '../dom.js';
 import { icon } from '../icons.js';
+import { SegmentedBar, StatusBadge } from '../components/index.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @param {any} r @returns {string} */
@@ -48,27 +49,16 @@ export function renderIoView(ctx) {
   const bar = el(
     'div',
     { class: 'subtab-bar' },
-    el(
-      'div',
-      { class: 'seg-group', role: 'tablist', 'aria-label': 'I/O subtabs' },
-      ...subtabs.map(([id, label]) =>
-        el(
-          'button',
-          {
-            type: 'button',
-            role: 'tab',
-            class: `seg-btn ${store.ioSubtab === id ? 'is-active' : ''}`,
-            'aria-selected': store.ioSubtab === id ? 'true' : 'false',
-            'data-testid': `io-subtab-${id}`,
-            onClick: () => {
-              store.ioSubtab = /** @type {any} */ (id);
-              rerender();
-            },
-          },
-          label
-        )
-      )
-    )
+    SegmentedBar({
+      role: 'tablist',
+      ariaLabel: 'I/O subtabs',
+      value: store.ioSubtab,
+      items: subtabs.map(([id, label]) => ({ id, label, testId: `io-subtab-${id}` })),
+      onSelect: (id) => {
+        store.ioSubtab = /** @type {any} */ (id);
+        rerender();
+      },
+    })
   );
 
   let body;
@@ -784,13 +774,17 @@ function renderCullSubtab(ctx) {
     el(
       'div',
       { class: 'row', style: { gap: '10px' } },
-      el(
-        'div',
-        { class: 'seg-group', role: 'tablist', 'aria-label': 'Cull surface' },
-        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.cullSurface === 'grid' ? 'is-active' : ''}`, 'aria-selected': store.cullSurface === 'grid' ? 'true' : 'false', title: 'Grid (G)', onClick: () => { store.cullSurface = 'grid'; rerender(); } }, icon('grid', 13), el('span', null, 'Grid')),
-        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.cullSurface === 'loupe' ? 'is-active' : ''}`, 'aria-selected': store.cullSurface === 'loupe' ? 'true' : 'false', title: 'Loupe (Space)', onClick: () => { store.cullSurface = 'loupe'; rerender(); } }, icon('eye', 13), el('span', null, 'Loupe')),
-        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.cullSurface === 'compare' ? 'is-active' : ''}`, 'aria-selected': store.cullSurface === 'compare' ? 'true' : 'false', title: 'Compare (C)', onClick: () => { store.cullSurface = 'compare'; rerender(); } }, icon('compare', 13), el('span', null, 'Compare'))
-      ),
+      SegmentedBar({
+        role: 'tablist',
+        ariaLabel: 'Cull surface',
+        value: store.cullSurface,
+        items: [
+          { id: 'grid', label: 'Grid', icon: 'grid', title: 'Grid (G)' },
+          { id: 'loupe', label: 'Loupe', icon: 'eye', title: 'Loupe (Space)' },
+          { id: 'compare', label: 'Compare', icon: 'compare', title: 'Compare (C)' },
+        ],
+        onSelect: (id) => { store.cullSurface = /** @type {any} */ (id); rerender(); },
+      }),
       el(
         'label',
         { class: 'check' },
@@ -807,13 +801,17 @@ function renderCullSubtab(ctx) {
     el(
       'div',
       { class: 'row', style: { gap: '8px' } },
-      el(
-        'div',
-        { class: 'seg-group', role: 'group', 'aria-label': 'Cull flag' },
-        el('button', { type: 'button', class: `seg-btn ${active?.flag === 'pick' ? 'is-active' : ''}`, 'aria-pressed': active?.flag === 'pick' ? 'true' : 'false', title: 'Pick (P)', 'data-testid': 'cull-pick-btn', onClick: () => commitCull({ flag: 'pick' }) }, icon('check', 12), el('span', null, 'Pick')),
-        el('button', { type: 'button', class: `seg-btn ${!active?.flag || active.flag === 'none' || active.flag === 'unflagged' ? 'is-active' : ''}`, 'aria-pressed': (!active?.flag || active.flag === 'none' || active.flag === 'unflagged') ? 'true' : 'false', title: 'Unflag (U)', 'data-testid': 'cull-unflag-btn', onClick: () => commitCull({ flag: 'unflagged' }) }, icon('flag', 12), el('span', null, 'Unflag')),
-        el('button', { type: 'button', class: `seg-btn ${active?.flag === 'reject' ? 'is-active is-danger' : ''}`, 'aria-pressed': active?.flag === 'reject' ? 'true' : 'false', title: 'Reject (X)', 'data-testid': 'cull-reject-btn', onClick: () => commitCull({ flag: 'reject' }) }, icon('ban', 12), el('span', null, 'Reject'))
-      ),
+      SegmentedBar({
+        role: 'group',
+        ariaLabel: 'Cull flag',
+        value: active?.flag === 'pick' ? 'pick' : active?.flag === 'reject' ? 'reject' : 'unflagged',
+        items: [
+          { id: 'pick', label: 'Pick', icon: 'check', title: 'Pick (P)', testId: 'cull-pick-btn' },
+          { id: 'unflagged', label: 'Unflag', icon: 'flag', title: 'Unflag (U)', testId: 'cull-unflag-btn' },
+          { id: 'reject', label: 'Reject', icon: 'ban', danger: true, title: 'Reject (X)', testId: 'cull-reject-btn' },
+        ],
+        onSelect: (flag) => commitCull({ flag }),
+      }),
       el(
         'div',
         { class: 'star-strip', role: 'group', 'aria-label': 'Quick star rating' },

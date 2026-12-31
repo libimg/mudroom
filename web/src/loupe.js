@@ -430,6 +430,15 @@ export function renderLoupeDetailView(opts) {
         const cont = Math.max(0.2, Math.min(2.5, 1 + Number(delta.contrast || 0) / 100));
         const sat = Math.max(0, Math.min(2.5, 1 + Number(delta.saturation || 0) / 100));
         ctx.filter = `brightness(${bright.toFixed(2)}) contrast(${cont.toFixed(2)}) saturate(${sat.toFixed(2)})`;
+        const rot = Number(delta.rotation_deg || 0);
+        if (Math.abs(rot) > 0.05) {
+          const rad = (rot * Math.PI) / 180;
+          const zoom = Math.abs(Math.cos(rad)) + Math.abs(Math.sin(rad)) * Math.max(cw / ch, ch / cw);
+          ctx.translate(cw / 2, ch / 2);
+          ctx.rotate(rad);
+          ctx.scale(zoom, zoom);
+          ctx.translate(-cw / 2, -ch / 2);
+        }
       }
       ctx.drawImage(img, 0, 0, cw, ch);
       ctx.restore();
@@ -471,27 +480,27 @@ export function renderLoupeDetailView(opts) {
   };
   img.src = imgUrl;
 
-  const toolbar = el(
+  const topHud = el(
     'div',
-    { class: 'loupe-bar' },
+    { class: 'loupe-hud-top' },
     el(
       'div',
-      { class: 'row', style: { minWidth: '0' } },
-      el('strong', { class: 'truncate', style: { fontSize: '13px' } }, asset.primary_filename || asset.short_id || asset.asset_id),
-      el('span', { class: 'status-chip status-accent' }, 'Display-P3')
+      { class: 'hud-pill', 'data-testid': 'loupe-file-hud' },
+      el('strong', { class: 'truncate', style: { fontSize: '12px' } }, asset.primary_filename || asset.short_id || asset.asset_id),
+      el('span', { class: 'hud-badge' }, 'P3')
     ),
     el(
       'div',
-      { class: 'row', style: { gap: '8px' } },
+      { class: 'hud-pill-group' },
       el(
         'div',
-        { class: 'seg-group', role: 'group', 'aria-label': 'Zoom level' },
+        { class: 'hud-pill hud-seg', role: 'group', 'aria-label': 'Zoom level', 'data-testid': 'loupe-zoom-hud' },
         ...(['fit', '1:1', '2:1'].map((z) =>
           el(
             'button',
             {
               type: 'button',
-              class: `seg-btn ${zoomMode === z ? 'is-active' : ''}`,
+              class: `hud-btn ${zoomMode === z ? 'is-active' : ''}`,
               'aria-pressed': zoomMode === z ? 'true' : 'false',
               onClick: () => onZoomChange && onZoomChange(/** @type {any} */ (z)),
             },
@@ -499,64 +508,10 @@ export function renderLoupeDetailView(opts) {
           )
         ))
       ),
-      onToggleOverlay
-        ? el(
-            'div',
-            { class: 'seg-group', role: 'group', 'aria-label': 'Darkroom overlays' },
-            el(
-              'button',
-              {
-                type: 'button',
-                class: `seg-btn ${beforeAfter ? 'is-active' : ''}`,
-                'aria-pressed': beforeAfter ? 'true' : 'false',
-                title: 'Before / After (\\)',
-                onClick: () => onToggleOverlay('beforeAfter'),
-              },
-              icon('compare', 13),
-              el('span', null, 'Compare')
-            ),
-            el(
-              'button',
-              {
-                type: 'button',
-                class: `seg-btn ${showClipping ? 'is-active' : ''}`,
-                'aria-pressed': showClipping ? 'true' : 'false',
-                title: 'Clipping warning (J)',
-                onClick: () => onToggleOverlay('clipping'),
-              },
-              icon('alert', 13),
-              el('span', null, 'Clip')
-            ),
-            el(
-              'button',
-              {
-                type: 'button',
-                class: `seg-btn ${showCrop ? 'is-active' : ''}`,
-                'aria-pressed': showCrop ? 'true' : 'false',
-                title: 'Crop rule-of-thirds grid (R)',
-                onClick: () => onToggleOverlay('crop'),
-              },
-              icon('crop', 13),
-              el('span', null, 'Crop')
-            ),
-            el(
-              'button',
-              {
-                type: 'button',
-                class: `seg-btn ${showFaces ? 'is-active' : ''}`,
-                'aria-pressed': showFaces ? 'true' : 'false',
-                title: 'Face overlays (F)',
-                onClick: () => onToggleOverlay('faces'),
-              },
-              icon('faces', 13),
-              el('span', null, 'Faces')
-            )
-          )
-        : null,
       onClose
         ? el(
             'button',
-            { type: 'button', class: 'btn btn-sm', title: 'Back to contact sheet (G)', onClick: onClose },
+            { type: 'button', class: 'hud-pill hud-btn', title: 'Back to contact sheet (G)', onClick: onClose },
             icon('grid', 13),
             el('span', null, 'Grid')
           )
@@ -564,7 +519,66 @@ export function renderLoupeDetailView(opts) {
     )
   );
 
-  return el('div', { class: 'loupe-shell', 'data-testid': 'loupe-detail-view' }, toolbar, stage);
+  const bottomHud = onToggleOverlay
+    ? el(
+        'div',
+        { class: 'loupe-hud-bottom' },
+        el(
+          'div',
+          { class: 'hud-pill hud-seg', role: 'group', 'aria-label': 'Darkroom overlays', 'data-testid': 'loupe-overlay-hud' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: `hud-btn ${beforeAfter ? 'is-active' : ''}`,
+              'aria-pressed': beforeAfter ? 'true' : 'false',
+              title: 'Before / After (\\)',
+              onClick: () => onToggleOverlay('beforeAfter'),
+            },
+            icon('compare', 13),
+            el('span', null, 'Compare')
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: `hud-btn ${showClipping ? 'is-active' : ''}`,
+              'aria-pressed': showClipping ? 'true' : 'false',
+              title: 'Clipping warning (J)',
+              onClick: () => onToggleOverlay('clipping'),
+            },
+            icon('alert', 13),
+            el('span', null, 'Clip')
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: `hud-btn ${showCrop ? 'is-active' : ''}`,
+              'aria-pressed': showCrop ? 'true' : 'false',
+              title: 'Crop rule-of-thirds grid (R)',
+              onClick: () => onToggleOverlay('crop'),
+            },
+            icon('crop', 13),
+            el('span', null, 'Crop')
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: `hud-btn ${showFaces ? 'is-active' : ''}`,
+              'aria-pressed': showFaces ? 'true' : 'false',
+              title: 'Face overlays (F)',
+              onClick: () => onToggleOverlay('faces'),
+            },
+            icon('faces', 13),
+            el('span', null, 'Faces')
+          )
+        )
+      )
+    : null;
+
+  return el('div', { class: 'loupe-shell', 'data-testid': 'loupe-detail-view' }, topHud, stage, bottomHud);
 }
 
 /**

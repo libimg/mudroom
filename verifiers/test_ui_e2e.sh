@@ -815,14 +815,22 @@ def main():
         time.sleep(0.4)
         cdp.click('[data-testid="edit-auto-level-btn"]')
         time.sleep(0.3)
-        cdp.eval_js("document.querySelector('[data-testid=\"edit-card-crop\"] summary')?.click()")
+        cdp.click('[data-testid="edit-tool-curve"]')
+        cdp.wait_for('[data-testid="edit-card-curve"]')
+        cdp.click('[data-testid="edit-tool-crop"]')
+        cdp.wait_for('[data-testid="edit-crop-apply-btn"]')
         cdp.click('[data-testid="edit-crop-apply-btn"]')
         time.sleep(0.3)
-        cdp.eval_js("document.querySelector('[data-testid=\"edit-card-looks\"] summary')?.click()")
+        cdp.click('[data-testid="edit-tool-looks"]')
+        cdp.wait_for('[data-testid="edit-match-look-btn"]')
         cdp.click('[data-testid="edit-match-look-btn"]')
         time.sleep(0.3)
+        cdp.click('[data-testid="edit-tool-history"]')
+        cdp.wait_for('[data-testid="edit-card-history"]')
         cdp.eval_js("document.querySelector('[data-testid^=\"edit-undo-batch-\"]')?.click()")
         time.sleep(0.4)
+        cdp.click('[data-testid="edit-tool-light"]')
+        cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.click('[data-testid="edit-reset-btn"]')
         time.sleep(0.2)
         cdp.eval_js("document.querySelector('[data-testid=\"edit-filmstrip\"]')?.offsetHeight")
@@ -956,8 +964,11 @@ def main():
                 v_overlap = cdp.eval_js("""(() => {
                     const l = document.querySelector('.edit-workspace > .loupe-shell')?.getBoundingClientRect();
                     const t = document.querySelector('.mobile-edit-tabs')?.getBoundingClientRect();
+                    const p = document.querySelector('.param-carousel');
                     if (l && t && l.bottom > t.top + 1) return `loupe.bottom=${l.bottom} > tabs.top=${t.top}`;
+                    if (l && l.height < 300) return `loupe.height=${l.height} < 300 (photo stage must dominate mobile Edit)`;
                     if (t && t.height < 28) return `tabs.height=${t.height} < 28`;
+                    if (!p) return 'missing .param-carousel on mobile Edit';
                     return null;
                 })()""")
                 if v_overlap:

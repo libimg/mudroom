@@ -9,13 +9,29 @@ const store = new AppStore();
 /** @type {Record<string, any>} */
 const viewModules = {};
 
+/** @param {string} href */
+function ensureStylesheet(href) {
+  if (document.querySelector(`link[href="${href}"]`)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = href;
+    link.onload = () => resolve(undefined);
+    link.onerror = () => resolve(undefined);
+    document.head.appendChild(link);
+  });
+}
+
 /** @param {import('./state.js').ViewId} id */
 async function loadViewModule(id) {
   if (viewModules[id]) return viewModules[id];
   if (id === 'onboarding') viewModules[id] = await import('./views/onboarding.js');
   else if (id === 'io') viewModules[id] = await import('./views/io.js');
   else if (id === 'catalog') viewModules[id] = await import('./views/catalog.js');
-  else if (id === 'edit') viewModules[id] = await import('./views/edit.js');
+  else if (id === 'edit') {
+    const [, mod] = await Promise.all([ensureStylesheet('./edit.css'), import('./views/edit.js')]);
+    viewModules[id] = mod;
+  }
   else if (id === 'people') viewModules[id] = await import('./views/people.js');
   else if (id === 'settings') viewModules[id] = await import('./views/settings.js');
   return viewModules[id];

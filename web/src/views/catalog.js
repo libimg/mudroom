@@ -1,6 +1,7 @@
 // @ts-check
 import { beginWorking, closeModal, colorLabelHex, el, openModal, plural, toast } from '../dom.js';
 import { icon } from '../icons.js';
+import { SegmentedBar, StatusBadge } from '../components/index.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @type {string | null} */
@@ -460,30 +461,29 @@ export function renderCatalogView(ctx) {
       'div',
       { class: 'row-between' },
       el('span', { class: 'muted num', style: { fontSize: '12px' } }, `${plural(assets.length, 'photo')} \u00b7 ${selectedIds.length} selected`),
-      el(
-        'div',
-        { class: 'seg-group', role: 'tablist', 'aria-label': 'Catalog view mode' },
-        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.catalogSurface === 'grid' ? 'is-active' : ''}`, 'aria-selected': store.catalogSurface === 'grid' ? 'true' : 'false', 'data-testid': 'catalog-grid-tab-btn', onClick: () => { store.catalogSurface = 'grid'; rerender(); } }, icon('grid', 13), el('span', null, 'Grid')),
-        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.catalogSurface === 'loupe' ? 'is-active' : ''}`, 'aria-selected': store.catalogSurface === 'loupe' ? 'true' : 'false', onClick: () => { store.catalogSurface = 'loupe'; rerender(); } }, icon('eye', 13), el('span', null, 'Loupe')),
-        el('button', { type: 'button', role: 'tab', class: `seg-btn ${store.catalogSurface === 'compare' ? 'is-active' : ''}`, 'aria-selected': store.catalogSurface === 'compare' ? 'true' : 'false', onClick: () => { store.catalogSurface = 'compare'; rerender(); } }, icon('compare', 13), el('span', null, 'Compare')),
-        el('button', {
-          type: 'button',
-          role: 'tab',
-          class: `seg-btn ${store.catalogSurface === 'links' ? 'is-active' : ''}`,
-          'aria-selected': store.catalogSurface === 'links' ? 'true' : 'false',
-          'data-testid': 'catalog-links-tab-btn',
-          onClick: async () => {
-            store.catalogSurface = 'links';
+      SegmentedBar({
+        role: 'tablist',
+        ariaLabel: 'Catalog view mode',
+        value: store.catalogSurface,
+        items: [
+          { id: 'grid', label: 'Grid', icon: 'grid', testId: 'catalog-grid-tab-btn' },
+          { id: 'loupe', label: 'Loupe', icon: 'eye' },
+          { id: 'compare', label: 'Compare', icon: 'compare' },
+          { id: 'links', label: `Links (${pendingLinks.length})`, icon: 'link', num: true, testId: 'catalog-links-tab-btn' },
+        ],
+        onSelect: async (id) => {
+          store.catalogSurface = /** @type {any} */ (id);
+          if (id === 'links') {
             try {
               const res = await bridge.listLinks();
               store.links = res.suggestions || res.links || [];
             } catch {
               // Keep existing links.
             }
-            rerender();
-          },
-        }, icon('link', 13), el('span', { class: 'num' }, `Links (${pendingLinks.length})`))
-      )
+          }
+          rerender();
+        },
+      })
     )
   );
 
@@ -514,7 +514,7 @@ export function renderCatalogView(ctx) {
             el(
               'div',
               { class: 'tonal-panel col', 'data-testid': `link-suggestion-${s.id}` },
-              el('div', { class: 'row-between' }, el('strong', null, `${s.action} (${Math.round((s.confidence || 0) * 100)}%)`), el('span', { class: 'status-chip status-muted' }, s.status)),
+              el('div', { class: 'row-between' }, el('strong', null, `${s.action} (${Math.round((s.confidence || 0) * 100)}%)`), StatusBadge({ text: s.status, tone: 'muted' })),
               el('div', { class: 'muted' }, s.rationale || ''),
               renderCompareView({
                 leftAsset: { asset_id: s.target_asset_id, primary_filename: String(s.target_asset_id).slice(0, 12) },
@@ -643,13 +643,18 @@ export function renderCatalogView(ctx) {
             ),
             el('div', { class: 'inspector-field' },
               el('span', { class: 'field-label' }, 'Flag'),
-              el(
-                'div',
-                { class: 'seg-group seg-full', role: 'group', 'aria-label': 'Pick flag' },
-                el('button', { type: 'button', class: `seg-btn ${active.flag === 'pick' ? 'is-active' : ''}`, 'aria-pressed': active.flag === 'pick' ? 'true' : 'false', 'data-testid': 'inspector-flag-pick', onClick: () => mutateSelection({ flag: 'pick' }) }, icon('check', 12), el('span', null, 'Pick')),
-                el('button', { type: 'button', class: `seg-btn ${!active.flag || active.flag === 'none' || active.flag === 'unflagged' ? 'is-active' : ''}`, 'aria-pressed': (!active.flag || active.flag === 'none' || active.flag === 'unflagged') ? 'true' : 'false', 'data-testid': 'inspector-flag-unflagged', onClick: () => mutateSelection({ flag: 'unflagged' }) }, icon('flag', 12), el('span', null, 'Unflag')),
-                el('button', { type: 'button', class: `seg-btn ${active.flag === 'reject' ? 'is-active is-danger' : ''}`, 'aria-pressed': active.flag === 'reject' ? 'true' : 'false', 'data-testid': 'inspector-flag-reject', onClick: () => mutateSelection({ flag: 'reject' }) }, icon('ban', 12), el('span', null, 'Reject'))
-              )
+              SegmentedBar({
+                full: true,
+                role: 'group',
+                ariaLabel: 'Pick flag',
+                value: active.flag === 'pick' ? 'pick' : active.flag === 'reject' ? 'reject' : 'unflagged',
+                items: [
+                  { id: 'pick', label: 'Pick', icon: 'check', testId: 'inspector-flag-pick' },
+                  { id: 'unflagged', label: 'Unflag', icon: 'flag', testId: 'inspector-flag-unflagged' },
+                  { id: 'reject', label: 'Reject', icon: 'ban', danger: true, testId: 'inspector-flag-reject' },
+                ],
+                onSelect: (flag) => mutateSelection({ flag }),
+              })
             ),
             el('div', { class: 'inspector-field' },
               el('span', { class: 'field-label' }, 'Color Label'),

@@ -1,6 +1,7 @@
 // @ts-check
 import { beginWorking, el, plural, toast } from '../dom.js';
 import { icon } from '../icons.js';
+import { StatusBadge } from '../components/index.js';
 import { renderLoupeDetailView } from '../loupe.js';
 
 let addFaceMode = false;
@@ -130,7 +131,7 @@ export function renderPeopleView(ctx) {
         'div',
         { class: 'row-between' },
         el('strong', { class: 'mono', style: { fontSize: '12px' } }, cid),
-        el('span', { class: 'status-chip status-warn num' }, plural(c.region_count, 'face'))
+        StatusBadge({ text: plural(c.region_count, 'face'), tone: 'warn', className: 'num' })
       ),
       el(
         'div',
