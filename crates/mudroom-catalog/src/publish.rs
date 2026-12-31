@@ -3,7 +3,7 @@
 //! extensible `PublishDestination` adapters (`specs/catalog-view.md` §8).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -17,7 +17,7 @@ use crate::{
         APPLE_PHOTOS_MANIFEST_NAME, ApplePhotosManifest, ApplePhotosManifestAlbum,
         ApplePhotosManifestAsset,
     },
-    crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock, PublishKey},
+    crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock},
     edit::{
         EditSelector, ExportImageFormat, apply_mudroom_edit_to_frame, decode_path_to_linear,
         encode_linear_frame, select_edit_targets,
@@ -25,7 +25,7 @@ use crate::{
     error::{CatalogError, Result},
     model::{
         Asset, AssetKey, BatchId, PublishRecord, PublishSourceTier, PublishStatus, Variant,
-        VariantId, VariantRef,
+        VariantId, VariantRef, sanitize_publish_uri,
     },
     store::CatalogCheckout,
     xmp::XmpSidecar,
@@ -36,6 +36,66 @@ pub const PUBLISH_PLAN_SCHEMA: &str = "mudroom.publish_plan@v1";
 /// Schema identifier for [`PublishReport`] JSON payloads.
 pub const PUBLISH_REPORT_SCHEMA: &str = "mudroom.publish_report@v1";
 
+/// Policy controlling how offline originals are handled during publish planning and execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishOffline {
+    /// Skip offline assets when no readable full original exists.
+    #[default]
+    SkipOffline,
+    /// Fall back to cached `SmartProxy2048` when all full originals are offline.
+    UseProxyIfAvailable,
+    /// Abort `execute_publish_plan` with zero uploads/events if any selected item is offline.
+    FailIfAnyOffline,
+}
+
+/// Target adapter category recorded on [`PublishTargetConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PublishTargetKind {
+    /// Local filesystem directory (`file:///...`).
+    LocalDir,
+    /// S3 / Cloudflare R2 / compatible object storage (`s3://...`).
+    S3,
+    /// SSH/SFTP endpoint (`sftp://...`).
+    Sftp,
+    /// HTTP/WebDAV endpoint (`http://...` / `https://...` / `webdav://...`).
+    WebDav,
+    /// Portable Apple Photos bundle (`applephotos://...`).
+    ApplePhotos,
+    /// Reuses an existing named catalog/config location endpoint.
+    ExistingLocation {
+        /// Logical name or URI prefix of the existing location.
+        endpoint_name: String,
+    },
+    /// Any other URI endpoint (`gdrive://`, `dropbox://`, `box://`, `onedrive://`, etc.).
+    #[default]
+    CustomUri,
+}
+
+impl PublishTargetKind {
+    /// Infers [`PublishTargetKind`] from a destination URI string.
+    pub fn infer_from_uri(uri: &str) -> Self {
+        let lower = uri.to_ascii_lowercase();
+        if lower.starts_with("file://") {
+            Self::LocalDir
+        } else if lower.starts_with("s3://") || lower.starts_with("r2://") {
+            Self::S3
+        } else if lower.starts_with("sftp://") {
+            Self::Sftp
+        } else if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("webdav://")
+        {
+            Self::WebDav
+        } else if lower.starts_with("applephotos://") {
+            Self::ApplePhotos
+        } else {
+            Self::CustomUri
+        }
+    }
+}
+
 /// Non-secret render preset configuration included in [`compute_publish_fingerprint`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishRenderPreset {
@@ -44,7 +104,7 @@ pub struct PublishRenderPreset {
     /// Optional long-edge resize cap in pixels (`None` = native resolution).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_edge_px: Option<u32>,
-    /// Embedded container metadata policy (`KeepAll`, `StripLocation`, `StripAll`).
+    /// Embedded container metadata policy (`KeepAll`, `WebSafe`, `StripAllExceptColor`, `StripAll`).
     pub metadata_policy: MetadataPolicy,
     /// Embed XMP packet in exported raster container when supported.
     pub embed_xmp: bool,
@@ -65,17 +125,21 @@ impl Default for PublishRenderPreset {
 }
 
 /// Non-secret target configuration passed to [`plan_publish`] and [`execute_publish_plan`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishTargetConfig {
-    /// Logical target ID.
+    /// Logical target ID (credential-sanitized).
     pub target_id: String,
-    /// Destination URI (`file:///...`, `applephotos://...`, `s3://...`, `gdrive://...`, etc.).
+    /// Destination URI (`file:///...`, `applephotos://...`, `s3://...`, etc.; credential-sanitized).
     pub destination_uri: String,
+    /// Target adapter kind (`LocalDir`, `S3`, `Sftp`, `WebDav`, `ApplePhotos`, `ExistingLocation`, etc.).
+    #[serde(default)]
+    pub target_kind: PublishTargetKind,
     /// Optional scope isolation ID (collection/tag/query) so multi-album publishes stay isolated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_id: Option<String>,
-    /// Allow falling back to cached `SmartProxy2048` when all full originals are offline.
-    pub allow_proxy_fallback: bool,
+    /// Policy governing offline originals (`SkipOffline` | `UseProxyIfAvailable` | `FailIfAnyOffline`).
+    #[serde(default)]
+    pub offline_policy: PublishOffline,
     /// Mark items no longer in `scope_id` as `Removed` for retraction.
     pub retract_removed: bool,
     /// Force re-render/re-upload even when fingerprint matches.
@@ -107,6 +171,8 @@ pub struct PublishPlanItem {
     pub variant_id: VariantId,
     /// Classification bucket.
     pub kind: PublishDiffKind,
+    /// Disambiguated destination relative filename (`<stem>[_<variant>][_<short8>].<ext>`).
+    pub rel_filename: String,
     /// Computed fingerprint.
     pub publish_fingerprint: [u8; 32],
     /// Selected source tier when readable (`None` when `OfflineBlocked` or `Removed`).
@@ -179,7 +245,7 @@ pub struct PublishReport {
     pub manifest_path: Option<PathBuf>,
 }
 
-/// Reads an existing [`PublishRecord`] from `state.publish_records`, if present.
+/// Reads an existing [`PublishRecord`] from `state`, resolving any later retractions.
 pub fn get_publish_record(
     state: &CatalogState,
     target_id: &str,
@@ -187,13 +253,8 @@ pub fn get_publish_record(
     asset_id: AssetId,
     variant_id: &VariantId,
 ) -> Option<PublishRecord> {
-    let key = PublishKey {
-        target_id: target_id.to_owned(),
-        scope_id: scope_id.map(ToOwned::to_owned),
-        asset_id: state.resolve_alias_id(asset_id),
-        variant_id: variant_id.clone(),
-    };
-    state.publish_records.get(&key).map(|r| r.value.clone())
+    let clean_target = sanitize_publish_uri(target_id);
+    state.get_publish_record(&clean_target, scope_id, asset_id, variant_id)
 }
 
 /// Collects all stored [`PublishRecord`]s for `(target_id, scope_id)` across `state`.
@@ -202,12 +263,8 @@ pub fn list_publish_records(
     target_id: &str,
     scope_id: Option<&str>,
 ) -> Vec<PublishRecord> {
-    let mut out: Vec<PublishRecord> = state
-        .publish_records
-        .iter()
-        .filter(|(k, _)| k.target_id == target_id && k.scope_id.as_deref() == scope_id)
-        .map(|(_, reg)| reg.value.clone())
-        .collect();
+    let clean_target = sanitize_publish_uri(target_id);
+    let mut out = state.publish_records_for_target(&clean_target, scope_id);
     out.sort_by(|a, b| {
         a.asset_id
             .0
@@ -216,6 +273,35 @@ pub fn list_publish_records(
             .then_with(|| a.variant_id.cmp(&b.variant_id))
     });
     out
+}
+
+/// Resolves an `ExistingLocation` name or endpoint URI against `configured` named endpoints or
+/// active catalog asset locations.
+pub fn resolve_existing_location_uri(
+    state: &CatalogState,
+    name_or_uri: &str,
+    configured: &[(String, String)],
+) -> Result<String> {
+    for (name, uri) in configured {
+        if name == name_or_uri || uri == name_or_uri {
+            return Ok(uri.clone());
+        }
+    }
+    let needle = name_or_uri.trim();
+    for asset in state.active_assets() {
+        for loc in &asset.locations {
+            let s = loc.endpoint_uri.as_str();
+            if s == needle
+                || s.ends_with(&format!("/{needle}"))
+                || s.trim_end_matches('/').rsplit('/').next() == Some(needle)
+            {
+                return Ok(s.to_owned());
+            }
+        }
+    }
+    Err(CatalogError::NotFound(format!(
+        "existing location '{name_or_uri}' not found in configured remotes or catalog locations"
+    )))
 }
 
 fn push_len_prefixed(h: &mut blake3::Hasher, bytes: &[u8]) {
@@ -254,7 +340,9 @@ pub fn compute_publish_fingerprint(
     let preset_hash = blake3::hash(&preset_bytes);
     push_len_prefixed(&mut h, preset_hash.as_bytes());
 
-    let non_secret_target = (&target.target_id, &target.destination_uri, &target.scope_id);
+    let clean_tid = sanitize_publish_uri(&target.target_id);
+    let clean_dest = sanitize_publish_uri(&target.destination_uri);
+    let non_secret_target = (&clean_tid, &clean_dest, &target.scope_id);
     let target_bytes = serde_json::to_vec(&non_secret_target)?;
     let target_hash = blake3::hash(&target_bytes);
     push_len_prefixed(&mut h, target_hash.as_bytes());
@@ -265,8 +353,9 @@ pub fn compute_publish_fingerprint(
 fn resolve_publish_source(
     asset: &Asset,
     search_roots: &[PathBuf],
-    allow_proxy_fallback: bool,
+    offline_policy: PublishOffline,
 ) -> (Option<(PathBuf, PublishSourceTier)>, Vec<String>) {
+    let allow_proxy_fallback = offline_policy == PublishOffline::UseProxyIfAvailable;
     let mut missing_replicas = Vec::new();
     let mut proxy_candidate: Option<PathBuf> = None;
 
@@ -313,15 +402,91 @@ fn resolve_publish_source(
     (None, missing_replicas)
 }
 
+fn base_stem_for_asset(asset: &Asset, local_path: Option<&Path>) -> String {
+    if let Some(p) = local_path
+        && let Some(stem) = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+    {
+        return stem.to_owned();
+    }
+    if let Some(loc) = asset.locations.first()
+        && let Some(stem) = Path::new(loc.rel_path.as_str())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+    {
+        return stem.to_owned();
+    }
+    asset.id.short_hex_8()
+}
+
+fn normalized_remote_filename(raw: &str) -> String {
+    raw.strip_prefix("media/").unwrap_or(raw).to_owned()
+}
+
+fn allocate_publish_filename(
+    asset: &Asset,
+    variant: &Variant,
+    local_path: Option<&Path>,
+    prior: Option<&PublishRecord>,
+    preset: &PublishRenderPreset,
+    used_filenames: &mut BTreeSet<String>,
+) -> String {
+    let ext = preset.format.extension();
+    if let Some(p) = prior
+        && p.status == PublishStatus::Published
+        && let Some(ref rid) = p.remote_item_id
+    {
+        let candidate = normalized_remote_filename(rid);
+        if candidate.ends_with(&format!(".{ext}")) {
+            used_filenames.insert(candidate.clone());
+            return candidate;
+        }
+    }
+    let stem = base_stem_for_asset(asset, local_path);
+    let primary = if variant.is_master {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem}_{}.{ext}", variant.id)
+    };
+    if used_filenames.insert(primary.clone()) {
+        return primary;
+    }
+    let disambig = if variant.is_master {
+        format!("{stem}_{}.{ext}", asset.id.short_hex_8())
+    } else {
+        format!("{stem}_{}_{}.{ext}", variant.id, asset.id.short_hex_8())
+    };
+    if used_filenames.insert(disambig.clone()) {
+        return disambig;
+    }
+    let mut seq = 2usize;
+    loop {
+        let candidate = format!("{stem}_{}_{seq}.{ext}", asset.id.short_hex_8());
+        if used_filenames.insert(candidate.clone()) {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
 /// Computes an incremental 3-way [`PublishPlan`] without performing any remote I/O or mutation.
 pub fn plan_publish(
     state: &CatalogState,
     selector: &EditSelector,
     variant_selector: &str,
-    target: PublishTargetConfig,
+    mut target: PublishTargetConfig,
     preset: PublishRenderPreset,
     search_roots: &[PathBuf],
 ) -> Result<PublishPlan> {
+    target.target_id = sanitize_publish_uri(&target.target_id);
+    target.destination_uri = sanitize_publish_uri(&target.destination_uri);
+    if matches!(target.target_kind, PublishTargetKind::CustomUri) {
+        target.target_kind = PublishTargetKind::infer_from_uri(&target.destination_uri);
+    }
+
     let targets = select_edit_targets(state, selector, variant_selector, None)?;
     let mut items = Vec::with_capacity(targets.len());
     let mut summary = PublishPlanSummary::default();
@@ -329,6 +494,26 @@ pub fn plan_publish(
 
     for (asset, vid, _) in &targets {
         selected_keys.insert((AssetKey(asset.id), vid.clone()));
+    }
+
+    // Reserve filenames already occupied by previously published items in this target/scope
+    // (unless they are scheduled to be retracted in this plan), so colliding basenames never
+    // steal an existing published item's slot.
+    let existing_records =
+        list_publish_records(state, &target.target_id, target.scope_id.as_deref());
+    let mut used_filenames: BTreeSet<String> = BTreeSet::new();
+    let will_retract = target.retract_removed && target.scope_id.is_some();
+    for rec in &existing_records {
+        let key = (AssetKey(rec.asset_id), rec.variant_id.clone());
+        if rec.status == PublishStatus::Published
+            && (!will_retract || selected_keys.contains(&key))
+            && let Some(ref rid) = rec.remote_item_id
+        {
+            used_filenames.insert(normalized_remote_filename(rid));
+        }
+    }
+
+    for (asset, vid, _) in &targets {
         let variant = asset
             .variants
             .get(vid)
@@ -343,7 +528,16 @@ pub fn plan_publish(
             vid,
         );
         let (source, missing_replicas) =
-            resolve_publish_source(asset, search_roots, target.allow_proxy_fallback);
+            resolve_publish_source(asset, search_roots, target.offline_policy);
+        let local_ref = source.as_ref().map(|(p, _)| p.as_path());
+        let rel_filename = allocate_publish_filename(
+            asset,
+            &variant,
+            local_ref,
+            prior.as_ref(),
+            &preset,
+            &mut used_filenames,
+        );
 
         let (kind, source_tier, local_path) = match source {
             None => {
@@ -377,6 +571,7 @@ pub fn plan_publish(
             asset_id: asset.id,
             variant_id: vid.clone(),
             kind,
+            rel_filename,
             publish_fingerprint: fp,
             source_tier,
             local_path,
@@ -386,16 +581,27 @@ pub fn plan_publish(
     }
 
     if target.retract_removed && target.scope_id.is_some() {
-        let existing = list_publish_records(state, &target.target_id, target.scope_id.as_deref());
-        for rec in existing {
+        for rec in existing_records {
             if rec.status == PublishStatus::Published
                 && !selected_keys.contains(&(AssetKey(rec.asset_id), rec.variant_id.clone()))
             {
                 summary.removed_count += 1;
+                let rel_filename = rec
+                    .remote_item_id
+                    .as_deref()
+                    .map(normalized_remote_filename)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}.{}",
+                            rec.asset_id.short_hex_8(),
+                            preset.format.extension()
+                        )
+                    });
                 items.push(PublishPlanItem {
                     asset_id: rec.asset_id,
                     variant_id: rec.variant_id.clone(),
                     kind: PublishDiffKind::Removed,
+                    rel_filename,
                     publish_fingerprint: rec.publish_fingerprint,
                     source_tier: None,
                     local_path: None,
@@ -431,6 +637,54 @@ pub struct RenderedPublishAsset {
     pub sidecar_xmp: Option<String>,
     /// Rendered source tier.
     pub source_tier: PublishSourceTier,
+}
+
+/// Builds an XMP sidecar XML packet honoring `policy` (`None` under `StripAllExceptColor`).
+pub fn build_policy_xmp_sidecar(
+    asset: &Asset,
+    policy: MetadataPolicy,
+    budget: &ResourceBudget,
+) -> Result<Option<String>> {
+    if policy == MetadataPolicy::StripAllExceptColor {
+        return Ok(None);
+    }
+    let scrubbed_asset;
+    let src_asset = match policy {
+        MetadataPolicy::KeepAll => asset,
+        MetadataPolicy::WebSafe {
+            strip_gps,
+            keep_copyright,
+            ..
+        } => {
+            let mut copy = asset.clone();
+            if strip_gps {
+                copy.metadata.gps = None;
+                copy.metadata.iptc.city = None;
+                copy.metadata.iptc.state = None;
+                copy.metadata.iptc.country = None;
+                copy.metadata.iptc.country_code = None;
+            }
+            if !keep_copyright {
+                copy.metadata.iptc.credit = None;
+                copy.metadata.iptc.source = None;
+            }
+            scrubbed_asset = copy;
+            &scrubbed_asset
+        }
+        MetadataPolicy::StripAllExceptColor => return Ok(None),
+    };
+    let raw_xml = XmpSidecar::from_asset(src_asset).to_xml_string()?;
+    if policy == MetadataPolicy::KeepAll {
+        return Ok(Some(raw_xml));
+    }
+    let scrubbed = libimg_core::scrub_xmp(raw_xml.as_bytes(), policy, budget)
+        .map_err(|e| CatalogError::Io(format!("scrub XMP sidecar: {e}")))?;
+    match scrubbed {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| CatalogError::Io(format!("scrubbed XMP UTF-8: {e}"))),
+        None => Ok(None),
+    }
 }
 
 /// Renders one [`PublishPlanItem`] through `libimg` (`apply_mudroom_edit_to_frame` + optional resize +
@@ -475,7 +729,7 @@ pub fn render_publish_item(
     }
 
     let xmp_xml = if preset.embed_xmp || preset.write_sidecar_xmp {
-        Some(XmpSidecar::from_asset(asset).to_xml_string()?)
+        build_policy_xmp_sidecar(asset, preset.metadata_policy, budget)?
     } else {
         None
     };
@@ -492,15 +746,15 @@ pub fn render_publish_item(
         budget,
     )?;
 
-    let stem = source_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("asset");
-    let rel_filename = if variant.is_master {
-        format!("{stem}.{}", preset.format.extension())
+    let rel_filename = if !item.rel_filename.is_empty() {
+        item.rel_filename.clone()
     } else {
-        format!("{stem}_{}.{}", variant.id, preset.format.extension())
+        let stem = base_stem_for_asset(asset, Some(source_path));
+        if variant.is_master {
+            format!("{stem}.{}", preset.format.extension())
+        } else {
+            format!("{stem}_{}.{}", variant.id, preset.format.extension())
+        }
     };
 
     Ok(RenderedPublishAsset {
@@ -613,6 +867,7 @@ pub struct ApplePhotosBundlePublisher {
     album_name: String,
     assets: Vec<ApplePhotosManifestAsset>,
     album_refs: Vec<String>,
+    retracted_refs: BTreeSet<String>,
 }
 
 impl ApplePhotosBundlePublisher {
@@ -623,11 +878,16 @@ impl ApplePhotosBundlePublisher {
             album_name: album_name.into(),
             assets: Vec::new(),
             album_refs: Vec::new(),
+            retracted_refs: BTreeSet::new(),
         }
     }
 }
 
 impl PublishDestination for ApplePhotosBundlePublisher {
+    fn supports_retract(&self) -> bool {
+        true
+    }
+
     fn publish_item(
         &mut self,
         rendered: &RenderedPublishAsset,
@@ -643,6 +903,7 @@ impl PublishDestination for ApplePhotosBundlePublisher {
         }
         let media_rel = RelPath::parse(&format!("media/{}", rel.as_str()))?;
         let ref_str = media_rel.as_str().to_owned();
+        self.retracted_refs.remove(&ref_str);
         self.assets.push(ApplePhotosManifestAsset {
             rel_path: ref_str.clone(),
             blake3: Some(rendered.asset_id.to_hex()),
@@ -661,20 +922,80 @@ impl PublishDestination for ApplePhotosBundlePublisher {
         })
     }
 
+    fn retract_item(&mut self, prior: &PublishRecord) -> Result<()> {
+        if let Some(ref item_id) = prior.remote_item_id {
+            let rel = RelPath::parse(item_id)?;
+            let target = self.bundle_dir.join(rel.as_str());
+            if target.is_file() {
+                std::fs::remove_file(&target)?;
+            }
+            let sidecar = target.with_extension("xmp");
+            if sidecar.is_file() {
+                std::fs::remove_file(&sidecar)?;
+            }
+            self.retracted_refs.insert(rel.as_str().to_owned());
+        }
+        Ok(())
+    }
+
     fn finalize(&mut self) -> Result<Option<PathBuf>> {
         std::fs::create_dir_all(&self.bundle_dir)?;
+        let manifest_path = self.bundle_dir.join(APPLE_PHOTOS_MANIFEST_NAME);
+        let album_id = format!("album:{}", self.album_name);
+
+        let existing = if manifest_path.is_file() {
+            let raw = std::fs::read_to_string(&manifest_path)?;
+            Some(serde_json::from_str::<ApplePhotosManifest>(&raw)?)
+        } else {
+            None
+        };
+
+        let mut merged_assets: BTreeMap<String, ApplePhotosManifestAsset> = BTreeMap::new();
+        let mut merged_album_refs: Vec<String> = Vec::new();
+        let mut other_albums: Vec<ApplePhotosManifestAlbum> = Vec::new();
+
+        if let Some(prev) = existing {
+            for a in prev.assets {
+                if !self.retracted_refs.contains(&a.rel_path) {
+                    merged_assets.insert(a.rel_path.clone(), a);
+                }
+            }
+            for alb in prev.albums {
+                if alb.id == album_id {
+                    for r in alb.asset_refs {
+                        if !self.retracted_refs.contains(&r) && !merged_album_refs.contains(&r) {
+                            merged_album_refs.push(r);
+                        }
+                    }
+                } else {
+                    other_albums.push(alb);
+                }
+            }
+        }
+
+        for a in &self.assets {
+            merged_assets.insert(a.rel_path.clone(), a.clone());
+        }
+        for r in &self.album_refs {
+            if !self.retracted_refs.contains(r) && !merged_album_refs.contains(r) {
+                merged_album_refs.push(r.clone());
+            }
+        }
+
+        let mut albums = vec![ApplePhotosManifestAlbum {
+            id: album_id,
+            title: self.album_name.clone(),
+            parent_id: None,
+            is_folder: false,
+            asset_refs: merged_album_refs,
+        }];
+        albums.extend(other_albums);
+
         let manifest = ApplePhotosManifest {
             schema_version: 1,
-            albums: vec![ApplePhotosManifestAlbum {
-                id: format!("album:{}", self.album_name),
-                title: self.album_name.clone(),
-                parent_id: None,
-                is_folder: false,
-                asset_refs: self.album_refs.clone(),
-            }],
-            assets: self.assets.clone(),
+            albums,
+            assets: merged_assets.into_values().collect(),
         };
-        let manifest_path = self.bundle_dir.join(APPLE_PHOTOS_MANIFEST_NAME);
         std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
         Ok(Some(manifest_path))
     }
@@ -691,12 +1012,22 @@ pub fn execute_publish_plan(
     dest: &mut dyn PublishDestination,
     budget: &ResourceBudget,
 ) -> Result<(Vec<CatalogEvent>, PublishReport)> {
-    let actor_id = clock.last().actor_id.clone();
+    if plan.target.offline_policy == PublishOffline::FailIfAnyOffline
+        && plan.summary.offline_blocked_count > 0
+    {
+        return Err(CatalogError::NotFound(format!(
+            "cannot publish: {} item(s) are offline and offline policy is fail_if_any_offline",
+            plan.summary.offline_blocked_count
+        )));
+    }
+
+    let clean_target_id = sanitize_publish_uri(&plan.target.target_id);
+    let first_ts = clock.tick(now_ms);
     let batch_id = BatchId::generate(
-        &actor_id,
-        now_ms,
-        0,
-        &format!("publish:{}", plan.target.target_id),
+        &first_ts.actor_id,
+        first_ts.wall_ms,
+        first_ts.logical,
+        &format!("publish:{clean_target_id}"),
     );
     let mut records = Vec::new();
     let mut events = Vec::new();
@@ -726,14 +1057,14 @@ pub fn execute_publish_plan(
                 let receipt = dest.publish_item(&rendered, item.prior.as_ref())?;
                 published += 1;
                 let rec = PublishRecord {
-                    target_id: plan.target.target_id.clone(),
+                    target_id: clean_target_id.clone(),
                     scope_id: plan.target.scope_id.clone(),
                     asset_id: item.asset_id,
                     variant_id: item.variant_id.clone(),
                     publish_fingerprint: item.publish_fingerprint,
                     source_tier: rendered.source_tier,
                     remote_item_id: receipt.remote_item_id,
-                    remote_url: receipt.remote_url,
+                    remote_url: receipt.remote_url.map(|u| sanitize_publish_uri(&u)),
                     published_at_ms: now_ms,
                     status: PublishStatus::Published,
                 };
@@ -753,6 +1084,8 @@ pub fn execute_publish_plan(
                     dest.retract_item(prior)?;
                     retracted += 1;
                     let mut next = prior.clone();
+                    next.target_id = clean_target_id.clone();
+                    next.remote_url = next.remote_url.map(|u| sanitize_publish_uri(&u));
                     next.status = PublishStatus::Retracted;
                     next.published_at_ms = now_ms;
                     events.push(CatalogEvent::with_batch(
@@ -780,7 +1113,7 @@ pub fn execute_publish_plan(
         PublishReport {
             schema: PUBLISH_REPORT_SCHEMA.to_owned(),
             catalog_id: state.catalog_id.clone(),
-            target_id: plan.target.target_id.clone(),
+            target_id: clean_target_id,
             published,
             skipped_unchanged,
             skipped_offline,
@@ -789,6 +1122,23 @@ pub fn execute_publish_plan(
             manifest_path,
         },
     ))
+}
+
+fn validate_apple_album_segment(album: &str) -> Result<()> {
+    if album.is_empty()
+        || album == "."
+        || album == ".."
+        || album.contains('/')
+        || album.contains('\\')
+        || album.contains("..")
+        || album.chars().any(char::is_control)
+    {
+        return Err(CatalogError::invalid_field(
+            "destination_uri",
+            format!("applephotos:// album name '{album}' contains unsafe path characters"),
+        ));
+    }
+    Ok(())
 }
 
 /// Opens a built-in local [`PublishDestination`] (`file://...` or `applephotos://...`).
@@ -802,9 +1152,13 @@ pub fn open_builtin_publish_destination(
     if let Some(rest) = destination_uri.strip_prefix("applephotos://") {
         let album = rest.trim_matches('/');
         let album_name = if album.is_empty() { "Mudroom" } else { album };
-        let bundle_dir = default_bundle_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(format!("{album_name}.applephotos")));
+        let bundle_dir = match default_bundle_dir {
+            Some(d) => d.to_path_buf(),
+            None => {
+                validate_apple_album_segment(album_name)?;
+                PathBuf::from(format!("{album_name}.applephotos"))
+            }
+        };
         return Ok(Box::new(ApplePhotosBundlePublisher::new(
             bundle_dir, album_name,
         )));

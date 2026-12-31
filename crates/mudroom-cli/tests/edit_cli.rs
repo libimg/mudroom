@@ -339,4 +339,117 @@ fn cli_edit_people_and_publish_end_to_end() {
     let pub2_v: Value = serde_json::from_slice(&pub2.stdout).unwrap();
     assert_eq!(pub2_v["published"], 0);
     assert_eq!(pub2_v["skipped_unchanged"], 2);
+
+    // 6. R1 CLI contracts: --ndjson, nonexistent --catalog zero-write, --dry-run --save-style zero-write,
+    // invalid --lut rejection, and --metadata-policy strip-all omitting sidecar .xmp.
+    let ndjson_out = Command::new(bin())
+        .args([
+            "edit",
+            "--ndjson",
+            "apply",
+            "--catalog",
+            lib_path.to_str().unwrap(),
+            "--ev",
+            "0.25",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ndjson_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ndjson_out.stderr)
+    );
+    let ndjson_lines: Vec<Value> = String::from_utf8_lossy(&ndjson_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(ndjson_lines.len(), 3); // 2 items + 1 summary
+    assert_eq!(ndjson_lines[2]["kind"], "summary");
+
+    let missing_db = tmp.path().join("does_not_exist.db");
+    let missing_out = Command::new(bin())
+        .args([
+            "edit",
+            "apply",
+            "--catalog",
+            missing_db.to_str().unwrap(),
+            "--ev",
+            "0.1",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    assert!(!missing_db.exists());
+
+    let styled_path = media_dir.join("styled_cli.png");
+    write_png(&styled_path, [0.8, 0.7, 0.5]);
+    let save_style_path = tmp.path().join("never_written_style.toml");
+    let dry_style = Command::new(bin())
+        .args([
+            "edit",
+            "apply-style",
+            "--catalog",
+            lib_path.to_str().unwrap(),
+            "--fit-pairs",
+            &format!(
+                "{}:{}",
+                media_dir.join("a.png").display(),
+                styled_path.display()
+            ),
+            "--save-style",
+            save_style_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_style.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_style.stderr)
+    );
+    assert!(!save_style_path.exists());
+
+    let bad_lut_path = tmp.path().join("bad.cube");
+    std::fs::write(&bad_lut_path, b"NOT_A_VALID_CUBE_LUT\n").unwrap();
+    let bad_lut_out = Command::new(bin())
+        .args([
+            "edit",
+            "apply-style",
+            "--catalog",
+            lib_path.to_str().unwrap(),
+            "--lut",
+            bad_lut_path.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_lut_out.status.success());
+
+    let strip_dir = tmp.path().join("out_strip");
+    let strip_uri = format!("file://{}", strip_dir.display());
+    let strip_pub = Command::new(bin())
+        .args([
+            "catalog",
+            "publish",
+            &strip_uri,
+            "--catalog",
+            lib_path.to_str().unwrap(),
+            "--format",
+            "png",
+            "--metadata-policy",
+            "strip-all",
+            "--write-sidecar-xmp",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        strip_pub.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strip_pub.stderr)
+    );
+    assert!(strip_dir.join("a.png").is_file());
+    assert!(!strip_dir.join("a.xmp").exists());
 }

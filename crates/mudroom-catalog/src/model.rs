@@ -5,7 +5,10 @@ use std::{
 };
 
 pub use mudroom_core::{ArtifactRole, CaptureFingerprint, LocationRole};
-use mudroom_core::{AssetId, CmpOp, EndpointUri, ProvenanceQual, RelPath, parse_timestamp_utc_ms};
+use mudroom_core::{
+    AssetId, CmpOp, EndpointUri, ProvenanceQual, RelPath, parse_timestamp_utc_ms,
+    redact_uri_credentials, strip_uri_credentials, uri_has_inline_password,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -3770,10 +3773,73 @@ pub struct PublishRecord {
     pub status: PublishStatus,
 }
 
+/// Strips embedded passwords and signed/secret query parameters from a publish URI or target ID.
+pub fn sanitize_publish_uri(raw: &str) -> String {
+    let stripped = strip_uri_credentials(raw);
+    let redacted = if uri_has_inline_password(&stripped) {
+        redact_uri_credentials(&stripped)
+    } else {
+        stripped
+    };
+    let Some((base, query_and_frag)) = redacted.split_once('?') else {
+        return redacted;
+    };
+    let (query, frag) = match query_and_frag.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query_and_frag, None),
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !is_secret_query_param(pair))
+        .collect();
+    let mut out = base.to_owned();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+fn is_secret_query_param(pair: &str) -> bool {
+    let key = pair.split('=').next().unwrap_or("");
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "password"
+            | "pass"
+            | "token"
+            | "access_token"
+            | "sig"
+            | "signature"
+            | "sas"
+            | "auth"
+            | "x-amz-signature"
+            | "x-amz-security-token"
+            | "x-amz-credential"
+    )
+}
+
+fn has_secret_query_param(raw: &str) -> bool {
+    let Some((_, qf)) = raw.split_once('?') else {
+        return false;
+    };
+    let q = qf.split('#').next().unwrap_or("");
+    q.split('&').any(is_secret_query_param)
+}
+
 impl PublishRecord {
     /// Validates non-secret record fields.
     pub fn validate(&self) -> Result<()> {
         check_clean_text("publish_record.target_id", &self.target_id, 256)?;
+        if uri_has_inline_password(&self.target_id) || has_secret_query_param(&self.target_id) {
+            return Err(CatalogError::invalid_field(
+                "publish_record.target_id",
+                "must not contain embedded credentials or secret tokens",
+            ));
+        }
         if let Some(sc) = &self.scope_id {
             check_clean_text("publish_record.scope_id", sc, 256)?;
         }
@@ -3782,6 +3848,12 @@ impl PublishRecord {
         }
         if let Some(url) = &self.remote_url {
             check_clean_text("publish_record.remote_url", url, 2048)?;
+            if uri_has_inline_password(url) || has_secret_query_param(url) {
+                return Err(CatalogError::invalid_field(
+                    "publish_record.remote_url",
+                    "must not contain embedded credentials or secret tokens",
+                ));
+            }
         }
         Ok(())
     }

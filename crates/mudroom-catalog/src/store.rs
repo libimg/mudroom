@@ -748,6 +748,10 @@ pub(crate) struct CatalogStateExt {
     pub batches: BTreeMap<BatchId, LwwRegister<BatchMeta>>,
     #[serde(default)]
     pub publish_records: Vec<(PublishKey, LwwRegister<PublishRecord>)>,
+    #[serde(default)]
+    pub publish_retracts: Vec<(PublishKey, LwwRegister<i64>)>,
+    #[serde(default)]
+    pub batch_max_ts: BTreeMap<BatchId, HlcTimestamp>,
 }
 
 impl CatalogStateExt {
@@ -762,6 +766,12 @@ impl CatalogStateExt {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            publish_retracts: state
+                .publish_retracts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            batch_max_ts: state.batch_max_ts.clone(),
         }
     }
 
@@ -771,6 +781,8 @@ impl CatalogStateExt {
         state.cluster_hidden = self.cluster_hidden;
         state.batches = self.batches;
         state.publish_records = self.publish_records.into_iter().collect();
+        state.publish_retracts = self.publish_retracts.into_iter().collect();
+        state.batch_max_ts = self.batch_max_ts;
     }
 }
 

@@ -477,9 +477,12 @@ pub fn encode_linear_frame(
                     format!("must be in 1..=100, got {quality}"),
                 ));
             }
-            if metadata_policy == MetadataPolicy::KeepAll && xmp_bytes.is_none() {
+            if xmp_bytes.is_none() || metadata_policy == MetadataPolicy::StripAllExceptColor {
                 let rgb_spec = ImageSpec::new(frame.width, frame.height, PixelFormat::RGB8)
                     .map_err(|e| CatalogError::Io(format!("build RGB8 spec: {e}")))?;
+                let clean_spec =
+                    libimg_codec::apply_metadata_policy(&rgb_spec, metadata_policy, budget)
+                        .map_err(|e| CatalogError::Io(format!("apply metadata policy: {e}")))?;
                 let mut rgb_bytes = Vec::with_capacity(frame.rgba_f32.len() * 3);
                 for px in decoded.data.as_chunks::<4>().0 {
                     rgb_bytes.extend_from_slice(&px[..3]);
@@ -489,9 +492,50 @@ pub fn encode_linear_frame(
                     ..Default::default()
                 };
                 return libimg_codec::jpeg_codec::encode_jpeg_with_budget(
-                    &rgb_spec, &rgb_bytes, opts, None, budget,
+                    &clean_spec,
+                    &rgb_bytes,
+                    opts,
+                    None,
+                    budget,
                 )
                 .map_err(|e| CatalogError::Io(format!("encode JPEG: {e}")));
+            }
+            if let Some(xmp) = xmp_bytes
+                && xmp.len() + 29 + 2 <= u16::MAX as usize
+            {
+                let rgb_spec = ImageSpec::new(frame.width, frame.height, PixelFormat::RGB8)
+                    .map_err(|e| CatalogError::Io(format!("build RGB8 spec: {e}")))?;
+                let clean_spec =
+                    libimg_codec::apply_metadata_policy(&rgb_spec, metadata_policy, budget)
+                        .map_err(|e| CatalogError::Io(format!("apply metadata policy: {e}")))?;
+                let mut rgb_bytes = Vec::with_capacity(frame.rgba_f32.len() * 3);
+                for px in decoded.data.as_chunks::<4>().0 {
+                    rgb_bytes.extend_from_slice(&px[..3]);
+                }
+                let opts = libimg_codec::jpeg_codec::JpegEncodeOptions {
+                    quality,
+                    ..Default::default()
+                };
+                let jpeg = libimg_codec::jpeg_codec::encode_jpeg_with_budget(
+                    &clean_spec,
+                    &rgb_bytes,
+                    opts,
+                    None,
+                    budget,
+                )
+                .map_err(|e| CatalogError::Io(format!("encode JPEG: {e}")))?;
+                if jpeg.starts_with(&[0xFF, 0xD8]) {
+                    const XMP_HDR: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+                    let seg_len = (2 + XMP_HDR.len() + xmp.len()) as u16;
+                    let mut out = Vec::with_capacity(jpeg.len() + 2 + seg_len as usize);
+                    out.extend_from_slice(&jpeg[..2]);
+                    out.extend_from_slice(&[0xFF, 0xE1]);
+                    out.extend_from_slice(&seg_len.to_be_bytes());
+                    out.extend_from_slice(XMP_HDR);
+                    out.extend_from_slice(xmp);
+                    out.extend_from_slice(&jpeg[2..]);
+                    return Ok(out);
+                }
             }
             encode_format_with_policy_and_xmp(
                 &decoded,
@@ -1676,60 +1720,63 @@ pub fn plan_edit_patch(
         std::sync::Mutex::new(vec![None; targets.len()]);
 
     let _ = run_bounded_parallel(opts, &targets, |idx, (asset, vid, creates)| {
-        let base_variant = if *creates {
-            let src_id = fork_from.cloned().unwrap_or_else(VariantId::master);
-            asset
-                .variants
-                .get(&src_id)
-                .cloned()
-                .unwrap_or_else(Variant::master)
-        } else {
-            asset
-                .variants
-                .get(vid)
-                .cloned()
-                .unwrap_or_else(Variant::master)
-        };
-        let before = base_variant.edit_delta.clone();
-        let frame_opt = if need_pixels {
-            if let Some(p) = resolve_local_asset_path(asset, &opts.search_roots) {
-                Some(decode_path_to_linear(&p, &opts.budget, true)?)
+        let work = (|| -> Result<EditPlanItem> {
+            let base_variant = if *creates {
+                let src_id = fork_from.cloned().unwrap_or_else(VariantId::master);
+                asset
+                    .variants
+                    .get(&src_id)
+                    .cloned()
+                    .unwrap_or_else(Variant::master)
+            } else {
+                asset
+                    .variants
+                    .get(vid)
+                    .cloned()
+                    .unwrap_or_else(Variant::master)
+            };
+            let before = base_variant.edit_delta.clone();
+            let frame_opt = if need_pixels {
+                if let Some(p) = resolve_local_asset_path(asset, &opts.search_roots) {
+                    Some(decode_path_to_linear(&p, &opts.budget, true)?)
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        let relative_wb = before.wb_temp_k.is_some_and(|v| v < 1800.0);
-        let resolved = resolve_edit_patch(&before, patch, frame_opt.as_ref(), relative_wb)?;
-        let look_profile_id = match &patch.look_profile_id {
-            Some(PatchValue::Set(s)) => Some(s.clone()),
-            Some(PatchValue::Clear) => None,
-            None => base_variant.look_profile_id.clone(),
-        };
-        let changed =
-            *creates || resolved.after != before || look_profile_id != base_variant.look_profile_id;
-        let solve_status = if resolved.clamped_fields.is_empty() {
-            "applied".to_owned()
-        } else {
-            "clamped".to_owned()
-        };
-        let item = EditPlanItem {
-            asset_id: asset.id,
-            variant_id: vid.clone(),
-            cluster_id: cluster_labels[idx].clone(),
-            solve_status,
-            changed,
-            before,
-            after: resolved.after,
-            look_profile_id,
-            creates_variant: *creates,
-            variant_name: None,
-            clamped_fields: resolved.clamped_fields,
-            reasons: Vec::new(),
-        };
+            };
+            let relative_wb = before.wb_temp_k.is_some_and(|v| v < 1800.0);
+            let resolved = resolve_edit_patch(&before, patch, frame_opt.as_ref(), relative_wb)?;
+            let look_profile_id = match &patch.look_profile_id {
+                Some(PatchValue::Set(s)) => Some(s.clone()),
+                Some(PatchValue::Clear) => None,
+                None => base_variant.look_profile_id.clone(),
+            };
+            let changed = *creates
+                || resolved.after != before
+                || look_profile_id != base_variant.look_profile_id;
+            let solve_status = if resolved.clamped_fields.is_empty() {
+                "applied".to_owned()
+            } else {
+                "clamped".to_owned()
+            };
+            Ok(EditPlanItem {
+                asset_id: asset.id,
+                variant_id: vid.clone(),
+                cluster_id: cluster_labels[idx].clone(),
+                solve_status,
+                changed,
+                before,
+                after: resolved.after,
+                look_profile_id,
+                creates_variant: *creates,
+                variant_name: None,
+                clamped_fields: resolved.clamped_fields,
+                reasons: Vec::new(),
+            })
+        })();
         if let Ok(mut guard) = per_item_res.lock() {
-            guard[idx] = Some(Ok(item));
+            guard[idx] = Some(work);
         }
         Ok(())
     })?;
@@ -1810,34 +1857,36 @@ pub fn plan_match_look(
         std::sync::Mutex::new(vec![None; targets.len()]);
 
     let _ = run_bounded_parallel(exec_opts, &targets, |idx, (asset, _, _)| {
-        let Some(path) = resolve_local_asset_path(asset, &exec_opts.search_roots) else {
-            return Err(CatalogError::NotFound(format!(
-                "no readable local file for asset '{}'",
-                asset.id
-            )));
-        };
-        let frame = decode_path_to_linear(&path, &exec_opts.budget, true)?;
-        let solve = if let Some(ref lut) = match_opts.creative_lut {
-            solve_look_profile_with_lut(
-                frame.width,
-                frame.height,
-                &frame.rgba_f32,
-                &match_opts.profile,
-                Some(lut),
-                &exec_opts.budget,
-            )
-        } else {
-            solve_look_profile(
-                frame.width,
-                frame.height,
-                &frame.rgba_f32,
-                &match_opts.profile,
-                &exec_opts.budget,
-            )
-        }
-        .map_err(|e| CatalogError::Io(format!("solve_look_profile: {e}")))?;
+        let work = (|| -> Result<SolveResult> {
+            let Some(path) = resolve_local_asset_path(asset, &exec_opts.search_roots) else {
+                return Err(CatalogError::NotFound(format!(
+                    "no readable local file for asset '{}'",
+                    asset.id
+                )));
+            };
+            let frame = decode_path_to_linear(&path, &exec_opts.budget, true)?;
+            if let Some(ref lut) = match_opts.creative_lut {
+                solve_look_profile_with_lut(
+                    frame.width,
+                    frame.height,
+                    &frame.rgba_f32,
+                    &match_opts.profile,
+                    Some(lut),
+                    &exec_opts.budget,
+                )
+            } else {
+                solve_look_profile(
+                    frame.width,
+                    frame.height,
+                    &frame.rgba_f32,
+                    &match_opts.profile,
+                    &exec_opts.budget,
+                )
+            }
+            .map_err(|e| CatalogError::Io(format!("solve_look_profile: {e}")))
+        })();
         if let Ok(mut guard) = solves_mutex.lock() {
-            guard[idx] = Some(Ok(solve));
+            guard[idx] = Some(work);
         }
         Ok(())
     })?;
@@ -1960,8 +2009,9 @@ pub fn commit_edit_plan(
     query: Option<String>,
 ) -> Result<(Vec<CatalogEvent>, BatchEditReport)> {
     let changed_items: Vec<&EditPlanItem> = plan.items.iter().filter(|i| i.changed).collect();
-    let actor_id = clock.last().actor_id.clone();
-    let batch_id = BatchId::generate(&actor_id, now_ms, 0, &plan.command);
+    let first_ts = clock.tick(now_ms);
+    let actor_id = first_ts.actor_id.clone();
+    let batch_id = BatchId::generate(&actor_id, first_ts.wall_ms, first_ts.logical, &plan.command);
     let mut prior_variants = Vec::with_capacity(changed_items.len());
     let mut pending_ops = Vec::with_capacity(changed_items.len());
 
@@ -2073,9 +2123,10 @@ pub fn undo_batch(
         .ok_or_else(|| CatalogError::NotFound(format!("batch '{batch_id}'")))?;
 
     // Determine the latest HLC timestamp belonging to `batch_id` per `(asset_id, variant_id)`
-    // (or overall batch timestamp) from `events_log`.
+    // (or overall batch timestamp) from `events_log`, falling back to `state.batch_max_ts` when
+    // `events_log` was compacted or re-seeded.
     let mut batch_max_ts_by_target: BTreeMap<(AssetKey, VariantId), HlcTimestamp> = BTreeMap::new();
-    let mut global_batch_max_ts: Option<HlcTimestamp> = None;
+    let mut global_batch_max_ts: Option<HlcTimestamp> = state.batch_max_ts.get(batch_id).cloned();
     for ev in events_log {
         if ev.batch_id.as_ref() != Some(batch_id) {
             continue;
@@ -2168,9 +2219,22 @@ pub fn undo_batch(
         }
     }
 
-    // Also treat currently tombstoned assets as conflicts.
+    // Also treat currently tombstoned assets or VariantCrdt registers newer than `batch_max_ts`
+    // (compacted/re-seeded log fallback) as conflicts.
     for (akey, vid) in &touched_keys {
         if state.get_asset(akey.0).is_none() {
+            conflicts.push(VariantRef {
+                asset_id: akey.0,
+                variant_id: vid.clone(),
+            });
+            continue;
+        }
+        if let Some(bts) = batch_max_ts_by_target
+            .get(&(*akey, vid.clone()))
+            .or(global_batch_max_ts.as_ref())
+            && let Some(vc) = state.assets.get(akey).and_then(|ac| ac.variants.get(vid))
+            && vc.max_ts().is_some_and(|vts| &vts > bts)
+        {
             conflicts.push(VariantRef {
                 asset_id: akey.0,
                 variant_id: vid.clone(),
@@ -2197,8 +2261,14 @@ pub fn undo_batch(
         .iter()
         .map(|c| (AssetKey(c.asset_id), c.variant_id.clone()))
         .collect();
-    let actor_id = clock.last().actor_id.clone();
-    let undo_batch_id = BatchId::generate(&actor_id, now_ms, 0, &format!("undo:{batch_id}"));
+    let first_ts = clock.tick(now_ms);
+    let actor_id = first_ts.actor_id.clone();
+    let undo_batch_id = BatchId::generate(
+        &actor_id,
+        first_ts.wall_ms,
+        first_ts.logical,
+        &format!("undo:{batch_id}"),
+    );
     let mut undo_prior_variants = Vec::new();
     let mut ops = Vec::new();
     let mut skipped = Vec::new();

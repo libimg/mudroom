@@ -912,6 +912,7 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
                 .ok()
                 .and_then(|c| c.manifest().pg_password_env.clone()),
         ),
+        CatalogCmd::Publish(a) => (Some(load_cfg(&a.cfg)?.config), None, None),
         _ => (None, None, None),
     };
     let redactor = build_catalog_redactor(
@@ -2893,13 +2894,36 @@ pub(crate) enum PublishFormatArg {
     Tiff,
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum PublishOfflineArg {
+    #[default]
+    Skip,
+    UseProxy,
+    Fail,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum PublishMetadataPolicyArg {
+    #[default]
+    KeepAll,
+    WebSafe,
+    #[value(alias = "strip-all")]
+    StripAllExceptColor,
+}
+
 #[derive(Args)]
 pub(crate) struct PublishArgs {
     /// Destination URI (`file:///...`, `applephotos://...`, `s3://...`, `gdrive://...`, `sftp://...`, etc.).
-    pub destination: String,
+    #[arg(required_unless_present = "location")]
+    pub destination: Option<String>,
+    /// Existing configured remote name or catalog location URI (`ExistingLocation` target).
+    #[arg(long)]
+    pub location: Option<String>,
     /// Target catalog checkout dir, SQLite Library (.db), or .mudroom.cat.json.
     #[arg(long)]
     pub catalog: Option<PathBuf>,
+    #[command(flatten)]
+    pub cfg: ConfigArgs,
     /// Unified Search DSL query selecting assets to publish.
     #[arg(long)]
     pub query: Option<String>,
@@ -2912,7 +2936,7 @@ pub(crate) struct PublishArgs {
     /// Target variant ID (or '*' for all variants).
     #[arg(long, default_value = "master")]
     pub variant: String,
-    /// Logical target identifier recorded in PublishRecord provenance (defaults to destination URI).
+    /// Logical target identifier recorded in PublishRecord provenance (defaults to credential-sanitized destination URI).
     #[arg(long)]
     pub target_id: Option<String>,
     /// Optional scope isolation ID (e.g. album or query key).
@@ -2927,10 +2951,16 @@ pub(crate) struct PublishArgs {
     /// Optional long-edge resize cap in pixels.
     #[arg(long)]
     pub max_edge: Option<u32>,
+    /// Embedded/sidecar metadata redaction policy.
+    #[arg(long, value_enum, default_value = "keep-all")]
+    pub metadata_policy: PublishMetadataPolicyArg,
     /// Write companion .xmp sidecar beside rendered media.
     #[arg(long)]
     pub write_sidecar_xmp: bool,
-    /// Allow falling back to cached SmartProxy2048 when originals are offline.
+    /// Policy for offline originals (`skip` | `use-proxy` | `fail`).
+    #[arg(long, value_enum, default_value = "skip")]
+    pub offline: PublishOfflineArg,
+    /// Alias for `--offline use-proxy` (fall back to SmartProxy2048 when originals are offline).
     #[arg(long)]
     pub allow_proxy_fallback: bool,
     /// Retract previously published items in `scope` that are no longer selected.
@@ -2955,6 +2985,7 @@ pub(crate) struct PublishArgs {
 
 struct MudroomIoPublishDest {
     dest: std::sync::Arc<dyn mudroom_io::DestEndpoint>,
+    sanitized_base_uri: String,
 }
 
 impl mudroom_catalog::PublishDestination for MudroomIoPublishDest {
@@ -3006,17 +3037,49 @@ impl mudroom_catalog::PublishDestination for MudroomIoPublishDest {
                 );
             }
         }
+        let base = self.sanitized_base_uri.trim_end_matches('/');
         Ok(mudroom_catalog::PublishUploadReceipt {
             remote_item_id: Some(committed_rel.as_str().to_owned()),
-            remote_url: Some(format!("{}/{}", self.dest.uri(), committed_rel)),
+            remote_url: Some(mudroom_catalog::sanitize_publish_uri(&format!(
+                "{base}/{committed_rel}"
+            ))),
         })
     }
 }
 
 fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
-    let (mut cat, root) = crate::edit::CatalogTarget::open(a.catalog.as_deref())?;
+    let loaded_cfg = load_cfg(&a.cfg)?;
+    let cfg = loaded_cfg.config;
+    let (mut cat, root) = crate::edit::CatalogTarget::open_existing(a.catalog.as_deref())?;
     let (mut state, _) = cat.load_state_and_events()?;
-    let target_id = a.target_id.clone().unwrap_or_else(|| a.destination.clone());
+
+    let (raw_destination, target_kind) = if let Some(ref loc_name) = a.location {
+        let configured: Vec<(String, String)> = cfg
+            .library
+            .repo_remotes
+            .iter()
+            .map(|r| (r.name.clone(), r.redacted_uri.clone()))
+            .collect();
+        let resolved =
+            mudroom_catalog::resolve_existing_location_uri(&state, loc_name, &configured)?;
+        (
+            resolved,
+            mudroom_catalog::PublishTargetKind::ExistingLocation {
+                endpoint_name: loc_name.clone(),
+            },
+        )
+    } else {
+        let dest = a
+            .destination
+            .clone()
+            .ok_or_else(|| anyhow!("must provide <DESTINATION> or --location <NAME>"))?;
+        let kind = mudroom_catalog::PublishTargetKind::infer_from_uri(&dest);
+        (dest, kind)
+    };
+
+    let clean_dest = mudroom_catalog::sanitize_publish_uri(&raw_destination);
+    let target_id =
+        mudroom_catalog::sanitize_publish_uri(a.target_id.as_deref().unwrap_or(&clean_dest));
 
     if a.records {
         let recs = mudroom_catalog::list_publish_records(&state, &target_id, a.scope.as_deref());
@@ -3053,18 +3116,33 @@ fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
         PublishFormatArg::Png => mudroom_catalog::ExportImageFormat::Png,
         PublishFormatArg::Tiff => mudroom_catalog::ExportImageFormat::Tiff,
     };
+    let metadata_policy = match a.metadata_policy {
+        PublishMetadataPolicyArg::KeepAll => libimg_core::MetadataPolicy::KeepAll,
+        PublishMetadataPolicyArg::WebSafe => libimg_core::MetadataPolicy::web_safe(),
+        PublishMetadataPolicyArg::StripAllExceptColor => {
+            libimg_core::MetadataPolicy::StripAllExceptColor
+        }
+    };
+    let offline_policy = match (a.offline, a.allow_proxy_fallback) {
+        (PublishOfflineArg::Fail, _) => mudroom_catalog::PublishOffline::FailIfAnyOffline,
+        (PublishOfflineArg::UseProxy, _) | (PublishOfflineArg::Skip, true) => {
+            mudroom_catalog::PublishOffline::UseProxyIfAvailable
+        }
+        (PublishOfflineArg::Skip, false) => mudroom_catalog::PublishOffline::SkipOffline,
+    };
     let preset = mudroom_catalog::PublishRenderPreset {
         format,
         max_edge_px: a.max_edge,
-        metadata_policy: libimg_core::MetadataPolicy::KeepAll,
-        embed_xmp: true,
+        metadata_policy,
+        embed_xmp: metadata_policy != libimg_core::MetadataPolicy::StripAllExceptColor,
         write_sidecar_xmp: a.write_sidecar_xmp,
     };
     let target_cfg = mudroom_catalog::PublishTargetConfig {
         target_id,
-        destination_uri: a.destination.clone(),
+        destination_uri: clean_dest.clone(),
+        target_kind,
         scope_id: a.scope.clone(),
-        allow_proxy_fallback: a.allow_proxy_fallback,
+        offline_policy,
         retract_removed: a.retract_removed,
         force: a.force,
     };
@@ -3089,24 +3167,26 @@ fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
         });
     }
 
-    let mut dest_box: Box<dyn mudroom_catalog::PublishDestination> = if a
-        .destination
+    let mut dest_box: Box<dyn mudroom_catalog::PublishDestination> = if raw_destination
         .starts_with("file://")
-        || a.destination.starts_with("applephotos://")
+        || raw_destination.starts_with("applephotos://")
     {
-        mudroom_catalog::open_builtin_publish_destination(&a.destination, a.bundle_dir.as_deref())?
+        mudroom_catalog::open_builtin_publish_destination(
+            &raw_destination,
+            a.bundle_dir.as_deref(),
+        )?
     } else {
-        let cfg = load_cfg(&ConfigArgs::default())
-            .map(|l| l.config)
-            .unwrap_or_default();
-        let uri = EndpointUri::parse(&a.destination)?;
+        let uri = EndpointUri::parse(&raw_destination)?;
         let dest = mudroom_io::open_dest_with(
             &uri,
             &mudroom_io::HttpConfig::default(),
             &cfg.cloud,
             &cfg.nas,
         )?;
-        Box::new(MudroomIoPublishDest { dest })
+        Box::new(MudroomIoPublishDest {
+            dest,
+            sanitized_base_uri: clean_dest,
+        })
     };
 
     let now_ms = crate::edit::now_utc_ms();

@@ -563,6 +563,26 @@ impl VariantCrdt {
         self.active.as_ref().is_some_and(|r| r.value)
     }
 
+    pub(crate) fn max_ts(&self) -> Option<HlcTimestamp> {
+        let mut best: Option<HlcTimestamp> = None;
+        for ts in [
+            self.active.as_ref().map(|r| &r.ts),
+            self.name.as_ref().map(|r| &r.ts),
+            self.is_master.as_ref().map(|r| &r.ts),
+            self.look_profile_id.as_ref().map(|r| &r.ts),
+            self.edit_delta.as_ref().map(|r| &r.ts),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.foreign_passthrough.values().map(|r| &r.ts))
+        {
+            if best.as_ref().is_none_or(|b| ts > b) {
+                best = Some(ts.clone());
+            }
+        }
+        best
+    }
+
     fn validate(&self) -> Result<()> {
         if let Some(name) = &self.name
             && let Some(n) = &name.value
@@ -999,11 +1019,12 @@ impl AutoRegionProposal {
 pub enum HumanRegionState {
     /// Explicitly assigned or confirmed by a human actor.
     Assigned {
-        /// Normalized region rectangle.
-        rect: RegionRect,
-        /// Region kind.
-        #[serde(default)]
-        kind: RegionKind,
+        /// Optional normalized region rectangle override (`None` falls back lazily to `auto_reg`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<RegionRect>,
+        /// Optional region kind override (`None` falls back lazily to `auto_reg` / `Face`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<RegionKind>,
         /// Subject assignment.
         subject: RegionSubject,
         /// Optional cached display name.
@@ -1017,11 +1038,12 @@ pub enum HumanRegionState {
     },
     /// Region-wide tombstone (`NotAFace` or `IgnoredCluster`).
     Rejected {
-        /// Normalized region rectangle (retained for read-time IoU geometric shadowing).
-        rect: RegionRect,
-        /// Region kind.
-        #[serde(default)]
-        kind: RegionKind,
+        /// Optional normalized region rectangle (`None` falls back lazily to `auto_reg`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<RegionRect>,
+        /// Optional region kind (`None` falls back lazily to `auto_reg`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<RegionKind>,
         /// Acting user/device.
         actor_id: ActorId,
         /// Rejection reason.
@@ -1037,7 +1059,9 @@ impl HumanRegionState {
                 detector_landmarks,
                 ..
             } => {
-                rect.validate()?;
+                if let Some(r) = rect {
+                    r.validate()?;
+                }
                 if let Some(lm) = detector_landmarks
                     && lm.iter().any(|v| !v.is_finite())
                 {
@@ -1049,7 +1073,9 @@ impl HumanRegionState {
                 Ok(())
             }
             Self::Rejected { rect, reason, .. } => {
-                rect.validate()?;
+                if let Some(r) = rect {
+                    r.validate()?;
+                }
                 reason.validate()
             }
         }
@@ -1123,11 +1149,95 @@ impl FaceRegionCrdt {
         Ok(())
     }
 
+    fn resolve_auto_only(&self, id: &RegionId) -> Option<FaceRegion> {
+        let a_reg = self.auto_reg.as_ref()?;
+        let a = &a_reg.value;
+        let suppressed_subject = match &a.subject {
+            RegionSubject::Named(pid) => self
+                .person_decisions
+                .get(pid)
+                .is_some_and(|dec| matches!(dec.value, PersonDecision::Rejected { .. })),
+            _ => false,
+        };
+        let subject = if suppressed_subject {
+            RegionSubject::Unassigned
+        } else {
+            a.subject.clone()
+        };
+        let display_name = if suppressed_subject {
+            None
+        } else {
+            a.display_name.clone()
+        };
+        Some(FaceRegion {
+            id: id.clone(),
+            rect: a.rect,
+            kind: a.kind.clone(),
+            subject,
+            display_name,
+            provenance: TagProvenance::Auto {
+                model: a.model.clone(),
+                model_version: a.model_version.clone(),
+                confidence: a.confidence,
+            },
+            detector_landmarks: a.detector_landmarks,
+        })
+    }
+
+    fn is_person_rejected_canonical(
+        &self,
+        state: &CatalogState,
+        canon_pid: &PersonId,
+        human_ts: Option<&HlcTimestamp>,
+    ) -> bool {
+        let mut latest_reject: Option<&HlcTimestamp> = None;
+        let mut latest_approve: Option<&HlcTimestamp> = None;
+        for (dec_pid, dec_reg) in &self.person_decisions {
+            if state.resolve_person_id(dec_pid) != *canon_pid {
+                continue;
+            }
+            match dec_reg.value {
+                PersonDecision::Rejected { .. } => {
+                    if latest_reject.is_none_or(|b| &dec_reg.ts > b) {
+                        latest_reject = Some(&dec_reg.ts);
+                    }
+                }
+                PersonDecision::Approved => {
+                    if latest_approve.is_none_or(|b| &dec_reg.ts > b) {
+                        latest_approve = Some(&dec_reg.ts);
+                    }
+                }
+            }
+        }
+        let Some(rej_ts) = latest_reject else {
+            return false;
+        };
+        if let Some(hts) = human_ts
+            && rej_ts <= hts
+        {
+            return false;
+        }
+        !latest_approve.is_some_and(|app_ts| app_ts > rej_ts)
+    }
+
     fn resolve_with_shadow(&self, id: &RegionId) -> (Option<FaceRegion>, Option<RegionRect>, bool) {
+        let full_frame = RegionRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+        let auto_rect = self.auto_reg.as_ref().map(|a| a.value.rect);
+        let auto_kind = self.auto_reg.as_ref().map(|a| a.value.kind.clone());
+        let auto_lm = self
+            .auto_reg
+            .as_ref()
+            .and_then(|a| a.value.detector_landmarks);
+
         if let Some(h_reg) = &self.human_reg {
             match &h_reg.value {
                 HumanRegionState::Rejected { rect, .. } => {
-                    return (None, Some(*rect), true);
+                    return (None, rect.or(auto_rect), true);
                 }
                 HumanRegionState::Assigned {
                     rect,
@@ -1147,19 +1257,22 @@ impl FaceRegionCrdt {
                         _ => false,
                     };
                     if !suppressed {
+                        let resolved_rect = rect.or(auto_rect).unwrap_or(full_frame);
+                        let resolved_kind = kind.clone().or(auto_kind).unwrap_or(RegionKind::Face);
+                        let resolved_lm = (*detector_landmarks).or(auto_lm);
                         return (
                             Some(FaceRegion {
                                 id: id.clone(),
-                                rect: *rect,
-                                kind: kind.clone(),
+                                rect: resolved_rect,
+                                kind: resolved_kind,
                                 subject: subject.clone(),
                                 display_name: display_name.clone(),
                                 provenance: TagProvenance::Human {
                                     actor_id: actor_id.clone(),
                                 },
-                                detector_landmarks: *detector_landmarks,
+                                detector_landmarks: resolved_lm,
                             }),
-                            Some(*rect),
+                            Some(resolved_rect),
                             true,
                         );
                     }
@@ -1167,42 +1280,8 @@ impl FaceRegionCrdt {
             }
         }
 
-        if let Some(a_reg) = &self.auto_reg {
-            let a = &a_reg.value;
-            let suppressed_subject = match &a.subject {
-                RegionSubject::Named(pid) => self
-                    .person_decisions
-                    .get(pid)
-                    .is_some_and(|dec| matches!(dec.value, PersonDecision::Rejected { .. })),
-                _ => false,
-            };
-            let subject = if suppressed_subject {
-                RegionSubject::Unassigned
-            } else {
-                a.subject.clone()
-            };
-            let display_name = if suppressed_subject {
-                None
-            } else {
-                a.display_name.clone()
-            };
-            return (
-                Some(FaceRegion {
-                    id: id.clone(),
-                    rect: a.rect,
-                    kind: a.kind.clone(),
-                    subject,
-                    display_name,
-                    provenance: TagProvenance::Auto {
-                        model: a.model.clone(),
-                        model_version: a.model_version.clone(),
-                        confidence: a.confidence,
-                    },
-                    detector_landmarks: a.detector_landmarks,
-                }),
-                None,
-                false,
-            );
+        if let Some(reg) = self.resolve_auto_only(id) {
+            return (Some(reg), None, false);
         }
 
         (None, None, false)
@@ -2193,6 +2272,16 @@ pub struct CatalogState {
         with = "serde_map_entries"
     )]
     pub publish_records: BTreeMap<PublishKey, LwwRegister<PublishRecord>>,
+    /// Order-independent publish retraction timestamps keyed by `(target_id, scope_id, asset_id, variant_id)`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
+    pub publish_retracts: BTreeMap<PublishKey, LwwRegister<i64>>,
+    /// Highest observed [`HlcTimestamp`] per [`BatchId`] (preserved across log compaction for `undo-batch`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub batch_max_ts: BTreeMap<BatchId, HlcTimestamp>,
     /// Highest observed [`HlcTimestamp`] per actor.
     #[serde(default)]
     pub actor_watermarks: BTreeMap<ActorId, HlcTimestamp>,
@@ -2219,6 +2308,8 @@ impl CatalogState {
             cluster_hidden: BTreeMap::new(),
             batches: BTreeMap::new(),
             publish_records: BTreeMap::new(),
+            publish_retracts: BTreeMap::new(),
+            batch_max_ts: BTreeMap::new(),
             actor_watermarks: BTreeMap::new(),
         })
     }
@@ -2305,6 +2396,15 @@ impl CatalogState {
     pub fn apply_event(&mut self, event: &CatalogEvent) -> Result<()> {
         event.validate()?;
         self.record_watermark(&event.ts);
+        if let Some(ref bid) = event.batch_id {
+            match self.batch_max_ts.get_mut(bid) {
+                Some(cur) if &event.ts > cur => *cur = event.ts.clone(),
+                Some(_) => {}
+                None => {
+                    self.batch_max_ts.insert(bid.clone(), event.ts.clone());
+                }
+            }
+        }
         let ts = event.ts.clone();
         match &event.op {
             CatalogOp::UpsertAsset {
@@ -2770,8 +2870,8 @@ impl CatalogState {
                     TagProvenance::Human { actor_id } => {
                         set_reg(&mut a.active, true, ts.clone());
                         let st = HumanRegionState::Assigned {
-                            rect: region.rect,
-                            kind: region.kind.clone(),
+                            rect: Some(region.rect),
+                            kind: Some(region.kind.clone()),
                             subject: region.subject.clone(),
                             display_name: region.display_name.clone(),
                             actor_id: actor_id.clone(),
@@ -2801,8 +2901,8 @@ impl CatalogState {
                             }
                             other => {
                                 let st = HumanRegionState::Rejected {
-                                    rect: region.rect,
-                                    kind: region.kind.clone(),
+                                    rect: Some(region.rect),
+                                    kind: Some(region.kind.clone()),
                                     actor_id: actor_id.clone(),
                                     reason: other,
                                 };
@@ -2818,53 +2918,21 @@ impl CatalogState {
                 person_id,
             } => {
                 let target_id = self.resolve_alias_id(*asset_id);
-                let canon_pid = self.resolve_person_id(person_id);
-                let display_name = self.get_person(&canon_pid).map(|p| p.display_name);
                 let a = self.assets.entry(AssetKey(target_id)).or_default();
                 set_reg(&mut a.active, true, ts.clone());
                 let fc = a.face_regions.entry(region_id.clone()).or_default();
-                let (rect, kind, landmarks) = if let Some(ref hr) = fc.human_reg {
-                    match &hr.value {
-                        HumanRegionState::Assigned {
-                            rect,
-                            kind,
-                            detector_landmarks,
-                            ..
-                        } => (*rect, kind.clone(), *detector_landmarks),
-                        HumanRegionState::Rejected { rect, kind, .. } => {
-                            (*rect, kind.clone(), None)
-                        }
-                    }
-                } else if let Some(ref ar) = fc.auto_reg {
-                    (
-                        ar.value.rect,
-                        ar.value.kind.clone(),
-                        ar.value.detector_landmarks,
-                    )
-                } else {
-                    (
-                        RegionRect {
-                            x: 0.0,
-                            y: 0.0,
-                            w: 1.0,
-                            h: 1.0,
-                        },
-                        RegionKind::Face,
-                        None,
-                    )
-                };
                 let st = HumanRegionState::Assigned {
-                    rect,
-                    kind,
-                    subject: RegionSubject::Named(canon_pid.clone()),
-                    display_name,
+                    rect: None,
+                    kind: None,
+                    subject: RegionSubject::Named(person_id.clone()),
+                    display_name: None,
                     actor_id: ts.actor_id.clone(),
-                    detector_landmarks: landmarks,
+                    detector_landmarks: None,
                 };
                 set_reg(&mut fc.human_reg, st, ts.clone());
                 set_map_reg(
                     &mut fc.person_decisions,
-                    canon_pid,
+                    person_id.clone(),
                     PersonDecision::Approved,
                     ts,
                 );
@@ -2875,49 +2943,22 @@ impl CatalogState {
                 reason,
             } => {
                 let target_id = self.resolve_alias_id(*asset_id);
-                let canon_wrong_pid = if let RejectReason::WrongPerson(p_str) = reason {
-                    PersonId::parse(p_str)
-                        .ok()
-                        .map(|pid| self.resolve_person_id(&pid))
-                } else {
-                    None
-                };
                 let a = self.assets.entry(AssetKey(target_id)).or_default();
                 let fc = a.face_regions.entry(region_id.clone()).or_default();
                 match reason {
-                    RejectReason::WrongPerson(_) => {
-                        if let Some(canon_pid) = canon_wrong_pid {
+                    RejectReason::WrongPerson(p_str) => {
+                        if let Ok(pid) = PersonId::parse(p_str) {
                             let dec = PersonDecision::Rejected {
                                 actor_id: ts.actor_id.clone(),
                                 reason: reason.clone(),
                             };
-                            set_map_reg(&mut fc.person_decisions, canon_pid, dec, ts);
+                            set_map_reg(&mut fc.person_decisions, pid, dec, ts);
                         }
                     }
                     _ => {
-                        let (rect, kind) = if let Some(ref hr) = fc.human_reg {
-                            match &hr.value {
-                                HumanRegionState::Assigned { rect, kind, .. }
-                                | HumanRegionState::Rejected { rect, kind, .. } => {
-                                    (*rect, kind.clone())
-                                }
-                            }
-                        } else if let Some(ref ar) = fc.auto_reg {
-                            (ar.value.rect, ar.value.kind.clone())
-                        } else {
-                            (
-                                RegionRect {
-                                    x: 0.0,
-                                    y: 0.0,
-                                    w: 1.0,
-                                    h: 1.0,
-                                },
-                                RegionKind::Face,
-                            )
-                        };
                         let st = HumanRegionState::Rejected {
-                            rect,
-                            kind,
+                            rect: None,
+                            kind: None,
                             actor_id: ts.actor_id.clone(),
                             reason: reason.clone(),
                         };
@@ -2953,14 +2994,13 @@ impl CatalogState {
                 display_name,
                 region_refs,
             } => {
-                let canon_pid = self.resolve_person_id(person_id);
-                let p = self.people.entry(canon_pid.clone()).or_default();
+                let p = self.people.entry(person_id.clone()).or_default();
                 set_reg(&mut p.active, true, ts.clone());
                 set_reg(&mut p.display_name, display_name.clone(), ts.clone());
                 set_map_reg(
                     &mut self.cluster_bindings,
                     cluster_id.clone(),
-                    Some(canon_pid.clone()),
+                    Some(person_id.clone()),
                     ts.clone(),
                 );
                 for (aid, rid) in region_refs {
@@ -2968,48 +3008,18 @@ impl CatalogState {
                     let a = self.assets.entry(AssetKey(target_id)).or_default();
                     set_reg(&mut a.active, true, ts.clone());
                     let fc = a.face_regions.entry(rid.clone()).or_default();
-                    let (rect, kind, landmarks) = if let Some(ref hr) = fc.human_reg {
-                        match &hr.value {
-                            HumanRegionState::Assigned {
-                                rect,
-                                kind,
-                                detector_landmarks,
-                                ..
-                            } => (*rect, kind.clone(), *detector_landmarks),
-                            HumanRegionState::Rejected { rect, kind, .. } => {
-                                (*rect, kind.clone(), None)
-                            }
-                        }
-                    } else if let Some(ref ar) = fc.auto_reg {
-                        (
-                            ar.value.rect,
-                            ar.value.kind.clone(),
-                            ar.value.detector_landmarks,
-                        )
-                    } else {
-                        (
-                            RegionRect {
-                                x: 0.0,
-                                y: 0.0,
-                                w: 1.0,
-                                h: 1.0,
-                            },
-                            RegionKind::Face,
-                            None,
-                        )
-                    };
                     let st = HumanRegionState::Assigned {
-                        rect,
-                        kind,
-                        subject: RegionSubject::Named(canon_pid.clone()),
+                        rect: None,
+                        kind: None,
+                        subject: RegionSubject::Named(person_id.clone()),
                         display_name: Some(display_name.clone()),
                         actor_id: ts.actor_id.clone(),
-                        detector_landmarks: landmarks,
+                        detector_landmarks: None,
                     };
                     set_reg(&mut fc.human_reg, st, ts.clone());
                     set_map_reg(
                         &mut fc.person_decisions,
-                        canon_pid.clone(),
+                        person_id.clone(),
                         PersonDecision::Approved,
                         ts.clone(),
                     );
@@ -3039,36 +3049,6 @@ impl CatalogState {
                     let a = self.assets.entry(AssetKey(target_id)).or_default();
                     set_reg(&mut a.active, true, ts.clone());
                     let fc = a.face_regions.entry(split.region_id.clone()).or_default();
-                    let (rect, kind, landmarks) = if let Some(ref hr) = fc.human_reg {
-                        match &hr.value {
-                            HumanRegionState::Assigned {
-                                rect,
-                                kind,
-                                detector_landmarks,
-                                ..
-                            } => (*rect, kind.clone(), *detector_landmarks),
-                            HumanRegionState::Rejected { rect, kind, .. } => {
-                                (*rect, kind.clone(), None)
-                            }
-                        }
-                    } else if let Some(ref ar) = fc.auto_reg {
-                        (
-                            ar.value.rect,
-                            ar.value.kind.clone(),
-                            ar.value.detector_landmarks,
-                        )
-                    } else {
-                        (
-                            RegionRect {
-                                x: 0.0,
-                                y: 0.0,
-                                w: 1.0,
-                                h: 1.0,
-                            },
-                            RegionKind::Face,
-                            None,
-                        )
-                    };
                     if let Some(ref old_pid) = split.from_person_id {
                         let dec = PersonDecision::Rejected {
                             actor_id: ts.actor_id.clone(),
@@ -3077,12 +3057,12 @@ impl CatalogState {
                         set_map_reg(&mut fc.person_decisions, old_pid.clone(), dec, ts.clone());
                     }
                     let st = HumanRegionState::Assigned {
-                        rect,
-                        kind,
+                        rect: None,
+                        kind: None,
                         subject: RegionSubject::Named(new_person_id.clone()),
                         display_name: Some(display_name.clone()),
                         actor_id: ts.actor_id.clone(),
-                        detector_landmarks: landmarks,
+                        detector_landmarks: None,
                     };
                     set_reg(&mut fc.human_reg, st, ts.clone());
                     set_map_reg(
@@ -3151,35 +3131,17 @@ impl CatalogState {
                     asset_id: target_asset,
                     variant_id: variant_id.clone(),
                 };
-                let mut rec = self
-                    .publish_records
-                    .get(&key)
-                    .map(|r| r.value.clone())
-                    .unwrap_or(PublishRecord {
-                        target_id: target_id.clone(),
-                        scope_id: scope_id.clone(),
-                        asset_id: target_asset,
-                        variant_id: variant_id.clone(),
-                        publish_fingerprint: [0u8; 32],
-                        source_tier: PublishSourceTier::FullOriginal,
-                        remote_item_id: None,
-                        remote_url: None,
-                        published_at_ms: *retracted_at_ms,
-                        status: PublishStatus::Retracted,
-                    });
-                rec.status = PublishStatus::Retracted;
-                rec.published_at_ms = *retracted_at_ms;
-                let inc = LwwRegister::new(rec, ts.clone());
-                match self.publish_records.get_mut(&key) {
-                    Some(cur) => cur.merge(inc),
-                    None => {
-                        self.publish_records.insert(key, inc);
-                    }
-                }
+                set_map_reg(
+                    &mut self.publish_retracts,
+                    key,
+                    *retracted_at_ms,
+                    ts.clone(),
+                );
                 if let Ok(tk) =
                     PublishRecord::kv_tag_key(target_id, scope_id.as_deref(), variant_id)
-                    && let Some(a) = self.assets.get_mut(&AssetKey(target_asset))
                 {
+                    let a = self.assets.entry(AssetKey(target_asset)).or_default();
+                    set_reg(&mut a.active, true, ts.clone());
                     let tc = a.typed_tags.entry(tk).or_default();
                     set_reg(
                         &mut tc.human_reg,
@@ -3293,6 +3255,26 @@ impl CatalogState {
                     Some(cur) => cur.merge(reg),
                     None => {
                         self.publish_records.insert(new_pk, reg);
+                    }
+                }
+            }
+        }
+        let ret_keys: Vec<PublishKey> = self
+            .publish_retracts
+            .keys()
+            .filter(|k| k.asset_id == from_id)
+            .cloned()
+            .collect();
+        for old_pk in ret_keys {
+            if let Some(reg) = self.publish_retracts.remove(&old_pk) {
+                let new_pk = PublishKey {
+                    asset_id: to_id,
+                    ..old_pk
+                };
+                match self.publish_retracts.get_mut(&new_pk) {
+                    Some(cur) => cur.merge(reg),
+                    None => {
+                        self.publish_retracts.insert(new_pk, reg);
                     }
                 }
             }
@@ -3413,6 +3395,23 @@ impl CatalogState {
                 }
             }
         }
+        for (pk, reg) in &other.publish_retracts {
+            match self.publish_retracts.get_mut(pk) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.publish_retracts.insert(pk.clone(), reg.clone());
+                }
+            }
+        }
+        for (bid, ts) in &other.batch_max_ts {
+            match self.batch_max_ts.get_mut(bid) {
+                Some(cur) if ts > cur => *cur = ts.clone(),
+                Some(_) => {}
+                None => {
+                    self.batch_max_ts.insert(bid.clone(), ts.clone());
+                }
+            }
+        }
         for (actor, ts) in &other.actor_watermarks {
             self.record_watermark(ts);
             let _ = actor;
@@ -3499,6 +3498,36 @@ impl CatalogState {
         list
     }
 
+    fn resolve_publish_entry(
+        &self,
+        key: &PublishKey,
+        rec_reg: Option<&LwwRegister<PublishRecord>>,
+        ret_reg: Option<&LwwRegister<i64>>,
+    ) -> Option<PublishRecord> {
+        match (rec_reg, ret_reg) {
+            (Some(rec), Some(ret)) if ret.ts > rec.ts => {
+                let mut out = rec.value.clone();
+                out.status = PublishStatus::Retracted;
+                out.published_at_ms = ret.value;
+                Some(out)
+            }
+            (Some(rec), _) => Some(rec.value.clone()),
+            (None, Some(ret)) => Some(PublishRecord {
+                target_id: key.target_id.clone(),
+                scope_id: key.scope_id.clone(),
+                asset_id: key.asset_id,
+                variant_id: key.variant_id.clone(),
+                publish_fingerprint: [0u8; 32],
+                source_tier: PublishSourceTier::FullOriginal,
+                remote_item_id: None,
+                remote_url: None,
+                published_at_ms: ret.value,
+                status: PublishStatus::Retracted,
+            }),
+            (None, None) => None,
+        }
+    }
+
     /// Returns a specific [`PublishRecord`] if recorded.
     pub fn get_publish_record(
         &self,
@@ -3506,7 +3535,7 @@ impl CatalogState {
         scope_id: Option<&str>,
         asset_id: AssetId,
         variant_id: &VariantId,
-    ) -> Option<&PublishRecord> {
+    ) -> Option<PublishRecord> {
         let canon = self.resolve_alias_id(asset_id);
         let key = PublishKey {
             target_id: target_id.to_owned(),
@@ -3514,7 +3543,11 @@ impl CatalogState {
             asset_id: canon,
             variant_id: variant_id.clone(),
         };
-        self.publish_records.get(&key).map(|r| &r.value)
+        self.resolve_publish_entry(
+            &key,
+            self.publish_records.get(&key),
+            self.publish_retracts.get(&key),
+        )
     }
 
     /// Lists all [`PublishRecord`] entries matching `(target_id, scope_id)`.
@@ -3522,33 +3555,83 @@ impl CatalogState {
         &self,
         target_id: &str,
         scope_id: Option<&str>,
-    ) -> Vec<&PublishRecord> {
-        self.publish_records
-            .iter()
-            .filter(|(k, _)| k.target_id == target_id && k.scope_id.as_deref() == scope_id)
-            .map(|(_, r)| &r.value)
+    ) -> Vec<PublishRecord> {
+        let mut keys: std::collections::BTreeSet<&PublishKey> = self
+            .publish_records
+            .keys()
+            .filter(|k| k.target_id == target_id && k.scope_id.as_deref() == scope_id)
+            .collect();
+        keys.extend(
+            self.publish_retracts
+                .keys()
+                .filter(|k| k.target_id == target_id && k.scope_id.as_deref() == scope_id),
+        );
+        keys.into_iter()
+            .filter_map(|k| {
+                self.resolve_publish_entry(
+                    k,
+                    self.publish_records.get(k),
+                    self.publish_retracts.get(k),
+                )
+            })
             .collect()
     }
 
     fn enrich_resolved_asset(&self, mut asset: Asset) -> Asset {
+        let asset_crdt = self.assets.get(&AssetKey(asset.id));
         for reg in &mut asset.metadata.face_regions {
+            let fc_opt = asset_crdt.and_then(|ac| ac.face_regions.get(&reg.id));
+            if matches!(reg.provenance, TagProvenance::Human { .. })
+                && let RegionSubject::Named(ref pid) = reg.subject
+            {
+                let canon = self.resolve_person_id(pid);
+                let human_ts = fc_opt.and_then(|fc| fc.human_reg.as_ref().map(|h| &h.ts));
+                if fc_opt.is_some_and(|fc| fc.is_person_rejected_canonical(self, &canon, human_ts))
+                {
+                    if let Some(auto_reg) = fc_opt.and_then(|fc| fc.resolve_auto_only(&reg.id)) {
+                        *reg = auto_reg;
+                    } else {
+                        reg.subject = RegionSubject::Unassigned;
+                        reg.display_name = None;
+                    }
+                }
+            }
+
+            let is_auto = matches!(reg.provenance, TagProvenance::Auto { .. });
             match &reg.subject {
                 RegionSubject::Named(pid) => {
                     let canon = self.resolve_person_id(pid);
-                    if let Some(p) = self.get_person(&canon) {
-                        reg.display_name = Some(p.display_name);
+                    if is_auto
+                        && fc_opt
+                            .is_some_and(|fc| fc.is_person_rejected_canonical(self, &canon, None))
+                    {
+                        reg.subject = RegionSubject::Unassigned;
+                        reg.display_name = None;
+                    } else {
+                        reg.display_name = self
+                            .get_person(&canon)
+                            .map(|p| p.display_name)
+                            .or_else(|| reg.display_name.clone());
+                        reg.subject = RegionSubject::Named(canon);
                     }
-                    reg.subject = RegionSubject::Named(canon);
                 }
                 RegionSubject::Cluster(cid) => {
                     if let Some(binding) = self.cluster_bindings.get(cid)
                         && let Some(ref pid) = binding.value
                     {
                         let canon = self.resolve_person_id(pid);
-                        if let Some(p) = self.get_person(&canon) {
-                            reg.display_name = Some(p.display_name);
+                        if fc_opt
+                            .is_some_and(|fc| fc.is_person_rejected_canonical(self, &canon, None))
+                        {
+                            reg.subject = RegionSubject::Unassigned;
+                            reg.display_name = None;
+                        } else {
+                            reg.display_name = self
+                                .get_person(&canon)
+                                .map(|p| p.display_name)
+                                .or_else(|| reg.display_name.clone());
+                            reg.subject = RegionSubject::Named(canon);
                         }
-                        reg.subject = RegionSubject::Named(canon);
                     }
                 }
                 RegionSubject::Unassigned => {}
@@ -3879,13 +3962,41 @@ impl CatalogState {
                 },
             )?);
         }
-        for reg in self.publish_records.values() {
-            events.push(CatalogEvent::new(
-                clock.tick(now_ms),
-                CatalogOp::RecordPublish {
-                    record: reg.value.clone(),
-                },
-            )?);
+        let mut pub_keys: std::collections::BTreeSet<&PublishKey> =
+            self.publish_records.keys().collect();
+        pub_keys.extend(self.publish_retracts.keys());
+        for pk in pub_keys {
+            if let Some(rec) = self.resolve_publish_entry(
+                pk,
+                self.publish_records.get(pk),
+                self.publish_retracts.get(pk),
+            ) {
+                if rec.status == PublishStatus::Retracted {
+                    if self.publish_records.contains_key(pk) {
+                        events.push(CatalogEvent::new(
+                            clock.tick(now_ms),
+                            CatalogOp::RecordPublish {
+                                record: self.publish_records[pk].value.clone(),
+                            },
+                        )?);
+                    }
+                    events.push(CatalogEvent::new(
+                        clock.tick(now_ms),
+                        CatalogOp::RetractPublish {
+                            target_id: rec.target_id,
+                            scope_id: rec.scope_id,
+                            asset_id: rec.asset_id,
+                            variant_id: rec.variant_id,
+                            retracted_at_ms: rec.published_at_ms,
+                        },
+                    )?);
+                } else {
+                    events.push(CatalogEvent::new(
+                        clock.tick(now_ms),
+                        CatalogOp::RecordPublish { record: rec },
+                    )?);
+                }
+            }
         }
         for col in self.active_collections() {
             let smart_query = match &col.kind {
@@ -4135,7 +4246,13 @@ impl CatalogState {
                 "merge",
             );
         }
-        let batch_id = BatchId::generate(&clock.last().actor_id, now_ms, 0, "merge_tag");
+        let first_ts = clock.tick(now_ms);
+        let batch_id = BatchId::generate(
+            &first_ts.actor_id,
+            first_ts.wall_ms,
+            first_ts.logical,
+            "merge_tag",
+        );
         let mut events = Vec::new();
         let assets = self.active_assets();
         for asset in &assets {
@@ -4214,8 +4331,14 @@ impl CatalogState {
         target: &TagPath,
         mode: DeleteTagMode,
     ) -> Result<Vec<CatalogEvent>> {
-        let batch_id = BatchId::generate(&clock.last().actor_id, now_ms, 0, "delete_tag");
-        let actor_id = clock.last().actor_id.clone();
+        let first_ts = clock.tick(now_ms);
+        let batch_id = BatchId::generate(
+            &first_ts.actor_id,
+            first_ts.wall_ms,
+            first_ts.logical,
+            "delete_tag",
+        );
+        let actor_id = first_ts.actor_id;
         let mut events = Vec::new();
         let assets = self.active_assets();
 
@@ -4372,7 +4495,13 @@ impl CatalogState {
             TagPath::parse(&format!("{resolved_target}|{suffix}"))
         };
 
-        let batch_id = BatchId::generate(&clock.last().actor_id, now_ms, 0, op_name);
+        let first_ts = clock.tick(now_ms);
+        let batch_id = BatchId::generate(
+            &first_ts.actor_id,
+            first_ts.wall_ms,
+            first_ts.logical,
+            op_name,
+        );
         let mut events = Vec::new();
         let assets = self.active_assets();
         for asset in &assets {

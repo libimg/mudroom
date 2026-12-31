@@ -41,6 +41,9 @@ Examples:
 #[derive(Args)]
 #[command(after_help = EDIT_EXAMPLES)]
 pub(crate) struct EditArgs {
+    /// Stream newline-delimited JSON records to stdout.
+    #[arg(long, global = true)]
+    pub ndjson: bool,
     #[command(subcommand)]
     pub cmd: EditCmd,
 }
@@ -433,11 +436,11 @@ pub(crate) enum CatalogTarget {
 }
 
 impl CatalogTarget {
-    pub fn open(path_opt: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
-        let cfg = load_cfg(&crate::config::ConfigArgs::default()).ok();
+    pub fn open_existing(path_opt: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
+        let cfg = load_cfg(&crate::config::ConfigArgs::default())?;
         let path = match path_opt {
             Some(p) => p.to_path_buf(),
-            None => resolve_library_path(None, cfg.as_ref().map(|c| &c.config)),
+            None => resolve_library_path(None, Some(&cfg.config)),
         };
         if path.is_dir() {
             let checkout = CatalogCheckout::open(&path, None)
@@ -454,14 +457,14 @@ impl CatalogTarget {
             let root = path.parent().map(Path::to_path_buf);
             return Ok((Self::CanonicalFile(path, snap), root));
         }
-        let lib = if path.exists() {
-            LibraryStore::open_existing(&path)
-        } else {
-            LibraryStore::open(&path)
-        }
-        .with_context(|| format!("open SQLite Library {}", path.display()))?;
+        let lib = LibraryStore::open_existing(&path)
+            .with_context(|| format!("open SQLite Library {}", path.display()))?;
         let root = path.parent().map(Path::to_path_buf);
         Ok((Self::Library(lib), root))
+    }
+
+    pub fn open(path_opt: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
+        Self::open_existing(path_opt)
     }
 
     pub fn load_state_and_events(&self) -> Result<(CatalogState, Vec<CatalogEvent>)> {
@@ -610,6 +613,11 @@ fn maybe_write_contact_sheet(
     Ok(Some(out_path.to_path_buf()))
 }
 
+fn emit_ndjson_line<T: Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
 fn finalize_edit_plan(
     target_args: &TargetArgs,
     mut catalog: CatalogTarget,
@@ -617,6 +625,7 @@ fn finalize_edit_plan(
     mut plan: EditPlan,
     exec_opts: &BatchExecOptions,
     json: bool,
+    ndjson: bool,
 ) -> Result<()> {
     if !target_args.explain {
         plan.explain.clear();
@@ -625,12 +634,19 @@ fn finalize_edit_plan(
         if target_args.progress {
             emit_progress_lines(&plan, "dry-run");
         }
-        let _ = maybe_write_contact_sheet(
-            target_args.contact_sheet.as_deref(),
-            &state,
-            &plan,
-            exec_opts,
-        )?;
+        if ndjson {
+            for item in &plan.items {
+                emit_ndjson_line(item)?;
+            }
+            return emit_ndjson_line(&serde_json::json!({
+                "kind": "summary",
+                "schema": plan.schema,
+                "command": plan.command,
+                "dry_run": true,
+                "matched_assets": plan.matched_assets,
+                "summary": plan.summary,
+            }));
+        }
         emit(json, &plan, || {
             let t = Theme::stdout();
             println!(
@@ -673,6 +689,12 @@ fn finalize_edit_plan(
     )? {
         report.contact_sheets.push(sheet);
     }
+    if ndjson {
+        for item in &plan.items {
+            emit_ndjson_line(item)?;
+        }
+        return emit_ndjson_line(&report);
+    }
     emit(json, &report, || {
         let t = Theme::stdout();
         println!(
@@ -688,19 +710,20 @@ fn finalize_edit_plan(
 }
 
 pub(crate) fn cmd_edit(args: EditArgs, json: bool) -> Result<()> {
+    let ndjson = args.ndjson;
     match args.cmd {
-        EditCmd::Apply(a) => cmd_edit_apply(*a, json),
-        EditCmd::MatchLook(a) => cmd_edit_match_look(a, json),
-        EditCmd::ApplyStyle(a) => cmd_edit_apply_style(a, json),
-        EditCmd::AutoLevel(a) => cmd_edit_auto_level(a, json),
-        EditCmd::Crop(a) => cmd_edit_crop(a, json),
-        EditCmd::Variants(a) => cmd_edit_variants(a, json),
-        EditCmd::UndoBatch(a) => cmd_edit_undo_batch(a, json),
-        EditCmd::Triage(a) => cmd_edit_triage(a, json),
+        EditCmd::Apply(a) => cmd_edit_apply(*a, json, ndjson),
+        EditCmd::MatchLook(a) => cmd_edit_match_look(a, json, ndjson),
+        EditCmd::ApplyStyle(a) => cmd_edit_apply_style(a, json, ndjson),
+        EditCmd::AutoLevel(a) => cmd_edit_auto_level(a, json, ndjson),
+        EditCmd::Crop(a) => cmd_edit_crop(a, json, ndjson),
+        EditCmd::Variants(a) => cmd_edit_variants(a, json, ndjson),
+        EditCmd::UndoBatch(a) => cmd_edit_undo_batch(a, json, ndjson),
+        EditCmd::Triage(a) => cmd_edit_triage(a, json, ndjson),
     }
 }
 
-fn cmd_edit_apply(a: ApplyEditArgs, json: bool) -> Result<()> {
+fn cmd_edit_apply(a: ApplyEditArgs, json: bool, ndjson: bool) -> Result<()> {
     let patch = if a.reset_all {
         EditPatch {
             ev: Some(ScalarOp::Clear),
@@ -740,7 +763,7 @@ fn cmd_edit_apply(a: ApplyEditArgs, json: bool) -> Result<()> {
         }
     };
 
-    let (catalog, root) = CatalogTarget::open(a.target.catalog.as_deref())?;
+    let (catalog, root) = CatalogTarget::open_existing(a.target.catalog.as_deref())?;
     let (state, _) = catalog.load_state_and_events()?;
     let selector = a.target.selector()?;
     let fork_from = a.target.fork_variant()?;
@@ -754,11 +777,11 @@ fn cmd_edit_apply(a: ApplyEditArgs, json: bool) -> Result<()> {
         "mud edit apply",
         &exec_opts,
     )?;
-    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json)
+    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json, ndjson)
 }
 
-fn cmd_edit_match_look(a: MatchLookArgs, json: bool) -> Result<()> {
-    let (catalog, root) = CatalogTarget::open(a.target.catalog.as_deref())?;
+fn cmd_edit_match_look(a: MatchLookArgs, json: bool, ndjson: bool) -> Result<()> {
+    let (catalog, root) = CatalogTarget::open_existing(a.target.catalog.as_deref())?;
     let (state, _) = catalog.load_state_and_events()?;
     let exec_opts = a.target.exec_options(root.as_deref());
 
@@ -812,11 +835,11 @@ fn cmd_edit_match_look(a: MatchLookArgs, json: bool) -> Result<()> {
         "mud edit match-look",
         &exec_opts,
     )?;
-    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json)
+    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json, ndjson)
 }
 
-fn cmd_edit_apply_style(a: ApplyStyleArgs, json: bool) -> Result<()> {
-    let (catalog, root) = CatalogTarget::open(a.target.catalog.as_deref())?;
+fn cmd_edit_apply_style(a: ApplyStyleArgs, json: bool, ndjson: bool) -> Result<()> {
+    let (catalog, root) = CatalogTarget::open_existing(a.target.catalog.as_deref())?;
     let (state, _) = catalog.load_state_and_events()?;
     let exec_opts = a.target.exec_options(root.as_deref());
 
@@ -834,7 +857,9 @@ fn cmd_edit_apply_style(a: ApplyStyleArgs, json: bool) -> Result<()> {
         let (fitted, _) = fit_style_from_file_pairs(&parsed_pairs, &style_id, &exec_opts.budget)?;
         let toml_s = serialize_style_profile_toml(&fitted)?;
         blake3_hex = Some(hash_blake3_hex(toml_s.as_bytes()));
-        if let Some(ref out_p) = a.save_style {
+        if !a.target.dry_run
+            && let Some(ref out_p) = a.save_style
+        {
             std::fs::write(out_p, toml_s.as_bytes())?;
         }
     } else if let Some(ref style_path) = a.style {
@@ -862,9 +887,11 @@ fn cmd_edit_apply_style(a: ApplyStyleArgs, json: bool) -> Result<()> {
         }));
     }
     if let Some(ref lut_path) = a.lut {
-        let raw =
-            std::fs::read(lut_path).with_context(|| format!("read LUT {}", lut_path.display()))?;
-        let lut_hash = hash_blake3_hex(&raw);
+        let raw_str = std::fs::read_to_string(lut_path)
+            .with_context(|| format!("read LUT {}", lut_path.display()))?;
+        let _parsed_lut = parse_cube_lut_str(&raw_str, &exec_opts.budget)
+            .with_context(|| format!("validate .cube LUT {}", lut_path.display()))?;
+        let lut_hash = hash_blake3_hex(raw_str.as_bytes());
         patch.lut_ref = Some(PatchValue::Set(mudroom_catalog::LutRef {
             blake3: Some(lut_hash),
             path_hint: Some(lut_path.display().to_string()),
@@ -883,10 +910,10 @@ fn cmd_edit_apply_style(a: ApplyStyleArgs, json: bool) -> Result<()> {
         "mud edit apply-style",
         &exec_opts,
     )?;
-    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json)
+    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json, ndjson)
 }
 
-fn cmd_edit_auto_level(a: AutoLevelArgs, json: bool) -> Result<()> {
+fn cmd_edit_auto_level(a: AutoLevelArgs, json: bool, ndjson: bool) -> Result<()> {
     let mut auto_ops = vec![AutoOp::AutoLevel {
         target_clip_pct: Some(a.target_clip_pct),
     }];
@@ -897,7 +924,7 @@ fn cmd_edit_auto_level(a: AutoLevelArgs, json: bool) -> Result<()> {
         auto_ops,
         ..Default::default()
     };
-    let (catalog, root) = CatalogTarget::open(a.target.catalog.as_deref())?;
+    let (catalog, root) = CatalogTarget::open_existing(a.target.catalog.as_deref())?;
     let (state, _) = catalog.load_state_and_events()?;
     let selector = a.target.selector()?;
     let fork_from = a.target.fork_variant()?;
@@ -911,10 +938,10 @@ fn cmd_edit_auto_level(a: AutoLevelArgs, json: bool) -> Result<()> {
         "mud edit auto-level",
         &exec_opts,
     )?;
-    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json)
+    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json, ndjson)
 }
 
-fn cmd_edit_crop(a: CropEditArgs, json: bool) -> Result<()> {
+fn cmd_edit_crop(a: CropEditArgs, json: bool, ndjson: bool) -> Result<()> {
     let mut patch = EditPatch::default();
     if a.clear {
         patch.crop = Some(PatchValue::Clear);
@@ -960,7 +987,7 @@ fn cmd_edit_crop(a: CropEditArgs, json: bool) -> Result<()> {
         }
     }
 
-    let (catalog, root) = CatalogTarget::open(a.target.catalog.as_deref())?;
+    let (catalog, root) = CatalogTarget::open_existing(a.target.catalog.as_deref())?;
     let (state, _) = catalog.load_state_and_events()?;
     let selector = a.target.selector()?;
     let fork_from = a.target.fork_variant()?;
@@ -974,7 +1001,7 @@ fn cmd_edit_crop(a: CropEditArgs, json: bool) -> Result<()> {
         "mud edit crop",
         &exec_opts,
     )?;
-    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json)
+    finalize_edit_plan(&a.target, catalog, state, plan, &exec_opts, json, ndjson)
 }
 
 #[derive(Serialize)]
@@ -983,10 +1010,10 @@ struct VariantListEntry {
     variants: Vec<Variant>,
 }
 
-fn cmd_edit_variants(a: VariantsArgs, json: bool) -> Result<()> {
+fn cmd_edit_variants(a: VariantsArgs, json: bool, ndjson: bool) -> Result<()> {
     match a.cmd {
         VariantsCmd::List(target_args) => {
-            let (catalog, _) = CatalogTarget::open(target_args.catalog.as_deref())?;
+            let (catalog, _) = CatalogTarget::open_existing(target_args.catalog.as_deref())?;
             let (state, _) = catalog.load_state_and_events()?;
             let selector = target_args.selector()?;
             let targets = select_edit_targets(&state, &selector, "*", None)?;
@@ -1007,6 +1034,12 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool) -> Result<()> {
                 .into_values()
                 .map(|(asset_id, variants)| VariantListEntry { asset_id, variants })
                 .collect();
+            if ndjson {
+                for row in &out {
+                    emit_ndjson_line(row)?;
+                }
+                return Ok(());
+            }
             emit(json, &out, || {
                 for row in &out {
                     let ids: Vec<&str> = row.variants.iter().map(|v| v.id.as_str()).collect();
@@ -1020,15 +1053,20 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool) -> Result<()> {
             name,
         } => {
             let new_vid = VariantId::parse(&new_variant)?;
-            let (mut catalog, _) = CatalogTarget::open(target.catalog.as_deref())?;
+            let (mut catalog, _) = CatalogTarget::open_existing(target.catalog.as_deref())?;
             let (mut state, _) = catalog.load_state_and_events()?;
             let selector = target.selector()?;
             let src_vid = VariantId::parse(&target.variant)?;
             let targets = select_edit_targets(&state, &selector, target.variant.as_str(), None)?;
             let now_ms = now_utc_ms();
             let mut clock = catalog.new_clock(&state, now_ms)?;
-            let actor = clock.last().actor_id.clone();
-            let batch_id = BatchId::generate(&actor, now_ms, 0, "mud edit variants fork");
+            let first_ts = clock.tick(now_ms);
+            let batch_id = BatchId::generate(
+                &first_ts.actor_id,
+                first_ts.wall_ms,
+                first_ts.logical,
+                "mud edit variants fork",
+            );
             let mut events = Vec::new();
             for (asset, _, _) in &targets {
                 let base = asset
@@ -1057,32 +1095,37 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool) -> Result<()> {
                 state.apply_events(&events)?;
                 catalog.commit_events(&events, &state)?;
             }
-            emit(
-                json,
-                &serde_json::json!({
-                    "batch_id": batch_id,
-                    "forked": targets.len(),
-                    "variant_id": new_vid,
-                    "dry_run": target.dry_run,
-                }),
-                || {
-                    println!("forked {} variant(s) as '{}'", targets.len(), new_vid);
-                },
-            )
+            let payload = serde_json::json!({
+                "batch_id": batch_id,
+                "forked": targets.len(),
+                "variant_id": new_vid,
+                "dry_run": target.dry_run,
+            });
+            if ndjson {
+                return emit_ndjson_line(&payload);
+            }
+            emit(json, &payload, || {
+                println!("forked {} variant(s) as '{}'", targets.len(), new_vid);
+            })
         }
         VariantsCmd::Delete { target, variant_id } => {
             let vid = VariantId::parse(&variant_id)?;
             if vid == VariantId::master() {
                 bail!("cannot delete 'master' variant");
             }
-            let (mut catalog, _) = CatalogTarget::open(target.catalog.as_deref())?;
+            let (mut catalog, _) = CatalogTarget::open_existing(target.catalog.as_deref())?;
             let (mut state, _) = catalog.load_state_and_events()?;
             let selector = target.selector()?;
             let targets = select_edit_targets(&state, &selector, variant_id.as_str(), None)?;
             let now_ms = now_utc_ms();
             let mut clock = catalog.new_clock(&state, now_ms)?;
-            let actor = clock.last().actor_id.clone();
-            let batch_id = BatchId::generate(&actor, now_ms, 0, "mud edit variants delete");
+            let first_ts = clock.tick(now_ms);
+            let batch_id = BatchId::generate(
+                &first_ts.actor_id,
+                first_ts.wall_ms,
+                first_ts.logical,
+                "mud edit variants delete",
+            );
             let mut events = Vec::new();
             for (asset, _, _) in &targets {
                 events.push(CatalogEvent::with_batch(
@@ -1098,32 +1141,37 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool) -> Result<()> {
                 state.apply_events(&events)?;
                 catalog.commit_events(&events, &state)?;
             }
-            emit(
-                json,
-                &serde_json::json!({
-                    "batch_id": batch_id,
-                    "deleted": targets.len(),
-                    "variant_id": vid,
-                    "dry_run": target.dry_run,
-                }),
-                || {
-                    println!("removed {} variant(s) '{}'", targets.len(), vid);
-                },
-            )
+            let payload = serde_json::json!({
+                "batch_id": batch_id,
+                "deleted": targets.len(),
+                "variant_id": vid,
+                "dry_run": target.dry_run,
+            });
+            if ndjson {
+                return emit_ndjson_line(&payload);
+            }
+            emit(json, &payload, || {
+                println!("removed {} variant(s) '{}'", targets.len(), vid);
+            })
         }
         VariantsCmd::Promote {
             target,
             from_variant,
         } => {
             let src_vid = VariantId::parse(&from_variant)?;
-            let (mut catalog, _) = CatalogTarget::open(target.catalog.as_deref())?;
+            let (mut catalog, _) = CatalogTarget::open_existing(target.catalog.as_deref())?;
             let (mut state, _) = catalog.load_state_and_events()?;
             let selector = target.selector()?;
             let targets = select_edit_targets(&state, &selector, from_variant.as_str(), None)?;
             let now_ms = now_utc_ms();
             let mut clock = catalog.new_clock(&state, now_ms)?;
-            let actor = clock.last().actor_id.clone();
-            let batch_id = BatchId::generate(&actor, now_ms, 0, "mud edit variants promote");
+            let first_ts = clock.tick(now_ms);
+            let batch_id = BatchId::generate(
+                &first_ts.actor_id,
+                first_ts.wall_ms,
+                first_ts.logical,
+                "mud edit variants promote",
+            );
             let mut events = Vec::new();
             for (asset, _, _) in &targets {
                 let Some(src) = asset.variants.get(&src_vid) else {
@@ -1150,29 +1198,29 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool) -> Result<()> {
                 state.apply_events(&events)?;
                 catalog.commit_events(&events, &state)?;
             }
-            emit(
-                json,
-                &serde_json::json!({
-                    "batch_id": batch_id,
-                    "promoted": events.len(),
-                    "from_variant": src_vid,
-                    "dry_run": target.dry_run,
-                }),
-                || {
-                    println!(
-                        "promoted {} variant(s) from '{}' to master",
-                        events.len(),
-                        src_vid
-                    );
-                },
-            )
+            let payload = serde_json::json!({
+                "batch_id": batch_id,
+                "promoted": events.len(),
+                "from_variant": src_vid,
+                "dry_run": target.dry_run,
+            });
+            if ndjson {
+                return emit_ndjson_line(&payload);
+            }
+            emit(json, &payload, || {
+                println!(
+                    "promoted {} variant(s) from '{}' to master",
+                    events.len(),
+                    src_vid
+                );
+            })
         }
     }
 }
 
-fn cmd_edit_undo_batch(a: UndoBatchArgs, json: bool) -> Result<()> {
+fn cmd_edit_undo_batch(a: UndoBatchArgs, json: bool, ndjson: bool) -> Result<()> {
     let bid = BatchId::parse(&a.batch_id)?;
-    let (mut catalog, _) = CatalogTarget::open(a.catalog.as_deref())?;
+    let (mut catalog, _) = CatalogTarget::open_existing(a.catalog.as_deref())?;
     let (mut state, events_log) = catalog.load_state_and_events()?;
     let now_ms = now_utc_ms();
     let mut clock = catalog.new_clock(&state, now_ms)?;
@@ -1187,6 +1235,9 @@ fn cmd_edit_undo_batch(a: UndoBatchArgs, json: bool) -> Result<()> {
     if !a.dry_run {
         catalog.commit_events(&events, &state)?;
     }
+    if ndjson {
+        return emit_ndjson_line(&report);
+    }
     emit(json, &report, || {
         println!(
             "reverted={} undo_batch={} restored={} removed={} conflicts={} skipped={}",
@@ -1200,9 +1251,9 @@ fn cmd_edit_undo_batch(a: UndoBatchArgs, json: bool) -> Result<()> {
     })
 }
 
-fn cmd_edit_triage(a: TriageArgs, json: bool) -> Result<()> {
+fn cmd_edit_triage(a: TriageArgs, json: bool, ndjson: bool) -> Result<()> {
     let bid = BatchId::parse(&a.batch_id)?;
-    let (catalog, _) = CatalogTarget::open(a.catalog.as_deref())?;
+    let (catalog, _) = CatalogTarget::open_existing(a.catalog.as_deref())?;
     let (state, _) = catalog.load_state_and_events()?;
     let meta = state
         .get_batch(&bid)
@@ -1226,6 +1277,18 @@ fn cmd_edit_triage(a: TriageArgs, json: bool) -> Result<()> {
                 }));
             }
         }
+    }
+    if ndjson {
+        for item in &flagged {
+            emit_ndjson_line(item)?;
+        }
+        return emit_ndjson_line(&serde_json::json!({
+            "kind": "summary",
+            "batch_id": meta.batch_id,
+            "command": meta.command,
+            "target_count": meta.target_count,
+            "flagged_count": flagged.len(),
+        }));
     }
     let out = serde_json::json!({
         "batch_id": meta.batch_id,

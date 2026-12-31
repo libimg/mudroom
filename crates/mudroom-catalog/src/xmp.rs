@@ -1553,7 +1553,11 @@ fn mwg_attr_or_child<'a>(node: Node<'a, '_>, ns: &str, local: &str) -> Option<St
 }
 
 fn parse_mwg_regions(regions_el: Node<'_, '_>, sidecar: &mut XmpSidecar) -> Result<bool> {
-    let dims_el = regions_el.children().find(|n| {
+    let regions_root = regions_el
+        .children()
+        .find(|n| n.is_element() && is_rdf_element(*n, "Description"))
+        .unwrap_or(regions_el);
+    let dims_el = regions_root.children().find(|n| {
         n.is_element()
             && (n.has_tag_name((NS_MWG_RS, "AppliedToDimensions"))
                 || n.tag_name().name() == "AppliedToDimensions")
@@ -1570,7 +1574,7 @@ fn parse_mwg_regions(regions_el: Node<'_, '_>, sidecar: &mut XmpSidecar) -> Resu
         sidecar.mwg_dimensions = Some((w, h));
     }
 
-    let Some(list_el) = regions_el.children().find(|n| {
+    let Some(list_el) = regions_root.children().find(|n| {
         n.is_element()
             && (n.has_tag_name((NS_MWG_RS, "RegionList")) || n.tag_name().name() == "RegionList")
     }) else {
@@ -1592,7 +1596,11 @@ fn parse_mwg_regions(regions_el: Node<'_, '_>, sidecar: &mut XmpSidecar) -> Resu
 
     let mut out_regions = Vec::new();
     for (idx, li) in lis.into_iter().enumerate() {
-        let area_el = li.children().find(|n| {
+        let li_node = li
+            .children()
+            .find(|n| n.is_element() && is_rdf_element(*n, "Description"))
+            .unwrap_or(li);
+        let area_el = li_node.children().find(|n| {
             n.is_element() && (n.has_tag_name((NS_MWG_RS, "Area")) || n.tag_name().name() == "Area")
         });
         let Some(a_el) = area_el else {
@@ -1612,16 +1620,17 @@ fn parse_mwg_regions(regions_el: Node<'_, '_>, sidecar: &mut XmpSidecar) -> Resu
             .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:h".into()))?;
         let rect = RegionRect::from_mwg_area(cx, cy, rw, rh)?;
 
-        let rtype_raw = mwg_attr_or_child(li, NS_MWG_RS, "Type").unwrap_or_else(|| "Face".into());
+        let rtype_raw =
+            mwg_attr_or_child(li_node, NS_MWG_RS, "Type").unwrap_or_else(|| "Face".into());
         let kind = RegionKind::from_mwg_str(&rtype_raw);
-        let name_opt = mwg_attr_or_child(li, NS_MWG_RS, "Name")
+        let name_opt = mwg_attr_or_child(li_node, NS_MWG_RS, "Name")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let region_id = match mwg_attr_or_child(li, NS_MUDROOM, "RegionId") {
+        let region_id = match mwg_attr_or_child(li_node, NS_MUDROOM, "RegionId") {
             Some(rid) => RegionId::parse(&rid)?,
             None => RegionId::parse(&format!("r_xmp_{idx}"))?,
         };
-        let person_id = match mwg_attr_or_child(li, NS_MUDROOM, "PersonId") {
+        let person_id = match mwg_attr_or_child(li_node, NS_MUDROOM, "PersonId") {
             Some(pid) => Some(PersonId::parse(&pid)?),
             None => name_opt.as_deref().map(PersonId::from_seed),
         };
@@ -1629,7 +1638,7 @@ fn parse_mwg_regions(regions_el: Node<'_, '_>, sidecar: &mut XmpSidecar) -> Resu
             Some(pid) => RegionSubject::Named(pid),
             None => RegionSubject::Unassigned,
         };
-        let provenance = match mwg_attr_or_child(li, NS_MUDROOM, "Provenance") {
+        let provenance = match mwg_attr_or_child(li_node, NS_MUDROOM, "Provenance") {
             Some(p_json) => serde_json::from_str(&p_json).map_err(|e| {
                 CatalogError::invalid_field("mudroom:Provenance", format!("bad JSON: {e}"))
             })?,

@@ -90,6 +90,7 @@ pub use model::{
     PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit, RegionSubject,
     RejectReason, SmartPredicate, TagCollisionPolicy, TagKey, TagKind, TagPath, TagProvenance,
     TagTreeNode, TagValue, TypedTagEntry, Variant, VariantId, VariantRef, project_asset_typed_tags,
+    sanitize_publish_uri,
 };
 pub use people::{
     PeopleClusterSummary, PeopleOverview, PersonSummary, assign_region_person, dismiss_cluster,
@@ -107,11 +108,12 @@ pub use postgres_store::{
 };
 pub use publish::{
     ApplePhotosBundlePublisher, LocalDirectoryPublisher, PUBLISH_PLAN_SCHEMA,
-    PUBLISH_REPORT_SCHEMA, PublishDestination, PublishDiffKind, PublishPlan, PublishPlanItem,
-    PublishPlanSummary, PublishRenderPreset, PublishReport, PublishTargetConfig,
-    PublishUploadReceipt, RenderedPublishAsset, compute_publish_fingerprint, execute_publish_plan,
-    get_publish_record, list_publish_records, open_builtin_publish_destination, plan_publish,
-    render_publish_item,
+    PUBLISH_REPORT_SCHEMA, PublishDestination, PublishDiffKind, PublishOffline, PublishPlan,
+    PublishPlanItem, PublishPlanSummary, PublishRenderPreset, PublishReport, PublishTargetConfig,
+    PublishTargetKind, PublishUploadReceipt, RenderedPublishAsset, build_policy_xmp_sidecar,
+    compute_publish_fingerprint, execute_publish_plan, get_publish_record, list_publish_records,
+    open_builtin_publish_destination, plan_publish, render_publish_item,
+    resolve_existing_location_uri,
 };
 pub use store::{
     CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CATALOG_MANIFEST_NAME, CATALOG_SNAPSHOT_NAME,

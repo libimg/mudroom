@@ -441,3 +441,162 @@ fn look_profile_matching_burst_smoothing_and_style_fitting() {
     assert_eq!(labels, vec!["cl_01", "cl_01"]);
     assert_eq!(summaries.len(), 1);
 }
+
+#[test]
+fn r1_regressions_same_ms_batches_compacted_undo_errors_and_jpeg_quality() {
+    let tmp = TempDir::new().unwrap();
+    let img_ok = tmp.path().join("ok.png");
+    let img_bad = tmp.path().join("corrupt.png");
+    write_test_png(&img_ok, 48, 48, [0.35, 0.55, 0.25]);
+    std::fs::write(&img_bad, b"not-a-valid-png").unwrap();
+
+    let actor = ActorId::parse("edit-r1").unwrap();
+    let mut clock = HlcClock::new(actor, 60_000);
+    let mut state = CatalogState::new("edit-r1").unwrap();
+
+    let id_ok = AssetId(blake3::hash(b"ok-asset"));
+    let id_bad = AssetId(blake3::hash(b"bad-asset"));
+    state
+        .apply_events(&seed_asset_events(
+            &mut clock,
+            60_000,
+            id_ok,
+            tmp.path(),
+            "ok.png",
+            (None, None),
+        ))
+        .unwrap();
+    state
+        .apply_events(&seed_asset_events(
+            &mut clock,
+            60_001,
+            id_bad,
+            tmp.path(),
+            "corrupt.png",
+            (None, None),
+        ))
+        .unwrap();
+
+    let opts = BatchExecOptions {
+        search_roots: vec![tmp.path().to_path_buf()],
+        ..Default::default()
+    };
+
+    // 1. Two batches in the SAME millisecond get distinct BatchIds.
+    let plan1 = plan_edit_patch(
+        &state,
+        &EditSelector::Assets(vec![id_ok]),
+        "master",
+        None,
+        &EditPatch {
+            ev: Some(ScalarOp::Set(0.5)),
+            ..Default::default()
+        },
+        "mud edit apply",
+        &opts,
+    )
+    .unwrap();
+    let (_, rep1) = commit_edit_plan(&mut state, &mut clock, 61_000, &plan1, None).unwrap();
+
+    let plan2 = plan_edit_patch(
+        &state,
+        &EditSelector::Assets(vec![id_ok]),
+        "master",
+        None,
+        &EditPatch {
+            ev: Some(ScalarOp::Set(1.2)),
+            ..Default::default()
+        },
+        "mud edit apply",
+        &opts,
+    )
+    .unwrap();
+    let (_, rep2) = commit_edit_plan(&mut state, &mut clock, 61_000, &plan2, None).unwrap();
+    assert_ne!(rep1.batch_id, rep2.batch_id);
+    assert!(state.get_batch(&rep1.batch_id).is_some());
+    assert!(state.get_batch(&rep2.batch_id).is_some());
+
+    // 2. Compacted-log undo_batch(&state, &[], ...) still detects post-batch conflict on batch #1.
+    let err = undo_batch(
+        &mut state,
+        &[],
+        &mut clock,
+        61_005,
+        &rep1.batch_id,
+        ConflictPolicy::Abort,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("conflicted"));
+
+    // Undo batch #2 cleanly even with compacted (empty) events_log.
+    let (_, undo2) = undo_batch(
+        &mut state,
+        &[],
+        &mut clock,
+        61_010,
+        &rep2.batch_id,
+        ConflictPolicy::Abort,
+    )
+    .unwrap();
+    assert_eq!(undo2.restored_variants, 1);
+    assert_eq!(
+        state
+            .get_asset(id_ok)
+            .unwrap()
+            .variants
+            .get(&VariantId::master())
+            .unwrap()
+            .edit_delta
+            .ev_delta,
+        Some(0.5)
+    );
+
+    // 3. plan_edit_patch surfaces corrupt image decode errors rather than "missing edit plan slot".
+    let bad_err = plan_edit_patch(
+        &state,
+        &EditSelector::Assets(vec![id_bad]),
+        "master",
+        None,
+        &EditPatch {
+            auto_ops: vec![AutoOp::AutoLevel {
+                target_clip_pct: Some(0.01),
+            }],
+            ..Default::default()
+        },
+        "mud edit auto-level",
+        &opts,
+    )
+    .unwrap_err();
+    assert!(!bad_err.to_string().contains("missing edit plan slot"));
+
+    // 4. JPEG quality is honored even when embed_xmp is present.
+    let mut grad = Vec::with_capacity(64 * 64);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let fx = (x as f32 / 63.0) * 0.8 + ((x * 7 + y * 13) % 11) as f32 * 0.02;
+            let fy = y as f32 / 63.0;
+            grad.push([fx.clamp(0.0, 1.0), fy, 0.4, 1.0]);
+        }
+    }
+    let frame = mudroom_catalog::DecodedLinearFrame::new(64, 64, grad).unwrap();
+    let sample_xmp = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>";
+    let q20 = encode_linear_frame(
+        &frame,
+        ExportImageFormat::Jpeg { quality: 20 },
+        MetadataPolicy::KeepAll,
+        Some(sample_xmp),
+        &ResourceBudget::default(),
+    )
+    .unwrap();
+    let q98 = encode_linear_frame(
+        &frame,
+        ExportImageFormat::Jpeg { quality: 98 },
+        MetadataPolicy::KeepAll,
+        Some(sample_xmp),
+        &ResourceBudget::default(),
+    )
+    .unwrap();
+    assert!(q98.len() > q20.len());
+    assert!(q20.windows(sample_xmp.len()).any(|w| w == sample_xmp));
+    assert!(q98.windows(sample_xmp.len()).any(|w| w == sample_xmp));
+}
