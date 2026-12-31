@@ -1431,21 +1431,22 @@ title = "CatalogWorkspaceState.pending_links badge, side-by-side CompareView Lin
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 2
 paths = [
   "specs/catalog-view.md",
   "crates/mudroom-ui-core/src/catalog.rs",
-  "crates/mudroom-ui/src/catalog_panel.rs",
+  "web/src/views/catalog.js",
+  "web/src/loupe.js",
   "crates/mudroom-cli/src/ui.rs",
   "crates/mudroom-cli/src/ui_api.rs",
 ]
-owner_ref = "crates/mudroom-ui"
-notes = "Backend GET/POST /api/library/link-suggestions* landed in Wave 3A; Web UI LinkSuggestion triage wired in Wave 3B."
+owner_ref = "web"
+notes = "Backend GET/POST /api/library/link-suggestions* (Wave 3A) + CompareView LinkSuggestion confirm/reject triage UI (Wave 3B) implemented and E2E-verified."
 [feature.test_layers]
-l1_unit = "missing"
-l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
-l3_e2e = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/matching_and_promotion_tests.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs", "verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]
 
 [[feature]]
 id = "catalog.lightroom_universal"
