@@ -170,6 +170,25 @@ function renderLocationsSubtab(ctx) {
             },
           },
           'Scan'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-sm btn-danger',
+            'data-testid': `del-loc-${loc.id}`,
+            onClick: async () => {
+              try {
+                await bridge.deleteLocation(loc.id);
+                await refreshIo();
+                rerender();
+                toast(`Removed ${loc.name}`, 'ok');
+              } catch (err) {
+                toast(/** @type {Error} */ (err).message, 'err');
+              }
+            },
+          },
+          'Delete'
         )
       )
     );
@@ -179,10 +198,10 @@ function renderLocationsSubtab(ctx) {
     el(
       'tr',
       null,
-      el('td', { class: 'mono' }, entry.locations?.[0]?.endpoint_uri || entry.location_id || '-'),
-      el('td', { class: 'mono' }, entry.primary_filename || entry.rel_path || entry.short_id),
+      el('td', { class: 'mono' }, entry.location_id || entry.locations?.[0]?.endpoint_uri || '-'),
+      el('td', { class: 'mono' }, entry.rel_path || entry.primary_filename || entry.short_id || '-'),
       el('td', null, formatBytes(entry.byte_len)),
-      el('td', null, entry.locations?.[0]?.present === false ? 'offline' : 'online'),
+      el('td', null, String(entry.presence || (entry.locations?.[0]?.present === false ? 'missing' : 'present'))),
       el('td', { class: 'mono' }, entry.asset_id ? String(entry.asset_id).slice(0, 12) : '-')
     )
   );
@@ -310,13 +329,17 @@ function renderLocationsSubtab(ctx) {
               'data-testid': 'index-query-btn',
               onClick: async () => {
                 try {
-                  const res = await bridge.catalogSearch({
-                    catalog_path: store.libraryPath || '',
-                    query: indexPrefix.value.trim(),
+                  const res = await bridge.ioIndex({
+                    location_id: indexLocFilter.value || undefined,
+                    q: indexPrefix.value.trim() || undefined,
                     limit: 100,
                   });
-                  store.indexEntries = res.hits || [];
-                  store.indexTotal = res.total_hits ?? store.indexEntries.length;
+                  let files = res.files || res.entries || [];
+                  if (indexPresence.value) {
+                    files = files.filter((/** @type {any} */ f) => String(f.presence || '').toLowerCase() === indexPresence.value);
+                  }
+                  store.indexEntries = files;
+                  store.indexTotal = files.length;
                   rerender();
                 } catch (err) {
                   toast(/** @type {Error} */ (err).message, 'err');

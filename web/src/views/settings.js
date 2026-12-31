@@ -117,7 +117,7 @@ export function renderSettingsView(ctx) {
       el(
         'div',
         { class: 'card col' },
-        el('div', { class: 'card-title' }, 'Settings \u2192 Library Migrate & Prefix Rebind'),
+        el('div', { class: 'card-title' }, 'Library Lifecycle (Migrate, Split & Merge)'),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Migrate Mode', migTo), el('label', { class: 'field' }, 'Migrate Target Path', migTarget)),
         el('div', { class: 'row' },
           el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-dry-btn', onClick: async () => {
@@ -135,6 +135,41 @@ export function renderSettingsView(ctx) {
               toast('Library migrated', 'ok');
             } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
           } }, 'Apply Migrate')
+        ),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Split SEARCH_DSL Query', splitQuery), el('label', { class: 'field' }, 'Split Target Path', splitOut)),
+        el('div', { class: 'row' },
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-dry-btn', onClick: async () => {
+            try {
+              const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: true });
+              libOpOut.textContent = JSON.stringify(r);
+              toast('Split dry-run ready', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          } }, 'Split Dry-Run'),
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-apply-btn', onClick: async () => {
+            try {
+              const r = await bridge.librarySplit({ target_path: splitOut.value.trim(), query: splitQuery.value.trim() || undefined, dry_run: false });
+              libOpOut.textContent = JSON.stringify(r);
+              toast('Library split complete', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          } }, 'Split Library')
+        ),
+        el('label', { class: 'field' }, 'Merge Other Library Path', mergeOther),
+        el('div', { class: 'row' },
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-dry-btn', onClick: async () => {
+            try {
+              const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: true });
+              libOpOut.textContent = JSON.stringify(r);
+              toast('Merge dry-run ready', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          } }, 'Merge Dry-Run'),
+          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-apply-btn', onClick: async () => {
+            try {
+              const r = await bridge.libraryMerge({ sources: mergeOther.value.trim() ? [mergeOther.value.trim()] : [], dry_run: false });
+              libOpOut.textContent = JSON.stringify(r);
+              await refreshAll();
+              toast('Library merged', 'ok');
+            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+          } }, 'Merge Library')
         ),
         libOpOut
       )

@@ -215,8 +215,9 @@ export function renderOnboardingView(ctx) {
               format: importFmt.value,
               dry_run: importDry.checked,
             });
-            const count = res.assets_migrated ?? res.assets_imported ?? 0;
-            lastImportSummary = `${res.dry_run ? '[DRY RUN] ' : ''}Imported ${count} assets (${res.collections_migrated ?? 0} collections) via ${res.source_format}`;
+            const count = res.assets_migrated ?? res.assets_imported ?? res.ingest_report?.assets_created ?? 0;
+            const cols = res.collections_migrated ?? res.collections_imported ?? 0;
+            lastImportSummary = `${res.dry_run ? '[DRY RUN] ' : ''}Imported ${count} assets (${cols} collections) via ${res.source_format || res.mode || 'auto'}`;
             importOut.textContent = lastImportSummary;
             await refreshAll();
             toast('Import finished', 'ok');

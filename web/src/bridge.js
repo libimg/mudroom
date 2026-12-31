@@ -141,10 +141,10 @@ export class TransportBridge {
   libraryInit(/** @type {any} */ body = {}) { return this.request('POST', '/api/library/init', body); }
   libraryOpen(/** @type {any} */ body = {}) { return this.request('POST', '/api/library/open', body); }
   libraryImport(/** @type {any} */ body) {
-    return this.request('POST', '/api/library/migrate', {
+    return this.request('POST', '/api/library/import', {
       path: body.library_path,
       source_path: body.source_path,
-      from_fmt: body.format && body.format !== 'auto' ? body.format : undefined,
+      format: body.format && body.format !== 'auto' ? body.format : undefined,
       dry_run: Boolean(body.dry_run),
       ignore_locks: Boolean(body.ignore_locks),
     });
@@ -160,6 +160,8 @@ export class TransportBridge {
     });
   }
   libraryMigrate(/** @type {any} */ body) { return this.request('POST', '/api/library/migrate', body); }
+  libraryMerge(/** @type {any} */ body) { return this.request('POST', '/api/library/merge', body); }
+  librarySplit(/** @type {any} */ body) { return this.request('POST', '/api/library/split', body); }
 
   // I/O
   getConfig() { return this.request('GET', '/api/config'); }
@@ -177,7 +179,22 @@ export class TransportBridge {
       scan: Boolean(body.scan),
     });
   }
-  probeLocations() { return this.request('GET', '/api/library/locations'); }
+  probeLocations(/** @type {any} */ body = {}) {
+    return this.request('POST', '/api/library/locations/probe', {
+      location_id: body?.id || body?.location_id,
+    });
+  }
+  deleteLocation(/** @type {string} */ id) {
+    return this.request('DELETE', `/api/library/locations/${encodeURIComponent(id)}`);
+  }
+  ioIndex(/** @type {{ location_id?: string, q?: string, limit?: number }} */ params = {}) {
+    const qs = new URLSearchParams();
+    if (params.location_id) qs.set('location_id', params.location_id);
+    if (params.q) qs.set('q', params.q);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const q = qs.toString();
+    return this.request('GET', `/api/io/index${q ? `?${q}` : ''}`);
+  }
   scanLocation(/** @type {any} */ body) {
     return this.request('POST', '/api/library/locations/scan', { location_id: body.id || body.location_id });
   }
