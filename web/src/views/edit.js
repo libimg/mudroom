@@ -154,9 +154,8 @@ export function renderEditView(ctx) {
       dry_run: true,
     }).then((res) => {
       if (activePreviewAssetId !== targetAssetId) return;
-      const items = res?.plan?.items || [];
-      const hit = items.find((/** @type {any} */ it) => it.asset_id === targetAssetId);
-      if (hit?.before && applyServerDelta(hit.before)) {
+      const before = findPlanDelta(res, 'before');
+      if (before && Object.keys(before).length > 0 && applyServerDelta(before)) {
         rerender();
       }
     }).catch(() => {});
@@ -168,8 +167,6 @@ export function renderEditView(ctx) {
   const paradeCanvas = /** @type {HTMLCanvasElement} */ (
     el('canvas', { class: 'parade-canvas', width: '296', height: '96', 'data-testid': 'edit-parade' })
   );
-  /** @type {HTMLImageElement | null} */
-  let lastPaintedImg = null;
   /** @type {HTMLCanvasElement | null} */
   let lastPaintedCanvas = null;
   /** @type {HTMLElement | null} */
@@ -736,7 +733,6 @@ export function renderEditView(ctx) {
           rerender();
         },
         onImagePainted: (_canvas, img) => {
-          lastPaintedImg = img;
           lastPaintedCanvas = _canvas;
           if (store.editOverlays.beforeAfter) {
             bakedCanvasDelta = zeroDelta();
@@ -957,6 +953,7 @@ export function renderEditView(ctx) {
       class: 'btn btn-xs btn-ghost',
       'data-testid': 'edit-wb-reset-btn',
       title: 'Reset White Balance (5500K / 0)',
+      'aria-label': 'Reset White Balance',
       onClick: () => {
         store.editDelta.wb_temp_k = 5500;
         store.editDelta.wb_tint = 0;
