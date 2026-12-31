@@ -3060,13 +3060,13 @@ fn preview_budget_for_tier(tier: PreviewTier) -> ResourceBudget {
         PreviewTier::EmbeddedThumb => ResourceBudget {
             max_live_bytes: 32 * 1024 * 1024,
             max_total_bytes: 64 * 1024 * 1024,
-            max_pixels: 100_000_000,
+            max_pixels: 150_000_000,
             ..ResourceBudget::default()
         },
         PreviewTier::ScreenPreview1280 => ResourceBudget {
-            max_live_bytes: 64 * 1024 * 1024,
-            max_total_bytes: 128 * 1024 * 1024,
-            max_pixels: 100_000_000,
+            max_live_bytes: 128 * 1024 * 1024,
+            max_total_bytes: 256 * 1024 * 1024,
+            max_pixels: 150_000_000,
             ..ResourceBudget::default()
         },
         PreviewTier::HighRes2560 => ResourceBudget {
@@ -3136,7 +3136,7 @@ fn probe_jpeg_header_info(jpg: &[u8], budget: &ResourceBudget) -> Result<ProbedJ
             icc: true,
             xmp: false,
         },
-        &probe_budget,
+        budget,
     ) {
         if let Some(p) = meta.primaries {
             color.primaries = p;
@@ -3189,6 +3189,7 @@ fn build_cached_preview_from_file(
     //   no inline preview was found.
     // - For Tier-0 non-RAW files <= 64 MiB with no inline preview (or corrupt inline preview),
     //   expand read up to FULL_READ_CAP_BYTES instead of passing a truncated 4 MiB prefix.
+    let mut replaced_with_seek = false;
     if file_len > raw.len() {
         let inline_embed = extract_embedded_jpeg_from_bytes(&raw, prefer_largest);
         let seek_jpg = if prefer_largest || inline_embed.is_none() {
@@ -3200,6 +3201,7 @@ fn build_cached_preview_from_file(
             let keep_inline = inline_embed.is_some_and(|inl| inl.len() > ext_jpg.len());
             if !keep_inline {
                 raw = ext_jpg;
+                replaced_with_seek = true;
             }
         } else if inline_embed.is_none() {
             if tier == PreviewTier::EmbeddedThumb && file_len <= FULL_READ_CAP_BYTES {
@@ -3236,23 +3238,28 @@ fn build_cached_preview_from_file(
                 color_space: hdr.color_space,
                 icc_profile: hdr.icc_profile,
             }
-        } else if let Ok(hdr) = probe_jpeg_header_info(&raw, &budget)
-            && (tier == PreviewTier::FullDecode
-                || tier
-                    .max_edge()
-                    .is_none_or(|edge| hdr.width.max(hdr.height) <= edge))
-            && raw.len() <= 16 * 1024 * 1024
-        {
-            EncodedPreviewPart {
-                encoded_bytes: raw,
-                content_type: "image/jpeg",
-                width: hdr.width,
-                height: hdr.height,
-                color_space: hdr.color_space,
-                icc_profile: hdr.icc_profile,
-            }
         } else {
-            encode_scaled_jpeg_slice(&raw, tier, &budget)?
+            if !replaced_with_seek && file_len > raw.len() && file_len <= FULL_READ_CAP_BYTES {
+                raw = read_bounded_file_prefix(path, FULL_READ_CAP_BYTES)?;
+            }
+            if let Ok(hdr) = probe_jpeg_header_info(&raw, &budget)
+                && (tier == PreviewTier::FullDecode
+                    || tier
+                        .max_edge()
+                        .is_none_or(|edge| hdr.width.max(hdr.height) <= edge))
+                && raw.len() <= 16 * 1024 * 1024
+            {
+                EncodedPreviewPart {
+                    encoded_bytes: raw,
+                    content_type: "image/jpeg",
+                    width: hdr.width,
+                    height: hdr.height,
+                    color_space: hdr.color_space,
+                    icc_profile: hdr.icc_profile,
+                }
+            } else {
+                encode_scaled_jpeg_slice(&raw, tier, &budget)?
+            }
         }
     } else if tier == PreviewTier::FullDecode {
         // FullDecode on non-JPEG: try full decode first (PNG/WebP/TIFF), then embedded JPEG for RAW.
