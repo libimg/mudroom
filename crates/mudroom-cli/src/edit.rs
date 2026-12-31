@@ -12,12 +12,12 @@ use clap::{Args, Subcommand, ValueEnum};
 use libimg_core::ResourceBudget;
 use mudroom_catalog::{
     AutoOp, BATCH_PROGRESS_SCHEMA, BatchExecOptions, BatchId, BatchProgressEvent,
-    CanonicalCatalogSnapshot, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState,
-    ConflictPolicy, CropRect, CurvePoint, EditPatch, EditPlan, EditSelector, HlcClock,
-    LibraryStore, PatchValue, ScalarOp, StyleProfileRef, Variant, VariantId, commit_edit_plan,
-    decode_path_to_linear, extract_look_profile_from_path, fit_style_from_file_pairs,
-    hash_blake3_hex, parse_cube_lut_str, parse_style_profile_str, plan_edit_patch, plan_match_look,
-    render_contact_sheet_png, resolve_library_path, resolve_local_asset_path, select_edit_targets,
+    CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState, ConflictPolicy, CropRect,
+    CurvePoint, EditPatch, EditPlan, EditSelector, HlcClock, LibraryStore, PatchValue, ScalarOp,
+    StyleProfileRef, Variant, VariantId, commit_edit_plan, decode_path_to_linear,
+    extract_look_profile_from_path, fit_style_from_file_pairs, hash_blake3_hex, parse_cube_lut_str,
+    parse_style_profile_str, plan_edit_patch, plan_match_look, render_contact_sheet_png,
+    resolve_library_path, resolve_local_asset_path, select_edit_targets,
     serialize_style_profile_toml, undo_batch,
 };
 use mudroom_core::{AssetId, ResourcePreset};
@@ -435,7 +435,6 @@ pub(crate) struct TriageArgs {
 }
 
 pub(crate) enum CatalogTarget {
-    Checkout(CatalogCheckout),
     Library(LibraryStore),
     CanonicalFile(PathBuf, Box<CanonicalCatalogSnapshot>),
 }
@@ -443,15 +442,12 @@ pub(crate) enum CatalogTarget {
 impl CatalogTarget {
     pub fn open_existing(path_opt: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
         let cfg = load_cfg(&crate::config::ConfigArgs::default())?;
-        let path = match path_opt {
+        let mut path = match path_opt {
             Some(p) => p.to_path_buf(),
             None => resolve_library_path(None, Some(&cfg.config)),
         };
         if path.is_dir() {
-            let checkout = CatalogCheckout::open(&path, None)
-                .with_context(|| format!("open catalog checkout {}", path.display()))?;
-            let root = Some(path);
-            return Ok((Self::Checkout(checkout), root));
+            path = path.join("library.sqlite");
         }
         if path
             .extension()
@@ -463,7 +459,7 @@ impl CatalogTarget {
             return Ok((Self::CanonicalFile(path, Box::new(snap)), root));
         }
         let lib = LibraryStore::open_existing(&path)
-            .with_context(|| format!("open SQLite Library {}", path.display()))?;
+            .with_context(|| format!("open SQLite Store {}", path.display()))?;
         let root = path.parent().map(Path::to_path_buf);
         Ok((Self::Library(lib), root))
     }
@@ -474,7 +470,6 @@ impl CatalogTarget {
 
     pub fn load_state_and_events(&self) -> Result<(CatalogState, Vec<CatalogEvent>)> {
         match self {
-            Self::Checkout(c) => c.load_canonical_state().map_err(Into::into),
             Self::Library(l) => {
                 let state = l.load_state()?;
                 let events = l.pull_events_since(&BTreeMap::new())?;
@@ -486,14 +481,6 @@ impl CatalogTarget {
 
     pub fn new_clock(&self, state: &CatalogState, now_ms: i64) -> Result<HlcClock> {
         match self {
-            Self::Checkout(c) => {
-                let actor = c.manifest().actor_id.clone();
-                let mut clock = HlcClock::new(actor.clone(), now_ms);
-                if let Some(wm) = state.actor_watermarks.get(&actor) {
-                    clock.receive(now_ms, wm);
-                }
-                Ok(clock)
-            }
             Self::Library(l) => {
                 let (mut clock, _) = l.next_clock()?;
                 let actor = clock.last().actor_id.clone();
@@ -522,9 +509,6 @@ impl CatalogTarget {
             return Ok(());
         }
         match self {
-            Self::Checkout(c) => {
-                c.record_local_events(events)?;
-            }
             Self::Library(l) => {
                 l.append_events(events)?;
             }

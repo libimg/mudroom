@@ -553,13 +553,6 @@ fn refresh_catalog_target(
         CatalogTarget::Library(lib) => {
             let _ = handle.refresh_from_library(target_path, lib);
         }
-        CatalogTarget::Checkout(_) => {
-            let _ = handle.refresh_from_state(
-                &target_path.to_string_lossy(),
-                next_state,
-                "sqlite_fts5",
-            );
-        }
         CatalogTarget::CanonicalFile(_, _) => {
             let _ = handle.refresh_from_state(
                 &target_path.to_string_lossy(),

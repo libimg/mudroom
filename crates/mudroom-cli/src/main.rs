@@ -61,10 +61,10 @@ enum Cmd {
     /// Plan, copy, move, watch, probe, inspect status, and benchmark media transport I/O.
     #[command(display_order = 10)]
     Io(Box<io::IoArgs>),
-    /// Initialize, inspect, mirror, migrate, merge, and split unified local SQLite Libraries.
-    #[command(display_order = 15)]
+    /// Initialize, inspect, sync, push, pull, clone, gc, migrate, merge, and split distributed SQLite Libraries.
+    #[command(name = "lib", visible_alias = "library", display_order = 15)]
     Library(library::LibraryArgs),
-    /// Inspect, initialize, convert, merge, verify, search, checkout, and sync photo catalogs across Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
+    /// Inspect, initialize, convert, merge, verify, and search photo catalogs across Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
     #[command(display_order = 20)]
     Catalog(catalog::CatalogArgs),
     /// Non-destructive bulk editing (apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage).

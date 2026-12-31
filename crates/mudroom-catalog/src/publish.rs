@@ -27,7 +27,6 @@ use crate::{
         Asset, AssetKey, BatchId, PublishRecord, PublishSourceTier, PublishStatus, Variant,
         VariantId, VariantRef, sanitize_publish_uri,
     },
-    store::CatalogCheckout,
     xmp::XmpSidecar,
 };
 
@@ -1174,7 +1173,7 @@ pub fn open_builtin_publish_destination(
     ))
 }
 
-impl CatalogCheckout {
+impl crate::library::LibraryStore {
     /// Executes a [`PublishPlan`] against `dest` and persists `PublishRecord` CRDT events.
     pub fn execute_publish(
         &self,
@@ -1183,14 +1182,11 @@ impl CatalogCheckout {
         dest: &mut dyn PublishDestination,
         budget: &ResourceBudget,
     ) -> Result<PublishReport> {
-        let (mut state, _) = self.load_canonical_state()?;
-        let mut clock = HlcClock::new(self.manifest().actor_id.clone(), now_ms);
-        if let Some(wm) = state.actor_watermarks.get(&self.manifest().actor_id) {
-            clock.receive(now_ms, wm);
-        }
+        let mut state = self.load_state()?;
+        let (mut clock, _) = self.next_clock()?;
         let (events, report) =
             execute_publish_plan(&mut state, &mut clock, now_ms, plan, dest, budget)?;
-        self.record_local_events(&events)?;
+        self.append_events(&events)?;
         Ok(report)
     }
 }

@@ -48,7 +48,6 @@ use crate::{
         Asset, AssetKey, BatchId, BatchMeta, BatchPriorVariant, CollectionId, CollectionKind,
         CropRect, CurvePoint, EditDelta, SmartPredicate, Variant, VariantId, VariantRef,
     },
-    store::CatalogCheckout,
 };
 
 /// Schema identifier for [`EditPlan`] JSON payloads.
@@ -2504,36 +2503,31 @@ pub fn hash_blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-impl CatalogCheckout {
-    /// Commits an [`EditPlan`] into `events/*.ndjson` and updates the local SQLite cache atomically.
+impl crate::library::LibraryStore {
+    /// Commits an [`EditPlan`] into `LibraryStore` atomically (`O(Δ)` SQLite update).
     pub fn commit_edit_plan(
         &self,
         now_ms: i64,
         plan: &EditPlan,
         query: Option<String>,
     ) -> Result<BatchEditReport> {
-        let (mut state, _) = self.load_canonical_state()?;
-        let mut clock = HlcClock::new(self.manifest().actor_id.clone(), now_ms);
-        if let Some(wm) = state.actor_watermarks.get(&self.manifest().actor_id) {
-            clock.receive(now_ms, wm);
-        }
+        let mut state = self.load_state()?;
+        let (mut clock, _) = self.next_clock()?;
         let (events, report) = commit_edit_plan(&mut state, &mut clock, now_ms, plan, query)?;
-        self.record_local_events(&events)?;
+        self.append_events(&events)?;
         Ok(report)
     }
 
-    /// Atomically reverts `batch_id` via compensating CRDT events and updates the local SQLite cache.
+    /// Atomically reverts `batch_id` via compensating CRDT events.
     pub fn undo_edit_batch(
         &self,
         now_ms: i64,
         batch_id: &BatchId,
         conflict_policy: ConflictPolicy,
     ) -> Result<UndoBatchReport> {
-        let (mut state, events_log) = self.load_canonical_state()?;
-        let mut clock = HlcClock::new(self.manifest().actor_id.clone(), now_ms);
-        if let Some(wm) = state.actor_watermarks.get(&self.manifest().actor_id) {
-            clock.receive(now_ms, wm);
-        }
+        let mut state = self.load_state()?;
+        let events_log = self.pull_events_since(&Default::default())?;
+        let (mut clock, _) = self.next_clock()?;
         let (events, report) = undo_batch(
             &mut state,
             &events_log,
@@ -2542,7 +2536,7 @@ impl CatalogCheckout {
             batch_id,
             conflict_policy,
         )?;
-        self.record_local_events(&events)?;
+        self.append_events(&events)?;
         Ok(report)
     }
 }

@@ -7,7 +7,7 @@ use mudroom_catalog::{
     ActorId, CatalogError, CatalogEvent, CatalogOp, CollectionId, CollectionKind, CollectionRole,
     EditConflictPolicy, HlcClock, LibraryInitOptions, LibraryMergeOptions, LibraryMigrateOptions,
     LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, ReconcileIngestOptions,
-    SplitMode, Variant, VariantId, deterministic_conflict_variant_id, open_remote_hub,
+    SplitMode, Variant, VariantId, deterministic_conflict_variant_id, load_remote_store_state,
 };
 use mudroom_core::{
     AssetId, EndpointUri, IndexedFileRecord, LocationId, LocationKind, LocationPresence,
@@ -1126,14 +1126,13 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
         other => panic!("unexpected collection kind: {other:?}"),
     }
 
-    // 3. P1 #3: `open_remote_hub(..., readonly=true)` rejects missing SQLite & opens chmod 0444 SQLite;
+    // 3. P1 #3: `load_remote_store_state` rejects missing SQLite & opens chmod 0444 SQLite read-only;
     //    RepoRemote redacts credentials cleanly.
     let missing_sqlite = dir.path().join("does_not_exist.sqlite");
-    let err_missing = open_remote_hub(
+    let err_missing = load_remote_store_state(
         &format!("file://{}", missing_sqlite.display()),
         "c",
         &MudroomConfig::default(),
-        true,
     );
     assert!(matches!(err_missing, Err(CatalogError::NotFound(_))));
     assert!(!missing_sqlite.exists());
@@ -1156,14 +1155,13 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
         let mut perms = fs::metadata(&ro_path).unwrap().permissions();
         perms.set_mode(0o444);
         fs::set_permissions(&ro_path, perms).unwrap();
-        let (ro_store, _) = open_remote_hub(
+        let ro_state = load_remote_store_state(
             &format!("file://{}", ro_path.display()),
             "ro-cat",
             &MudroomConfig::default(),
-            true,
         )
         .unwrap();
-        assert_eq!(ro_store.load_state().unwrap().catalog_id, "ro-cat");
+        assert_eq!(ro_state.catalog_id, "ro-cat");
         let mut perms_rw = fs::metadata(&ro_path).unwrap().permissions();
         perms_rw.set_mode(0o644);
         fs::set_permissions(&ro_path, perms_rw).unwrap();

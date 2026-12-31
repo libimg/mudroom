@@ -4,33 +4,38 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use mudroom_catalog::{
     ActorId, EditConflictPolicy, LibraryInitOptions, LibraryMergeOptions, LibraryMigrateOptions,
-    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, SplitMode,
-    resolve_library_path,
+    LibrarySplitOptions, LibraryStatus, LibraryStore, MigrateTarget, MirrorDirection,
+    MirrorSyncReport, RepoRemoteRecord, SplitMode, clone_from_remote, gc_store,
+    local_sqlite_path_for, pull_from_remote, resolve_library_path,
 };
-use mudroom_core::{RepoBackendKind, RepoRemote, RepoRole, redact_uri_credentials};
+use mudroom_core::{RepoBackendKind, RepoRemote, RepoRole, RepoSyncStatus, redact_uri_credentials};
 use serde::Serialize;
 
 use crate::catalog::build_catalog_redactor_with_extra;
 use crate::config::{ConfigArgs, load_cfg};
 use crate::emit;
-use crate::style::Theme;
+use crate::style::{Spinner, Theme};
 
 const LIBRARY_EXAMPLES: &str = "\
 Examples:
-  mud library init
-  mud library status --json
-  mud library open ./my-studio.sqlite
-  mud library mirror add origin s3://studio-archive/mudroom-hub --auth-env AWS_SECRET_ACCESS_KEY
-  mud library mirror sync --all
-  mud library migrate --rebind-prefix file:///Volumes/Old=file:///mnt/nas --dry-run
-  mud library split --query \"rating:>=3\" --out ./field.sqlite --mode checkout-slice
-  mud library merge ./field.sqlite --edit-conflict preserve-virtual-copy";
+  mud lib init
+  mud lib status --json
+  mud lib open ./my-studio.sqlite
+  mud lib remote add origin s3://studio-archive/mudroom-lib --auth-env AWS_SECRET_ACCESS_KEY
+  mud lib push origin
+  mud lib pull origin
+  mud lib sync --all
+  mud lib clone s3://studio-archive/mudroom-lib ./studio/library.sqlite
+  mud lib gc origin
+  mud lib migrate --rebind-prefix file:///Volumes/Old=file:///mnt/nas --dry-run
+  mud lib split --query \"rating:>=3\" --out ./field.sqlite --mode checkout-slice
+  mud lib merge ./field.sqlite --edit-conflict preserve-virtual-copy";
 
 #[derive(Args)]
 #[command(after_help = LIBRARY_EXAMPLES)]
 pub(crate) struct LibraryArgs {
     /// Override Library SQLite path (defaults to `MUDROOM_LIBRARY` -> `./.mudroom/library.sqlite` -> `[library].library_path` -> `$XDG_DATA_HOME/mudroom/library.sqlite`).
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, visible_alias = "lib", global = true, value_name = "PATH")]
     pub library: Option<PathBuf>,
     #[command(flatten)]
     pub cfg: ConfigArgs,
@@ -40,15 +45,25 @@ pub(crate) struct LibraryArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum LibraryCmd {
-    /// Initialize a local zero-config SQLite Library (defaults to XDG data dir).
+    /// Initialize a local zero-config SQLite Library (`library.sqlite` + sibling `local.sqlite`).
     Init(InitArgs),
-    /// Show Library identity, I/O locations/index/watchers/remotes, Catalog, and Edit counts.
-    Status,
+    /// Show Library identity, `library.sqlite` + `local.sqlite` paths, I/O & catalog counts, pending local events, and remote sync status.
+    Status(StatusArgs),
     /// Open (or auto-create) a local SQLite Library and print its status.
     Open(OpenArgs),
-    /// Manage Git-model Library remotes (`add`, `list`, `remove`, `sync`, `push`, `pull`).
-    Mirror(MirrorArgs),
-    /// Migrate a Library across SQLite, Checkout, or rebind storage path prefixes.
+    /// Manage Library remotes (`add`, `list`, `remove`).
+    Remote(RemoteArgs),
+    /// Clone a remote op-file Library (`ops/` + `ckpt/`) into a local SQLite Library.
+    Clone(CloneArgs),
+    /// Push local unflushed events as immutable gzipped NDJSON op-files to a remote (or --all).
+    Push(SyncDirArgs),
+    /// Pull remote checkpoints/op-files into the local SQLite Library (or --all).
+    Pull(PullArgs),
+    /// Bidirectionally sync with a named remote (or --all).
+    Sync(SyncDirArgs),
+    /// Compact remote 256-shard checkpoints (`ckpt/`) and prune flushed local event/op caches.
+    Gc(GcArgs),
+    /// Migrate a Library across SQLite or rebind storage path prefixes.
     Migrate(MigrateArgs),
     /// Merge one or more Libraries or external catalogs into the target Library.
     Merge(MergeArgs),
@@ -63,12 +78,22 @@ pub(crate) struct InitArgs {
     /// Logical catalog ID (default: mudroom).
     #[arg(long)]
     catalog_id: Option<String>,
-    /// Device actor ID for CRDT events.
+    /// Device actor ID for CRDT events and op-file partitioning.
     #[arg(long)]
     actor: Option<String>,
     /// Overwrite an existing Library SQLite file.
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Args, Default)]
+pub(crate) struct StatusArgs {
+    /// Check remote ahead/behind status for a specific remote.
+    #[arg(long)]
+    remote: Option<String>,
+    /// Skip remote reachability probes (local-only status).
+    #[arg(long)]
+    offline: bool,
 }
 
 #[derive(Args)]
@@ -82,9 +107,80 @@ pub(crate) struct OpenArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct MirrorArgs {
+pub(crate) struct RemoteArgs {
     #[command(subcommand)]
-    pub cmd: MirrorCmd,
+    pub cmd: RemoteCmd,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RemoteCmd {
+    /// Register or update a named Library remote.
+    Add {
+        name: String,
+        uri: String,
+        #[arg(long)]
+        catalog_id: Option<String>,
+        #[arg(long, value_enum, default_value_t = RepoRoleArg::ReadWriteMirror)]
+        role: RepoRoleArg,
+        /// Environment variable holding password/token (never plaintext secrets).
+        #[arg(long)]
+        auth_env: Option<String>,
+        #[arg(long)]
+        auto_sync: bool,
+        #[arg(long, default_value_t = 100)]
+        priority: u16,
+    },
+    /// List configured Library remotes.
+    List,
+    /// Remove a configured Library remote.
+    Remove { name: String },
+}
+
+#[derive(Args)]
+pub(crate) struct CloneArgs {
+    /// Remote Library URI (`file://`, `s3://`, `gcs://`, `az://`, `sftp://`, `smb://`, ...).
+    uri: String,
+    /// Destination `library.sqlite` path (defaults to resolved library path).
+    dest: Option<PathBuf>,
+    #[arg(long)]
+    catalog_id: Option<String>,
+    #[arg(long)]
+    actor: Option<String>,
+    /// Remote name to register on the cloned Library.
+    #[arg(long, default_value = "origin")]
+    remote_name: String,
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct SyncDirArgs {
+    /// Remote name (defaults to the sole configured remote or use `--all`).
+    name: Option<String>,
+    /// Sync with all configured remotes.
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct PullArgs {
+    /// Remote name (defaults to the sole configured remote or use `--all`).
+    name: Option<String>,
+    /// Pull from all configured remotes.
+    #[arg(long)]
+    all: bool,
+    /// Rebuild `library.sqlite` from remote checkpoints + op-files (preserves `local.sqlite`).
+    #[arg(long)]
+    rebuild: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct GcArgs {
+    /// Optional remote to write a compacted 256-shard checkpoint to before pruning local state.
+    remote: Option<String>,
+    /// Minimum age in seconds before pruning covered remote op-files (0 = prune immediately).
+    #[arg(long, default_value_t = 0)]
+    grace_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -105,61 +201,18 @@ impl From<RepoRoleArg> for RepoRole {
     }
 }
 
-#[derive(Subcommand)]
-pub(crate) enum MirrorCmd {
-    /// Register or update a named Git-model Library remote.
-    Add {
-        name: String,
-        uri: String,
-        #[arg(long)]
-        catalog_id: Option<String>,
-        #[arg(long, value_enum, default_value_t = RepoRoleArg::ReadWriteMirror)]
-        role: RepoRoleArg,
-        /// Environment variable holding password/token (never plaintext secrets).
-        #[arg(long)]
-        auth_env: Option<String>,
-        #[arg(long)]
-        auto_sync: bool,
-        #[arg(long, default_value_t = 100)]
-        priority: u16,
-    },
-    /// List configured Library remotes and sync watermarks.
-    List,
-    /// Remove a configured Library remote.
-    Remove { name: String },
-    /// Bidirectionally sync with a named remote (or --all).
-    Sync {
-        name: Option<String>,
-        #[arg(long)]
-        all: bool,
-    },
-    /// Push local CRDT events to a named remote (or --all).
-    Push {
-        name: Option<String>,
-        #[arg(long)]
-        all: bool,
-    },
-    /// Pull remote CRDT events from a named remote (or --all).
-    Pull {
-        name: Option<String>,
-        #[arg(long)]
-        all: bool,
-    },
-}
-
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum MigrateToArg {
     Sqlite,
-    Checkout,
     InPlace,
 }
 
 #[derive(Args)]
 pub(crate) struct MigrateArgs {
-    /// Target backend (`sqlite`, `checkout`, or `in-place`).
+    /// Target backend (`sqlite` or `in-place`).
     #[arg(long, value_enum)]
     to: Option<MigrateToArg>,
-    /// Target file path or checkout directory.
+    /// Target SQLite file path.
     #[arg(long)]
     target: Option<String>,
     /// Rewrite storage URI/path prefixes (`<from>=<to>`, repeatable).
@@ -248,11 +301,32 @@ pub(crate) struct SplitArgs {
     dry_run: bool,
 }
 
+#[derive(Serialize)]
+struct LibraryStatusReport {
+    #[serde(flatten)]
+    library: LibraryStatus,
+    local_sqlite_path: Option<PathBuf>,
+    pending_local_events: usize,
+    remotes: Vec<RepoSyncStatus>,
+}
+
+#[derive(Serialize)]
+struct RemoteListReport {
+    library_id: String,
+    remotes: Vec<RepoRemoteRecord>,
+}
+
+#[derive(Serialize)]
+struct RemoteRemoveReport {
+    name: String,
+    removed: bool,
+}
+
 pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
     let loaded = load_cfg(&args.cfg).ok().map(|l| l.config);
     let mut extra_envs: Vec<String> = Vec::new();
-    if let LibraryCmd::Mirror(MirrorArgs {
-        cmd: MirrorCmd::Add {
+    if let LibraryCmd::Remote(RemoteArgs {
+        cmd: RemoteCmd::Add {
             auth_env: Some(env_name),
             ..
         },
@@ -269,14 +343,9 @@ pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
     }
     let resolved_lib_path = resolve_library_path(args.library.as_deref(), loaded.as_ref());
     if resolved_lib_path.is_file()
-        && let Ok(lib) = LibraryStore::open_existing(&resolved_lib_path)
-        && let Ok(remotes) = lib.list_repo_remotes()
+        && let Ok(envs) = LibraryStore::read_repo_remote_auth_envs(&resolved_lib_path)
     {
-        for rem in remotes {
-            if let Some(env_name) = rem.remote.auth_env {
-                extra_envs.push(env_name);
-            }
-        }
+        extra_envs.extend(envs);
     }
     let redactor = build_catalog_redactor_with_extra(loaded.as_ref(), &extra_envs);
     let res = run_library(args, loaded, json);
@@ -286,6 +355,25 @@ pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
             redact_uri_credentials(&redactor.scrub(&format!("{e:#}")))
         )
     })
+}
+
+fn resolve_single_or_all(
+    lib: &LibraryStore,
+    name: Option<&str>,
+    all: bool,
+) -> Result<Option<String>> {
+    if all {
+        return Ok(None);
+    }
+    if let Some(n) = name {
+        return Ok(Some(n.trim().to_owned()));
+    }
+    let remotes = lib.list_repo_remotes()?;
+    match remotes.len() {
+        0 => bail!("no remotes configured in library (use `mud lib remote add`)"),
+        1 => Ok(Some(remotes[0].remote.name.clone())),
+        n => bail!("library has {n} remotes; specify a remote name or pass --all"),
+    }
 }
 
 fn run_library(
@@ -317,19 +405,26 @@ fn run_library(
                     force: a.force,
                 },
             )?;
-            let status = lib.status()?;
-            emit_status(json, &status, "initialized library")
+            emit_library_status(
+                &lib,
+                &StatusArgs {
+                    offline: true,
+                    ..Default::default()
+                },
+                &cfg,
+                json,
+                "initialized library",
+            )
         }
-        LibraryCmd::Status => {
+        LibraryCmd::Status(a) => {
             let target = resolve_library_path(args.library.as_deref(), Some(&cfg));
             let lib = LibraryStore::open_existing(&target).with_context(|| {
                 format!(
-                    "open library '{}' (run `mud library init` first)",
+                    "open library '{}' (run `mud lib init` first)",
                     target.display()
                 )
             })?;
-            let status = lib.status()?;
-            emit_status(json, &status, "library status")
+            emit_library_status(&lib, &a, &cfg, json, "library status")
         }
         LibraryCmd::Open(a) => {
             let target =
@@ -353,13 +448,217 @@ fn run_library(
                     },
                 )?
             };
-            let status = lib.status()?;
-            emit_status(json, &status, "opened library")
+            emit_library_status(
+                &lib,
+                &StatusArgs {
+                    offline: true,
+                    ..Default::default()
+                },
+                &cfg,
+                json,
+                "opened library",
+            )
         }
-        LibraryCmd::Mirror(m) => {
+        LibraryCmd::Remote(r) => {
             let target = resolve_library_path(args.library.as_deref(), Some(&cfg));
             let lib = LibraryStore::open_existing(&target)?;
-            cmd_mirror(&lib, m, &cfg, json)
+            match r.cmd {
+                RemoteCmd::Add {
+                    name,
+                    uri,
+                    catalog_id,
+                    role,
+                    auth_env,
+                    auto_sync,
+                    priority,
+                } => {
+                    let (kind, redacted_uri) = normalize_remote_uri(&uri)?;
+                    let cat_id = match catalog_id {
+                        Some(id) => id,
+                        None => lib.catalog_id()?,
+                    };
+                    let remote = RepoRemote {
+                        name,
+                        catalog_id: cat_id,
+                        kind,
+                        redacted_uri,
+                        auth_env,
+                        role: role.into(),
+                        auto_sync,
+                        priority,
+                    };
+                    lib.upsert_repo_remote(&remote)?;
+                    emit(json, &remote, || {
+                        let t = Theme::stdout();
+                        println!(
+                            "{}",
+                            t.ok_line(&format!(
+                                "registered remote '{}' ({:?}) -> {}",
+                                remote.name, remote.kind, remote.redacted_uri
+                            ))
+                        );
+                    })
+                }
+                RemoteCmd::List => {
+                    let rep = RemoteListReport {
+                        library_id: lib.library_id()?,
+                        remotes: lib.list_repo_remotes()?,
+                    };
+                    emit(json, &rep, || {
+                        println!(
+                            "library remotes (library_id={}): {}",
+                            rep.library_id,
+                            rep.remotes.len()
+                        );
+                        for rec in &rep.remotes {
+                            println!(
+                                "  {} [{}] {} (auto_sync={}, priority={})",
+                                rec.remote.name,
+                                rec.remote.role.as_str(),
+                                rec.remote.redacted_uri,
+                                rec.remote.auto_sync,
+                                rec.remote.priority
+                            );
+                        }
+                    })
+                }
+                RemoteCmd::Remove { name } => {
+                    let removed = lib.remove_repo_remote(&name)?;
+                    let rep = RemoteRemoveReport { name, removed };
+                    emit(json, &rep, || {
+                        println!("remote '{}' removed={}", rep.name, rep.removed);
+                    })
+                }
+            }
+        }
+        LibraryCmd::Clone(a) => {
+            let sp = Spinner::start_if(!json, "Cloning remote library...");
+            let dest =
+                resolve_library_path(a.dest.as_deref().or(args.library.as_deref()), Some(&cfg));
+            let actor = a
+                .actor
+                .as_deref()
+                .or(cfg.library.actor_id.as_deref())
+                .map(ActorId::parse)
+                .transpose()?;
+            let (_kind, redacted_uri) = normalize_remote_uri(&a.uri)?;
+            let (_lib, rep) = clone_from_remote(
+                &redacted_uri,
+                &dest,
+                LibraryInitOptions {
+                    catalog_id: a.catalog_id,
+                    library_id: None,
+                    actor_id: actor,
+                    force: a.force,
+                },
+                &a.remote_name,
+                &cfg,
+            )?;
+            sp.finish_clear();
+            emit(json, &rep, || {
+                let t = Theme::stdout();
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "cloned '{}' -> '{}' (local={}, catalog_id={}, pulled={}, assets={})",
+                        rep.redacted_uri,
+                        dest.display(),
+                        local_sqlite_path_for(&dest).display(),
+                        rep.catalog_id,
+                        rep.pulled_events,
+                        rep.local_assets,
+                    ))
+                );
+            })
+        }
+        LibraryCmd::Push(a) => {
+            let target = resolve_library_path(args.library.as_deref(), Some(&cfg));
+            let lib = LibraryStore::open_existing(&target)?;
+            let remote_opt = resolve_single_or_all(&lib, a.name.as_deref(), a.all)?;
+            let reports = lib.mirror(remote_opt.as_deref(), MirrorDirection::Push, &cfg)?;
+            emit_sync_reports(json, &reports, "push")
+        }
+        LibraryCmd::Pull(a) => {
+            let target = resolve_library_path(args.library.as_deref(), Some(&cfg));
+            let lib = if a.rebuild && !target.is_file() && local_sqlite_path_for(&target).is_file()
+            {
+                LibraryStore::open(&target)?
+            } else {
+                LibraryStore::open_existing(&target)?
+            };
+            let remote_opt = resolve_single_or_all(&lib, a.name.as_deref(), a.all)?;
+            if a.rebuild {
+                let remotes = lib.list_repo_remotes()?;
+                let selected: Vec<_> = match remote_opt.as_deref() {
+                    Some(want) => remotes
+                        .into_iter()
+                        .filter(|r| r.remote.name == want)
+                        .collect(),
+                    None => remotes,
+                };
+                if selected.is_empty() {
+                    bail!("matching remote not found in library");
+                }
+                let mut reports = Vec::with_capacity(selected.len());
+                for rec in selected {
+                    reports.push(pull_from_remote(&lib, &rec.remote, &cfg, true)?);
+                }
+                emit(json, &reports, || {
+                    let t = Theme::stdout();
+                    for r in &reports {
+                        println!(
+                            "{}",
+                            t.ok_line(&format!(
+                                "pull --rebuild '{}' ({}) pulled={} assets={}",
+                                r.remote_name, r.redacted_uri, r.pulled_events, r.local_assets
+                            ))
+                        );
+                    }
+                })
+            } else {
+                let reports = lib.mirror(remote_opt.as_deref(), MirrorDirection::Pull, &cfg)?;
+                emit_sync_reports(json, &reports, "pull")
+            }
+        }
+        LibraryCmd::Sync(a) => {
+            let target = resolve_library_path(args.library.as_deref(), Some(&cfg));
+            let lib = LibraryStore::open_existing(&target)?;
+            let remote_opt = resolve_single_or_all(&lib, a.name.as_deref(), a.all)?;
+            let reports = lib.mirror(remote_opt.as_deref(), MirrorDirection::Sync, &cfg)?;
+            emit_sync_reports(json, &reports, "sync")
+        }
+        LibraryCmd::Gc(a) => {
+            let target = resolve_library_path(args.library.as_deref(), Some(&cfg));
+            let lib = LibraryStore::open_existing(&target)?;
+            let remotes = lib.list_repo_remotes()?;
+            let remote = match a.remote.as_deref() {
+                Some(name) => {
+                    let found = remotes
+                        .into_iter()
+                        .find(|r| r.remote.name == name.trim())
+                        .ok_or_else(|| anyhow!("library remote '{}' not found", name.trim()))?;
+                    Some(found.remote)
+                }
+                None if remotes.len() == 1 => Some(remotes[0].remote.clone()),
+                None => None,
+            };
+            let grace_ms = i64::try_from(a.grace_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+            let rep = gc_store(&lib, remote.as_ref(), grace_ms, &cfg)?;
+            emit(json, &rep, || {
+                let t = Theme::stdout();
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "gc checkpoint_prefix={:?} shards={} assets={} remote_ops_pruned={} local_events_pruned={} local_cache_pruned={}",
+                        rep.checkpoint_prefix,
+                        rep.shards_written,
+                        rep.assets_checkpointed,
+                        rep.remote_ops_pruned,
+                        rep.local_events_pruned,
+                        rep.local_cache_pruned,
+                    ))
+                );
+            })
         }
         LibraryCmd::Migrate(m) => cmd_migrate(args.library.as_deref(), m, &cfg, json),
         LibraryCmd::Merge(m) => {
@@ -444,34 +743,87 @@ fn run_library(
     }
 }
 
-fn emit_status(json: bool, st: &mudroom_catalog::LibraryStatus, label: &str) -> Result<()> {
-    emit(json, st, || {
+fn emit_library_status(
+    lib: &LibraryStore,
+    a: &StatusArgs,
+    cfg: &mudroom_core::MudroomConfig,
+    json: bool,
+    label: &str,
+) -> Result<()> {
+    let st = lib.status()?;
+    let pending = lib.pending_local_events_count()?;
+    let remotes = if a.offline {
+        Vec::new()
+    } else {
+        lib.repo_sync_status(a.remote.as_deref(), cfg)?
+    };
+    let payload = LibraryStatusReport {
+        library: st,
+        local_sqlite_path: lib.local_path().map(Path::to_path_buf),
+        pending_local_events: pending,
+        remotes,
+    };
+    emit(json, &payload, || {
         let t = Theme::stdout();
-        let path_str = st
+        let path_str = payload
+            .library
             .path
             .as_deref()
             .map_or_else(|| "<in-memory>".to_owned(), |p| p.display().to_string());
         println!(
             "{}",
             t.ok_line(&format!(
-                "{label} '{}' (id={}, catalog_id={}, actor={}, assets={}, locations={}, index={}, watchers={}, remotes={}, collections={}, variants={})",
+                "{label} '{}' (id={}, catalog_id={}, actor={}, assets={}, locations={}, index={}, watchers={}, remotes={}, pending={}, collections={}, variants={})",
                 path_str,
-                st.library_id,
-                st.catalog_id,
-                st.actor_id,
-                st.assets,
-                st.locations_registered,
-                st.location_index_entries,
-                st.watchers,
-                st.repo_remotes,
-                st.collections,
-                st.variants
+                payload.library.library_id,
+                payload.library.catalog_id,
+                payload.library.actor_id,
+                payload.library.assets,
+                payload.library.locations_registered,
+                payload.library.location_index_entries,
+                payload.library.watchers,
+                payload.library.repo_remotes,
+                payload.pending_local_events,
+                payload.library.collections,
+                payload.library.variants
             ))
         );
+        for rem in &payload.remotes {
+            println!(
+                "  remote {} [{}]: {} ahead={} behind={} health={:?}",
+                rem.remote_name,
+                rem.role.as_str(),
+                rem.redacted_uri,
+                rem.ahead_events,
+                rem.behind_events,
+                rem.health,
+            );
+        }
     })
 }
 
-fn normalize_remote_uri(raw: &str) -> Result<(RepoBackendKind, String)> {
+fn emit_sync_reports(json: bool, reports: &[MirrorSyncReport], verb: &str) -> Result<()> {
+    let list = reports.to_vec();
+    emit(json, &list, || {
+        let t = Theme::stdout();
+        for r in reports {
+            println!(
+                "{}",
+                t.ok_line(&format!(
+                    "{verb} '{}' ({}) pushed={} pulled={} assets={} converged={}",
+                    r.remote_name,
+                    r.redacted_uri,
+                    r.pushed_events,
+                    r.pulled_events,
+                    r.local_assets,
+                    r.converged
+                ))
+            );
+        }
+    })
+}
+
+pub(crate) fn normalize_remote_uri(raw: &str) -> Result<(RepoBackendKind, String)> {
     let trimmed = raw.trim();
     if trimmed.contains("://") {
         let kind = if trimmed.ends_with(".sqlite") || trimmed.ends_with(".db") {
@@ -493,134 +845,6 @@ fn normalize_remote_uri(raw: &str) -> Result<(RepoBackendKind, String)> {
         RepoBackendKind::TransportBundle
     };
     Ok((kind, format!("file://{}", abs.display())))
-}
-
-#[derive(Serialize)]
-struct MirrorListReport {
-    library_id: String,
-    remotes: Vec<mudroom_catalog::RepoRemoteRecord>,
-}
-
-#[derive(Serialize)]
-struct MirrorRemoveReport {
-    name: String,
-    removed: bool,
-}
-
-fn cmd_mirror(
-    lib: &LibraryStore,
-    args: MirrorArgs,
-    cfg: &mudroom_core::MudroomConfig,
-    json: bool,
-) -> Result<()> {
-    match args.cmd {
-        MirrorCmd::Add {
-            name,
-            uri,
-            catalog_id,
-            role,
-            auth_env,
-            auto_sync,
-            priority,
-        } => {
-            let (kind, redacted_uri) = normalize_remote_uri(&uri)?;
-            let cat_id = match catalog_id {
-                Some(id) => id,
-                None => lib.catalog_id()?,
-            };
-            let remote = RepoRemote {
-                name,
-                catalog_id: cat_id,
-                kind,
-                redacted_uri,
-                auth_env,
-                role: role.into(),
-                auto_sync,
-                priority,
-            };
-            lib.upsert_repo_remote(&remote)?;
-            emit(json, &remote, || {
-                let t = Theme::stdout();
-                println!(
-                    "{}",
-                    t.ok_line(&format!(
-                        "registered remote '{}' ({:?}) -> {}",
-                        remote.name, remote.kind, remote.redacted_uri
-                    ))
-                );
-            })
-        }
-        MirrorCmd::List => {
-            let rep = MirrorListReport {
-                library_id: lib.library_id()?,
-                remotes: lib.list_repo_remotes()?,
-            };
-            emit(json, &rep, || {
-                println!(
-                    "library remotes (library_id={}): {}",
-                    rep.library_id,
-                    rep.remotes.len()
-                );
-                for r in &rep.remotes {
-                    println!(
-                        "  {} [{}] {} (auto_sync={}, priority={})",
-                        r.remote.name,
-                        r.remote.role.as_str(),
-                        r.remote.redacted_uri,
-                        r.remote.auto_sync,
-                        r.remote.priority
-                    );
-                }
-            })
-        }
-        MirrorCmd::Remove { name } => {
-            let removed = lib.remove_repo_remote(&name)?;
-            let rep = MirrorRemoveReport { name, removed };
-            emit(json, &rep, || {
-                println!("remote '{}' removed={}", rep.name, rep.removed);
-            })
-        }
-        MirrorCmd::Sync { name, all } => {
-            run_mirror_dir(lib, name, all, MirrorDirection::Sync, cfg, json)
-        }
-        MirrorCmd::Push { name, all } => {
-            run_mirror_dir(lib, name, all, MirrorDirection::Push, cfg, json)
-        }
-        MirrorCmd::Pull { name, all } => {
-            run_mirror_dir(lib, name, all, MirrorDirection::Pull, cfg, json)
-        }
-    }
-}
-
-fn run_mirror_dir(
-    lib: &LibraryStore,
-    name: Option<String>,
-    all: bool,
-    dir: MirrorDirection,
-    cfg: &mudroom_core::MudroomConfig,
-    json: bool,
-) -> Result<()> {
-    let target = if all { None } else { name.as_deref() };
-    let reports = lib.mirror(target, dir, cfg)?;
-    emit(json, &reports, || {
-        let t = Theme::stdout();
-        for r in &reports {
-            println!(
-                "{}",
-                t.ok_line(&format!(
-                    "mirror {:?} '{}' ({}) pushed={} pulled={} assets(local={}, remote={}) converged={}",
-                    r.direction,
-                    r.remote_name,
-                    r.redacted_uri,
-                    r.pushed_events,
-                    r.pulled_events,
-                    r.local_assets,
-                    r.remote_assets,
-                    r.converged
-                ))
-            );
-        }
-    })
 }
 
 fn parse_rebind_pair(raw: &str) -> Result<(String, String)> {
@@ -660,13 +884,6 @@ fn cmd_migrate(
                 .as_deref()
                 .ok_or_else(|| anyhow!("--target <PATH> is required with --to sqlite"))?;
             MigrateTarget::Sqlite(PathBuf::from(p))
-        }
-        MigrateToArg::Checkout => {
-            let p = m
-                .target
-                .as_deref()
-                .ok_or_else(|| anyhow!("--target <DIR> is required with --to checkout"))?;
-            MigrateTarget::Checkout(PathBuf::from(p))
         }
     };
 

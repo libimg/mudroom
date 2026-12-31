@@ -210,8 +210,8 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
 
     let add_rem = Command::new(bin())
         .args([
-            "library",
-            "mirror",
+            "lib",
+            "remote",
             "--library",
             lib_default.to_str().unwrap(),
             "add",
@@ -229,11 +229,10 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
 
     let sync_rem = Command::new(bin())
         .args([
-            "library",
-            "mirror",
+            "lib",
+            "sync",
             "--library",
             lib_default.to_str().unwrap(),
-            "sync",
             "replica",
             "--json",
         ])
@@ -247,6 +246,82 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     let sync_v: Value = serde_json::from_slice(&sync_rem.stdout).unwrap();
     assert_eq!(sync_v[0]["converged"], true);
     assert_eq!(sync_v[0]["remote_assets"], 2);
+
+    // 5b. Option D op-file remote: `mud lib remote add` + `push` + `clone` + `gc`.
+    let op_remote_dir = tmp.path().join("op-remote");
+    fs::create_dir_all(&op_remote_dir).unwrap();
+    let add_op = Command::new(bin())
+        .args([
+            "lib",
+            "remote",
+            "add",
+            "cloud",
+            &format!("file://{}", op_remote_dir.display()),
+            "--library",
+            lib_default.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_op.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_op.stderr)
+    );
+    let push_op = Command::new(bin())
+        .args([
+            "lib",
+            "push",
+            "cloud",
+            "--library",
+            lib_default.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        push_op.status.success(),
+        "{}",
+        String::from_utf8_lossy(&push_op.stderr)
+    );
+    let cloned_path = tmp.path().join("cloned/library.sqlite");
+    let clone_op = Command::new(bin())
+        .args([
+            "lib",
+            "clone",
+            &format!("file://{}", op_remote_dir.display()),
+            cloned_path.to_str().unwrap(),
+            "--actor",
+            "cloned-laptop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clone_op.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clone_op.stderr)
+    );
+    let clone_v: Value = serde_json::from_slice(&clone_op.stdout).unwrap();
+    assert_eq!(clone_v["local_assets"], 2);
+    let gc_op = Command::new(bin())
+        .args([
+            "lib",
+            "gc",
+            "cloud",
+            "--library",
+            lib_default.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gc_op.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gc_op.stderr)
+    );
+    let gc_v: Value = serde_json::from_slice(&gc_op.stdout).unwrap();
+    assert!(gc_v["shards_written"].as_u64().unwrap() >= 1);
 
     // 6. Error secret scrubbing across `mud catalog` & `mud library`.
     let leaked_err = Command::new(bin())
@@ -417,11 +492,11 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     assert_eq!(md_v["assets_after"], assets_before + 2);
     assert_eq!(md_v["dry_run"], true);
 
-    // P1 #4: `mud library mirror sync` scrubs stored `repo_remotes[*].auth_env` secrets from errors.
+    // P1 #4: `mud lib sync` scrubs stored `repo_remotes[*].auth_env` secrets from errors.
     let add_bad = Command::new(bin())
         .args([
-            "library",
-            "mirror",
+            "lib",
+            "remote",
             "add",
             "hub_bad",
             "https://alice@127.0.0.1:1/mudroom",
@@ -441,8 +516,7 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     let sync_bad_err = Command::new(bin())
         .env("TEST_MUD_LIB_PW", "SuperSecretMirrorPw99")
         .args([
-            "library",
-            "mirror",
+            "lib",
             "sync",
             "hub_bad",
             "--library",

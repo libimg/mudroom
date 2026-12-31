@@ -1,12 +1,11 @@
 use std::{fs, path::Path, process::Command};
 
 use mudroom_catalog::{
-    ActorId, CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CatalogEvent, CatalogExporter,
-    CatalogImporter, CatalogOp, CatalogStore, ExportOptions, ExportTarget, HlcClock, ImportOptions,
-    ImportSource, LightroomAdapter, TagPath, TransportCatalogStore, XmpSidecarAdapter,
-    append_actor_event_ndjson,
+    ActorId, CatalogEvent, CatalogExporter, CatalogImporter, CatalogOp, ExportOptions,
+    ExportTarget, HlcClock, ImportOptions, ImportSource, LibraryInitOptions, LibraryStore,
+    LightroomAdapter, TagPath, XmpSidecarAdapter, push_to_remote,
 };
-use mudroom_core::{AssetId, EndpointUri};
+use mudroom_core::{AssetId, EndpointUri, MudroomConfig, RepoBackendKind, RepoRemote, RepoRole};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -347,12 +346,31 @@ fn cli_catalog_converts_all_six_ecosystem_formats_end_to_end() {
 }
 
 #[test]
-fn cli_catalog_search_checkout_sync_and_secret_redaction() {
+fn cli_catalog_search_lib_sync_and_secret_redaction() {
     let tmp = TempDir::new().unwrap();
-    let hub_dir = tmp.path().join("hub").join(".mudroom").join("catalog");
+    let hub_dir = tmp.path().join("hub-store");
     fs::create_dir_all(&hub_dir).unwrap();
     let hub_uri = EndpointUri::parse(&format!("file://{}", hub_dir.display())).unwrap();
-    let hub = TransportCatalogStore::open(&hub_uri, "cli-sync-shoot").unwrap();
+    let hub_remote = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "cli-sync-shoot".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: hub_uri.as_str().to_owned(),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    let seed_lib = LibraryStore::init(
+        tmp.path().join("seed/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("cli-sync-shoot".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("hub-seed").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
 
     let aid1 = AssetId(blake3::hash(b"cli-kyoto-asset-1"));
     let mut seed_clock = HlcClock::new(ActorId::parse("hub-seed").unwrap(), 1_700_000_000_000);
@@ -384,21 +402,15 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
         )
         .unwrap(),
     ];
-    hub.append_events(&seed_events).unwrap();
+    seed_lib.append_events(&seed_events).unwrap();
+    push_to_remote(&seed_lib, &hub_remote, &MudroomConfig::default()).unwrap();
 
-    // 1. `mud catalog checkout --hub file://... --offline`
-    let local_dir = tmp.path().join("field-checkout");
+    // 1. `mud lib clone file://...`
+    let local_db = tmp.path().join("field/library.sqlite");
     let co_out = Command::new(bin())
-        .args(["catalog", "checkout"])
-        .arg(&local_dir)
-        .args([
-            "--hub",
-            hub_uri.as_str(),
-            "--offline",
-            "--actor",
-            "field-cli",
-            "--json",
-        ])
+        .args(["lib", "clone", hub_uri.as_str()])
+        .arg(&local_db)
+        .args(["--actor", "field-cli", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -407,14 +419,12 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
         String::from_utf8_lossy(&co_out.stderr)
     );
     let co_json: Value = serde_json::from_slice(&co_out.stdout).unwrap();
-    assert_eq!(co_json["mode"], "offline");
-    assert_eq!(co_json["assets"], 1);
-    assert_eq!(co_json["pending_local_events"], 0);
+    assert_eq!(co_json["local_assets"], 1);
 
-    // 2. `mud catalog search` before & after deleting disposable SQLite cache
+    // 2. `mud catalog search` before & after deleting library.sqlite + `mud lib pull --rebuild`
     let search_before = Command::new(bin())
         .args(["catalog", "search", "Kyoto", "--catalog"])
-        .arg(&local_dir)
+        .arg(&local_db)
         .arg("--json")
         .output()
         .unwrap();
@@ -424,16 +434,25 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
         String::from_utf8_lossy(&search_before.stderr)
     );
     let sb_json: Value = serde_json::from_slice(&search_before.stdout).unwrap();
-    assert_eq!(sb_json["backend"], "sqlite_fts5");
+    assert_eq!(sb_json["backend"], "sqlite_library");
     assert_eq!(sb_json["total"], 1);
 
-    let cache_file = local_dir.join(CATALOG_CACHE_DB_NAME);
-    assert!(cache_file.is_file());
-    fs::remove_file(&cache_file).unwrap();
+    fs::remove_file(&local_db).unwrap();
+    let rebuild_out = Command::new(bin())
+        .args(["lib", "pull", "--library"])
+        .arg(&local_db)
+        .args(["--rebuild", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        rebuild_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
 
     let search_after = Command::new(bin())
         .args(["catalog", "search", "Kyoto", "--catalog"])
-        .arg(&local_dir)
+        .arg(&local_db)
         .arg("--json")
         .output()
         .unwrap();
@@ -445,7 +464,7 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     let sa_json: Value = serde_json::from_slice(&search_after.stdout).unwrap();
     assert_eq!(sb_json["hits"], sa_json["hits"]);
 
-    // 3. Offline edit -> `mud catalog sync` -> idempotent second sync
+    // 3. Offline edit -> `mud lib sync` -> idempotent second sync
     let mut field_clock = HlcClock::new(ActorId::parse("field-cli").unwrap(), 1_700_000_020_000);
     let aid2 = AssetId(blake3::hash(b"cli-field-new-asset-2"));
     let field_ev = CatalogEvent::new(
@@ -458,11 +477,14 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
         },
     )
     .unwrap();
-    append_actor_event_ndjson(&local_dir.join(CATALOG_EVENTS_DIR), &field_ev).unwrap();
+    LibraryStore::open_existing(&local_db)
+        .unwrap()
+        .append_events(&[field_ev])
+        .unwrap();
 
     let sync1 = Command::new(bin())
-        .args(["catalog", "sync"])
-        .arg(&local_dir)
+        .args(["lib", "sync", "--library"])
+        .arg(&local_db)
         .arg("--json")
         .output()
         .unwrap();
@@ -472,32 +494,31 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
         String::from_utf8_lossy(&sync1.stderr)
     );
     let s1_json: Value = serde_json::from_slice(&sync1.stdout).unwrap();
-    assert_eq!(s1_json["pushed_events"], 1);
-    assert_eq!(s1_json["pulled_events"], 0);
-    assert_eq!(s1_json["pending_local_events"], 0);
-    assert_eq!(s1_json["converged"], true);
-    assert_eq!(s1_json["remote_assets"], 2);
+    assert_eq!(s1_json[0]["pushed_events"], 1);
+    assert_eq!(s1_json[0]["pulled_events"], 0);
+    assert_eq!(s1_json[0]["converged"], true);
+    assert_eq!(s1_json[0]["local_assets"], 2);
 
     let sync2 = Command::new(bin())
-        .args(["catalog", "sync"])
-        .arg(&local_dir)
+        .args(["lib", "sync", "--library"])
+        .arg(&local_db)
         .arg("--json")
         .output()
         .unwrap();
     assert!(sync2.status.success());
     let s2_json: Value = serde_json::from_slice(&sync2.stdout).unwrap();
-    assert_eq!(s2_json["pushed_events"], 0);
-    assert_eq!(s2_json["pulled_events"], 0);
+    assert_eq!(s2_json[0]["pushed_events"], 0);
+    assert_eq!(s2_json[0]["pulled_events"], 0);
 
     // 4. Secret hygiene: passwords in remote hub URIs must NEVER leak in stderr/stdout
     let fail_hub = Command::new(bin())
-        .args(["catalog", "checkout"])
-        .arg(tmp.path().join("hub-fail"))
         .args([
-            "--hub",
+            "lib",
+            "clone",
             "https://alice:CliUriSecret99@127.0.0.1:1/mudroom",
-            "--json",
         ])
+        .arg(tmp.path().join("hub-fail/library.sqlite"))
+        .arg("--json")
         .output()
         .unwrap();
     assert!(!fail_hub.status.success());
@@ -511,13 +532,13 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
         "URI secret leaked in CLI output: {combined}"
     );
     let fail_query_hub = Command::new(bin())
-        .args(["catalog", "checkout"])
-        .arg(tmp.path().join("hub-query-fail"))
         .args([
-            "--hub",
+            "lib",
+            "clone",
             "https://alice@bad host/mudroom?password=CliQuerySecret99",
-            "--json",
         ])
+        .arg(tmp.path().join("hub-query-fail/library.sqlite"))
+        .arg("--json")
         .output()
         .unwrap();
     assert!(!fail_query_hub.status.success());
@@ -554,7 +575,7 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     // 6. P2.1: Negative --min-rating -1 accepted; out-of-range --min-rating 9 rejected
     let neg_rating = Command::new(bin())
         .args(["catalog", "search", "", "--catalog"])
-        .arg(&local_dir)
+        .arg(&local_db)
         .args(["--min-rating", "-1", "--json"])
         .output()
         .unwrap();
@@ -565,7 +586,7 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     );
     let bad_rating = Command::new(bin())
         .args(["catalog", "search", "", "--catalog"])
-        .arg(&local_dir)
+        .arg(&local_db)
         .args(["--min-rating", "9", "--json"])
         .output()
         .unwrap();
@@ -574,7 +595,7 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     // 7. P3.1: --cache-db existing.db --rebuild without --catalog/--hub reports clear error
     let rebuild_err = Command::new(bin())
         .args(["catalog", "search", "Kyoto", "--cache-db"])
-        .arg(local_dir.join(CATALOG_CACHE_DB_NAME))
+        .arg(&local_db)
         .args(["--rebuild", "--json"])
         .output()
         .unwrap();
@@ -587,51 +608,62 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
 }
 
 #[test]
-fn cli_catalog_checkout_source_seeds_syncable_events_and_respects_force() {
+fn cli_lib_init_merge_sync_and_respects_force() {
     let tmp = TempDir::new().unwrap();
     let lrcat = create_min_lrcat(tmp.path());
 
-    // --source conflicts_with --hub
-    let conflict = Command::new(bin())
-        .args(["catalog", "checkout"])
-        .arg(tmp.path().join("bad-co"))
-        .args(["--source"])
-        .arg(&lrcat)
-        .args(["--hub", "file:///tmp/unused"])
-        .output()
-        .unwrap();
-    assert!(!conflict.status.success());
-
-    // P1.5: checkout --source <lrcat> --offline synthesizes pending events that sync to an empty hub
-    let seeded_dir = tmp.path().join("seeded-co");
-    let co = Command::new(bin())
-        .args(["catalog", "checkout"])
-        .arg(&seeded_dir)
-        .args(["--source"])
-        .arg(&lrcat)
-        .args(["--offline", "--actor", "seed-laptop", "--json"])
+    // Merge .lrcat into new SQLite Library -> synthesizes pending events that push cleanly
+    let seeded_db = tmp.path().join("seeded/library.sqlite");
+    let init = Command::new(bin())
+        .args(["lib", "init"])
+        .arg(&seeded_db)
+        .args(["--actor", "seed-laptop", "--json"])
         .output()
         .unwrap();
     assert!(
-        co.status.success(),
+        init.status.success(),
         "{}",
-        String::from_utf8_lossy(&co.stderr)
+        String::from_utf8_lossy(&init.stderr)
     );
-    let co_v: Value = serde_json::from_slice(&co.stdout).unwrap();
-    assert_eq!(co_v["assets"], 1);
-    assert!(co_v["pending_local_events"].as_u64().unwrap() > 0);
 
-    let empty_hub_dir = tmp
-        .path()
-        .join("empty-hub")
-        .join(".mudroom")
-        .join("catalog");
+    let merged = Command::new(bin())
+        .args(["lib", "merge", "--library"])
+        .arg(&seeded_db)
+        .arg(&lrcat)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        merged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    let mv: Value = serde_json::from_slice(&merged.stdout).unwrap();
+    assert_eq!(mv["assets_after"], 1);
+
+    let empty_hub_dir = tmp.path().join("empty-hub");
     fs::create_dir_all(&empty_hub_dir).unwrap();
     let empty_hub_uri = format!("file://{}", empty_hub_dir.display());
+    assert!(
+        Command::new(bin())
+            .args([
+                "lib",
+                "remote",
+                "add",
+                "origin",
+                &empty_hub_uri,
+                "--library"
+            ])
+            .arg(&seeded_db)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let synced = Command::new(bin())
-        .args(["catalog", "sync"])
-        .arg(&seeded_dir)
-        .args(["--hub", &empty_hub_uri, "--json"])
+        .args(["lib", "sync", "--library"])
+        .arg(&seeded_db)
+        .arg("--json")
         .output()
         .unwrap();
     assert!(
@@ -640,24 +672,23 @@ fn cli_catalog_checkout_source_seeds_syncable_events_and_respects_force() {
         String::from_utf8_lossy(&synced.stderr)
     );
     let synced_v: Value = serde_json::from_slice(&synced.stdout).unwrap();
-    assert_eq!(synced_v["converged"], true);
-    assert_eq!(synced_v["remote_assets"], 1);
-    assert!(synced_v["pushed_events"].as_u64().unwrap() > 0);
-    assert_eq!(synced_v["pending_local_events"], 0);
+    assert_eq!(synced_v[0]["converged"], true);
+    assert_eq!(synced_v[0]["local_assets"], 1);
+    assert!(synced_v[0]["pushed_events"].as_u64().unwrap() > 0);
 
-    // P2.8: re-checkout into existing dir fails without --force, succeeds with --force
+    // P2.8: re-init into existing file fails without --force, succeeds with --force
     let no_force = Command::new(bin())
-        .args(["catalog", "checkout"])
-        .arg(&seeded_dir)
-        .args(["--offline", "--json"])
+        .args(["lib", "init"])
+        .arg(&seeded_db)
+        .arg("--json")
         .output()
         .unwrap();
     assert!(!no_force.status.success());
 
     let with_force = Command::new(bin())
-        .args(["catalog", "checkout"])
-        .arg(&seeded_dir)
-        .args(["--offline", "--force", "--json"])
+        .args(["lib", "init"])
+        .arg(&seeded_db)
+        .args(["--force", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -673,10 +704,29 @@ fn cli_catalog_checkout_source_seeds_syncable_events_and_respects_force() {
 #[test]
 fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     let tmp = TempDir::new().unwrap();
-    let cat_dir = tmp.path().join("dsl-hub").join(".mudroom").join("catalog");
+    let cat_dir = tmp.path().join("dsl-hub");
     fs::create_dir_all(&cat_dir).unwrap();
     let hub_uri = EndpointUri::parse(&format!("file://{}", cat_dir.display())).unwrap();
-    let hub = TransportCatalogStore::open(&hub_uri, "dsl-cli").unwrap();
+    let hub_remote = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "dsl-cli".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: hub_uri.as_str().to_owned(),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    let hub = LibraryStore::init(
+        tmp.path().join("dsl-seed/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("dsl-cli".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("cli-seed").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
 
     let aid1 = AssetId(blake3::hash(b"dsl-cli-kyoto-1"));
     let aid2 = AssetId(blake3::hash(b"dsl-cli-tokyo-2"));
@@ -737,12 +787,13 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
         .unwrap(),
     ];
     hub.append_events(&events).unwrap();
+    push_to_remote(&hub, &hub_remote, &MudroomConfig::default()).unwrap();
 
-    let co_dir = tmp.path().join("dsl-checkout");
+    let co_dir = tmp.path().join("dsl-lib/library.sqlite");
     let co = Command::new(bin())
-        .args(["catalog", "checkout"])
+        .args(["lib", "clone", hub_uri.as_str()])
         .arg(&co_dir)
-        .args(["--hub", hub_uri.as_str(), "--offline", "--json"])
+        .arg("--json")
         .output()
         .unwrap();
     assert!(
@@ -963,7 +1014,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     assert!(tag_remove.status.success());
 
     // --format paths emits clean pipeable lines with zero headers when locations exist
-    let mut loc_clock = HlcClock::new(ActorId::parse("loc-seed").unwrap(), 1_700_000_050_000);
+    let mut loc_clock = HlcClock::new(ActorId::parse("cli-seed").unwrap(), 1_700_000_050_000);
     hub.append_events(&[CatalogEvent::new(
         loc_clock.tick(1_700_000_050_001),
         CatalogOp::UpsertLocation {
@@ -982,11 +1033,11 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     )
     .unwrap()])
         .unwrap();
-    let co_paths = tmp.path().join("dsl-paths");
+    push_to_remote(&hub, &hub_remote, &MudroomConfig::default()).unwrap();
+    let co_paths = tmp.path().join("dsl-paths/library.sqlite");
     let co_p = Command::new(bin())
-        .args(["catalog", "checkout"])
+        .args(["lib", "clone", hub_uri.as_str()])
         .arg(&co_paths)
-        .args(["--hub", hub_uri.as_str(), "--offline"])
         .output()
         .unwrap();
     assert!(co_p.status.success());
@@ -1094,7 +1145,7 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     assert!(ex_s.contains("explain_sql:"), "missing explain_sql: {ex_s}");
 
     // 4. --save-smart refuses to overwrite a non-smart (static) collection
-    let mut col_clk = HlcClock::new(ActorId::parse("col-seed").unwrap(), 1_700_000_060_000);
+    let mut col_clk = HlcClock::new(ActorId::parse("cli-seed").unwrap(), 1_700_000_060_000);
     hub.append_events(&[CatalogEvent::new(
         col_clk.tick(1_700_000_060_001),
         CatalogOp::UpsertCollection {
@@ -1108,8 +1159,9 @@ fn cli_catalog_search_dsl_sort_explain_and_actionable_errors() {
     )
     .unwrap()])
         .unwrap();
+    push_to_remote(&hub, &hub_remote, &MudroomConfig::default()).unwrap();
     let co_sync = Command::new(bin())
-        .args(["catalog", "sync"])
+        .args(["lib", "sync", "--library"])
         .arg(&co_dir)
         .output()
         .unwrap();
@@ -1186,17 +1238,17 @@ fn make_uncompressed_rgb_tiff(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
 #[test]
 fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     let tmp = TempDir::new().unwrap();
-    let co_dir = tmp.path().join("checkout");
+    let co_dir = tmp.path().join("ingest-lib/library.sqlite");
     let media_dir = tmp.path().join("media");
     let moved_dir = tmp.path().join("moved_media");
     fs::create_dir_all(&media_dir).unwrap();
     fs::create_dir_all(&moved_dir).unwrap();
 
-    // 1. Create offline checkout
+    // 1. Create SQLite Library
     let co = Command::new(bin())
-        .args(["catalog", "checkout"])
+        .args(["lib", "init"])
         .arg(&co_dir)
-        .args(["--offline", "--catalog-id", "ingest-cli", "--json"])
+        .args(["--catalog-id", "ingest-cli", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -1243,16 +1295,8 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     );
     let dry_v: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_v["assets_created"], 1);
-    let checkout_after_dry = mudroom_catalog::CatalogCheckout::open(&co_dir, None).unwrap();
-    assert_eq!(
-        checkout_after_dry
-            .load_canonical_state()
-            .unwrap()
-            .0
-            .active_assets()
-            .len(),
-        0
-    );
+    let lib_after_dry = LibraryStore::open_existing(&co_dir).unwrap();
+    assert_eq!(lib_after_dry.load_state().unwrap().active_assets().len(), 0);
 
     // 3. Live ingest original
     let live = Command::new(bin())
@@ -1289,11 +1333,10 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
     );
     let prev_v: serde_json::Value = serde_json::from_slice(&prev.stdout).unwrap();
     assert_eq!(prev_v["auto_linked"], 1);
-    let state_after_prev = mudroom_catalog::CatalogCheckout::open(&co_dir, None)
+    let state_after_prev = LibraryStore::open_existing(&co_dir)
         .unwrap()
-        .load_canonical_state()
-        .unwrap()
-        .0;
+        .load_state()
+        .unwrap();
     assert_eq!(state_after_prev.active_assets().len(), 1);
     assert_eq!(state_after_prev.get_asset(id_a).unwrap().locations.len(), 2);
 

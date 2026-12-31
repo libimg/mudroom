@@ -608,7 +608,7 @@ l3_e2e = ["crates/mudroom-cli/tests/doctor_config.rs"]
 
 [[feature]]
 id = "cli.library"
-title = "mud library zero-config SQLite onboarding, mirror, migrate, merge, and split lifecycle"
+title = "mud lib (`library`) SQLite onboarding, remote sync/push/pull/clone/gc, migrate, merge, and split lifecycle"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -623,7 +623,7 @@ l3_e2e = ["crates/mudroom-cli/tests/library_cli.rs"]
 
 [[feature]]
 id = "cli.catalog"
-title = "mud catalog inspect, init, convert, merge, verify, search, checkout, and sync"
+title = "mud catalog inspect, init, convert, merge, verify, search, tag, collection, ingest, relink, people, and publish"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -995,13 +995,13 @@ l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
 id = "catalog.store"
-title = "CatalogStore trait, SQLite WAL+FTS5 store, TransportCatalogStore mudroom-io hub, and idempotent HLC sync"
+title = "CatalogStore trait, O(Δ) incremental SQLite WAL+FTS5 store, local.sqlite isolation, and Option D op-file + 256-shard ckpt sync"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["crates/mudroom-catalog/src/store.rs"]
+paths = ["crates/mudroom-catalog/src/store.rs", "crates/mudroom-catalog/src/sync.rs"]
 owner_ref = "crates/mudroom-catalog"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-catalog/tests/store_and_sync_tests.rs"]
@@ -1192,11 +1192,11 @@ l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 [[feature]]
 id = "library.sqlite_store"
-title = "Unified local SQLite Library ($XDG_DATA_HOME/mudroom/library.sqlite), onboarding, and mud library {init, status, open, mirror, migrate, merge, split}"
+title = "Unified SQLite Library (`library.sqlite` + isolated `local.sqlite`), onboarding, and `mud lib` {init, status, open, remote, clone, push, pull, sync, gc, migrate, merge, split}"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 0
 paths = [
   "specs/library-and-onboarding.md",

@@ -19,6 +19,7 @@ pub mod people;
 pub mod photo_mechanic;
 pub mod publish;
 pub mod store;
+pub mod sync;
 pub mod xmp;
 
 pub use adapter::{
@@ -68,7 +69,7 @@ pub use library::{
     LibraryMergeReport, LibraryMigrateOptions, LibraryMigrateReport, LibrarySplitOptions,
     LibrarySplitReport, LibraryStatus, LibraryStore, MigrateTarget, MirrorDirection,
     MirrorSyncReport, ReconcileIngestOptions, ReconcileIngestReport, RepoRemoteRecord, SplitMode,
-    deterministic_conflict_variant_id, open_remote_hub, reconcile_ingest_into_state,
+    deterministic_conflict_variant_id, local_sqlite_path_for, reconcile_ingest_into_state,
     resolve_default_library_path, resolve_library_path,
 };
 pub use lightroom::{LightroomAdapter, NS_CRS};
@@ -110,13 +111,15 @@ pub use publish::{
     resolve_existing_location_uri,
 };
 pub use store::{
-    CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CATALOG_MANIFEST_NAME, CATALOG_SNAPSHOT_NAME,
-    CatalogCheckout, CatalogCheckoutManifest, CatalogCheckoutStatus, CatalogPredicateQuery,
-    CatalogSearchHit, CatalogSearchQuery, CatalogStore, CatalogSyncDetail, CatalogSyncReport,
-    CheckoutInitOptions, CheckoutMode, SearchSort, SqliteCatalogStore, TransportCatalogStore,
-    build_sqlite_predicate_sql, explain_sqlite_predicate_sql, redact_uri_credentials,
-    search_catalog_state, search_catalog_state_with_predicate, sync, sync_with_events,
+    CatalogPredicateQuery, CatalogSearchHit, CatalogSearchQuery, CatalogStore, SearchSort,
+    SqliteCatalogStore, build_sqlite_predicate_sql, explain_sqlite_predicate_sql,
+    redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate,
     tokenize_search_text,
+};
+pub use sync::{
+    CheckpointManifest, RemoteSyncReport, STORE_CKPT_DIR, STORE_MANIFEST_NAME, STORE_OPS_DIR,
+    StoreGcReport, StoreRemoteManifest, clone_from_remote, gc_store, load_remote_store_state,
+    pull_from_remote, push_to_remote, remote_sync_status_opfile, sync_with_remote,
 };
 pub use xmp::{
     DEFAULT_MAX_XMP_BYTES, ForeignAttribute, SidecarConflict, SidecarNaming, SidecarResolution,

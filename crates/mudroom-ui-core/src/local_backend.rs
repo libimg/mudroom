@@ -20,17 +20,16 @@ use libimg_core::{
 };
 use libimg_io::{ByteSink, ByteSource, CancellationToken, SlabPoolStats};
 use mudroom_catalog::{
-    ActorId, Asset, CatalogCheckout, CatalogCheckoutStatus, CatalogFormat, CatalogPredicateQuery,
-    CatalogSearchHit, CatalogState, CatalogStore, CheckoutMode, CollectionKind, ColorLabel,
-    ConversionDirection, ConversionReport, EditDelta, ExportOptions, FidelityTier, Flag,
-    ImportOptions, LibraryStore, Rating, SearchSort, SmartPredicate, SqliteCatalogStore, TagPath,
-    TransportCatalogStore, VariantId, convert_catalog as run_convert_catalog, import_with_format,
-    redact_uri_credentials, sync_with_events,
+    ActorId, Asset, CatalogFormat, CatalogPredicateQuery, CatalogSearchHit, CatalogState,
+    CatalogStore, CollectionKind, ColorLabel, ConversionDirection, ConversionReport, EditDelta,
+    ExportOptions, FidelityTier, Flag, ImportOptions, LibraryStore, Rating, SearchSort,
+    SmartPredicate, SqliteCatalogStore, TagPath, VariantId, convert_catalog as run_convert_catalog,
+    import_with_format, load_remote_store_state, redact_uri_credentials, sync_with_remote,
 };
 use mudroom_core::{
-    AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig,
-    PathTransform, PlannedTransfer, RelPath, Result as MudroomResult, TransferError, TransferPlan,
-    TransferStatus, parse_query,
+    AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, MudroomConfig,
+    NasConfig, PathTransform, PlannedTransfer, RelPath, RepoBackendKind, RepoRemote, RepoRole,
+    Result as MudroomResult, TransferError, TransferPlan, TransferStatus, parse_query,
 };
 use mudroom_io::{
     BatchTransferRequest, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig, ListingResult,
@@ -1978,26 +1977,34 @@ fn to_ui_fidelity(tier: FidelityTier) -> CatalogFidelityTier {
     }
 }
 
-fn to_ui_checkout_mode(mode: CheckoutMode) -> CatalogCheckoutMode {
-    match mode {
-        CheckoutMode::Online => CatalogCheckoutMode::Online,
-        CheckoutMode::Offline => CatalogCheckoutMode::Offline,
-    }
-}
-
-fn checkout_status_to_ui(st: &CatalogCheckoutStatus) -> CatalogCheckoutUiStatus {
-    CatalogCheckoutUiStatus {
-        catalog_id: st.catalog_id.clone(),
-        source_kind: "checkout".to_owned(),
-        mode: to_ui_checkout_mode(st.mode),
+fn library_status_to_ui(lib: &LibraryStore) -> Result<CatalogCheckoutUiStatus, String> {
+    let st = lib
+        .status()
+        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+    let remotes = lib
+        .list_repo_remotes()
+        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+    let pending_local_events = lib.pending_local_events_count().unwrap_or(0);
+    let hub_uri = remotes
+        .first()
+        .map(|r| scrub_uri_query_secrets(&r.remote.redacted_uri));
+    let mode = if hub_uri.is_some() {
+        CatalogCheckoutMode::Online
+    } else {
+        CatalogCheckoutMode::Offline
+    };
+    Ok(CatalogCheckoutUiStatus {
+        catalog_id: st.catalog_id,
+        source_kind: "store".to_owned(),
+        mode,
         actor_id: Some(st.actor_id.to_string()),
-        hub_uri: st.hub_uri.as_deref().map(scrub_uri_query_secrets),
-        pending_local_events: st.pending_local_events,
-        total_events: st.total_events,
+        hub_uri,
+        pending_local_events,
+        total_events: st.events,
         assets: st.assets,
         collections: st.collections,
-        cache_present: st.cache_present,
-    }
+        cache_present: true,
+    })
 }
 
 fn summarize_edit(
@@ -2300,18 +2307,19 @@ fn build_facets_from_state(state: &CatalogState) -> CatalogFacets {
     }
 }
 
-fn open_remote_hub(
+fn load_remote_state_for_ui(
     uri: &str,
     catalog_id: &str,
     cloud: &CloudConfig,
     nas: &NasConfig,
-) -> Result<(Box<dyn CatalogStore>, String), String> {
-    let redacted = scrub_uri_query_secrets(uri);
-    let ep = EndpointUri::parse(uri).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-    let store =
-        TransportCatalogStore::open_with(&ep, catalog_id, &HttpConfig::default(), cloud, nas)
-            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-    Ok((Box::new(store), redacted))
+) -> Result<CatalogState, String> {
+    let cfg = MudroomConfig {
+        cloud: cloud.clone(),
+        nas: nas.clone(),
+        ..Default::default()
+    };
+    load_remote_store_state(uri, catalog_id, &cfg)
+        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))
 }
 
 const MAX_DIAGNOSTICS_PER_CONVERSION: usize = 200;
@@ -2450,38 +2458,33 @@ impl CatalogEngineHandle {
             .filter(|s| !s.is_empty());
 
         let (state, store, backend, checkout_status) = if !raw_path.is_empty() {
-            let path = Path::new(raw_path);
-            if path.is_dir() && path.join(mudroom_catalog::CATALOG_MANIFEST_NAME).is_file() {
-                let checkout = CatalogCheckout::open(path, None)
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let store = if req.rebuild_cache {
-                    checkout.rebuild_cache()
-                } else {
-                    checkout.open_or_rebuild_cache()
-                }
-                .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let (state, _) = checkout
-                    .load_canonical_state()
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let st = checkout
-                    .status()
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let ui_st = checkout_status_to_ui(&st);
-                (state, store, "sqlite_fts5".to_owned(), Some(ui_st))
-            } else if is_mudroom_library_sqlite(path) {
-                let lib = LibraryStore::open_existing(path)
+            let raw = Path::new(raw_path);
+            let dir_library = raw.is_dir().then(|| raw.join("library.sqlite"));
+            let lib_path = if is_mudroom_library_sqlite(raw) {
+                Some(raw.to_path_buf())
+            } else {
+                dir_library.filter(|p| is_mudroom_library_sqlite(p))
+            };
+            if let Some(lib_path) = lib_path {
+                let lib = LibraryStore::open_existing(&lib_path)
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
                 let state = lib
                     .load_state()
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let store = SqliteCatalogStore::open_in_memory()
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                store
-                    .rebuild_from_state(&state)
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                (state, store, "library (sqlite_fts5)".to_owned(), None)
+                if req.rebuild_cache {
+                    lib.catalog_store()
+                        .rebuild_from_state(&state)
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                }
+                let ui_st = library_status_to_ui(&lib)?;
+                (
+                    state,
+                    lib.catalog_store().clone(),
+                    "store (sqlite_fts5)".to_owned(),
+                    Some(ui_st),
+                )
             } else {
-                let fmt = CatalogFormat::infer_from_path(path)
+                let fmt = CatalogFormat::infer_from_path(raw)
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
                 let actor = ActorId::parse("mudroom-ui").map_err(|e| e.to_string())?;
                 let cat_id = req
@@ -2490,10 +2493,10 @@ impl CatalogEngineHandle {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| default_catalog_id(path));
+                    .unwrap_or_else(|| default_catalog_id(raw));
                 let mut opts = ImportOptions::new(actor, cat_id);
                 opts.ignore_locks = req.ignore_locks;
-                let imported = import_with_format(fmt, path, &opts)
+                let imported = import_with_format(fmt, raw, &opts)
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
                 let store = SqliteCatalogStore::open_in_memory()
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
@@ -2514,10 +2517,7 @@ impl CatalogEngineHandle {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("mudroom");
-            let (remote, _) = open_remote_hub(hub_uri, hub_catalog_id, &self.cloud, &self.nas)?;
-            let state = remote
-                .load_state()
-                .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+            let state = load_remote_state_for_ui(hub_uri, hub_catalog_id, &self.cloud, &self.nas)?;
             let store = SqliteCatalogStore::open_in_memory()
                 .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
             store
@@ -2813,61 +2813,76 @@ impl CatalogEngineHandle {
     pub fn sync(&self, req: &CatalogSyncRequest) -> Result<CatalogSyncResponse, String> {
         let raw_path = req.catalog_path.trim();
         if raw_path.is_empty() {
-            return Err("checkout directory path is required to sync".to_owned());
+            return Err("store path is required to sync".to_owned());
         }
-        let mut checkout = CatalogCheckout::open(raw_path, None)
+        let raw = Path::new(raw_path);
+        let lib_path = if raw.is_dir() {
+            raw.join("library.sqlite")
+        } else {
+            raw.to_path_buf()
+        };
+        let lib = LibraryStore::open_existing(&lib_path)
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
 
-        let hub_uri = req
+        let cfg = MudroomConfig {
+            cloud: self.cloud.clone(),
+            nas: self.nas.clone(),
+            ..Default::default()
+        };
+
+        let remotes = lib
+            .list_repo_remotes()
+            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+        let remote_cfg = if let Some(hub_uri) = req
             .hub_uri
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(checkout.manifest().hub_uri.as_deref())
-            .ok_or_else(|| "no hub URI configured in checkout manifest; pass hub_uri".to_owned())?
-            .to_owned();
+        {
+            let ep =
+                EndpointUri::parse(hub_uri).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+            RepoRemote {
+                name: remotes
+                    .first()
+                    .map(|r| r.remote.name.clone())
+                    .unwrap_or_else(|| "origin".to_owned()),
+                catalog_id: lib
+                    .catalog_id()
+                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?,
+                kind: RepoBackendKind::TransportBundle,
+                redacted_uri: scrub_uri_query_secrets(ep.as_str()),
+                auth_env: None,
+                role: RepoRole::PrimaryHub,
+                auto_sync: false,
+                priority: 0,
+            }
+        } else {
+            remotes
+                .first()
+                .map(|r| r.remote.clone())
+                .ok_or_else(|| "no remote configured in store; pass hub_uri".to_owned())?
+        };
 
-        let cache = checkout
-            .rebuild_cache()
+        let rep = sync_with_remote(&lib, &remote_cfg, &cfg)
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let (remote, redacted_hub) = open_remote_hub(
-            &hub_uri,
-            &checkout.manifest().catalog_id,
-            &self.cloud,
-            &self.nas,
-        )?;
-        let detail = sync_with_events(&cache, remote.as_ref())
+        let ui_status = library_status_to_ui(&lib)?;
+        let state = lib
+            .load_state()
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        checkout
-            .record_synced(
-                &detail.pushed_events,
-                &detail.pulled_events,
-                &detail.remote_watermarks,
-            )
-            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-
-        let status_after = checkout
-            .status()
-            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let (state, _) = checkout
-            .load_canonical_state()
-            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let ui_status = checkout_status_to_ui(&status_after);
         let facets = build_facets_from_state(&state);
         let hits = hits_from_state(&state, 200);
-        let rep = detail.report;
 
         let sync_summary = CatalogSyncSummary {
-            hub_uri: redacted_hub,
-            mode: to_ui_checkout_mode(status_after.mode),
+            hub_uri: rep.redacted_uri,
+            mode: ui_status.mode,
             catalog_id: rep.catalog_id,
             pushed_events: rep.pushed_events,
             pulled_events: rep.pulled_events,
-            pending_local_events: status_after.pending_local_events,
+            pending_local_events: ui_status.pending_local_events,
             local_assets: rep.local_assets,
-            remote_assets: rep.remote_assets,
-            local_collections: rep.local_collections,
-            remote_collections: rep.remote_collections,
+            remote_assets: rep.local_assets,
+            local_collections: ui_status.collections,
+            remote_collections: ui_status.collections,
             converged: rep.converged,
         };
 
@@ -2879,7 +2894,7 @@ impl CatalogEngineHandle {
                 key,
                 state,
                 assets_by_id,
-                store: cache,
+                store: lib.catalog_store().clone(),
                 checkout_status: Some(ui_status.clone()),
                 preview_cache: Mutex::new(MediaPreviewCache::default()),
             }));

@@ -979,11 +979,11 @@ fn remote_http_backend_is_non_blocking_drops_stale_doctor_and_cancels_pre_ack_jo
 #[test]
 fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     use mudroom_catalog::{
-        ActorId, CanonicalCatalogSnapshot, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState,
-        CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, EditDelta,
-        Flag, HlcClock, LocationBinding, Rating, TagPath, Variant, VariantId, VariantRef,
+        ActorId, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState, CollectionId,
+        CollectionRole, ColorLabel, EditDelta, Flag, HlcClock, LibraryInitOptions, LibraryStore,
+        LocationBinding, Rating, TagPath, Variant, VariantId, VariantRef,
     };
-    use mudroom_core::AssetId;
+    use mudroom_core::{AssetId, RepoBackendKind, RepoRemote, RepoRole};
     use mudroom_ui_core::{CatalogCheckoutMode, CatalogFormatUi};
 
     let tmp = TempDir::new().unwrap();
@@ -1287,38 +1287,55 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     std::fs::create_dir_all(&hub_dir_b).unwrap();
     let hub_uri = format!("file://{}", hub_dir.display());
     let hub_uri_b = format!("file://{}", hub_dir_b.display());
-    let co_dir = tmp.path().join("checkout");
-    let co_dir_b = tmp.path().join("checkout-b");
-    CatalogCheckout::init(
+    let co_dir = tmp.path().join("store-a.sqlite");
+    let co_dir_b = tmp.path().join("store-b.sqlite");
+    let lib_a = LibraryStore::init(
         &co_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state.catalog_id.clone(),
-            actor_id: actor.clone(),
-            mode: CheckoutMode::Offline,
-            hub_uri: Some(hub_uri.clone()),
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor.clone()),
+            force: true,
         },
-        &state,
-        &events,
     )
     .unwrap();
-    CatalogCheckout::init(
+    lib_a.append_events(&events).unwrap();
+    lib_a
+        .upsert_repo_remote(&RepoRemote {
+            name: "origin".to_owned(),
+            catalog_id: state.catalog_id.clone(),
+            kind: RepoBackendKind::TransportBundle,
+            redacted_uri: hub_uri.clone(),
+            auth_env: None,
+            role: RepoRole::PrimaryHub,
+            auto_sync: true,
+            priority: 10,
+        })
+        .unwrap();
+
+    let lib_b = LibraryStore::init(
         &co_dir_b,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state.catalog_id.clone(),
-            actor_id: actor,
-            mode: CheckoutMode::Offline,
-            hub_uri: Some(hub_uri_b.clone()),
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor),
+            force: true,
         },
-        &state,
-        &events,
     )
     .unwrap();
+    lib_b.append_events(&events).unwrap();
+    lib_b
+        .upsert_repo_remote(&RepoRemote {
+            name: "origin".to_owned(),
+            catalog_id: state.catalog_id.clone(),
+            kind: RepoBackendKind::TransportBundle,
+            redacted_uri: hub_uri_b.clone(),
+            auth_env: None,
+            role: RepoRole::PrimaryHub,
+            auto_sync: true,
+            priority: 10,
+        })
+        .unwrap();
 
     ui.catalog.catalog_path = co_dir.display().to_string();
     ui.catalog.sync_hub_uri.clear();
@@ -1334,7 +1351,7 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
         .checkout_status
         .as_ref()
         .expect("checkout status");
-    assert_eq!(st.mode, CatalogCheckoutMode::Offline);
+    assert_eq!(st.mode, CatalogCheckoutMode::Online);
     assert!(st.pending_local_events > 0);
 
     ui.request_sync_catalog(&mut backend);

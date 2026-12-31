@@ -649,11 +649,11 @@ fn cli_ui_web_sse_replays_missed_events_and_redacts_per_job_secrets() {
 #[test]
 fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roundtrip() {
     use mudroom_catalog::{
-        ActorId, CanonicalCatalogSnapshot, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState,
-        CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, Flag,
-        HlcClock, LocationBinding, Rating, TagPath, VariantRef,
+        ActorId, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState, CollectionId,
+        CollectionRole, ColorLabel, Flag, HlcClock, LibraryInitOptions, LibraryStore,
+        LocationBinding, Rating, TagPath, VariantRef,
     };
-    use mudroom_core::{AssetId, EndpointUri, RelPath};
+    use mudroom_core::{AssetId, EndpointUri, RelPath, RepoBackendKind, RepoRemote, RepoRole};
     use mudroom_ui_core::{CatalogFormatUi, UiMode};
 
     let tmp = TempDir::new().unwrap();
@@ -768,22 +768,30 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
     let hub_dir = tmp.path().join("hub");
     fs::create_dir_all(&hub_dir).unwrap();
     let hub_uri = format!("file://{}", hub_dir.display());
-    let checkout_dir = tmp.path().join("checkout");
-    CatalogCheckout::init(
+    let checkout_dir = tmp.path().join("store.sqlite");
+    let lib = LibraryStore::init(
         &checkout_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state.catalog_id.clone(),
-            actor_id: actor,
-            mode: CheckoutMode::Offline,
-            hub_uri: Some(hub_uri),
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor),
+            force: true,
         },
-        &state,
-        &events,
     )
     .unwrap();
+    lib.append_events(&events).unwrap();
+    lib.upsert_repo_remote(&RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: state.catalog_id.clone(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: hub_uri,
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    })
+    .unwrap();
+    drop(lib);
 
     let hub_secret = "HUB_SUPER_SECRET_SENTINEL_98765";
     let auth_token = "catalog-ui-bearer-token";
@@ -1247,8 +1255,8 @@ fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
 #[test]
 fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     use mudroom_catalog::{
-        ActorId, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState, CheckoutInitOptions,
-        CheckoutMode, HlcClock, LocationBinding, LocationRole,
+        ActorId, CatalogEvent, CatalogOp, CatalogState, HlcClock, LibraryInitOptions, LibraryStore,
+        LocationBinding, LocationRole,
     };
     use mudroom_core::{AssetId, EndpointUri, RelPath};
     use mudroom_ui_core::{
@@ -1392,22 +1400,19 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     ];
     state.apply_events(&events).unwrap();
 
-    let cat_dir = tmp.path().join("checkout");
-    CatalogCheckout::init(
+    let cat_dir = tmp.path().join("media-store.sqlite");
+    let lib = LibraryStore::init(
         &cat_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state.catalog_id.clone(),
-            actor_id: actor,
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor),
+            force: true,
         },
-        &state,
-        &events,
     )
     .unwrap();
+    lib.append_events(&events).unwrap();
+    drop(lib);
 
     let token = "media-endpoint-secret";
     let secret_env = "MUDROOM_TEST_DYNAMIC_MEDIA_SECRET_9912";

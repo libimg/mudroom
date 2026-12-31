@@ -1,20 +1,13 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
-    io::Read as _,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 pub use mudroom_core::redact_uri_credentials;
-use mudroom_core::{
-    AssetId, CloudConfig, CollisionPolicy, EndpointUri, NasConfig, RelPath, TransferError,
-    parse_timestamp_utc_ms,
-};
-use mudroom_io::{
-    DestEndpoint, HttpConfig, ListingResult, SourceEndpoint, open_dest_with, open_source_with,
-};
+use mudroom_core::{AssetId, parse_timestamp_utc_ms};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, functions::FunctionFlags,
     params, types::Value,
@@ -24,34 +17,21 @@ use serde::{Deserialize, Serialize};
 pub use crate::model::tokenize_search_text;
 use crate::{
     crdt::{
-        AssetCrdt, CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp,
-        CatalogState, CollectionCrdt, DEFAULT_MAX_NDJSON_BYTES, DEFAULT_MAX_SNAPSHOT_BYTES,
-        HlcTimestamp, LinkSuggestionCrdt, LwwRegister, PersonCrdt, PublishKey,
-        append_actor_event_ndjson, decode_events_ndjson, encode_events_ndjson, read_actor_shards,
-        write_actor_shard,
+        AssetCrdt, CatalogEvent, CatalogOp, CatalogState, CollectionCrdt, HlcTimestamp,
+        LinkSuggestionCrdt, LwwRegister, PersonCrdt, PublishKey,
     },
-    error::{CatalogError, Result, read_limited_string, write_atomic},
+    error::{CatalogError, Result},
     model::{
         ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, BatchId, BatchMeta, ClusterId,
-        CollectionId, CollectionKind, ColorLabel, DeleteTagMode, Flag, KeywordMatchMode, NumberOp,
-        PersonId, ProvenanceKind, PublishRecord, Rating, SmartPredicate, TagCollisionPolicy,
-        TagPath, TagTreeNode, TagValue, build_asset_search_haystack, haversine_meters,
-        project_asset_typed_tags,
+        CollectionId, CollectionKind, ColorLabel, Flag, KeywordMatchMode, NumberOp, PersonId,
+        ProvenanceKind, PublishRecord, Rating, SmartPredicate, TagPath, TagValue,
+        build_asset_search_haystack, haversine_meters, project_asset_typed_tags,
     },
 };
 
-const STORE_SCHEMA_VERSION: &str = "3";
+const STORE_SCHEMA_VERSION: &str = "4";
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 10_000;
-
-/// Manifest filename inside a local `.mudroom/catalog/` checkout directory.
-pub const CATALOG_MANIFEST_NAME: &str = "manifest.json";
-/// Materialized canonical snapshot filename inside a checkout directory.
-pub const CATALOG_SNAPSHOT_NAME: &str = "snapshot.mudroom.cat.json";
-/// Sharded NDJSON event stream subdirectory name inside a checkout directory.
-pub const CATALOG_EVENTS_DIR: &str = "events";
-/// Default disposable SQLite `WAL + FTS5` cache filename inside a checkout directory.
-pub const CATALOG_CACHE_DB_NAME: &str = "cache.sqlite";
 
 const SQLITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS catalog_meta (
@@ -64,6 +44,7 @@ CREATE TABLE IF NOT EXISTS catalog_events (
     logical INTEGER NOT NULL,
     op_kind TEXT NOT NULL,
     event_json TEXT NOT NULL,
+    op_seq INTEGER,
     PRIMARY KEY (actor_id, wall_ms, logical)
 );
 CREATE INDEX IF NOT EXISTS idx_catalog_events_hlc
@@ -447,7 +428,7 @@ impl SqliteCatalogStore {
             )
             .optional()?;
         match cur.as_deref() {
-            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") => {}
+            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") | Some("3") => {}
             Some(other) => {
                 return Err(CatalogError::Storage(format!(
                     "unsupported catalog cache schema_version '{other}' (expected {STORE_SCHEMA_VERSION})"
@@ -494,6 +475,7 @@ impl SqliteCatalogStore {
             },
         )?;
         conn.execute_batch(SQLITE_SCHEMA)?;
+        ensure_op_seq_column(&conn)?;
         let cur: Option<String> = conn
             .query_row(
                 "SELECT value FROM catalog_meta WHERE key = 'schema_version'",
@@ -508,7 +490,7 @@ impl SqliteCatalogStore {
                     [STORE_SCHEMA_VERSION],
                 )?;
             }
-            Some("1") | Some("2") => {
+            Some("1") | Some("2") | Some("3") => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let has_cat_id: Option<String> = tx
                     .query_row(
@@ -577,7 +559,7 @@ impl SqliteCatalogStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM catalog_events", [])?;
-        insert_events_tx(&tx, events)?;
+        insert_events_tx(&tx, events, None)?;
         write_state_to_tx(&tx, state)?;
         tx.commit()?;
         Ok(())
@@ -591,6 +573,154 @@ impl SqliteCatalogStore {
 
     pub(crate) fn shared_conn(&self) -> Arc<Mutex<Connection>> {
         Arc::clone(&self.conn)
+    }
+
+    /// Returns unflushed (`op_seq IS NULL`) events emitted by `actor_id` in HLC order.
+    pub(crate) fn unflushed_events_for_actor(
+        &self,
+        actor_id: &ActorId,
+    ) -> Result<Vec<CatalogEvent>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(
+            "SELECT event_json FROM catalog_events \
+             WHERE actor_id = ?1 AND op_seq IS NULL \
+             ORDER BY wall_ms ASC, logical ASC",
+        )?;
+        let rows = stmt.query_map([actor_id.as_str()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let ev: CatalogEvent = serde_json::from_str(&row?)?;
+            ev.validate()?;
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    /// Marks the given `(actor_id, wall_ms, logical)` events as flushed under `op_seq`.
+    pub(crate) fn mark_events_flushed(&self, events: &[CatalogEvent], seq: u64) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let seq_i64 = i64::try_from(seq)
+            .map_err(|_| CatalogError::Storage(format!("op_seq overflow: {seq}")))?;
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stmt = tx.prepare(
+            "UPDATE catalog_events SET op_seq = ?1 \
+             WHERE actor_id = ?2 AND wall_ms = ?3 AND logical = ?4",
+        )?;
+        for ev in events {
+            stmt.execute(params![
+                seq_i64,
+                ev.ts.actor_id.as_str(),
+                ev.ts.wall_ms,
+                i64::from(ev.ts.logical),
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Applies pulled remote op-file events incrementally (`O(Δ)`) and stamps them with `op_seq`.
+    pub(crate) fn apply_pulled_events_with_seq(
+        &self,
+        events: &[CatalogEvent],
+        seq: u64,
+    ) -> Result<usize> {
+        for ev in events {
+            ev.validate()?;
+        }
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let seq_i64 = i64::try_from(seq)
+            .map_err(|_| CatalogError::Storage(format!("op_seq overflow: {seq}")))?;
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let newly_inserted = insert_events_tx(&tx, events, Some(seq_i64))?;
+        if newly_inserted.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+        apply_events_incremental_tx(&tx, &newly_inserted)?;
+        tx.commit()?;
+        Ok(newly_inserted.len())
+    }
+
+    /// Appends `events` incrementally and returns `(inserted_events, sqlite_total_row_changes)`
+    /// for `O(Δ)` complexity verification.
+    pub fn append_events_with_change_count(&self, events: &[CatalogEvent]) -> Result<(usize, u64)> {
+        for ev in events {
+            ev.validate()?;
+        }
+        if events.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.total_changes();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let newly_inserted = insert_events_tx(&tx, events, None)?;
+        if !newly_inserted.is_empty() {
+            apply_events_incremental_tx(&tx, &newly_inserted)?;
+        }
+        tx.commit()?;
+        let after = guard.total_changes();
+        Ok((newly_inserted.len(), after.saturating_sub(before)))
+    }
+
+    /// Incrementally merges a checkpoint [`CatalogState`] into this SQLite store (`O(|incoming|)`).
+    pub(crate) fn merge_checkpoint_state(&self, incoming: &CatalogState) -> Result<()> {
+        incoming.validate()?;
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        merge_state_incremental_tx(&tx, incoming)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prunes local `catalog_events` rows that have already been flushed/checkpointed (`op_seq IS NOT NULL`).
+    pub(crate) fn prune_flushed_events(&self) -> Result<usize> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = guard.execute("DELETE FROM catalog_events WHERE op_seq IS NOT NULL", [])?;
+        Ok(removed)
+    }
+
+    /// Returns counts of `(total_events, unflushed_events)` in `catalog_events`.
+    pub fn event_counts(&self) -> Result<(usize, usize)> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total: i64 =
+            guard.query_row("SELECT COUNT(*) FROM catalog_events", [], |r| r.get(0))?;
+        let unflushed: i64 = guard.query_row(
+            "SELECT COUNT(*) FROM catalog_events WHERE op_seq IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((
+            usize::try_from(total).unwrap_or(0),
+            usize::try_from(unflushed).unwrap_or(0),
+        ))
     }
 }
 
@@ -622,14 +752,12 @@ impl CatalogStore for SqliteCatalogStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let newly_inserted = insert_events_tx(&tx, events)?;
+        let newly_inserted = insert_events_tx(&tx, events, None)?;
         if newly_inserted.is_empty() {
             tx.commit()?;
             return Ok(0);
         }
-        let mut state = load_state_tx(&tx)?;
-        state.apply_events(&newly_inserted)?;
-        write_state_to_tx(&tx, &state)?;
+        apply_events_incremental_tx(&tx, &newly_inserted)?;
         tx.commit()?;
         Ok(newly_inserted.len())
     }
@@ -795,12 +923,37 @@ impl CatalogStateExt {
     }
 }
 
-fn insert_events_tx(conn: &Connection, events: &[CatalogEvent]) -> Result<Vec<CatalogEvent>> {
+fn ensure_op_seq_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(catalog_events)")?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut has_op_seq = false;
+    for col in cols {
+        if col? == "op_seq" {
+            has_op_seq = true;
+            break;
+        }
+    }
+    drop(stmt);
+    if !has_op_seq {
+        conn.execute("ALTER TABLE catalog_events ADD COLUMN op_seq INTEGER", [])?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_catalog_events_unflushed \
+         ON catalog_events (actor_id, wall_ms, logical) WHERE op_seq IS NULL;",
+    )?;
+    Ok(())
+}
+
+fn insert_events_tx(
+    conn: &Connection,
+    events: &[CatalogEvent],
+    op_seq: Option<i64>,
+) -> Result<Vec<CatalogEvent>> {
     let mut check_stmt = conn.prepare(
         "SELECT event_json FROM catalog_events WHERE actor_id = ?1 AND wall_ms = ?2 AND logical = ?3",
     )?;
     let mut stmt = conn.prepare(
-        "INSERT INTO catalog_events (actor_id, wall_ms, logical, op_kind, event_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO catalog_events (actor_id, wall_ms, logical, op_kind, event_json, op_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut inserted = Vec::new();
     for ev in events {
@@ -830,7 +983,8 @@ fn insert_events_tx(conn: &Connection, events: &[CatalogEvent]) -> Result<Vec<Ca
             ev.ts.wall_ms,
             i64::from(ev.ts.logical),
             op_kind_name(&ev.op),
-            json
+            json,
+            op_seq,
         ])?;
         inserted.push(ev.clone());
     }
@@ -931,6 +1085,968 @@ fn load_state_tx(conn: &Connection) -> Result<CatalogState> {
     Ok(state)
 }
 
+fn load_asset_collections_sqlite(conn: &Connection, aid_hex: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT c.name \
+         FROM collection_items ci \
+         JOIN collections c ON c.collection_id = ci.collection_id \
+         WHERE ci.asset_id = ?1 AND c.active = 1 \
+         ORDER BY c.name ASC",
+    )?;
+    let rows = stmt.query_map([aid_hex], |r| r.get::<_, String>(0))?;
+    let mut cols = Vec::new();
+    for r in rows {
+        cols.push(r?);
+    }
+    Ok(cols)
+}
+
+fn upsert_alias_tx(
+    conn: &Connection,
+    from_key: AssetKey,
+    reg: &LwwRegister<AssetAlias>,
+) -> Result<()> {
+    let json = serde_json::to_string(reg)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO asset_aliases (from_id, to_id, reason, alias_crdt_json) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    stmt.execute(params![
+        from_key.as_asset_id().to_hex(),
+        reg.value.to_id.to_hex(),
+        reg.value.reason.as_deref(),
+        json
+    ])?;
+    Ok(())
+}
+
+fn upsert_link_suggestion_tx(
+    conn: &Connection,
+    sid: &str,
+    ls_crdt: &LinkSuggestionCrdt,
+) -> Result<()> {
+    let (target_hex, inc_hex, status_str, conf) = if let Some(resolved) = ls_crdt.resolve() {
+        (
+            resolved.target_asset_id.to_hex(),
+            resolved.incoming_asset_id.to_hex(),
+            resolved.status.as_str(),
+            f64::from(resolved.confidence),
+        )
+    } else {
+        let status_str = ls_crdt
+            .resolution
+            .as_ref()
+            .map_or("pending", |r| r.value.as_str());
+        (String::new(), String::new(), status_str, 0.0)
+    };
+    let json = serde_json::to_string(ls_crdt)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO link_suggestions \
+         (suggestion_id, target_asset_id, incoming_asset_id, status, confidence, suggestion_crdt_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    stmt.execute(params![sid, target_hex, inc_hex, status_str, conf, json])?;
+    Ok(())
+}
+
+fn upsert_watermark_tx(conn: &Connection, actor: &ActorId, ts: &HlcTimestamp) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO actor_watermarks (actor_id, wall_ms, logical) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(actor_id) DO UPDATE SET \
+           wall_ms = CASE \
+             WHEN excluded.wall_ms > actor_watermarks.wall_ms \
+               OR (excluded.wall_ms = actor_watermarks.wall_ms AND excluded.logical > actor_watermarks.logical) \
+             THEN excluded.wall_ms ELSE actor_watermarks.wall_ms END, \
+           logical = CASE \
+             WHEN excluded.wall_ms > actor_watermarks.wall_ms \
+               OR (excluded.wall_ms = actor_watermarks.wall_ms AND excluded.logical > actor_watermarks.logical) \
+             THEN excluded.logical ELSE actor_watermarks.logical END",
+    )?;
+    stmt.execute(params![actor.as_str(), ts.wall_ms, i64::from(ts.logical)])?;
+    Ok(())
+}
+
+fn upsert_single_collection_tx(
+    conn: &Connection,
+    cid: &CollectionId,
+    cc: &CollectionCrdt,
+) -> Result<()> {
+    let crdt_json = serde_json::to_string(cc)?;
+    let mut col_stmt = conn.prepare_cached(
+        "INSERT INTO collections \
+         (collection_id, active, name, parent_id, role, sort_order, kind_json, collection_crdt_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(collection_id) DO UPDATE SET \
+           active = excluded.active, \
+           name = excluded.name, \
+           parent_id = excluded.parent_id, \
+           role = excluded.role, \
+           sort_order = excluded.sort_order, \
+           kind_json = excluded.kind_json, \
+           collection_crdt_json = excluded.collection_crdt_json",
+    )?;
+    let mut del_items_stmt =
+        conn.prepare_cached("DELETE FROM collection_items WHERE collection_id = ?1")?;
+    del_items_stmt.execute([cid.as_str()])?;
+
+    if let Some(col) = cc.resolve(cid.clone()) {
+        let kind_json = serde_json::to_string(&col.kind)?;
+        let role_str = serde_json::to_string(&col.role)?;
+        let role_trimmed = role_str.trim_matches('"');
+        col_stmt.execute(params![
+            col.id.as_str(),
+            1i64,
+            col.name,
+            col.parent_id.as_ref().map(|p| p.as_str()),
+            role_trimmed,
+            col.sort_order,
+            kind_json,
+            crdt_json,
+        ])?;
+        if let CollectionKind::Static { items } = &col.kind {
+            let mut item_stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO collection_items (collection_id, asset_id, variant_id, position) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (pos, vref) in items.iter().enumerate() {
+                item_stmt.execute(params![
+                    col.id.as_str(),
+                    vref.asset_id.to_hex(),
+                    vref.variant_id.as_str(),
+                    i64::try_from(pos).unwrap_or(i64::MAX),
+                ])?;
+            }
+        }
+    } else {
+        let fallback_name = cc
+            .name
+            .as_ref()
+            .map_or_else(|| cid.to_string(), |r| r.value.clone());
+        col_stmt.execute(params![
+            cid.as_str(),
+            0i64,
+            fallback_name,
+            Option::<String>::None,
+            "album",
+            0i64,
+            "{\"kind\":\"container\"}",
+            crdt_json,
+        ])?;
+    }
+    Ok(())
+}
+
+fn upsert_single_asset_tx(
+    conn: &Connection,
+    key: AssetKey,
+    ac: &AssetCrdt,
+    col_vec: &[String],
+) -> Result<()> {
+    let aid = key.as_asset_id();
+    let aid_hex = aid.to_hex();
+    let crdt_json = serde_json::to_string(ac)?;
+
+    let existing_rowid: Option<i64> = conn
+        .prepare_cached("SELECT rowid FROM assets WHERE asset_id = ?1")?
+        .query_row([&aid_hex], |r| r.get(0))
+        .optional()?;
+    if let Some(rid) = existing_rowid {
+        conn.prepare_cached("DELETE FROM catalog_fts WHERE rowid = ?1")?
+            .execute([rid])?;
+    }
+    conn.prepare_cached("DELETE FROM locations WHERE asset_id = ?1")?
+        .execute([&aid_hex])?;
+    conn.prepare_cached("DELETE FROM tags WHERE asset_id = ?1")?
+        .execute([&aid_hex])?;
+    conn.prepare_cached("DELETE FROM typed_tags WHERE asset_id = ?1")?
+        .execute([&aid_hex])?;
+    conn.prepare_cached("DELETE FROM variants WHERE asset_id = ?1")?
+        .execute([&aid_hex])?;
+
+    let mut asset_stmt = conn.prepare_cached(
+        "INSERT INTO assets \
+         (asset_id, active, rating, flag, color_label, title, description, camera_make, camera_model, lens, capture_time, filenames_json, tags_json, collections_json, locations_json, asset_crdt_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+         ON CONFLICT(asset_id) DO UPDATE SET \
+           active = excluded.active, \
+           rating = excluded.rating, \
+           flag = excluded.flag, \
+           color_label = excluded.color_label, \
+           title = excluded.title, \
+           description = excluded.description, \
+           camera_make = excluded.camera_make, \
+           camera_model = excluded.camera_model, \
+           lens = excluded.lens, \
+           capture_time = excluded.capture_time, \
+           filenames_json = excluded.filenames_json, \
+           tags_json = excluded.tags_json, \
+           collections_json = excluded.collections_json, \
+           locations_json = excluded.locations_json, \
+           asset_crdt_json = excluded.asset_crdt_json \
+         RETURNING rowid",
+    )?;
+
+    if let Some(asset) = ac.resolve(aid) {
+        let mut loc_stmt = conn.prepare_cached(
+            "INSERT INTO locations (asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        let mut tag_stmt =
+            conn.prepare_cached("INSERT INTO tags (asset_id, tag_path) VALUES (?1, ?2)")?;
+        let mut typed_tag_stmt = conn.prepare_cached(
+            "INSERT INTO typed_tags (asset_id, key, namespace, kind, text_val, num_val, ts_ms, lat, lon, source, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        let mut var_stmt = conn.prepare_cached(
+            "INSERT INTO variants (asset_id, variant_id, name, is_master, look_profile_id, variant_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut fts_stmt = conn.prepare_cached(
+            "INSERT INTO catalog_fts (rowid, asset_id, asset_hex, filenames, title, description, tags, collections, locations, camera_lens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+
+        let mut filenames = BTreeSet::new();
+        let mut locs = Vec::new();
+        for loc in &asset.locations {
+            let rel = loc.rel_path.as_str();
+            if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
+                filenames.insert(fname.to_owned());
+            }
+            filenames.insert(rel.to_owned());
+            locs.push(format!(
+                "{}/{}",
+                loc.endpoint_uri.as_str().trim_end_matches('/'),
+                rel
+            ));
+            loc_stmt.execute(params![
+                aid_hex,
+                loc.endpoint_uri.as_str(),
+                rel,
+                i64::from(loc.present),
+                loc.byte_len.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+                loc.mtime_ns,
+                loc.sidecar_path.as_ref().map(|p| p.as_str()),
+                loc.sidecar_blake3.map(|h| h.to_hex()),
+            ])?;
+        }
+        let filename_vec: Vec<String> = filenames.into_iter().collect();
+        let tag_vec: Vec<String> = asset
+            .metadata
+            .tags
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect();
+        for tag in &tag_vec {
+            tag_stmt.execute(params![aid_hex, tag])?;
+        }
+        let projected = project_asset_typed_tags(&asset);
+        let mut fts_extra_tags = Vec::new();
+        for pt in &projected {
+            let key_str = pt.key.canonical_key();
+            let kind_str = pt.value.kind().as_str();
+            let (text_val, num_val, ts_ms, lat, lon) = match &pt.value {
+                TagValue::Keyword { value } => {
+                    if pt.source.is_active()
+                        && matches!(pt.key.namespace(), "kw" | "person" | "geo" | "semantic")
+                    {
+                        fts_extra_tags.push(value.replace('|', " "));
+                    }
+                    (Some(value.as_str()), None, None, None, None)
+                }
+                TagValue::Number { value, .. } => (None, Some(*value), None, None, None),
+                TagValue::Timestamp { utc_ms, .. } => (None, None, Some(*utc_ms), None, None),
+                TagValue::Geo { lat, lon, .. } => (None, None, None, Some(*lat), Some(*lon)),
+            };
+            typed_tag_stmt.execute(params![
+                aid_hex,
+                key_str,
+                pt.key.namespace(),
+                kind_str,
+                text_val,
+                num_val,
+                ts_ms,
+                lat,
+                lon,
+                pt.source.as_str(),
+                pt.confidence.map(f64::from),
+            ])?;
+        }
+        for var in asset.variants.values() {
+            let v_json = serde_json::to_string(var)?;
+            var_stmt.execute(params![
+                aid_hex,
+                var.id.as_str(),
+                var.name,
+                i64::from(var.is_master),
+                var.look_profile_id,
+                v_json,
+            ])?;
+        }
+
+        let filenames_json = serde_json::to_string(&filename_vec)?;
+        let tags_json = serde_json::to_string(&tag_vec)?;
+        let collections_json = serde_json::to_string(col_vec)?;
+        let locations_json = serde_json::to_string(&locs)?;
+
+        let rowid: i64 = asset_stmt.query_row(
+            params![
+                aid_hex,
+                1i64,
+                i64::from(asset.metadata.rating.as_i8()),
+                asset.metadata.flag.as_str(),
+                asset.metadata.color_label.as_ref().map(|c| c.as_str()),
+                asset.metadata.title,
+                asset.metadata.description,
+                asset.metadata.camera_make,
+                asset.metadata.camera_model,
+                asset.metadata.lens,
+                asset.metadata.capture_time,
+                filenames_json,
+                tags_json,
+                collections_json,
+                locations_json,
+                crdt_json,
+            ],
+            |r| r.get(0),
+        )?;
+
+        let fts_filenames = filename_vec.join(" ");
+        let mut fts_tag_parts: Vec<String> = tag_vec.iter().map(|t| t.replace('|', " ")).collect();
+        fts_tag_parts.extend(fts_extra_tags);
+        let fts_tags = fts_tag_parts.join(" ");
+        let fts_cols = col_vec.join(" ");
+        let fts_locs = locs.join(" ");
+        let fts_cam = [
+            asset.metadata.camera_make.as_deref(),
+            asset.metadata.camera_model.as_deref(),
+            asset.metadata.lens.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+        fts_stmt.execute(params![
+            rowid,
+            aid_hex,
+            aid_hex,
+            fts_filenames,
+            asset.metadata.title.as_deref().unwrap_or(""),
+            asset.metadata.description.as_deref().unwrap_or(""),
+            fts_tags,
+            fts_cols,
+            fts_locs,
+            fts_cam,
+        ])?;
+    } else {
+        let _: i64 = asset_stmt.query_row(
+            params![
+                aid_hex,
+                0i64,
+                0i64,
+                "none",
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                Option::<String>::None,
+                "[]",
+                "[]",
+                "[]",
+                "[]",
+                crdt_json,
+            ],
+            |r| r.get(0),
+        )?;
+    }
+    Ok(())
+}
+
+fn load_sparse_alias_chain(
+    conn: &Connection,
+    start: AssetId,
+    aliases: &mut BTreeMap<AssetKey, LwwRegister<AssetAlias>>,
+) -> Result<bool> {
+    let mut cur = start;
+    let mut stmt =
+        conn.prepare_cached("SELECT alias_crdt_json FROM asset_aliases WHERE from_id = ?1")?;
+    for _ in 0..32 {
+        let key = AssetKey(cur);
+        if let Some(existing) = aliases.get(&key) {
+            cur = existing.value.to_id;
+            continue;
+        }
+        let json_opt: Option<String> = stmt.query_row([cur.to_hex()], |r| r.get(0)).optional()?;
+        let Some(json) = json_opt else {
+            return Ok(true);
+        };
+        let reg: LwwRegister<AssetAlias> = serde_json::from_str(&json)?;
+        cur = reg.value.to_id;
+        aliases.insert(key, reg);
+    }
+    Ok(false)
+}
+
+fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let catalog_id: String = conn
+        .query_row(
+            "SELECT value FROM catalog_meta WHERE key = 'catalog_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "mudroom".to_owned());
+    let mut sparse = CatalogState::new(catalog_id)?;
+
+    let mut raw_assets: HashSet<AssetId> = HashSet::new();
+    let mut collection_ids: BTreeSet<CollectionId> = BTreeSet::new();
+    let mut collection_meta_ops: BTreeSet<CollectionId> = BTreeSet::new();
+    let mut collection_item_assets: HashSet<AssetId> = HashSet::new();
+    let mut suggestion_ids: BTreeSet<String> = BTreeSet::new();
+    let mut actors: BTreeSet<ActorId> = BTreeSet::new();
+    let mut promote_pairs: Vec<(AssetId, AssetId)> = Vec::new();
+    let mut needs_ext = false;
+
+    for ev in events {
+        actors.insert(ev.ts.actor_id.clone());
+        if ev.batch_id.is_some() {
+            needs_ext = true;
+        }
+        match &ev.op {
+            CatalogOp::UpsertAsset { asset_id, .. }
+            | CatalogOp::DeleteAsset { asset_id }
+            | CatalogOp::SetRating { asset_id, .. }
+            | CatalogOp::SetFlag { asset_id, .. }
+            | CatalogOp::SetColorLabel { asset_id, .. }
+            | CatalogOp::SetTitle { asset_id, .. }
+            | CatalogOp::SetDescription { asset_id, .. }
+            | CatalogOp::SetCreator { asset_id, .. }
+            | CatalogOp::SetRights { asset_id, .. }
+            | CatalogOp::SetCaptureInfo { asset_id, .. }
+            | CatalogOp::SetIptc { asset_id, .. }
+            | CatalogOp::AddTag { asset_id, .. }
+            | CatalogOp::RemoveTag { asset_id, .. }
+            | CatalogOp::UpsertLocation { asset_id, .. }
+            | CatalogOp::RemoveLocation { asset_id, .. }
+            | CatalogOp::UpsertVariant { asset_id, .. }
+            | CatalogOp::RemoveVariant { asset_id, .. }
+            | CatalogOp::SetVariantForeignPassthrough { asset_id, .. }
+            | CatalogOp::SetTypedTag { asset_id, .. }
+            | CatalogOp::EditTypedTagProvenance { asset_id, .. }
+            | CatalogOp::SetAssetSurrogate { asset_id, .. }
+            | CatalogOp::SetCaptureFingerprint { asset_id, .. }
+            | CatalogOp::UpsertFaceRegion { asset_id, .. }
+            | CatalogOp::AssignRegionPerson { asset_id, .. }
+            | CatalogOp::RejectRegion { asset_id, .. } => {
+                raw_assets.insert(*asset_id);
+            }
+            CatalogOp::UpsertCollection { id, .. } | CatalogOp::RemoveCollection { id } => {
+                collection_ids.insert(id.clone());
+                collection_meta_ops.insert(id.clone());
+            }
+            CatalogOp::AddCollectionItem {
+                collection_id,
+                item,
+                ..
+            }
+            | CatalogOp::RemoveCollectionItem {
+                collection_id,
+                item,
+            } => {
+                collection_ids.insert(collection_id.clone());
+                collection_item_assets.insert(item.asset_id);
+            }
+            CatalogOp::PromoteAsset { from_id, to_id, .. } => {
+                needs_ext = true;
+                promote_pairs.push((*from_id, *to_id));
+                raw_assets.insert(*from_id);
+                raw_assets.insert(*to_id);
+            }
+            CatalogOp::ProposeLinkSuggestion { suggestion } => {
+                suggestion_ids.insert(suggestion.id.clone());
+            }
+            CatalogOp::ResolveLinkSuggestion { suggestion_id, .. } => {
+                suggestion_ids.insert(suggestion_id.clone());
+            }
+            CatalogOp::RecordBatchMeta { .. }
+            | CatalogOp::UpsertPerson { .. }
+            | CatalogOp::MergePersons { .. }
+            | CatalogOp::DismissCluster { .. } => {
+                needs_ext = true;
+            }
+            CatalogOp::NameCluster { region_refs, .. } => {
+                needs_ext = true;
+                for (aid, _) in region_refs {
+                    raw_assets.insert(*aid);
+                }
+            }
+            CatalogOp::SplitFacesToPerson { splits, .. } => {
+                needs_ext = true;
+                for sp in splits {
+                    raw_assets.insert(sp.asset_id);
+                }
+            }
+            CatalogOp::RecordPublish { record } => {
+                needs_ext = true;
+                raw_assets.insert(record.asset_id);
+            }
+            CatalogOp::RetractPublish { asset_id, .. } => {
+                needs_ext = true;
+                raw_assets.insert(*asset_id);
+            }
+        }
+    }
+
+    let has_promote = !promote_pairs.is_empty();
+    let mut need_all_aliases = has_promote;
+    if !need_all_aliases {
+        for &aid in raw_assets.iter().chain(collection_item_assets.iter()) {
+            if !load_sparse_alias_chain(conn, aid, &mut sparse.aliases)? {
+                need_all_aliases = true;
+                break;
+            }
+        }
+    }
+    if need_all_aliases {
+        sparse.aliases.clear();
+        let mut stmt = conn.prepare("SELECT from_id, alias_crdt_json FROM asset_aliases")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (from_hex, json) = row?;
+            let key = AssetKey::from_hex(&from_hex)?;
+            let reg: LwwRegister<AssetAlias> = serde_json::from_str(&json)?;
+            sparse.aliases.insert(key, reg);
+        }
+    }
+
+    if has_promote {
+        let mut item_col_stmt = conn.prepare_cached(
+            "SELECT DISTINCT collection_id FROM collection_items WHERE asset_id = ?1",
+        )?;
+        let mut crdt_col_stmt = conn.prepare_cached(
+            "SELECT collection_id FROM collections WHERE collection_crdt_json LIKE ?1",
+        )?;
+        let mut ls_stmt = conn.prepare_cached(
+            "SELECT suggestion_id FROM link_suggestions WHERE target_asset_id = ?1 OR incoming_asset_id = ?1",
+        )?;
+        for (from_id, _) in &promote_pairs {
+            let from_hex = from_id.to_hex();
+            for r in item_col_stmt.query_map([&from_hex], |r| r.get::<_, String>(0))? {
+                collection_ids.insert(CollectionId::parse(&r?)?);
+            }
+            let pattern = format!("%{from_hex}%");
+            for r in crdt_col_stmt.query_map([&pattern], |r| r.get::<_, String>(0))? {
+                collection_ids.insert(CollectionId::parse(&r?)?);
+            }
+            for r in ls_stmt.query_map([&from_hex], |r| r.get::<_, String>(0))? {
+                suggestion_ids.insert(r?);
+            }
+        }
+    }
+
+    // Load only touched actor watermarks.
+    {
+        let mut wm_stmt = conn
+            .prepare_cached("SELECT wall_ms, logical FROM actor_watermarks WHERE actor_id = ?1")?;
+        for actor in &actors {
+            if let Some((wall_ms, logical_i64)) = wm_stmt
+                .query_row([actor.as_str()], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .optional()?
+            {
+                let logical = u32::try_from(logical_i64).map_err(|_| {
+                    CatalogError::Storage(format!("invalid HLC logical value {logical_i64}"))
+                })?;
+                sparse.actor_watermarks.insert(
+                    actor.clone(),
+                    HlcTimestamp::new(wall_ms, logical, actor.clone()),
+                );
+            }
+        }
+    }
+
+    // Load only touched assets (resolved through aliases).
+    let mut load_asset_ids: HashSet<AssetId> = HashSet::new();
+    for &aid in &raw_assets {
+        load_asset_ids.insert(aid);
+        load_asset_ids.insert(sparse.resolve_alias_id(aid));
+    }
+    for (from_id, to_id) in &promote_pairs {
+        load_asset_ids.insert(*from_id);
+        load_asset_ids.insert(*to_id);
+        load_asset_ids.insert(sparse.resolve_alias_id(*to_id));
+    }
+    {
+        let mut asset_stmt =
+            conn.prepare_cached("SELECT asset_crdt_json FROM assets WHERE asset_id = ?1")?;
+        for aid in &load_asset_ids {
+            if let Some(json) = asset_stmt
+                .query_row([aid.to_hex()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let ac: AssetCrdt = serde_json::from_str(&json)?;
+                sparse.assets.insert(AssetKey(*aid), ac);
+            }
+        }
+    }
+
+    // Load only touched collections and remember pre-op (name, active) + members if metadata might change.
+    let mut pre_col_meta: BTreeMap<CollectionId, (bool, String)> = BTreeMap::new();
+    let mut dirty_member_assets: BTreeSet<AssetKey> = BTreeSet::new();
+    {
+        let mut col_stmt = conn.prepare_cached(
+            "SELECT active, name, collection_crdt_json FROM collections WHERE collection_id = ?1",
+        )?;
+        let mut members_stmt = conn.prepare_cached(
+            "SELECT DISTINCT asset_id FROM collection_items WHERE collection_id = ?1",
+        )?;
+        for cid in &collection_ids {
+            if let Some((active_i64, name, json)) = col_stmt
+                .query_row([cid.as_str()], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()?
+            {
+                let cc: CollectionCrdt = serde_json::from_str(&json)?;
+                pre_col_meta.insert(cid.clone(), (active_i64 != 0, name));
+                if collection_meta_ops.contains(cid) {
+                    for r in members_stmt.query_map([cid.as_str()], |r| r.get::<_, String>(0))? {
+                        dirty_member_assets.insert(AssetKey::from_hex(&r?)?);
+                    }
+                }
+                sparse.collections.insert(cid.clone(), cc);
+            }
+        }
+    }
+
+    // Load only touched link suggestions.
+    {
+        let mut ls_stmt = conn.prepare_cached(
+            "SELECT suggestion_crdt_json FROM link_suggestions WHERE suggestion_id = ?1",
+        )?;
+        for sid in &suggestion_ids {
+            if let Some(json) = ls_stmt
+                .query_row([sid.as_str()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let ls: LinkSuggestionCrdt = serde_json::from_str(&json)?;
+                sparse.link_suggestions.insert(sid.clone(), ls);
+            }
+        }
+    }
+
+    if needs_ext
+        && let Some(raw) = conn
+            .query_row(
+                "SELECT value FROM catalog_meta WHERE key = 'state_ext_v1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        let ext: CatalogStateExt = serde_json::from_str(&raw)?;
+        ext.apply_to(&mut sparse);
+    }
+
+    // Apply all events using the canonical CRDT engine.
+    sparse.apply_events(events)?;
+
+    // Persist dirty metadata / watermarks / aliases / suggestions / collections / assets.
+    for (actor, ts) in &sparse.actor_watermarks {
+        upsert_watermark_tx(conn, actor, ts)?;
+    }
+    if has_promote {
+        for (from_key, reg) in &sparse.aliases {
+            upsert_alias_tx(conn, *from_key, reg)?;
+        }
+    }
+    if needs_ext {
+        let ext = CatalogStateExt::from_state(&sparse);
+        let ext_json = serde_json::to_string(&ext)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('state_ext_v1', ?1)",
+            [ext_json.as_str()],
+        )?;
+    }
+    for (sid, ls_crdt) in &sparse.link_suggestions {
+        upsert_link_suggestion_tx(conn, sid, ls_crdt)?;
+    }
+
+    for (cid, cc) in &sparse.collections {
+        upsert_single_collection_tx(conn, cid, cc)?;
+        let resolved_now = cc.resolve(cid.clone());
+        let (now_active, now_name) = match &resolved_now {
+            Some(c) => (true, c.name.as_str()),
+            None => (false, ""),
+        };
+        let meta_changed = pre_col_meta
+            .get(cid)
+            .is_none_or(|(was_active, was_name)| *was_active != now_active || was_name != now_name);
+        if (meta_changed || has_promote)
+            && let Some(col) = resolved_now
+            && let CollectionKind::Static { items } = col.kind
+        {
+            for vref in items {
+                dirty_member_assets.insert(AssetKey(vref.asset_id));
+            }
+        }
+    }
+    for aid in collection_item_assets {
+        dirty_member_assets.insert(AssetKey(sparse.resolve_alias_id(aid)));
+    }
+
+    // If PromoteAsset removed `from_id` from `sparse.assets`, remove its row/children if any existed.
+    if has_promote {
+        for (from_id, _) in &promote_pairs {
+            let key = AssetKey(*from_id);
+            if !sparse.assets.contains_key(&key) {
+                let aid_hex = from_id.to_hex();
+                if let Some(rid) = conn
+                    .prepare_cached("SELECT rowid FROM assets WHERE asset_id = ?1")?
+                    .query_row([&aid_hex], |r| r.get::<_, i64>(0))
+                    .optional()?
+                {
+                    conn.prepare_cached("DELETE FROM catalog_fts WHERE rowid = ?1")?
+                        .execute([rid])?;
+                }
+                conn.prepare_cached("DELETE FROM locations WHERE asset_id = ?1")?
+                    .execute([&aid_hex])?;
+                conn.prepare_cached("DELETE FROM tags WHERE asset_id = ?1")?
+                    .execute([&aid_hex])?;
+                conn.prepare_cached("DELETE FROM typed_tags WHERE asset_id = ?1")?
+                    .execute([&aid_hex])?;
+                conn.prepare_cached("DELETE FROM variants WHERE asset_id = ?1")?
+                    .execute([&aid_hex])?;
+                conn.prepare_cached("DELETE FROM assets WHERE asset_id = ?1")?
+                    .execute([&aid_hex])?;
+            }
+        }
+    }
+
+    // Refresh any collection-only dirty assets not already loaded into `sparse.assets`.
+    {
+        let mut asset_stmt =
+            conn.prepare_cached("SELECT asset_crdt_json FROM assets WHERE asset_id = ?1")?;
+        for key in dirty_member_assets {
+            if sparse.assets.contains_key(&key) {
+                continue;
+            }
+            if let Some(json) = asset_stmt
+                .query_row([key.as_asset_id().to_hex()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let ac: AssetCrdt = serde_json::from_str(&json)?;
+                sparse.assets.insert(key, ac);
+            }
+        }
+    }
+
+    for (key, ac) in &sparse.assets {
+        let aid_hex = key.as_asset_id().to_hex();
+        let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
+        upsert_single_asset_tx(conn, *key, ac, &cols)?;
+    }
+
+    Ok(())
+}
+
+fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Result<()> {
+    let cur_cat_id: String = conn
+        .query_row(
+            "SELECT value FROM catalog_meta WHERE key = 'catalog_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    if cur_cat_id.is_empty()
+        || (!incoming.catalog_id.is_empty() && incoming.catalog_id < cur_cat_id)
+    {
+        conn.execute(
+            "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('catalog_id', ?1)",
+            [incoming.catalog_id.as_str()],
+        )?;
+    }
+
+    // Merge CatalogStateExt fields.
+    let mut ext_state = CatalogState::new(&incoming.catalog_id)?;
+    if let Some(raw) = conn
+        .query_row(
+            "SELECT value FROM catalog_meta WHERE key = 'state_ext_v1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        let ext: CatalogStateExt = serde_json::from_str(&raw)?;
+        ext.apply_to(&mut ext_state);
+    }
+    for (pid, op) in &incoming.people {
+        match ext_state.people.get_mut(pid) {
+            Some(cur) => cur.merge(op),
+            None => {
+                ext_state.people.insert(pid.clone(), op.clone());
+            }
+        }
+    }
+    for (cid, reg) in &incoming.cluster_bindings {
+        match ext_state.cluster_bindings.get_mut(cid) {
+            Some(cur) => cur.merge(reg.clone()),
+            None => {
+                ext_state.cluster_bindings.insert(cid.clone(), reg.clone());
+            }
+        }
+    }
+    for (cid, reg) in &incoming.cluster_hidden {
+        match ext_state.cluster_hidden.get_mut(cid) {
+            Some(cur) => cur.merge(reg.clone()),
+            None => {
+                ext_state.cluster_hidden.insert(cid.clone(), reg.clone());
+            }
+        }
+    }
+    for (bid, reg) in &incoming.batches {
+        match ext_state.batches.get_mut(bid) {
+            Some(cur) => cur.merge(reg.clone()),
+            None => {
+                ext_state.batches.insert(bid.clone(), reg.clone());
+            }
+        }
+    }
+    for (pk, reg) in &incoming.publish_records {
+        match ext_state.publish_records.get_mut(pk) {
+            Some(cur) => cur.merge(reg.clone()),
+            None => {
+                ext_state.publish_records.insert(pk.clone(), reg.clone());
+            }
+        }
+    }
+    for (pk, reg) in &incoming.publish_retracts {
+        match ext_state.publish_retracts.get_mut(pk) {
+            Some(cur) => cur.merge(reg.clone()),
+            None => {
+                ext_state.publish_retracts.insert(pk.clone(), reg.clone());
+            }
+        }
+    }
+    for (bid, ts) in &incoming.batch_max_ts {
+        match ext_state.batch_max_ts.get_mut(bid) {
+            Some(cur) if ts > cur => *cur = ts.clone(),
+            Some(_) => {}
+            None => {
+                ext_state.batch_max_ts.insert(bid.clone(), ts.clone());
+            }
+        }
+    }
+    let ext_json = serde_json::to_string(&CatalogStateExt::from_state(&ext_state))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('state_ext_v1', ?1)",
+        [ext_json.as_str()],
+    )?;
+
+    for (actor, ts) in &incoming.actor_watermarks {
+        upsert_watermark_tx(conn, actor, ts)?;
+    }
+
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT alias_crdt_json FROM asset_aliases WHERE from_id = ?1")?;
+        for (from_key, other_reg) in &incoming.aliases {
+            let mut merged = other_reg.clone();
+            if let Some(json) = stmt
+                .query_row([from_key.as_asset_id().to_hex()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let mut cur: LwwRegister<AssetAlias> = serde_json::from_str(&json)?;
+                cur.merge(other_reg.clone());
+                merged = cur;
+            }
+            upsert_alias_tx(conn, *from_key, &merged)?;
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT suggestion_crdt_json FROM link_suggestions WHERE suggestion_id = ?1",
+        )?;
+        for (sid, other_ls) in &incoming.link_suggestions {
+            let mut merged = other_ls.clone();
+            if let Some(json) = stmt
+                .query_row([sid.as_str()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let mut cur: LinkSuggestionCrdt = serde_json::from_str(&json)?;
+                cur.merge(other_ls);
+                merged = cur;
+            }
+            upsert_link_suggestion_tx(conn, sid, &merged)?;
+        }
+    }
+
+    let mut dirty_assets: BTreeSet<AssetKey> = incoming.assets.keys().copied().collect();
+    {
+        let mut col_stmt = conn.prepare_cached(
+            "SELECT collection_crdt_json FROM collections WHERE collection_id = ?1",
+        )?;
+        let mut members_stmt = conn.prepare_cached(
+            "SELECT DISTINCT asset_id FROM collection_items WHERE collection_id = ?1",
+        )?;
+        for (cid, other_cc) in &incoming.collections {
+            for r in members_stmt.query_map([cid.as_str()], |r| r.get::<_, String>(0))? {
+                dirty_assets.insert(AssetKey::from_hex(&r?)?);
+            }
+            let mut merged = other_cc.clone();
+            if let Some(json) = col_stmt
+                .query_row([cid.as_str()], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let mut cur: CollectionCrdt = serde_json::from_str(&json)?;
+                cur.merge(other_cc);
+                merged = cur;
+            }
+            upsert_single_collection_tx(conn, cid, &merged)?;
+            if let Some(col) = merged.resolve(cid.clone())
+                && let CollectionKind::Static { items } = col.kind
+            {
+                for vref in items {
+                    dirty_assets.insert(AssetKey(vref.asset_id));
+                }
+            }
+        }
+    }
+
+    {
+        let mut asset_stmt =
+            conn.prepare_cached("SELECT asset_crdt_json FROM assets WHERE asset_id = ?1")?;
+        for key in dirty_assets {
+            let aid_hex = key.as_asset_id().to_hex();
+            let existing: Option<AssetCrdt> = asset_stmt
+                .query_row([&aid_hex], |r| r.get::<_, String>(0))
+                .optional()?
+                .map(|j| serde_json::from_str(&j))
+                .transpose()?;
+            let merged = match (existing, incoming.assets.get(&key)) {
+                (Some(mut cur), Some(inc)) => {
+                    cur.merge(inc);
+                    cur
+                }
+                (Some(cur), None) => cur,
+                (None, Some(inc)) => inc.clone(),
+                (None, None) => continue,
+            };
+            let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
+            upsert_single_asset_tx(conn, key, &merged, &cols)?;
+        }
+    }
+
+    Ok(())
+}
+
 fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('catalog_id', ?1)",
@@ -955,297 +2071,39 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
     conn.execute("DELETE FROM link_suggestions", [])?;
     conn.execute("DELETE FROM actor_watermarks", [])?;
 
-    {
-        let mut alias_stmt = conn.prepare(
-            "INSERT INTO asset_aliases (from_id, to_id, reason, alias_crdt_json) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (from_key, reg) in &state.aliases {
-            let json = serde_json::to_string(reg)?;
-            alias_stmt.execute(params![
-                from_key.as_asset_id().to_hex(),
-                reg.value.to_id.to_hex(),
-                reg.value.reason.as_deref(),
-                json
-            ])?;
-        }
+    for (from_key, reg) in &state.aliases {
+        upsert_alias_tx(conn, *from_key, reg)?;
     }
 
-    {
-        let mut ls_stmt = conn.prepare(
-            "INSERT INTO link_suggestions (suggestion_id, target_asset_id, incoming_asset_id, status, confidence, suggestion_crdt_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        for (sid, ls_crdt) in &state.link_suggestions {
-            let (target_hex, inc_hex, status_str, conf) = if let Some(resolved) = ls_crdt.resolve()
-            {
-                (
-                    resolved.target_asset_id.to_hex(),
-                    resolved.incoming_asset_id.to_hex(),
-                    resolved.status.as_str(),
-                    f64::from(resolved.confidence),
-                )
-            } else {
-                let status_str = ls_crdt
-                    .resolution
-                    .as_ref()
-                    .map_or("pending", |r| r.value.as_str());
-                (String::new(), String::new(), status_str, 0.0)
-            };
-            let json = serde_json::to_string(ls_crdt)?;
-            ls_stmt.execute(params![sid, target_hex, inc_hex, status_str, conf, json])?;
-        }
+    for (sid, ls_crdt) in &state.link_suggestions {
+        upsert_link_suggestion_tx(conn, sid, ls_crdt)?;
     }
 
-    {
-        let mut wm_stmt = conn.prepare(
-            "INSERT INTO actor_watermarks (actor_id, wall_ms, logical) VALUES (?1, ?2, ?3)",
-        )?;
-        for (actor, ts) in &state.actor_watermarks {
-            wm_stmt.execute(params![actor.as_str(), ts.wall_ms, i64::from(ts.logical)])?;
-        }
+    for (actor, ts) in &state.actor_watermarks {
+        upsert_watermark_tx(conn, actor, ts)?;
     }
 
     let mut asset_collections: BTreeMap<AssetKey, BTreeSet<String>> = BTreeMap::new();
-    {
-        let mut col_stmt = conn.prepare(
-            "INSERT INTO collections (collection_id, active, name, parent_id, role, sort_order, kind_json, collection_crdt_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        let mut item_stmt = conn.prepare(
-            "INSERT OR IGNORE INTO collection_items (collection_id, asset_id, variant_id, position) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (cid, cc) in &state.collections {
-            let crdt_json = serde_json::to_string(cc)?;
-            if let Some(col) = cc.resolve(cid.clone()) {
-                let kind_json = serde_json::to_string(&col.kind)?;
-                let role_str = serde_json::to_string(&col.role)?;
-                let role_trimmed = role_str.trim_matches('"');
-                col_stmt.execute(params![
-                    col.id.as_str(),
-                    1i64,
-                    col.name,
-                    col.parent_id.as_ref().map(|p| p.as_str()),
-                    role_trimmed,
-                    col.sort_order,
-                    kind_json,
-                    crdt_json,
-                ])?;
-                if let CollectionKind::Static { items } = &col.kind {
-                    for (pos, vref) in items.iter().enumerate() {
-                        item_stmt.execute(params![
-                            col.id.as_str(),
-                            vref.asset_id.to_hex(),
-                            vref.variant_id.as_str(),
-                            i64::try_from(pos).unwrap_or(i64::MAX),
-                        ])?;
-                        asset_collections
-                            .entry(AssetKey(vref.asset_id))
-                            .or_default()
-                            .insert(col.name.clone());
-                    }
-                }
-            } else {
-                let fallback_name = cc
-                    .name
-                    .as_ref()
-                    .map_or_else(|| cid.to_string(), |r| r.value.clone());
-                col_stmt.execute(params![
-                    cid.as_str(),
-                    0i64,
-                    fallback_name,
-                    Option::<String>::None,
-                    "album",
-                    0i64,
-                    "{\"kind\":\"container\"}",
-                    crdt_json,
-                ])?;
+    for (cid, cc) in &state.collections {
+        upsert_single_collection_tx(conn, cid, cc)?;
+        if let Some(col) = cc.resolve(cid.clone())
+            && let CollectionKind::Static { items } = &col.kind
+        {
+            for vref in items {
+                asset_collections
+                    .entry(AssetKey(vref.asset_id))
+                    .or_default()
+                    .insert(col.name.clone());
             }
         }
     }
 
-    {
-        let mut asset_stmt = conn.prepare(
-            "INSERT INTO assets (asset_id, active, rating, flag, color_label, title, description, camera_make, camera_model, lens, capture_time, filenames_json, tags_json, collections_json, locations_json, asset_crdt_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        )?;
-        let mut loc_stmt = conn.prepare(
-            "INSERT INTO locations (asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        let mut tag_stmt = conn.prepare("INSERT INTO tags (asset_id, tag_path) VALUES (?1, ?2)")?;
-        let mut typed_tag_stmt = conn.prepare(
-            "INSERT INTO typed_tags (asset_id, key, namespace, kind, text_val, num_val, ts_ms, lat, lon, source, confidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        )?;
-        let mut var_stmt = conn.prepare(
-            "INSERT INTO variants (asset_id, variant_id, name, is_master, look_profile_id, variant_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        let mut fts_stmt = conn.prepare(
-            "INSERT INTO catalog_fts (asset_id, asset_hex, filenames, title, description, tags, collections, locations, camera_lens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?;
-
-        for (key, ac) in &state.assets {
-            let aid = key.as_asset_id();
-            let aid_hex = aid.to_hex();
-            let crdt_json = serde_json::to_string(ac)?;
-            if let Some(asset) = ac.resolve(aid) {
-                let mut filenames = BTreeSet::new();
-                let mut locs = Vec::new();
-                for loc in &asset.locations {
-                    let rel = loc.rel_path.as_str();
-                    if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
-                        filenames.insert(fname.to_owned());
-                    }
-                    filenames.insert(rel.to_owned());
-                    locs.push(format!(
-                        "{}/{}",
-                        loc.endpoint_uri.as_str().trim_end_matches('/'),
-                        rel
-                    ));
-                    loc_stmt.execute(params![
-                        aid_hex,
-                        loc.endpoint_uri.as_str(),
-                        rel,
-                        i64::from(loc.present),
-                        loc.byte_len.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
-                        loc.mtime_ns,
-                        loc.sidecar_path.as_ref().map(|p| p.as_str()),
-                        loc.sidecar_blake3.map(|h| h.to_hex()),
-                    ])?;
-                }
-                let filename_vec: Vec<String> = filenames.into_iter().collect();
-                let tag_vec: Vec<String> = asset
-                    .metadata
-                    .tags
-                    .iter()
-                    .map(|t| t.as_str().to_owned())
-                    .collect();
-                for tag in &tag_vec {
-                    tag_stmt.execute(params![aid_hex, tag])?;
-                }
-                let projected = project_asset_typed_tags(&asset);
-                let mut fts_extra_tags = Vec::new();
-                for pt in &projected {
-                    let key_str = pt.key.canonical_key();
-                    let kind_str = pt.value.kind().as_str();
-                    let (text_val, num_val, ts_ms, lat, lon) = match &pt.value {
-                        TagValue::Keyword { value } => {
-                            if pt.source.is_active()
-                                && matches!(
-                                    pt.key.namespace(),
-                                    "kw" | "person" | "geo" | "semantic"
-                                )
-                            {
-                                fts_extra_tags.push(value.replace('|', " "));
-                            }
-                            (Some(value.as_str()), None, None, None, None)
-                        }
-                        TagValue::Number { value, .. } => (None, Some(*value), None, None, None),
-                        TagValue::Timestamp { utc_ms, .. } => {
-                            (None, None, Some(*utc_ms), None, None)
-                        }
-                        TagValue::Geo { lat, lon, .. } => {
-                            (None, None, None, Some(*lat), Some(*lon))
-                        }
-                    };
-                    typed_tag_stmt.execute(params![
-                        aid_hex,
-                        key_str,
-                        pt.key.namespace(),
-                        kind_str,
-                        text_val,
-                        num_val,
-                        ts_ms,
-                        lat,
-                        lon,
-                        pt.source.as_str(),
-                        pt.confidence.map(f64::from),
-                    ])?;
-                }
-                for var in asset.variants.values() {
-                    let v_json = serde_json::to_string(var)?;
-                    var_stmt.execute(params![
-                        aid_hex,
-                        var.id.as_str(),
-                        var.name,
-                        i64::from(var.is_master),
-                        var.look_profile_id,
-                        v_json,
-                    ])?;
-                }
-                let col_vec: Vec<String> = asset_collections
-                    .get(&AssetKey(aid))
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
-
-                let filenames_json = serde_json::to_string(&filename_vec)?;
-                let tags_json = serde_json::to_string(&tag_vec)?;
-                let collections_json = serde_json::to_string(&col_vec)?;
-                let locations_json = serde_json::to_string(&locs)?;
-
-                asset_stmt.execute(params![
-                    aid_hex,
-                    1i64,
-                    i64::from(asset.metadata.rating.as_i8()),
-                    asset.metadata.flag.as_str(),
-                    asset.metadata.color_label.as_ref().map(|c| c.as_str()),
-                    asset.metadata.title,
-                    asset.metadata.description,
-                    asset.metadata.camera_make,
-                    asset.metadata.camera_model,
-                    asset.metadata.lens,
-                    asset.metadata.capture_time,
-                    filenames_json,
-                    tags_json,
-                    collections_json,
-                    locations_json,
-                    crdt_json,
-                ])?;
-
-                let fts_filenames = filename_vec.join(" ");
-                let mut fts_tag_parts: Vec<String> =
-                    tag_vec.iter().map(|t| t.replace('|', " ")).collect();
-                fts_tag_parts.extend(fts_extra_tags);
-                let fts_tags = fts_tag_parts.join(" ");
-                let fts_cols = col_vec.join(" ");
-                let fts_locs = locs.join(" ");
-                let fts_cam = [
-                    asset.metadata.camera_make.as_deref(),
-                    asset.metadata.camera_model.as_deref(),
-                    asset.metadata.lens.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" ");
-
-                fts_stmt.execute(params![
-                    aid_hex,
-                    aid_hex,
-                    fts_filenames,
-                    asset.metadata.title.as_deref().unwrap_or(""),
-                    asset.metadata.description.as_deref().unwrap_or(""),
-                    fts_tags,
-                    fts_cols,
-                    fts_locs,
-                    fts_cam,
-                ])?;
-            } else {
-                asset_stmt.execute(params![
-                    aid_hex,
-                    0i64,
-                    0i64,
-                    "none",
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    Option::<String>::None,
-                    "[]",
-                    "[]",
-                    "[]",
-                    "[]",
-                    crdt_json,
-                ])?;
-            }
-        }
+    for (key, ac) in &state.assets {
+        let col_vec: Vec<String> = asset_collections
+            .get(key)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        upsert_single_asset_tx(conn, *key, ac, &col_vec)?;
     }
 
     Ok(())
@@ -2129,812 +2987,4 @@ pub fn search_catalog_state_with_predicate(
         .map(|m| build_state_hit(&m.asset, m.cols))
         .collect();
     Ok(hits)
-}
-
-/// Explicit online vs. offline field checkout mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckoutMode {
-    /// Connected to a remote hub (`file://` SQLite or `mudroom-io` endpoint).
-    Online,
-    /// Disconnected field checkout queuing changes into `events/<actor>.ndjson`.
-    Offline,
-}
-
-impl CheckoutMode {
-    /// Canonical lowercase mode string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Online => "online",
-            Self::Offline => "offline",
-        }
-    }
-}
-
-/// Persisted checkout metadata (`manifest.json`) inside a `.mudroom/catalog/` directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogCheckoutManifest {
-    /// Manifest schema version (`1`).
-    pub schema_version: u32,
-    /// Logical catalog ID.
-    pub catalog_id: String,
-    /// Explicit online or offline mode.
-    pub mode: CheckoutMode,
-    /// Redacted hub URI (credentials are never persisted on disk).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hub_uri: Option<String>,
-    /// Actor ID for this device/checkout.
-    pub actor_id: ActorId,
-    /// Highest HLC timestamp per actor confirmed synced with the hub.
-    #[serde(default)]
-    pub last_synced_watermarks: BTreeMap<ActorId, HlcTimestamp>,
-}
-
-/// Summary status returned for a [`CatalogCheckout`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogCheckoutStatus {
-    /// Logical catalog ID.
-    pub catalog_id: String,
-    /// Online or offline mode.
-    pub mode: CheckoutMode,
-    /// Actor ID of this checkout.
-    pub actor_id: ActorId,
-    /// Redacted hub URI if bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hub_uri: Option<String>,
-    /// Number of un-synced local events in `events/<actor>.ndjson`.
-    pub pending_local_events: usize,
-    /// Total events stored across local `events/*.ndjson` shards.
-    pub total_events: usize,
-    /// Active materialized asset count.
-    pub assets: usize,
-    /// Active materialized collection count.
-    pub collections: usize,
-    /// Disposable SQLite cache file path.
-    pub cache_db_path: PathBuf,
-    /// Whether the SQLite cache file currently exists on disk.
-    pub cache_present: bool,
-}
-
-/// Local field/desktop catalog checkout managing `events/<actor>.ndjson`, `snapshot.mudroom.cat.json`,
-/// `manifest.json`, and the disposable SQLite `WAL + FTS5` query cache.
-#[derive(Debug, Clone)]
-pub struct CatalogCheckout {
-    root_dir: PathBuf,
-    cache_db_path: PathBuf,
-    manifest: CatalogCheckoutManifest,
-}
-
-/// Parameters for initializing a [`CatalogCheckout`] directory.
-#[derive(Debug, Clone)]
-pub struct CheckoutInitOptions {
-    /// Optional explicit path for the disposable SQLite `WAL + FTS5` cache file.
-    pub cache_db_path: Option<PathBuf>,
-    /// Logical catalog ID.
-    pub catalog_id: String,
-    /// Actor ID for this device/checkout.
-    pub actor_id: ActorId,
-    /// Online vs. offline mode.
-    pub mode: CheckoutMode,
-    /// Optional remote hub URI (redacted before persisting).
-    pub hub_uri: Option<String>,
-    /// True when initial state/events came directly from a hub (marks initial watermarks synced).
-    pub seeded_from_hub: bool,
-    /// Overwrite an existing checkout manifest and clear stale event shards.
-    pub force: bool,
-}
-
-impl CatalogCheckout {
-    /// Initializes a new checkout directory with `manifest.json`, `snapshot.mudroom.cat.json`,
-    /// `events/*.ndjson` shards, and a populated disposable SQLite `WAL + FTS5` cache.
-    pub fn init(
-        root_dir: impl AsRef<Path>,
-        opts: CheckoutInitOptions,
-        initial_state: &CatalogState,
-        initial_events: &[CatalogEvent],
-    ) -> Result<Self> {
-        let root = root_dir.as_ref().to_path_buf();
-        let manifest_path = root.join(CATALOG_MANIFEST_NAME);
-        if manifest_path.exists() && !opts.force {
-            return Err(CatalogError::Conflict(format!(
-                "refusing to overwrite existing checkout '{}' (pass --force to replace)",
-                root.display()
-            )));
-        }
-        let events_dir = root.join(CATALOG_EVENTS_DIR);
-        if opts.force && events_dir.is_dir() {
-            for entry in fs::read_dir(&events_dir)? {
-                let entry = entry?;
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("ndjson") {
-                    fs::remove_file(&p)?;
-                }
-            }
-        }
-        fs::create_dir_all(&events_dir)?;
-        let cache_db_path = opts
-            .cache_db_path
-            .unwrap_or_else(|| root.join(CATALOG_CACHE_DB_NAME));
-
-        let mut state = initial_state.clone();
-        if state.catalog_id.is_empty() {
-            state.catalog_id = opts.catalog_id.clone();
-        }
-        state.apply_events(initial_events)?;
-        state.validate()?;
-
-        let last_synced_watermarks = if opts.seeded_from_hub {
-            state.actor_watermarks.clone()
-        } else {
-            BTreeMap::new()
-        };
-
-        let manifest = CatalogCheckoutManifest {
-            schema_version: CANONICAL_SCHEMA_VERSION,
-            catalog_id: state.catalog_id.clone(),
-            mode: opts.mode,
-            hub_uri: opts.hub_uri.as_deref().map(redact_uri_credentials),
-            actor_id: opts.actor_id,
-            last_synced_watermarks,
-        };
-
-        let mut checkout = Self {
-            root_dir: root,
-            cache_db_path,
-            manifest,
-        };
-        checkout.write_manifest()?;
-        checkout.write_snapshot(&state)?;
-        checkout.write_event_shards(initial_events)?;
-        let store = SqliteCatalogStore::open(&checkout.cache_db_path)?;
-        store.rebuild_from_state_and_events(&state, initial_events)?;
-        Ok(checkout)
-    }
-
-    /// Opens an existing checkout directory from `manifest.json`.
-    pub fn open(root_dir: impl AsRef<Path>, cache_db_override: Option<PathBuf>) -> Result<Self> {
-        let root = root_dir.as_ref().to_path_buf();
-        let manifest_path = root.join(CATALOG_MANIFEST_NAME);
-        if !manifest_path.is_file() {
-            return Err(CatalogError::NotFound(format!(
-                "missing checkout manifest '{}'",
-                manifest_path.display()
-            )));
-        }
-        let raw = read_limited_string(&manifest_path, "checkout manifest", 4 * 1024 * 1024)?;
-        let manifest: CatalogCheckoutManifest = serde_json::from_str(&raw)?;
-        if manifest.schema_version != CANONICAL_SCHEMA_VERSION {
-            return Err(CatalogError::UnsupportedSchemaVersion(
-                manifest.schema_version,
-            ));
-        }
-        let cache_db_path = cache_db_override.unwrap_or_else(|| root.join(CATALOG_CACHE_DB_NAME));
-        Ok(Self {
-            root_dir: root,
-            cache_db_path,
-            manifest,
-        })
-    }
-
-    /// Checkout root directory.
-    pub fn root_dir(&self) -> &Path {
-        &self.root_dir
-    }
-
-    /// Path to the disposable SQLite `WAL + FTS5` cache.
-    pub fn cache_db_path(&self) -> &Path {
-        &self.cache_db_path
-    }
-
-    /// Parsed checkout manifest.
-    pub fn manifest(&self) -> &CatalogCheckoutManifest {
-        &self.manifest
-    }
-
-    /// Path to the `events/` shard directory.
-    pub fn events_dir(&self) -> PathBuf {
-        self.root_dir.join(CATALOG_EVENTS_DIR)
-    }
-
-    /// Path to `snapshot.mudroom.cat.json`.
-    pub fn snapshot_path(&self) -> PathBuf {
-        self.root_dir.join(CATALOG_SNAPSHOT_NAME)
-    }
-
-    fn write_manifest(&mut self) -> Result<()> {
-        if let Some(ref uri) = self.manifest.hub_uri {
-            self.manifest.hub_uri = Some(redact_uri_credentials(uri));
-        }
-        let json = serde_json::to_string_pretty(&self.manifest)?;
-        write_atomic(&self.root_dir.join(CATALOG_MANIFEST_NAME), json.as_bytes())
-    }
-
-    fn write_snapshot(&self, state: &CatalogState) -> Result<()> {
-        let snap = CanonicalCatalogSnapshot::new(state.clone(), None)?;
-        snap.write_to_file(&self.snapshot_path())
-    }
-
-    fn write_event_shards(&self, events: &[CatalogEvent]) -> Result<()> {
-        let events_dir = self.events_dir();
-        fs::create_dir_all(&events_dir)?;
-        let mut by_actor: BTreeMap<ActorId, Vec<CatalogEvent>> = BTreeMap::new();
-        for ev in events {
-            by_actor
-                .entry(ev.ts.actor_id.clone())
-                .or_default()
-                .push(ev.clone());
-        }
-        for (actor, mut list) in by_actor {
-            list.sort_by(|a, b| a.ts.cmp(&b.ts));
-            list.dedup_by(|a, b| a.ts == b.ts);
-            write_actor_shard(&events_dir, &actor, &list)?;
-        }
-        Ok(())
-    }
-
-    /// Appends a single validated event to `events/<actor>.ndjson` and the local SQLite cache.
-    pub fn record_local_event(&self, event: &CatalogEvent) -> Result<()> {
-        self.record_local_events(std::slice::from_ref(event))
-    }
-
-    /// Appends a batch of local events to the actor's NDJSON shard and updates the SQLite cache.
-    pub fn record_local_events(&self, events: &[CatalogEvent]) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        for event in events {
-            event.validate()?;
-        }
-        for event in events {
-            let _ = append_actor_event_ndjson(&self.events_dir(), event)?;
-        }
-        let cache = self.open_or_rebuild_cache()?;
-        let _ = cache.append_events(events)?;
-        Ok(())
-    }
-
-    /// Counts local events across `events/*.ndjson` that have not yet been synced to the hub.
-    pub fn pending_local_events(&self) -> Result<usize> {
-        let events = read_actor_shards(&self.events_dir())?;
-        Ok(events
-            .iter()
-            .filter(|ev| is_event_newer_than(&ev.ts, &self.manifest.last_synced_watermarks))
-            .count())
-    }
-
-    /// Reconstructs the canonical [`CatalogState`] and event list from `snapshot.mudroom.cat.json` + `events/*.ndjson`.
-    pub fn load_canonical_state(&self) -> Result<(CatalogState, Vec<CatalogEvent>)> {
-        let snap_path = self.snapshot_path();
-        let mut state = if snap_path.is_file() {
-            CanonicalCatalogSnapshot::read_from_file(&snap_path)?.state
-        } else {
-            CatalogState::new(&self.manifest.catalog_id)?
-        };
-        let mut events = read_actor_shards(&self.events_dir())?;
-        events.sort_by(|a, b| a.ts.cmp(&b.ts));
-        state.apply_events(&events)?;
-        Ok((state, events))
-    }
-
-    /// Reads all HLC-sorted events from `events/*.ndjson`.
-    pub fn load_all_events(&self) -> Result<Vec<CatalogEvent>> {
-        let mut events = read_actor_shards(&self.events_dir())?;
-        events.sort_by(|a, b| a.ts.cmp(&b.ts));
-        Ok(events)
-    }
-
-    /// Computes deduplicated hierarchical tag-tree rollup counts for this checkout.
-    pub fn tag_tree_rollups(&self) -> Result<Vec<TagTreeNode>> {
-        let (state, _) = self.load_canonical_state()?;
-        Ok(state.tag_tree_rollups())
-    }
-
-    /// Atomically renames a tag (and its subtree + matching Smart Collections) and persists events.
-    pub fn rename_tag(
-        &self,
-        now_ms: i64,
-        source: &TagPath,
-        new_leaf: &str,
-        on_collision: TagCollisionPolicy,
-    ) -> Result<Vec<CatalogEvent>> {
-        let (mut state, _) = self.load_canonical_state()?;
-        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
-        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
-            clock.receive(now_ms, wm);
-        }
-        let events = state.rename_tag(&mut clock, now_ms, source, new_leaf, on_collision)?;
-        self.record_local_events(&events)?;
-        Ok(events)
-    }
-
-    /// Atomically reparents a tag subtree under `new_parent` (rejecting cycles) and persists events.
-    pub fn reparent_tag(
-        &self,
-        now_ms: i64,
-        source: &TagPath,
-        new_parent: Option<&TagPath>,
-        on_collision: TagCollisionPolicy,
-    ) -> Result<Vec<CatalogEvent>> {
-        let (mut state, _) = self.load_canonical_state()?;
-        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
-        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
-            clock.receive(now_ms, wm);
-        }
-        let events = state.reparent_tag(&mut clock, now_ms, source, new_parent, on_collision)?;
-        self.record_local_events(&events)?;
-        Ok(events)
-    }
-
-    /// Atomically merges `source` into `target` and persists events.
-    pub fn merge_tags(
-        &self,
-        now_ms: i64,
-        source: &TagPath,
-        target: &TagPath,
-        include_subtree: bool,
-    ) -> Result<Vec<CatalogEvent>> {
-        let (mut state, _) = self.load_canonical_state()?;
-        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
-        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
-            clock.receive(now_ms, wm);
-        }
-        let events = state.merge_tags(&mut clock, now_ms, source, target, include_subtree)?;
-        self.record_local_events(&events)?;
-        Ok(events)
-    }
-
-    /// Atomically deletes a tag node (`ReparentChildren` or `DeleteSubtree`) and persists events.
-    pub fn delete_tag(
-        &self,
-        now_ms: i64,
-        target: &TagPath,
-        mode: DeleteTagMode,
-    ) -> Result<Vec<CatalogEvent>> {
-        let (mut state, _) = self.load_canonical_state()?;
-        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
-        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
-            clock.receive(now_ms, wm);
-        }
-        let events = state.delete_tag(&mut clock, now_ms, target, mode)?;
-        self.record_local_events(&events)?;
-        Ok(events)
-    }
-
-    /// Opens the local SQLite `WAL + FTS5` cache, transparently rebuilding it if deleted or stale.
-    pub fn open_or_rebuild_cache(&self) -> Result<SqliteCatalogStore> {
-        if self.cache_db_path.is_file()
-            && let Ok(store) = SqliteCatalogStore::open(&self.cache_db_path)
-        {
-            return Ok(store);
-        }
-        self.rebuild_cache()
-    }
-
-    /// Forces a full rebuild of the disposable SQLite `WAL + FTS5` cache from `snapshot` + `events/*.ndjson`.
-    pub fn rebuild_cache(&self) -> Result<SqliteCatalogStore> {
-        let (state, events) = self.load_canonical_state()?;
-        let store = match SqliteCatalogStore::open(&self.cache_db_path) {
-            Ok(s) => s,
-            Err(_) => {
-                for suffix in ["", "-wal", "-shm"] {
-                    let p = PathBuf::from(format!("{}{suffix}", self.cache_db_path.display()));
-                    if p.exists() {
-                        let _ = fs::remove_file(&p);
-                    }
-                }
-                SqliteCatalogStore::open(&self.cache_db_path)?
-            }
-        };
-        store.rebuild_from_state_and_events(&state, &events)?;
-        Ok(store)
-    }
-
-    /// Records pushed/pulled events after a successful sync and advances `last_synced_watermarks`
-    /// only for events confirmed exchanged with the hub.
-    pub fn record_synced(
-        &mut self,
-        pushed_events: &[CatalogEvent],
-        pulled_events: &[CatalogEvent],
-        remote_watermarks: &BTreeMap<ActorId, HlcTimestamp>,
-    ) -> Result<()> {
-        let (mut state, mut all_events) = self.load_canonical_state()?;
-        all_events.extend_from_slice(pulled_events);
-        all_events.sort_by(|a, b| a.ts.cmp(&b.ts));
-        all_events.dedup_by(|a, b| a.ts == b.ts);
-        state.apply_events(&all_events)?;
-
-        self.write_event_shards(&all_events)?;
-        self.write_snapshot(&state)?;
-
-        let mut bump_watermark =
-            |ts: &HlcTimestamp| match self.manifest.last_synced_watermarks.get_mut(&ts.actor_id) {
-                Some(cur) if ts > cur => *cur = ts.clone(),
-                Some(_) => {}
-                None => {
-                    self.manifest
-                        .last_synced_watermarks
-                        .insert(ts.actor_id.clone(), ts.clone());
-                }
-            };
-        for ev in pushed_events {
-            bump_watermark(&ev.ts);
-        }
-        for ev in pulled_events {
-            bump_watermark(&ev.ts);
-        }
-        for ts in remote_watermarks.values() {
-            bump_watermark(ts);
-        }
-        self.write_manifest()?;
-
-        let cache = SqliteCatalogStore::open(&self.cache_db_path)?;
-        cache.rebuild_from_state_and_events(&state, &all_events)?;
-        Ok(())
-    }
-
-    /// Returns a structured status summary for this checkout.
-    pub fn status(&self) -> Result<CatalogCheckoutStatus> {
-        let (state, events) = self.load_canonical_state()?;
-        let pending_local_events = events
-            .iter()
-            .filter(|ev| is_event_newer_than(&ev.ts, &self.manifest.last_synced_watermarks))
-            .count();
-        Ok(CatalogCheckoutStatus {
-            catalog_id: self.manifest.catalog_id.clone(),
-            mode: self.manifest.mode,
-            actor_id: self.manifest.actor_id.clone(),
-            hub_uri: self.manifest.hub_uri.clone(),
-            pending_local_events,
-            total_events: events.len(),
-            assets: state.active_assets().len(),
-            collections: state.active_collections().len(),
-            cache_db_path: self.cache_db_path.clone(),
-            cache_present: self.cache_db_path.is_file(),
-        })
-    }
-}
-
-/// Remote `.mudroom/catalog/` hub backed by any `mudroom-io` endpoint (`file://`, `smb://`,
-/// `s3://`, `gs://`, `az://`, `sftp://`, `http(s)://`).
-#[derive(Clone)]
-pub struct TransportCatalogStore {
-    uri: EndpointUri,
-    catalog_id: String,
-    source: Arc<dyn SourceEndpoint>,
-    dest: Arc<dyn DestEndpoint>,
-}
-
-impl std::fmt::Debug for TransportCatalogStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TransportCatalogStore")
-            .field("uri", &redact_uri_credentials(self.uri.as_str()))
-            .field("catalog_id", &self.catalog_id)
-            .finish()
-    }
-}
-
-impl TransportCatalogStore {
-    /// Opens a transport-backed catalog hub at `uri` using default `HttpConfig`/`CloudConfig`/`NasConfig`.
-    pub fn open(uri: &EndpointUri, catalog_id: impl Into<String>) -> Result<Self> {
-        Self::open_with(
-            uri,
-            catalog_id,
-            &HttpConfig::default(),
-            &CloudConfig::default(),
-            &NasConfig::default(),
-        )
-    }
-
-    /// Opens a transport-backed catalog hub at `uri` with explicit transport configs.
-    pub fn open_with(
-        uri: &EndpointUri,
-        catalog_id: impl Into<String>,
-        http: &HttpConfig,
-        cloud: &CloudConfig,
-        nas: &NasConfig,
-    ) -> Result<Self> {
-        let catalog_id = catalog_id.into();
-        if catalog_id.trim().is_empty() || catalog_id.chars().any(char::is_control) {
-            return Err(CatalogError::invalid_field(
-                "catalog_id",
-                "must be non-empty without control characters",
-            ));
-        }
-        let source = open_source_with(uri, http, cloud, nas)?;
-        let dest = open_dest_with(uri, http, cloud, nas)?;
-        Ok(Self {
-            uri: uri.clone(),
-            catalog_id,
-            source,
-            dest,
-        })
-    }
-
-    /// Endpoint URI for this hub.
-    pub fn uri(&self) -> &EndpointUri {
-        &self.uri
-    }
-
-    fn list_entries_allow_empty(&self) -> Result<Vec<String>> {
-        match self.source.list(None) {
-            Ok(ListingResult::Entries { entries, .. }) => {
-                Ok(entries.into_iter().map(|e| e.key).collect())
-            }
-            Ok(ListingResult::NotModified) => Ok(Vec::new()),
-            Err(TransferError::NotFound(_)) => Ok(Vec::new()),
-            Err(e) => Err(CatalogError::from(e)),
-        }
-    }
-
-    fn read_limited_from_endpoint(
-        &self,
-        key: &RelPath,
-        kind: &str,
-        max_bytes: usize,
-    ) -> Result<Option<String>> {
-        let mut opened = match self.source.open_stream(key) {
-            Ok(s) => s,
-            Err(TransferError::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(CatalogError::from(e)),
-        };
-        let mut buf = Vec::new();
-        let limit = u64::try_from(max_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        opened.reader.by_ref().take(limit).read_to_end(&mut buf)?;
-        if buf.len() > max_bytes {
-            return Err(CatalogError::PayloadTooLarge {
-                kind: kind.to_owned(),
-                bytes: buf.len(),
-                max_bytes,
-            });
-        }
-        let s = String::from_utf8(buf)
-            .map_err(|e| CatalogError::Io(format!("invalid UTF-8 in {kind} '{key}': {e}")))?;
-        Ok(Some(s))
-    }
-
-    fn write_bytes_to_endpoint(&self, key: &RelPath, bytes: &[u8]) -> Result<()> {
-        let mut sink = self.dest.open_staged(key)?;
-        sink.write_chunk(bytes)
-            .map_err(|e| CatalogError::Io(format!("write staged '{key}': {e}")))?;
-        sink.finish()
-            .map_err(|e| CatalogError::Io(format!("finish staged '{key}': {e}")))?;
-        let hash = mudroom_core::AssetId(blake3::hash(bytes));
-        let _ = sink.commit(
-            key,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            hash,
-            CollisionPolicy::Overwrite,
-        )?;
-        Ok(())
-    }
-
-    fn read_all_events(&self) -> Result<Vec<CatalogEvent>> {
-        let mut keys = self.list_entries_allow_empty()?;
-        keys.sort();
-        let prefix = format!("{CATALOG_EVENTS_DIR}/");
-        let mut all = Vec::new();
-        for key_str in keys {
-            if !key_str.starts_with(&prefix) || !key_str.ends_with(".ndjson") {
-                continue;
-            }
-            let rel = RelPath::parse(&key_str)?;
-            if let Some(raw) =
-                self.read_limited_from_endpoint(&rel, "NDJSON", DEFAULT_MAX_NDJSON_BYTES)?
-            {
-                let mut evs = decode_events_ndjson(&raw)?;
-                all.append(&mut evs);
-            }
-        }
-        all.sort_by(|a, b| a.ts.cmp(&b.ts));
-        all.dedup_by(|a, b| a.ts == b.ts);
-        Ok(all)
-    }
-}
-
-impl CatalogStore for TransportCatalogStore {
-    fn catalog_id(&self) -> Result<String> {
-        let snap_key = RelPath::parse(CATALOG_SNAPSHOT_NAME)?;
-        if let Some(raw) = self.read_limited_from_endpoint(
-            &snap_key,
-            "canonical catalog",
-            DEFAULT_MAX_SNAPSHOT_BYTES,
-        )? {
-            let snap = CanonicalCatalogSnapshot::from_json(&raw)?;
-            return Ok(snap.state.catalog_id);
-        }
-        Ok(self.catalog_id.clone())
-    }
-
-    fn append_events(&self, events: &[CatalogEvent]) -> Result<usize> {
-        for ev in events {
-            ev.validate()?;
-        }
-        if events.is_empty() {
-            return Ok(0);
-        }
-
-        let mut by_actor: BTreeMap<ActorId, Vec<CatalogEvent>> = BTreeMap::new();
-        for ev in events {
-            by_actor
-                .entry(ev.ts.actor_id.clone())
-                .or_default()
-                .push(ev.clone());
-        }
-
-        let mut newly_added = 0usize;
-        for (actor, incoming) in by_actor {
-            let key = RelPath::parse(&format!("{CATALOG_EVENTS_DIR}/{actor}.ndjson"))?;
-            let mut existing =
-                match self.read_limited_from_endpoint(&key, "NDJSON", DEFAULT_MAX_NDJSON_BYTES)? {
-                    Some(raw) => decode_events_ndjson(&raw)?,
-                    None => Vec::new(),
-                };
-            let mut existing_by_ts: BTreeMap<HlcTimestamp, CatalogEvent> =
-                existing.iter().map(|e| (e.ts.clone(), e.clone())).collect();
-            for ev in incoming {
-                if let Some(prev) = existing_by_ts.get(&ev.ts) {
-                    if prev != &ev {
-                        return Err(CatalogError::Conflict(format!(
-                            "conflicting catalog event at HLC {:?}",
-                            ev.ts
-                        )));
-                    }
-                } else {
-                    newly_added += 1;
-                    existing_by_ts.insert(ev.ts.clone(), ev.clone());
-                    existing.push(ev);
-                }
-            }
-            existing.sort_by(|a, b| a.ts.cmp(&b.ts));
-            existing.dedup_by(|a, b| a.ts == b.ts);
-            let encoded = encode_events_ndjson(&existing)?;
-            self.write_bytes_to_endpoint(&key, encoded.as_bytes())?;
-        }
-
-        let mut state = self.load_state()?;
-        state.apply_events(events)?;
-        let snap = CanonicalCatalogSnapshot::new(state, None)?;
-        let snap_key = RelPath::parse(CATALOG_SNAPSHOT_NAME)?;
-        self.write_bytes_to_endpoint(&snap_key, snap.to_json_pretty()?.as_bytes())?;
-
-        Ok(newly_added)
-    }
-
-    fn pull_events_since(
-        &self,
-        since_by_actor: &BTreeMap<ActorId, HlcTimestamp>,
-    ) -> Result<Vec<CatalogEvent>> {
-        let all = self.read_all_events()?;
-        Ok(all
-            .into_iter()
-            .filter(|ev| is_event_newer_than(&ev.ts, since_by_actor))
-            .collect())
-    }
-
-    fn load_state(&self) -> Result<CatalogState> {
-        let snap_key = RelPath::parse(CATALOG_SNAPSHOT_NAME)?;
-        let mut state = if let Some(raw) = self.read_limited_from_endpoint(
-            &snap_key,
-            "canonical catalog",
-            DEFAULT_MAX_SNAPSHOT_BYTES,
-        )? {
-            CanonicalCatalogSnapshot::from_json(&raw)?.state
-        } else {
-            CatalogState::new(&self.catalog_id)?
-        };
-        let events = self.read_all_events()?;
-        state.apply_events(&events)?;
-        Ok(state)
-    }
-
-    fn search_with_query(&self, query: &CatalogSearchQuery) -> Result<Vec<CatalogSearchHit>> {
-        let state = self.load_state()?;
-        search_catalog_state(&state, query)
-    }
-
-    fn search_with_predicate(
-        &self,
-        query: &CatalogPredicateQuery,
-    ) -> Result<Vec<CatalogSearchHit>> {
-        let state = self.load_state()?;
-        search_catalog_state_with_predicate(&state, query)
-    }
-}
-
-/// Summary report emitted by bidirectional HLC/CRDT [`sync`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogSyncReport {
-    /// Logical catalog ID.
-    pub catalog_id: String,
-    /// Number of new events pushed from local store to remote hub.
-    pub pushed_events: usize,
-    /// Number of new events pulled from remote hub to local store.
-    pub pulled_events: usize,
-    /// Active assets on local store after sync.
-    pub local_assets: usize,
-    /// Active assets on remote store after sync.
-    pub remote_assets: usize,
-    /// Active collections on local store after sync.
-    pub local_collections: usize,
-    /// Active collections on remote store after sync.
-    pub remote_collections: usize,
-    /// True when local and remote materialized states converged cleanly.
-    pub converged: bool,
-}
-
-/// Detailed result emitted by [`sync_with_events`], avoiding post-sync re-reads.
-#[derive(Debug, Clone)]
-pub struct CatalogSyncDetail {
-    /// Summary sync report.
-    pub report: CatalogSyncReport,
-    /// Events pushed from local store to remote hub.
-    pub pushed_events: Vec<CatalogEvent>,
-    /// Events pulled from remote hub to local store.
-    pub pulled_events: Vec<CatalogEvent>,
-    /// Remote actor watermarks observed before sync.
-    pub remote_watermarks: BTreeMap<ActorId, HlcTimestamp>,
-}
-
-/// Performs idempotent, bidirectional HLC/CRDT event synchronization between `local_store`
-/// and `remote_store` (`mudroom-io` hub or SQLite store).
-pub fn sync(
-    local_store: &dyn CatalogStore,
-    remote_store: &dyn CatalogStore,
-) -> Result<CatalogSyncReport> {
-    Ok(sync_with_events(local_store, remote_store)?.report)
-}
-
-/// Performs bidirectional HLC/CRDT event synchronization and returns the exact pushed/pulled
-/// event batches plus remote watermarks so callers can advance watermarks without a TOCTOU re-read.
-pub fn sync_with_events(
-    local_store: &dyn CatalogStore,
-    remote_store: &dyn CatalogStore,
-) -> Result<CatalogSyncDetail> {
-    let local_before = local_store.load_state()?;
-    let remote_before = remote_store.load_state()?;
-
-    let to_push = local_store.pull_events_since(&remote_before.actor_watermarks)?;
-    let to_pull = remote_store.pull_events_since(&local_before.actor_watermarks)?;
-
-    let pushed_events = if to_push.is_empty() {
-        0
-    } else {
-        remote_store.append_events(&to_push)?
-    };
-    let pulled_events = if to_pull.is_empty() {
-        0
-    } else {
-        local_store.append_events(&to_pull)?
-    };
-
-    let local_after = local_store.load_state()?;
-    let remote_after = remote_store.load_state()?;
-    let converged = local_after.active_assets() == remote_after.active_assets()
-        && local_after.active_collections() == remote_after.active_collections()
-        && local_after.aliases == remote_after.aliases
-        && local_after.link_suggestions == remote_after.link_suggestions;
-
-    let catalog_id = if !remote_after.catalog_id.is_empty() {
-        remote_after.catalog_id.clone()
-    } else {
-        local_after.catalog_id.clone()
-    };
-
-    Ok(CatalogSyncDetail {
-        report: CatalogSyncReport {
-            catalog_id,
-            pushed_events,
-            pulled_events,
-            local_assets: local_after.active_assets().len(),
-            remote_assets: remote_after.active_assets().len(),
-            local_collections: local_after.active_collections().len(),
-            remote_collections: remote_after.active_collections().len(),
-            converged,
-        },
-        pushed_events: to_push,
-        pulled_events: to_pull,
-        remote_watermarks: remote_before.actor_watermarks,
-    })
 }

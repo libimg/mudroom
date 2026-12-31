@@ -9,8 +9,8 @@ use libimg_core::{
     SampleType,
 };
 use mudroom_catalog::{
-    ActorId, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState, CheckoutInitOptions,
-    CheckoutMode, HlcClock, LocationBinding, LocationRole,
+    ActorId, CatalogEvent, CatalogOp, CatalogState, HlcClock, LibraryInitOptions, LibraryStore,
+    LocationBinding, LocationRole,
 };
 use mudroom_core::{AssetId, EndpointUri, RelPath};
 use mudroom_ui_core::{
@@ -472,22 +472,18 @@ fn local_catalog_media_pipeline_preserves_display_p3_handles_surrogates_and_epoc
     ];
     state.apply_events(&events).unwrap();
 
-    let cat_dir = tmp.path().join("checkout");
-    CatalogCheckout::init(
+    let cat_dir = tmp.path().join("store.sqlite");
+    let lib = LibraryStore::init(
         &cat_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state.catalog_id.clone(),
-            actor_id: actor,
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor),
+            force: true,
         },
-        &state,
-        &events,
     )
     .unwrap();
+    lib.append_events(&events).unwrap();
 
     let backend = LocalBackend::new();
     let handle = backend.catalog_handle();
@@ -861,43 +857,35 @@ fn r1_regressions_stream_epochs_cache_invalidation_icc_scaling_and_embedded_jpeg
         .unwrap(),
     ];
     state_a.apply_events(&events_a).unwrap();
-    let cat_a = tmp.path().join("cat_a");
-    CatalogCheckout::init(
+    let cat_a = tmp.path().join("cat_a.sqlite");
+    let lib_a = LibraryStore::init(
         &cat_a,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state_a.catalog_id.clone(),
-            actor_id: actor.clone(),
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state_a.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor.clone()),
+            force: true,
         },
-        &state_a,
-        &events_a,
     )
     .unwrap();
+    lib_a.append_events(&events_a).unwrap();
 
     // Catalog B only contains `id_over` (not `id_main`)
     let mut state_b = CatalogState::new("cat-b").unwrap();
     let events_b = vec![events_a[2].clone(), events_a[3].clone()];
     state_b.apply_events(&events_b).unwrap();
-    let cat_b = tmp.path().join("cat_b");
-    CatalogCheckout::init(
+    let cat_b = tmp.path().join("cat_b.sqlite");
+    let lib_b = LibraryStore::init(
         &cat_b,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state_b.catalog_id.clone(),
-            actor_id: actor,
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state_b.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor),
+            force: true,
         },
-        &state_b,
-        &events_b,
     )
     .unwrap();
+    lib_b.append_events(&events_b).unwrap();
 
     let backend = LocalBackend::new();
     let handle = backend.catalog_handle();
@@ -1059,22 +1047,18 @@ fn r2_regressions_26mp_jpeg_preflight_scale_and_dos_scan_bounds() {
         .unwrap(),
     ];
     state.apply_events(&events).unwrap();
-    let cat_dir = tmp.path().join("checkout");
-    CatalogCheckout::init(
+    let cat_dir = tmp.path().join("store.sqlite");
+    let lib = LibraryStore::init(
         &cat_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: state.catalog_id.clone(),
-            actor_id: actor,
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: false,
-            force: false,
+        LibraryInitOptions {
+            catalog_id: Some(state.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(actor),
+            force: true,
         },
-        &state,
-        &events,
     )
     .unwrap();
+    lib.append_events(&events).unwrap();
 
     let backend = LocalBackend::new();
     let handle = backend.catalog_handle();

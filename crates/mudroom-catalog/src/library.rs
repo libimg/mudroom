@@ -6,21 +6,21 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use mudroom_core::{
     AssetId, CommittedTransfer, EndpointScheme, EndpointUri, IndexedFileRecord, LocationId,
     LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
-    ReachabilityState, RelPath, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth, TransferError,
-    TransferMode, WatcherId, WatcherSpec, normalize_location_uri_prefix, normalize_volume_identity,
-    parse_query, redact_uri_credentials, resolve_library_path_pure,
+    ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth,
+    TransferError, TransferMode, WatcherId, WatcherSpec, normalize_location_uri_prefix,
+    normalize_volume_identity, parse_query, redact_uri_credentials, resolve_library_path_pure,
 };
 use mudroom_io::{
     HttpConfig, ListingResult, ReadThroughMediaCache, SeenStore, TransferCommitObserver,
     WalUploadQueue, open_source_with,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -37,13 +37,11 @@ use crate::{
         LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey, LocationRole,
         SmartPredicate, TagKey, TagProvenance, TagValue, Variant, VariantId,
     },
-    store::{
-        CatalogCheckout, CatalogStore, CheckoutInitOptions, CheckoutMode, SqliteCatalogStore,
-        TransportCatalogStore, sync_with_events,
-    },
+    store::{CatalogStore, SqliteCatalogStore},
+    sync::{pull_from_remote, push_to_remote, remote_sync_status_opfile, sync_with_remote},
 };
 
-const LIBRARY_SCHEMA_VERSION: &str = "1";
+const LIBRARY_SCHEMA_VERSION: &str = "2";
 
 const LIBRARY_SQLITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS library_meta (
@@ -96,7 +94,36 @@ CREATE TABLE IF NOT EXISTS repo_remotes (
     priority INTEGER NOT NULL,
     remote_watermarks_json TEXT NOT NULL DEFAULT '{}',
     last_synced_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS remote_sync_state (
+    remote_name TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    max_contiguous_seq INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (remote_name, actor_id)
+);
+CREATE TABLE IF NOT EXISTS applied_op_files (
+    actor_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    hash TEXT NOT NULL,
+    gz_bytes BLOB,
+    applied_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, seq)
 );";
+
+/// Cached op-file `(actor_id, seq, blake3_32, gzipped_ndjson_bytes)`.
+pub(crate) type CachedOpFile = (ActorId, u64, String, Vec<u8>);
+
+/// Resolves the sibling `local.sqlite` path for a given `library.sqlite` path.
+pub fn local_sqlite_path_for(library_path: &Path) -> PathBuf {
+    if library_path.file_name().and_then(|s| s.to_str()) == Some("library.sqlite") {
+        library_path.with_file_name("local.sqlite")
+    } else if let Some(stem) = library_path.file_stem().and_then(|s| s.to_str()) {
+        library_path.with_file_name(format!("{stem}.local.sqlite"))
+    } else {
+        library_path.with_file_name("local.sqlite")
+    }
+}
 
 /// Resolves the default `library.sqlite` path (`--library` -> `MUDROOM_LIBRARY` ->
 /// `./.mudroom/library.sqlite` -> `[library].library_path` -> `$XDG_DATA_HOME/mudroom/library.sqlite` ->
@@ -183,20 +210,177 @@ pub struct LibraryStatus {
     pub transfers_committed: u64,
 }
 
-/// Unified single-file SQLite `Library` holding `I/O` state, `Catalog` tags/collections, and `Edit` recipes.
+/// Unified `Store`: rebuildable CRDT query index (`library.sqlite`) paired with isolated
+/// machine-local state (`local.sqlite`: watchers, mount aliases, upload queue, cache, sync watermarks).
 #[derive(Clone)]
 pub struct LibraryStore {
     path: Option<PathBuf>,
+    local_path: Option<PathBuf>,
     catalog: SqliteCatalogStore,
     seen: SeenStore,
     conn: Arc<Mutex<Connection>>,
     reconcile_lock: Arc<Mutex<()>>,
 }
 
+fn open_local_sqlite(path: Option<&Path>) -> Result<Arc<Mutex<Connection>>> {
+    let conn = if let Some(p) = path {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let c = Connection::open(p)?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        let mode: String = c.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(CatalogError::Storage(format!(
+                "expected SQLite WAL mode for local.sqlite, got '{mode}'"
+            )));
+        }
+        c
+    } else {
+        let c = Connection::open_in_memory()?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        c
+    };
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    Ok(Arc::new(Mutex::new(conn)))
+}
+
+fn migrate_legacy_local_tables(
+    src_conn: &Connection,
+    dst_tx: &rusqlite::Transaction<'_>,
+) -> Result<()> {
+    let has_table = |name: &str| -> Result<bool> {
+        Ok(src_conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
+    };
+
+    if has_table("library_meta")? {
+        let mut st = src_conn.prepare("SELECT key, value FROM library_meta")?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, v) = r?;
+            if k != "schema_version" {
+                dst_tx.execute(
+                    "INSERT OR IGNORE INTO library_meta (key, value) VALUES (?1, ?2)",
+                    params![k, v],
+                )?;
+            }
+        }
+    }
+    if has_table("location_registry")? {
+        let mut st = src_conn.prepare(
+            "SELECT location_id, name, kind, redacted_uri, volume_identity, role, auth_binding, reachability_json, last_online_ms, indexed_file_count, indexed_total_bytes, updated_at_ms FROM location_registry",
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO location_registry VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10, row.11],
+            )?;
+        }
+    }
+    if has_table("location_index")? {
+        let mut st = src_conn.prepare(
+            "SELECT location_id, rel_path, byte_len, mtime_ns, etag, asset_id, sidecar_path, sidecar_blake3, presence, last_seen_ms FROM location_index",
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO location_index VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9
+                ],
+            )?;
+        }
+    }
+    if has_table("watcher_specs")? {
+        let mut st = src_conn.prepare(
+            "SELECT watcher_id, name, enabled, spec_json, updated_at_ms FROM watcher_specs",
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO watcher_specs VALUES (?1,?2,?3,?4,?5)",
+                params![row.0, row.1, row.2, row.3, row.4],
+            )?;
+        }
+    }
+    if has_table("repo_remotes")? {
+        let mut st = src_conn.prepare(
+            "SELECT name, catalog_id, kind, redacted_uri, auth_env, role, auto_sync, priority, remote_watermarks_json, last_synced_ms FROM repo_remotes",
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO repo_remotes VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl LibraryStore {
-    /// Initializes a new local SQLite `Library` at `path`.
+    /// Initializes a new local SQLite `Library` at `path` (with sibling `local.sqlite`).
     pub fn init(path: impl AsRef<Path>, opts: LibraryInitOptions) -> Result<Self> {
         let p = path.as_ref();
+        let local_p = local_sqlite_path_for(p);
         if p.exists() && !opts.force {
             return Err(CatalogError::invalid_field(
                 "path",
@@ -206,17 +390,25 @@ impl LibraryStore {
                 ),
             ));
         }
-        if opts.force && p.exists() {
-            fs::remove_file(p)?;
-            for suffix in ["-wal", "-shm"] {
-                let side = PathBuf::from(format!("{}{}", p.display(), suffix));
-                if side.exists() {
-                    let _ = fs::remove_file(&side);
+        if opts.force {
+            for db_p in [p, local_p.as_path()] {
+                if db_p.exists() {
+                    fs::remove_file(db_p)?;
+                }
+                for suffix in ["-wal", "-shm"] {
+                    let side = PathBuf::from(format!("{}{}", db_p.display(), suffix));
+                    if side.exists() {
+                        let _ = fs::remove_file(&side);
+                    }
                 }
             }
         }
-        let store =
-            Self::open_internal(Some(p.to_path_buf()), SqliteCatalogStore::open(p)?, &opts)?;
+        let store = Self::open_internal(
+            Some(p.to_path_buf()),
+            Some(local_p),
+            SqliteCatalogStore::open(p)?,
+            &opts,
+        )?;
         Ok(store)
     }
 
@@ -226,6 +418,7 @@ impl LibraryStore {
         let p = path.as_ref();
         Self::open_internal(
             Some(p.to_path_buf()),
+            Some(local_sqlite_path_for(p)),
             SqliteCatalogStore::open(p)?,
             &LibraryInitOptions::default(),
         )
@@ -246,36 +439,57 @@ impl LibraryStore {
     /// Reads configured `repo_remotes.auth_env` variable names strictly read-only without
     /// modifying journal mode, running DDL, or creating `-wal`/`-shm` sidecars on foreign DBs.
     pub fn read_repo_remote_auth_envs(path: impl AsRef<Path>) -> Result<Vec<String>> {
-        let store = SqliteCatalogStore::open_readonly(path)?;
-        let conn = store.shared_conn();
-        let guard = conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let has_repo_remotes: bool = guard
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_remotes'",
-                [],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if !has_repo_remotes {
-            return Ok(Vec::new());
+        let p = path.as_ref();
+        let store = SqliteCatalogStore::open_readonly(p)?;
+        let mut envs = BTreeSet::new();
+        let read_from_conn = |conn: &Connection, out: &mut BTreeSet<String>| -> Result<()> {
+            let has_repo_remotes: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_remotes'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !has_repo_remotes {
+                return Ok(());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT auth_env FROM repo_remotes WHERE auth_env IS NOT NULL AND auth_env != ''",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.insert(row?);
+            }
+            Ok(())
+        };
+
+        {
+            let conn = store.shared_conn();
+            let guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            read_from_conn(&guard, &mut envs)?;
         }
-        let mut stmt = guard.prepare(
-            "SELECT DISTINCT auth_env FROM repo_remotes WHERE auth_env IS NOT NULL AND auth_env != ''",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut envs = Vec::new();
-        for row in rows {
-            envs.push(row?);
+
+        let local_p = local_sqlite_path_for(p);
+        if local_p.is_file() {
+            let local_conn = Connection::open_with_flags(
+                &local_p,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            local_conn.busy_timeout(Duration::from_secs(5))?;
+            local_conn.execute_batch("PRAGMA query_only = ON;")?;
+            read_from_conn(&local_conn, &mut envs)?;
         }
-        Ok(envs)
+
+        Ok(envs.into_iter().collect())
     }
 
     /// Opens an ephemeral in-memory unified `Library` (useful for tests & dry-run plans).
     pub fn open_in_memory() -> Result<Self> {
         Self::open_internal(
+            None,
             None,
             SqliteCatalogStore::open_in_memory()?,
             &LibraryInitOptions::default(),
@@ -284,15 +498,22 @@ impl LibraryStore {
 
     fn open_internal(
         path: Option<PathBuf>,
+        local_path: Option<PathBuf>,
         catalog: SqliteCatalogStore,
         opts: &LibraryInitOptions,
     ) -> Result<Self> {
-        let conn = catalog.shared_conn();
-        let seen = SeenStore::from_shared_connection(Arc::clone(&conn))?;
+        let local_conn = open_local_sqlite(local_path.as_deref())?;
+        let seen = SeenStore::from_shared_connection(Arc::clone(&local_conn))?;
         {
-            let mut guard = conn
+            let cat_conn = catalog.shared_conn();
+            let cat_guard = cat_conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = local_conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            WalUploadQueue::init_schema_on(&guard)
+                .map_err(|e| CatalogError::Storage(e.to_string()))?;
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(LIBRARY_SQLITE_SCHEMA)?;
 
@@ -305,8 +526,15 @@ impl LibraryStore {
                 .optional()?;
             match cur_ver.as_deref() {
                 None => {
+                    migrate_legacy_local_tables(&cat_guard, &tx)?;
                     tx.execute(
                         "INSERT INTO library_meta (key, value) VALUES ('schema_version', ?1)",
+                        [LIBRARY_SCHEMA_VERSION],
+                    )?;
+                }
+                Some("1") => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO library_meta (key, value) VALUES ('schema_version', ?1)",
                         [LIBRARY_SCHEMA_VERSION],
                     )?;
                 }
@@ -353,8 +581,9 @@ impl LibraryStore {
                     [actor.as_str()],
                 )?;
             }
+            tx.commit()?;
 
-            let existing_cat_id: Option<String> = tx
+            let existing_cat_id: Option<String> = cat_guard
                 .query_row(
                     "SELECT value FROM catalog_meta WHERE key = 'catalog_id'",
                     [],
@@ -366,19 +595,19 @@ impl LibraryStore {
                     .catalog_id
                     .clone()
                     .unwrap_or_else(|| "mudroom".to_owned());
-                tx.execute(
+                cat_guard.execute(
                     "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('catalog_id', ?1)",
                     [cat_id],
                 )?;
             }
-            tx.commit()?;
         }
 
         Ok(Self {
             path,
+            local_path,
             catalog,
             seen,
-            conn,
+            conn: local_conn,
             reconcile_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -387,8 +616,18 @@ impl LibraryStore {
         self.path.as_deref()
     }
 
+    pub fn local_path(&self) -> Option<&Path> {
+        self.local_path.as_deref()
+    }
+
     pub fn catalog_store(&self) -> &SqliteCatalogStore {
         &self.catalog
+    }
+
+    /// Returns the number of local unflushed events for this store's `actor_id`.
+    pub fn pending_local_events_count(&self) -> Result<usize> {
+        let actor = self.actor_id()?;
+        Ok(self.catalog.unflushed_events_for_actor(&actor)?.len())
     }
 
     pub fn seen_store(&self) -> &SeenStore {
@@ -536,7 +775,7 @@ impl LibraryStore {
         let seen_sum = self.seen.summary()?;
         let journal_mode = self.catalog.journal_mode()?;
 
-        let (locations_registered, location_index_entries, watchers, repo_remotes, events) = {
+        let (locations_registered, location_index_entries, watchers, repo_remotes) = {
             let guard = self
                 .conn
                 .lock()
@@ -550,9 +789,9 @@ impl LibraryStore {
                 cnt("SELECT COUNT(*) FROM location_index")?,
                 cnt("SELECT COUNT(*) FROM watcher_specs")?,
                 cnt("SELECT COUNT(*) FROM repo_remotes")?,
-                cnt("SELECT COUNT(*) FROM catalog_events")?,
             )
         };
+        let (events, _) = self.catalog.event_counts()?;
 
         Ok(LibraryStatus {
             path: self.path.clone(),
@@ -1557,8 +1796,330 @@ impl LibraryStore {
     }
 
     // -------------------------------------------------------------------------
-    // Git-Model `mirror` (`add`/`list`/`remove`/`sync`/`push`/`pull`)
+    // `local.sqlite` Sync State (`applied_op_files`, `remote_sync_state`)
     // -------------------------------------------------------------------------
+
+    pub(crate) fn next_local_op_seq(&self, actor: &ActorId) -> Result<u64> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let max_applied: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM applied_op_files WHERE actor_id = ?1",
+            [actor.as_str()],
+            |r| r.get(0),
+        )?;
+        let meta_key = format!("local_op_seq:{}", actor.as_str());
+        let meta_cur: i64 = tx
+            .query_row(
+                "SELECT value FROM library_meta WHERE key = ?1",
+                [&meta_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let next = max_applied.max(meta_cur).saturating_add(1);
+        tx.execute(
+            "INSERT OR REPLACE INTO library_meta (key, value) VALUES (?1, ?2)",
+            params![meta_key, next.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(next).unwrap_or(1))
+    }
+
+    pub(crate) fn lookup_applied_op_hash(
+        &self,
+        actor: &ActorId,
+        seq: u64,
+    ) -> Result<Option<String>> {
+        let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard
+            .query_row(
+                "SELECT hash FROM applied_op_files WHERE actor_id = ?1 AND seq = ?2",
+                params![actor.as_str(), seq_i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn record_applied_op_file(
+        &self,
+        actor: &ActorId,
+        seq: u64,
+        hash: &str,
+        gz_bytes: Option<&[u8]>,
+    ) -> Result<()> {
+        let seq_i64 = i64::try_from(seq)
+            .map_err(|_| CatalogError::Storage(format!("op_seq overflow: {seq}")))?;
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let existing: Option<String> = guard
+            .query_row(
+                "SELECT hash FROM applied_op_files WHERE actor_id = ?1 AND seq = ?2",
+                params![actor.as_str(), seq_i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev) = existing {
+            if prev != hash {
+                return Err(CatalogError::Conflict(format!(
+                    "conflicting applied_op_files hash for ({actor}, seq {seq}): {prev} vs {hash}"
+                )));
+            }
+            if gz_bytes.is_some() {
+                guard.execute(
+                    "UPDATE applied_op_files SET gz_bytes = COALESCE(gz_bytes, ?1) WHERE actor_id = ?2 AND seq = ?3",
+                    params![gz_bytes, actor.as_str(), seq_i64],
+                )?;
+            }
+            return Ok(());
+        }
+        guard.execute(
+            "INSERT INTO applied_op_files (actor_id, seq, hash, gz_bytes, applied_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![actor.as_str(), seq_i64, hash, gz_bytes, now_unix_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn record_checkpoint_covered_seqs(
+        &self,
+        covered: &BTreeMap<ActorId, u64>,
+    ) -> Result<()> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (actor, &seq) in covered {
+            let key = format!("ckpt_covered_seq:{}", actor.as_str());
+            let prev: u64 = tx
+                .query_row(
+                    "SELECT value FROM library_meta WHERE key = ?1",
+                    [&key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if seq > prev {
+                tx.execute(
+                    "INSERT OR REPLACE INTO library_meta (key, value) VALUES (?1, ?2)",
+                    params![key, seq.to_string()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn applied_contiguous_seqs(&self) -> Result<BTreeMap<ActorId, u64>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: BTreeMap<ActorId, u64> = BTreeMap::new();
+        {
+            let mut stmt = guard.prepare(
+                "SELECT key, value FROM library_meta WHERE key LIKE 'ckpt_covered_seq:%'",
+            )?;
+            for row in
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (k, v) = row?;
+                if let Some(a_str) = k.strip_prefix("ckpt_covered_seq:")
+                    && let Ok(actor) = ActorId::parse(a_str)
+                    && let Ok(seq) = v.parse::<u64>()
+                {
+                    out.insert(actor, seq);
+                }
+            }
+        }
+        {
+            let mut stmt = guard.prepare(
+                "SELECT actor_id, seq FROM applied_op_files ORDER BY actor_id ASC, seq ASC",
+            )?;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (a_str, seq_i64) = row?;
+                let actor = ActorId::parse(&a_str)?;
+                let seq = u64::try_from(seq_i64).unwrap_or(0);
+                let cur = out.entry(actor).or_insert(0);
+                if seq == *cur + 1 {
+                    *cur = seq;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn list_cached_op_files(&self) -> Result<Vec<CachedOpFile>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(
+            "SELECT actor_id, seq, hash, gz_bytes FROM applied_op_files \
+             WHERE gz_bytes IS NOT NULL ORDER BY actor_id ASC, seq ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })? {
+            let (a_str, seq_i64, hash, gz) = row?;
+            out.push((
+                ActorId::parse(&a_str)?,
+                u64::try_from(seq_i64).unwrap_or(0),
+                hash,
+                gz,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn prune_cached_op_bytes_up_to(
+        &self,
+        covered: &BTreeMap<ActorId, u64>,
+    ) -> Result<usize> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut cleared = 0usize;
+        for (actor, &max_seq) in covered {
+            let n = tx.execute(
+                "UPDATE applied_op_files SET gz_bytes = NULL \
+                 WHERE actor_id = ?1 AND seq <= ?2 AND gz_bytes IS NOT NULL",
+                params![actor.as_str(), i64::try_from(max_seq).unwrap_or(i64::MAX)],
+            )?;
+            cleared += n;
+        }
+        tx.commit()?;
+        Ok(cleared)
+    }
+
+    pub(crate) fn update_remote_sync_state(
+        &self,
+        remote_name: &str,
+        seqs: &BTreeMap<ActorId, u64>,
+        synced_ms: i64,
+    ) -> Result<()> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (actor, &seq) in seqs {
+            tx.execute(
+                "INSERT OR REPLACE INTO remote_sync_state (remote_name, actor_id, max_contiguous_seq, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![remote_name, actor.as_str(), i64::try_from(seq).unwrap_or(i64::MAX), synced_ms],
+            )?;
+        }
+        tx.execute(
+            "UPDATE repo_remotes SET last_synced_ms = ?1 WHERE name = ?2",
+            params![synced_ms, remote_name],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // `mud store` Sync (`push`/`pull`/`sync` across Option D & SQLite remotes)
+    // -------------------------------------------------------------------------
+
+    fn sync_sqlite_replica(
+        &self,
+        remote_cfg: &RepoRemote,
+        effective_dir: MirrorDirection,
+    ) -> Result<MirrorSyncReport> {
+        let ep = EndpointUri::parse(&remote_cfg.redacted_uri)?;
+        let p = if ep.scheme() == EndpointScheme::File {
+            PathBuf::from(ep.file_path_str()?)
+        } else {
+            return Err(CatalogError::invalid_field(
+                "remote.uri",
+                "SqliteReplica remote requires a file:// SQLite path",
+            ));
+        };
+        let is_slice = self.split_parent_library_id()?.is_some();
+        let local_actor = self.actor_id()?;
+        if effective_dir == MirrorDirection::Pull && !p.is_file() {
+            return Err(CatalogError::NotFound(format!(
+                "remote SQLite store does not exist: {}",
+                p.display()
+            )));
+        }
+        let remote_store = if effective_dir == MirrorDirection::Pull {
+            SqliteCatalogStore::open_readonly(&p)?
+        } else {
+            LibraryStore::open(&p)?.catalog
+        };
+        let local_before = self.load_state()?;
+        let remote_before = remote_store.load_state()?;
+        let mut to_push = if matches!(effective_dir, MirrorDirection::Sync | MirrorDirection::Push)
+        {
+            self.pull_events_since(&remote_before.actor_watermarks)?
+        } else {
+            Vec::new()
+        };
+        if is_slice {
+            to_push.retain(|ev| ev.ts.actor_id == local_actor);
+        }
+        let to_pull = if matches!(effective_dir, MirrorDirection::Sync | MirrorDirection::Pull) {
+            remote_store.pull_events_since(&local_before.actor_watermarks)?
+        } else {
+            Vec::new()
+        };
+        let pushed = if to_push.is_empty() {
+            0
+        } else {
+            remote_store.append_events(&to_push)?
+        };
+        let pulled = if to_pull.is_empty() {
+            0
+        } else {
+            self.append_events(&to_pull)?
+        };
+        let local_after = self.load_state()?;
+        let remote_after = if pushed > 0 {
+            remote_store.load_state()?
+        } else {
+            remote_before
+        };
+        let mut wm = remote_after.actor_watermarks.clone();
+        for ev in &to_push {
+            bump_watermark(&mut wm, &ev.ts);
+        }
+        for ev in &to_pull {
+            bump_watermark(&mut wm, &ev.ts);
+        }
+        self.update_repo_remote_watermarks(&remote_cfg.name, &wm, now_unix_ms())?;
+        Ok(MirrorSyncReport {
+            remote_name: remote_cfg.name.clone(),
+            redacted_uri: remote_cfg.redacted_uri.clone(),
+            direction: effective_dir,
+            catalog_id: remote_after.catalog_id.clone(),
+            pushed_events: pushed,
+            pulled_events: pulled,
+            local_assets: local_after.active_assets().len(),
+            remote_assets: remote_after.active_assets().len(),
+            converged: local_after.active_assets() == remote_after.active_assets()
+                && local_after.active_collections() == remote_after.active_collections(),
+        })
+    }
 
     /// Synchronizes this `Library` with one named `RepoRemote` (or all configured remotes).
     pub fn mirror(
@@ -1582,18 +2143,14 @@ impl LibraryStore {
             None => {
                 if remotes.is_empty() {
                     return Err(CatalogError::NotFound(
-                        "no remotes configured in library (use `mud library mirror add`)"
-                            .to_owned(),
+                        "no remotes configured in store (use `mud store remote add`)".to_owned(),
                     ));
                 }
                 remotes
             }
         };
 
-        let is_slice = self.split_parent_library_id()?.is_some();
-        let local_actor = self.actor_id()?;
         let mut reports = Vec::with_capacity(selected.len());
-
         for rec in selected {
             let remote_cfg = &rec.remote;
             if direction == MirrorDirection::Push && remote_cfg.role == RepoRole::ReadOnlyMirror {
@@ -1610,141 +2167,28 @@ impl LibraryStore {
                 direction
             };
 
-            let (remote_store, redacted_uri) = open_remote_hub(
-                &remote_cfg.redacted_uri,
-                &remote_cfg.catalog_id,
-                cfg,
-                effective_dir == MirrorDirection::Pull,
-            )?;
+            let is_sqlite_peer = remote_cfg.kind == RepoBackendKind::SqliteReplica
+                || remote_cfg.redacted_uri.ends_with(".sqlite")
+                || remote_cfg.redacted_uri.ends_with(".db");
 
-            let rep = match effective_dir {
-                MirrorDirection::Sync if !is_slice => {
-                    let detail = sync_with_events(self.catalog_store(), remote_store.as_ref())?;
-                    let mut merged_wm = detail.remote_watermarks.clone();
-                    for ev in &detail.pushed_events {
-                        bump_watermark(&mut merged_wm, &ev.ts);
-                    }
-                    for ev in &detail.pulled_events {
-                        bump_watermark(&mut merged_wm, &ev.ts);
-                    }
-                    self.update_repo_remote_watermarks(
-                        &remote_cfg.name,
-                        &merged_wm,
-                        now_unix_ms(),
-                    )?;
-                    MirrorSyncReport {
-                        remote_name: remote_cfg.name.clone(),
-                        redacted_uri,
-                        direction: effective_dir,
-                        catalog_id: detail.report.catalog_id,
-                        pushed_events: detail.report.pushed_events,
-                        pulled_events: detail.report.pulled_events,
-                        local_assets: detail.report.local_assets,
-                        remote_assets: detail.report.remote_assets,
-                        converged: detail.report.converged,
-                    }
-                }
-                MirrorDirection::Sync => {
-                    // CheckoutSlice sync: only push events emitted by `local_actor`, never omitted parent history.
-                    let local_before = self.load_state()?;
-                    let remote_before = remote_store.load_state()?;
-                    let to_push: Vec<CatalogEvent> = self
-                        .pull_events_since(&remote_before.actor_watermarks)?
-                        .into_iter()
-                        .filter(|ev| ev.ts.actor_id == local_actor)
-                        .collect();
-                    let to_pull = remote_store.pull_events_since(&local_before.actor_watermarks)?;
-                    let pushed = if to_push.is_empty() {
-                        0
-                    } else {
-                        remote_store.append_events(&to_push)?
-                    };
-                    let pulled = if to_pull.is_empty() {
-                        0
-                    } else {
-                        self.append_events(&to_pull)?
-                    };
-                    let local_after = self.load_state()?;
-                    let remote_after = remote_store.load_state()?;
-                    let mut wm = remote_before.actor_watermarks.clone();
-                    for ev in &to_push {
-                        bump_watermark(&mut wm, &ev.ts);
-                    }
-                    self.update_repo_remote_watermarks(&remote_cfg.name, &wm, now_unix_ms())?;
-                    MirrorSyncReport {
-                        remote_name: remote_cfg.name.clone(),
-                        redacted_uri,
-                        direction: effective_dir,
-                        catalog_id: remote_after.catalog_id.clone(),
-                        pushed_events: pushed,
-                        pulled_events: pulled,
-                        local_assets: local_after.active_assets().len(),
-                        remote_assets: remote_after.active_assets().len(),
-                        converged: local_after.active_assets() == remote_after.active_assets()
-                            && local_after.active_collections()
-                                == remote_after.active_collections(),
-                    }
-                }
-                MirrorDirection::Pull => {
-                    let local_before = self.load_state()?;
-                    let remote_before = remote_store.load_state()?;
-                    let to_pull = remote_store.pull_events_since(&local_before.actor_watermarks)?;
-                    let pulled = if to_pull.is_empty() {
-                        0
-                    } else {
-                        self.append_events(&to_pull)?
-                    };
-                    let local_after = self.load_state()?;
-                    self.update_repo_remote_watermarks(
-                        &remote_cfg.name,
-                        &remote_before.actor_watermarks,
-                        now_unix_ms(),
-                    )?;
-                    MirrorSyncReport {
-                        remote_name: remote_cfg.name.clone(),
-                        redacted_uri,
-                        direction: effective_dir,
-                        catalog_id: remote_before.catalog_id.clone(),
-                        pushed_events: 0,
-                        pulled_events: pulled,
-                        local_assets: local_after.active_assets().len(),
-                        remote_assets: remote_before.active_assets().len(),
-                        converged: local_after.active_assets() == remote_before.active_assets()
-                            && local_after.active_collections()
-                                == remote_before.active_collections(),
-                    }
-                }
-                MirrorDirection::Push => {
-                    let remote_before = remote_store.load_state()?;
-                    let mut to_push = self.pull_events_since(&remote_before.actor_watermarks)?;
-                    if is_slice {
-                        to_push.retain(|ev| ev.ts.actor_id == local_actor);
-                    }
-                    let pushed = if to_push.is_empty() {
-                        0
-                    } else {
-                        remote_store.append_events(&to_push)?
-                    };
-                    let local_after = self.load_state()?;
-                    let remote_after = remote_store.load_state()?;
-                    let mut wm = remote_before.actor_watermarks.clone();
-                    for ev in &to_push {
-                        bump_watermark(&mut wm, &ev.ts);
-                    }
-                    self.update_repo_remote_watermarks(&remote_cfg.name, &wm, now_unix_ms())?;
-                    MirrorSyncReport {
-                        remote_name: remote_cfg.name.clone(),
-                        redacted_uri,
-                        direction: effective_dir,
-                        catalog_id: remote_after.catalog_id.clone(),
-                        pushed_events: pushed,
-                        pulled_events: 0,
-                        local_assets: local_after.active_assets().len(),
-                        remote_assets: remote_after.active_assets().len(),
-                        converged: local_after.active_assets() == remote_after.active_assets()
-                            && local_after.active_collections()
-                                == remote_after.active_collections(),
-                    }
+            let rep = if is_sqlite_peer {
+                self.sync_sqlite_replica(remote_cfg, effective_dir)?
+            } else {
+                let r = match effective_dir {
+                    MirrorDirection::Sync => sync_with_remote(self, remote_cfg, cfg)?,
+                    MirrorDirection::Pull => pull_from_remote(self, remote_cfg, cfg, false)?,
+                    MirrorDirection::Push => push_to_remote(self, remote_cfg, cfg)?,
+                };
+                MirrorSyncReport {
+                    remote_name: r.remote_name,
+                    redacted_uri: r.redacted_uri,
+                    direction: effective_dir,
+                    catalog_id: r.catalog_id,
+                    pushed_events: r.pushed_events,
+                    pulled_events: r.pulled_events,
+                    local_assets: r.local_assets,
+                    remote_assets: r.local_assets,
+                    converged: r.converged,
                 }
             };
             reports.push(rep);
@@ -1752,7 +2196,7 @@ impl LibraryStore {
         Ok(reports)
     }
 
-    /// Computes Git-model ahead/behind HLC event counts and [`SyncHealth`] for configured
+    /// Computes Git-model ahead/behind counts and [`SyncHealth`] for configured
     /// [`RepoRemote`]s without mutating local or remote state.
     pub fn repo_sync_status(
         &self,
@@ -1781,85 +2225,70 @@ impl LibraryStore {
 
         for rec in selected {
             let r = &rec.remote;
-            match open_remote_hub(&r.redacted_uri, &r.catalog_id, cfg, true) {
-                Ok((remote_store, _)) => {
-                    let remote_state = match remote_store.load_state() {
-                        Ok(s) => s,
-                        Err(err) => {
-                            let msg = redact_uri_credentials(&err.to_string());
-                            let ahead_events = self
-                                .pull_events_since(&rec.remote_watermarks)
-                                .map(|evs| {
-                                    evs.into_iter()
-                                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            out.push(RepoSyncStatus {
-                                remote_name: r.name.clone(),
-                                redacted_uri: r.redacted_uri.clone(),
-                                role: r.role,
-                                auto_sync: r.auto_sync,
-                                ahead_events,
-                                behind_events: 0,
-                                health: classify_sync_error(&msg),
-                                last_synced_ms: rec.last_synced_ms,
-                                error: Some(msg),
-                            });
-                            continue;
-                        }
-                    };
+            let is_sqlite_peer = r.kind == RepoBackendKind::SqliteReplica
+                || r.redacted_uri.ends_with(".sqlite")
+                || r.redacted_uri.ends_with(".db");
 
-                    let ahead_res = self.pull_events_since(&remote_state.actor_watermarks);
-                    let behind_res = remote_store.pull_events_since(&local_state.actor_watermarks);
-                    match (ahead_res, behind_res) {
-                        (Ok(ahead_vec), Ok(behind_vec)) => {
-                            let ahead_events = ahead_vec
-                                .into_iter()
-                                .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
-                                .count();
-                            let behind_events = behind_vec.len();
-                            let health = match (ahead_events, behind_events) {
-                                (0, 0) => SyncHealth::Synced,
-                                (_, 0) => SyncHealth::Ahead,
-                                (0, _) => SyncHealth::Behind,
-                                (_, _) => SyncHealth::Diverged,
-                            };
-                            out.push(RepoSyncStatus {
-                                remote_name: r.name.clone(),
-                                redacted_uri: r.redacted_uri.clone(),
-                                role: r.role,
-                                auto_sync: r.auto_sync,
-                                ahead_events,
-                                behind_events,
-                                health,
-                                last_synced_ms: rec.last_synced_ms,
-                                error: None,
-                            });
-                        }
-                        (Err(err), _) | (_, Err(err)) => {
-                            let msg = redact_uri_credentials(&err.to_string());
-                            let ahead_events = self
-                                .pull_events_since(&rec.remote_watermarks)
-                                .map(|evs| {
-                                    evs.into_iter()
-                                        .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            out.push(RepoSyncStatus {
-                                remote_name: r.name.clone(),
-                                redacted_uri: r.redacted_uri.clone(),
-                                role: r.role,
-                                auto_sync: r.auto_sync,
-                                ahead_events,
-                                behind_events: 0,
-                                health: classify_sync_error(&msg),
-                                last_synced_ms: rec.last_synced_ms,
-                                error: Some(msg),
-                            });
-                        }
+            if !is_sqlite_peer {
+                match remote_sync_status_opfile(self, r, rec.last_synced_ms, cfg) {
+                    Ok(st) => out.push(st),
+                    Err(err) => {
+                        let msg = redact_uri_credentials(&err.to_string());
+                        let ahead_events = self
+                            .catalog_store()
+                            .unflushed_events_for_actor(&local_actor)
+                            .map(|v| usize::from(!v.is_empty()))
+                            .unwrap_or(0);
+                        out.push(RepoSyncStatus {
+                            remote_name: r.name.clone(),
+                            redacted_uri: r.redacted_uri.clone(),
+                            role: r.role,
+                            auto_sync: r.auto_sync,
+                            ahead_events,
+                            behind_events: 0,
+                            health: classify_sync_error(&msg),
+                            last_synced_ms: rec.last_synced_ms,
+                            error: Some(msg),
+                        });
                     }
+                }
+                continue;
+            }
+
+            let res = (|| -> Result<(usize, usize)> {
+                let ep = EndpointUri::parse(&r.redacted_uri)?;
+                let p = PathBuf::from(ep.file_path_str()?);
+                let remote_store = SqliteCatalogStore::open_readonly(&p)?;
+                let remote_state = remote_store.load_state()?;
+                let ahead_events = self
+                    .pull_events_since(&remote_state.actor_watermarks)?
+                    .into_iter()
+                    .filter(|ev| !is_slice || ev.ts.actor_id == local_actor)
+                    .count();
+                let behind_events = remote_store
+                    .pull_events_since(&local_state.actor_watermarks)?
+                    .len();
+                Ok((ahead_events, behind_events))
+            })();
+            match res {
+                Ok((ahead_events, behind_events)) => {
+                    let health = match (ahead_events, behind_events) {
+                        (0, 0) => SyncHealth::Synced,
+                        (_, 0) => SyncHealth::Ahead,
+                        (0, _) => SyncHealth::Behind,
+                        (_, _) => SyncHealth::Diverged,
+                    };
+                    out.push(RepoSyncStatus {
+                        remote_name: r.name.clone(),
+                        redacted_uri: r.redacted_uri.clone(),
+                        role: r.role,
+                        auto_sync: r.auto_sync,
+                        ahead_events,
+                        behind_events,
+                        health,
+                        last_synced_ms: rec.last_synced_ms,
+                        error: None,
+                    });
                 }
                 Err(err) => {
                     let msg = redact_uri_credentials(&err.to_string());
@@ -2165,7 +2594,6 @@ impl LibraryStore {
         let target_label = match &opts.target {
             MigrateTarget::InPlace => "in_place".to_owned(),
             MigrateTarget::Sqlite(p) => format!("sqlite:{}", p.display()),
-            MigrateTarget::Checkout(p) => format!("checkout:{}", p.display()),
         };
 
         if opts.dry_run {
@@ -2223,27 +2651,6 @@ impl LibraryStore {
                 for rem in self.list_repo_remotes()? {
                     target_lib.upsert_repo_remote_record(&rem)?;
                 }
-            }
-            MigrateTarget::Checkout(dst_dir) => {
-                let events_to_replay = if all_events.is_empty() && assets_migrated > 0 {
-                    working_state.to_seed_events_now(&actor_id)?
-                } else {
-                    all_events
-                };
-                let _checkout = CatalogCheckout::init(
-                    dst_dir,
-                    CheckoutInitOptions {
-                        catalog_id: working_state.catalog_id.clone(),
-                        actor_id,
-                        mode: CheckoutMode::Offline,
-                        hub_uri: None,
-                        cache_db_path: None,
-                        seeded_from_hub: false,
-                        force: opts.force,
-                    },
-                    &working_state,
-                    &events_to_replay,
-                )?;
             }
         }
 
@@ -2961,7 +3368,6 @@ pub struct MirrorSyncReport {
 pub enum MigrateTarget {
     InPlace,
     Sqlite(PathBuf),
-    Checkout(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3121,60 +3527,6 @@ impl TransferCommitObserver for LibraryIngestObserver {
             }
         }
     }
-}
-
-/// Opens a remote catalog hub (`file://...sqlite` or `mudroom-io` endpoint).
-pub fn open_remote_hub(
-    uri: &str,
-    catalog_id: &str,
-    cfg: &MudroomConfig,
-    readonly: bool,
-) -> Result<(Box<dyn crate::store::CatalogStore>, String)> {
-    let redacted = redact_uri_credentials(uri);
-    let trimmed = uri.trim();
-    if !trimmed.contains("://") {
-        let p = Path::new(trimmed);
-        if is_sqlite_library_file(p)? || p.extension().is_some_and(|e| e == "sqlite" || e == "db") {
-            let store = if readonly {
-                SqliteCatalogStore::open_readonly(p)?
-            } else {
-                LibraryStore::open(p)?.catalog
-            };
-            return Ok((
-                Box::new(store),
-                redact_uri_credentials(&format!("file://{}", p.display())),
-            ));
-        }
-    }
-
-    let ep = EndpointUri::parse(trimmed)?;
-    if ep.scheme() == EndpointScheme::File {
-        let p = PathBuf::from(ep.file_path_str()?);
-        if is_sqlite_library_file(&p)? || p.extension().is_some_and(|e| e == "sqlite" || e == "db")
-        {
-            let store = if readonly {
-                SqliteCatalogStore::open_readonly(&p)?
-            } else {
-                LibraryStore::open(&p)?.catalog
-            };
-            return Ok((Box::new(store), redacted));
-        }
-        if readonly && !p.exists() {
-            return Err(CatalogError::NotFound(format!(
-                "remote path does not exist: {}",
-                p.display()
-            )));
-        }
-    }
-
-    let store = TransportCatalogStore::open_with(
-        &ep,
-        catalog_id,
-        &HttpConfig::default(),
-        &cfg.cloud,
-        &cfg.nas,
-    )?;
-    Ok((Box::new(store), redacted))
 }
 
 /// Pure CRDT + `io <-> catalog` reconciliation over an in-memory [`CatalogState`].
@@ -3873,6 +4225,9 @@ fn infer_location_name(uri: &EndpointUri) -> String {
 
 fn is_sqlite_library_file(path: &Path) -> Result<bool> {
     if !path.is_file() {
+        return Ok(false);
+    }
+    if CatalogFormat::infer_from_path(path).is_ok() {
         return Ok(false);
     }
     use std::io::Read as _;

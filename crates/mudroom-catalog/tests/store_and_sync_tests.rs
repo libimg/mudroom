@@ -1,16 +1,20 @@
 use std::{collections::BTreeMap, fs, time::Instant};
 
 use mudroom_catalog::{
-    ActorId, AssetKey, CATALOG_CACHE_DB_NAME, CatalogCheckout, CatalogError, CatalogEvent,
-    CatalogOp, CatalogPredicateQuery, CatalogSearchQuery, CatalogState, CatalogStore,
-    CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, Flag, GpsCoords,
-    HlcClock, LocationBinding, Rating, RejectReason, SearchSort, SmartPredicate,
-    SqliteCatalogStore, TagKey, TagPath, TagProvenance, TagValue, TransportCatalogStore, Variant,
-    VariantId, VariantRef, XmpSidecar, append_actor_event_ndjson, build_sqlite_predicate_sql,
-    redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate, sync,
-    sync_with_events,
+    ActorId, AssetKey, CatalogError, CatalogEvent, CatalogOp, CatalogPredicateQuery,
+    CatalogSearchQuery, CatalogState, CatalogStore, CollectionId, CollectionRole, ColorLabel, Flag,
+    GpsCoords, HlcClock, LibraryInitOptions, LibraryStore, LocationBinding, Rating, RejectReason,
+    STORE_CKPT_DIR, STORE_MANIFEST_NAME, STORE_OPS_DIR, SearchSort, SmartPredicate,
+    SqliteCatalogStore, TagKey, TagPath, TagProvenance, TagValue, Variant, VariantId, VariantRef,
+    XmpSidecar, build_sqlite_predicate_sql, clone_from_remote, gc_store, local_sqlite_path_for,
+    pull_from_remote, push_to_remote, redact_uri_credentials, search_catalog_state,
+    search_catalog_state_with_predicate, sync_with_remote,
 };
-use mudroom_core::{AssetId, EndpointUri, RelPath};
+use mudroom_core::{
+    AssetId, CollisionPolicy, EndpointUri, LocationId, MudroomConfig, PathTransformConfig, RelPath,
+    RepoBackendKind, RepoRemote, RepoRole, TransferMode, WatcherId, WatcherSource, WatcherSpec,
+};
+use mudroom_io::EnqueueWalUpload;
 use tempfile::TempDir;
 
 fn actor(s: &str) -> ActorId {
@@ -318,30 +322,36 @@ fn sqlite_wal_fts5_indexes_all_fields_and_supports_faceted_queries() {
 }
 
 #[test]
-fn disposable_sqlite_fts5_cache_delete_and_rebuild_preserves_exact_parity() {
+fn disposable_library_sqlite_delete_and_rebuild_from_remote_preserves_exact_parity() {
     let tmp = TempDir::new().unwrap();
-    let checkout_dir = tmp.path().join("checkout");
-    let (events, aid1, aid2) = sample_events("desktop");
-    let mut initial = CatalogState::new("shoot-parity").unwrap();
-    initial.apply_events(&events).unwrap();
+    let lib_path = tmp.path().join("library.sqlite");
+    let remote_dir = tmp.path().join("remote-store");
+    fs::create_dir_all(&remote_dir).unwrap();
+    let remote = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "shoot-parity".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", remote_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
 
-    let checkout = CatalogCheckout::init(
-        &checkout_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: "shoot-parity".to_owned(),
-            actor_id: actor("desktop"),
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: true,
-            force: false,
+    let (events, aid1, aid2) = sample_events("desktop");
+    let lib = LibraryStore::init(
+        &lib_path,
+        LibraryInitOptions {
+            catalog_id: Some("shoot-parity".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("desktop")),
+            force: true,
         },
-        &initial,
-        &events,
     )
     .unwrap();
+    lib.append_events(&events).unwrap();
+    lib.upsert_repo_remote(&remote).unwrap();
 
-    // Append an un-snapshotted local offline event directly to events/desktop.ndjson via record_local_event
     let mut clock = HlcClock::new(actor("desktop"), 1_700_000_002_000);
     let extra_ev = CatalogEvent::new(
         clock.tick(1_700_000_002_001),
@@ -351,9 +361,10 @@ fn disposable_sqlite_fts5_cache_delete_and_rebuild_preserves_exact_parity() {
         },
     )
     .unwrap();
-    checkout.record_local_event(&extra_ev).unwrap();
+    lib.append_events(&[extra_ev]).unwrap();
+    let cfg = MudroomConfig::default();
+    push_to_remote(&lib, &remote, &cfg).unwrap();
 
-    let cache_before = checkout.open_or_rebuild_cache().unwrap();
     let queries = [
         CatalogSearchQuery::new(""),
         CatalogSearchQuery::new("Kyoto"),
@@ -367,33 +378,34 @@ fn disposable_sqlite_fts5_cache_delete_and_rebuild_preserves_exact_parity() {
     ];
     let before_results: Vec<String> = queries
         .iter()
-        .map(|q| serde_json::to_string(&cache_before.search_with_query(q).unwrap()).unwrap())
+        .map(|q| serde_json::to_string(&lib.catalog_store().search_with_query(q).unwrap()).unwrap())
         .collect();
-    let state_before = cache_before.load_state().unwrap();
-    drop(cache_before);
+    let state_before = lib.load_state().unwrap();
+    drop(lib);
 
-    // Delete the disposable SQLite cache and any WAL/SHM sidecars
-    let db_path = checkout_dir.join(CATALOG_CACHE_DB_NAME);
-    assert!(db_path.is_file());
-    fs::remove_file(&db_path).unwrap();
+    // Delete library.sqlite + WAL/SHM sidecars while leaving local.sqlite intact
+    fs::remove_file(&lib_path).unwrap();
     for suffix in ["-wal", "-shm"] {
-        let p = checkout_dir.join(format!("{CATALOG_CACHE_DB_NAME}{suffix}"));
+        let p = tmp.path().join(format!("library.sqlite{suffix}"));
         if p.exists() {
             fs::remove_file(p).unwrap();
         }
     }
-    assert!(!checkout.status().unwrap().cache_present);
+    assert!(local_sqlite_path_for(&lib_path).is_file());
 
-    // Reopen / rebuild transparently from snapshot + events/*.ndjson
-    let cache_after = checkout.open_or_rebuild_cache().unwrap();
-    assert!(checkout.status().unwrap().cache_present);
+    // Reopen and pull --rebuild from remote op-files
+    let lib_rebuilt = LibraryStore::open(&lib_path).unwrap();
+    pull_from_remote(&lib_rebuilt, &remote, &cfg, true).unwrap();
     let after_results: Vec<String> = queries
         .iter()
-        .map(|q| serde_json::to_string(&cache_after.search_with_query(q).unwrap()).unwrap())
+        .map(|q| {
+            serde_json::to_string(&lib_rebuilt.catalog_store().search_with_query(q).unwrap())
+                .unwrap()
+        })
         .collect();
 
     assert_eq!(before_results, after_results);
-    let state_after = cache_after.load_state().unwrap();
+    let state_after = lib_rebuilt.load_state().unwrap();
     assert_eq!(state_before.active_assets(), state_after.active_assets());
     assert_eq!(
         state_before.active_collections(),
@@ -403,65 +415,99 @@ fn disposable_sqlite_fts5_cache_delete_and_rebuild_preserves_exact_parity() {
 }
 
 #[test]
-fn offline_checkout_concurrent_online_edits_and_idempotent_bidirectional_sync() {
+fn offline_store_concurrent_edits_and_idempotent_bidirectional_sync() {
     let tmp = TempDir::new().unwrap();
-    let hub_dir = tmp.path().join("hub").join(".mudroom").join("catalog");
+    let hub_dir = tmp.path().join("hub-store");
     fs::create_dir_all(&hub_dir).unwrap();
     let hub_uri = EndpointUri::parse(&format!("file://{}", hub_dir.display())).unwrap();
-    let hub = TransportCatalogStore::open(&hub_uri, "distributed-shoot").unwrap();
+    let remote = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "distributed-shoot".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: hub_uri.as_str().to_owned(),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    let cfg = MudroomConfig::default();
 
-    // Seed initial event on Hub
-    let (seed_events, aid1, _aid2) = sample_events("seed");
-    assert_eq!(hub.append_events(&seed_events).unwrap(), seed_events.len());
-
-    // Device A checks out in offline field mode
-    let field_dir = tmp.path().join("field-checkout");
-    let hub_state = hub.load_state().unwrap();
-    let hub_events = hub.pull_events_since(&BTreeMap::new()).unwrap();
-    let mut checkout = CatalogCheckout::init(
-        &field_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: "distributed-shoot".to_owned(),
-            actor_id: actor("field-laptop"),
-            mode: CheckoutMode::Offline,
-            hub_uri: Some(hub_uri.as_str().to_owned()),
-            seeded_from_hub: true,
-            force: false,
+    // Seed initial events from workstation A to the remote op-file store
+    let seed_lib = LibraryStore::init(
+        tmp.path().join("seed/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("distributed-shoot".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("seed")),
+            force: true,
         },
-        &hub_state,
-        &hub_events,
     )
     .unwrap();
-    assert_eq!(checkout.pending_local_events().unwrap(), 0);
+    let (seed_events, aid1, _aid2) = sample_events("seed");
+    assert_eq!(
+        seed_lib.append_events(&seed_events).unwrap(),
+        seed_events.len()
+    );
+    push_to_remote(&seed_lib, &remote, &cfg).unwrap();
 
-    // Offline device appends 2 edits to events/field-laptop.ndjson
+    // Field device clones from remote
+    let field_db = tmp.path().join("field/library.sqlite");
+    let (field_lib, clone_rep) = clone_from_remote(
+        hub_uri.as_str(),
+        &field_db,
+        LibraryInitOptions {
+            catalog_id: Some("distributed-shoot".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("field-laptop")),
+            force: true,
+        },
+        "origin",
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(clone_rep.local_assets, 2);
+    assert_eq!(field_lib.pending_local_events_count().unwrap(), 0);
+
+    // Offline field device appends 2 edits
     let mut field_clock = HlcClock::new(actor("field-laptop"), 1_700_000_010_000);
     let aid_field = asset_id(b"field-new-frame-0099");
-    let field_ev1 = CatalogEvent::new(
-        field_clock.tick(1_700_000_010_001),
-        CatalogOp::AddTag {
-            asset_id: aid1,
-            tag: TagPath::parse("Delivery|Hero").unwrap(),
-        },
-    )
-    .unwrap();
-    let field_ev2 = CatalogEvent::new(
-        field_clock.tick(1_700_000_010_002),
-        CatalogOp::UpsertAsset {
-            asset_id: aid_field,
-            byte_len: Some(12_345_678),
-            format: Some("DNG".to_owned()),
-            pair_key: None,
-        },
-    )
-    .unwrap();
-    // Test raw NDJSON append + pending counter
-    append_actor_event_ndjson(&checkout.events_dir(), &field_ev1).unwrap();
-    append_actor_event_ndjson(&checkout.events_dir(), &field_ev2).unwrap();
-    assert_eq!(checkout.pending_local_events().unwrap(), 2);
+    let field_evs = vec![
+        CatalogEvent::new(
+            field_clock.tick(1_700_000_010_001),
+            CatalogOp::AddTag {
+                asset_id: aid1,
+                tag: TagPath::parse("Delivery|Hero").unwrap(),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            field_clock.tick(1_700_000_010_002),
+            CatalogOp::UpsertAsset {
+                asset_id: aid_field,
+                byte_len: Some(12_345_678),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+    ];
+    field_lib.append_events(&field_evs).unwrap();
+    assert_eq!(field_lib.pending_local_events_count().unwrap(), 2);
 
-    // Studio workstation concurrently pushes online edits to the Hub
+    // Studio workstation concurrently clones & pushes edits to the same remote
+    let (studio_lib, _) = clone_from_remote(
+        hub_uri.as_str(),
+        tmp.path().join("studio/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("distributed-shoot".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("studio-ws")),
+            force: true,
+        },
+        "origin",
+        &cfg,
+    )
+    .unwrap();
     let mut studio_clock = HlcClock::new(actor("studio-ws"), 1_700_000_010_000);
     let aid_studio = asset_id(b"studio-tether-0100");
     let studio_evs = vec![
@@ -484,39 +530,29 @@ fn offline_checkout_concurrent_online_edits_and_idempotent_bidirectional_sync() 
         )
         .unwrap(),
     ];
-    assert_eq!(hub.append_events(&studio_evs).unwrap(), 2);
+    studio_lib.append_events(&studio_evs).unwrap();
+    push_to_remote(&studio_lib, &remote, &cfg).unwrap();
 
-    // Rebuild local cache from events/*.ndjson and run bidirectional sync #1
-    let local_cache = checkout.rebuild_cache().unwrap();
-    let detail = sync_with_events(&local_cache, &hub).unwrap();
-    let rep1 = detail.report;
+    // Field sync #1 pulls studio batch & pushes field batch
+    let rep1 = sync_with_remote(&field_lib, &remote, &cfg).unwrap();
     assert_eq!(rep1.pushed_events, 2);
     assert_eq!(rep1.pulled_events, 2);
     assert!(rep1.converged);
     assert_eq!(rep1.local_assets, 4);
-    assert_eq!(rep1.remote_assets, 4);
-
-    checkout
-        .record_synced(
-            &detail.pushed_events,
-            &detail.pulled_events,
-            &detail.remote_watermarks,
-        )
-        .unwrap();
-    assert_eq!(checkout.pending_local_events().unwrap(), 0);
+    assert_eq!(field_lib.pending_local_events_count().unwrap(), 0);
 
     // Sync #2 MUST be an exact idempotent no-op
-    let local_cache2 = checkout.open_or_rebuild_cache().unwrap();
-    let rep2 = sync(&local_cache2, &hub).unwrap();
+    let rep2 = sync_with_remote(&field_lib, &remote, &cfg).unwrap();
     assert_eq!(rep2.pushed_events, 0);
     assert_eq!(rep2.pulled_events, 0);
     assert!(rep2.converged);
 
-    // Both stores converged on identical assets including concurrent edits on aid1
-    let merged_local = local_cache2.load_state().unwrap();
-    let merged_hub = hub.load_state().unwrap();
-    assert_eq!(merged_local.active_assets(), merged_hub.active_assets());
-    let a1 = merged_hub.get_asset(aid1).unwrap();
+    // Studio pulls field batch and both stores converge identically
+    pull_from_remote(&studio_lib, &remote, &cfg, false).unwrap();
+    let merged_local = field_lib.load_state().unwrap();
+    let merged_studio = studio_lib.load_state().unwrap();
+    assert_eq!(merged_local.active_assets(), merged_studio.active_assets());
+    let a1 = merged_studio.get_asset(aid1).unwrap();
     assert!(
         a1.metadata
             .tags
@@ -546,7 +582,7 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
     // SQLite store
     let sqlite = SqliteCatalogStore::open_in_memory().unwrap();
     assert_eq!(sqlite.append_events(&events).unwrap(), events.len());
-    // Duplicate idempotent append & conflicting HLC detection (P2.5)
+    // Duplicate idempotent append & conflicting HLC detection
     assert_eq!(sqlite.append_events(&events).unwrap(), 0);
     let mut conflict = events[0].clone();
     conflict.op = CatalogOp::DeleteAsset { asset_id: aid1 };
@@ -555,35 +591,18 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
         CatalogError::Conflict(_)
     ));
 
-    // Transport store
-    let hub_dir = tmp.path().join("hub").join(".mudroom").join("catalog");
-    fs::create_dir_all(&hub_dir).unwrap();
-    let hub_uri = EndpointUri::parse(&format!("file://{}", hub_dir.display())).unwrap();
-    let hub = TransportCatalogStore::open(&hub_uri, "parity-shoot").unwrap();
-    let dup_pair = vec![events[0].clone(), events[0].clone()];
-    assert_eq!(hub.append_events(&dup_pair).unwrap(), 1);
-    assert!(matches!(
-        hub.append_events(&[conflict]).unwrap_err(),
-        CatalogError::Conflict(_)
-    ));
-    hub.append_events(&events).unwrap();
-
-    // P1.6: Pipe-delimited tag query works identically across state, SQLite, and Transport,
+    // P1.6: Pipe-delimited tag query works identically across state and SQLite,
     // and punctuation-only queries return 0 hits across all backends.
     let q_punct = CatalogSearchQuery::new("!!!");
     assert!(search_catalog_state(&state, &q_punct).unwrap().is_empty());
     assert!(sqlite.search_with_query(&q_punct).unwrap().is_empty());
-    assert!(hub.search_with_query(&q_punct).unwrap().is_empty());
 
     let q_pipe = CatalogSearchQuery::new("Trip|Japan|Kyoto");
     let hits_state = search_catalog_state(&state, &q_pipe).unwrap();
     let hits_sqlite = sqlite.search_with_query(&q_pipe).unwrap();
-    let hits_hub = hub.search_with_query(&q_pipe).unwrap();
     assert_eq!(hits_state.len(), 1);
     assert_eq!(hits_sqlite.len(), 1);
-    assert_eq!(hits_hub.len(), 1);
     assert_eq!(hits_sqlite[0].asset_id, aid1);
-    assert_eq!(hits_hub[0].asset_id, aid1);
 
     // P2.2: Unescaped LIKE wildcards must NOT match in --tag
     let q_wild = CatalogSearchQuery {
@@ -591,7 +610,6 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
         ..Default::default()
     };
     assert!(sqlite.search_with_query(&q_wild).unwrap().is_empty());
-    assert!(hub.search_with_query(&q_wild).unwrap().is_empty());
 
     // P3.2: Empty color_label must NOT match NULL
     let q_empty_color = CatalogSearchQuery {
@@ -599,95 +617,48 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
         ..Default::default()
     };
     assert!(sqlite.search_with_query(&q_empty_color).unwrap().is_empty());
-    assert!(hub.search_with_query(&q_empty_color).unwrap().is_empty());
 
-    // P2.8: Checkout refuses overwrite without --force and clears stale shards on --force
-    let co_dir = tmp.path().join("co-force");
-    let co = CatalogCheckout::init(
-        &co_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: "parity-shoot".to_owned(),
-            actor_id: actor("a1"),
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: false,
+    // LibraryStore::init refuses overwrite without --force and clears with --force
+    let lib_path = tmp.path().join("force-store.sqlite");
+    let lib1 = LibraryStore::init(
+        &lib_path,
+        LibraryInitOptions {
+            catalog_id: Some("parity-shoot".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("a1")),
             force: false,
         },
-        &state,
-        &events,
     )
     .unwrap();
-    assert!(co.pending_local_events().unwrap() > 0);
+    let (a1_events, _, _) = sample_events("a1");
+    lib1.append_events(&a1_events).unwrap();
+    assert!(lib1.pending_local_events_count().unwrap() > 0);
     assert!(matches!(
-        CatalogCheckout::init(
-            &co_dir,
-            CheckoutInitOptions {
-                cache_db_path: None,
-                catalog_id: "parity-shoot".to_owned(),
-                actor_id: actor("a2"),
-                mode: CheckoutMode::Offline,
-                hub_uri: None,
-                seeded_from_hub: false,
+        LibraryStore::init(
+            &lib_path,
+            LibraryInitOptions {
+                catalog_id: Some("parity-shoot".to_owned()),
+                library_id: None,
+                actor_id: Some(actor("a2")),
                 force: false,
             },
-            &CatalogState::new("parity-shoot").unwrap(),
-            &[],
         )
-        .unwrap_err(),
-        CatalogError::Conflict(_)
+        .err()
+        .unwrap(),
+        CatalogError::InvalidField { .. }
     ));
-    let co2 = CatalogCheckout::init(
-        &co_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: "parity-shoot".to_owned(),
-            actor_id: actor("a2"),
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            seeded_from_hub: false,
+    let lib2 = LibraryStore::init(
+        &lib_path,
+        LibraryInitOptions {
+            catalog_id: Some("parity-shoot".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("a2")),
             force: true,
         },
-        &CatalogState::new("parity-shoot").unwrap(),
-        &[],
     )
     .unwrap();
-    assert_eq!(co2.pending_local_events().unwrap(), 0);
-    assert!(co2.load_canonical_state().unwrap().1.is_empty());
-
-    // P1.4: record_synced only advances watermarks for pushed/pulled/remote events, preserving
-    // any concurrent unpushed local event written during sync.
-    let co3_dir = tmp.path().join("co-concurrent");
-    let mut co3 = CatalogCheckout::init(
-        &co3_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: "parity-shoot".to_owned(),
-            actor_id: actor("a3"),
-            mode: CheckoutMode::Offline,
-            hub_uri: Some(hub_uri.as_str().to_owned()),
-            seeded_from_hub: true,
-            force: false,
-        },
-        &state,
-        &events,
-    )
-    .unwrap();
-    assert_eq!(co3.pending_local_events().unwrap(), 0);
-    let mut clk3 = HlcClock::new(actor("a3"), 1_700_000_050_000);
-    let unpushed_ev = CatalogEvent::new(
-        clk3.tick(1_700_000_050_001),
-        CatalogOp::SetRating {
-            asset_id: aid1,
-            rating: Rating::new(5).unwrap(),
-        },
-    )
-    .unwrap();
-    co3.record_local_event(&unpushed_ev).unwrap();
-    assert_eq!(co3.pending_local_events().unwrap(), 1);
-    co3.record_synced(&[], &[], &state.actor_watermarks)
-        .unwrap();
-    assert_eq!(co3.pending_local_events().unwrap(), 1);
+    assert_eq!(lib2.pending_local_events_count().unwrap(), 0);
+    assert!(lib2.load_state().unwrap().assets.is_empty());
 
     // R2 P1.3: to_seed_events_now uses real wall clock >= 1_700_000_000_000 and advances past watermarks
     let seed_now = state.to_seed_events_now(&actor("parity")).unwrap();
@@ -1753,4 +1724,441 @@ fn r1_regression_sqlite_v1_migration_canonical_tags_and_xmp() {
             .collect::<Vec<_>>(),
         vec![r2_aid]
     );
+}
+
+#[test]
+fn incremental_append_events_is_o_delta_and_matches_full_rebuild() {
+    let store = SqliteCatalogStore::open_in_memory().unwrap();
+    let mut clock = HlcClock::new(actor("inc"), 1_700_000_000_000);
+    let mut seed_events = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..100usize {
+        let aid = asset_id(format!("asset-{i:04}").as_bytes());
+        ids.push(aid);
+        seed_events.push(
+            CatalogEvent::new(
+                clock.tick(1_700_000_000_000 + i as i64 * 10),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(1_000 + i as u64),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+        );
+        seed_events.push(
+            CatalogEvent::new(
+                clock.tick(1_700_000_000_001 + i as i64 * 10),
+                CatalogOp::SetTitle {
+                    asset_id: aid,
+                    title: Some(format!("Frame {i:04}")),
+                },
+            )
+            .unwrap(),
+        );
+    }
+    store.append_events(&seed_events).unwrap();
+
+    // Verify incremental single-asset delta updates only touched rows (O(Δ), NOT O(N) 100-asset rewrite)
+    let dirty_aid = ids[42];
+    let delta_ev = CatalogEvent::new(
+        clock.tick(1_700_000_010_000),
+        CatalogOp::AddTag {
+            asset_id: dirty_aid,
+            tag: TagPath::parse("Status|HeroShot").unwrap(),
+        },
+    )
+    .unwrap();
+    let (inserted, total_row_changes) = store
+        .append_events_with_change_count(std::slice::from_ref(&delta_ev))
+        .unwrap();
+    assert_eq!(inserted, 1);
+    assert!(
+        total_row_changes < 40,
+        "expected O(Δ) row changes (<40) for 100-asset store, got {total_row_changes}"
+    );
+
+    // Also test alias promotion + tombstone + collection incremental parity
+    let extra_evs = vec![
+        CatalogEvent::new(
+            clock.tick(1_700_000_010_005),
+            CatalogOp::UpsertCollection {
+                id: CollectionId::parse("hero-set").unwrap(),
+                name: "Hero Set".to_owned(),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: 1,
+                smart_query: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_010_006),
+            CatalogOp::AddCollectionItem {
+                collection_id: CollectionId::parse("hero-set").unwrap(),
+                item: VariantRef {
+                    asset_id: dirty_aid,
+                    variant_id: VariantId::master(),
+                },
+                order_key: 1.0,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_010_007),
+            CatalogOp::PromoteAsset {
+                from_id: ids[10],
+                to_id: dirty_aid,
+                reason: Some("test promote".to_owned()),
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(1_700_000_010_008),
+            CatalogOp::DeleteAsset { asset_id: ids[99] },
+        )
+        .unwrap(),
+    ];
+    store.append_events(&extra_evs).unwrap();
+
+    // Compare incremental SQLite store vs fresh in-memory CatalogState + rebuild_from_state
+    let mut full_events = seed_events;
+    full_events.push(delta_ev);
+    full_events.extend(extra_evs);
+    let mut expected_state = CatalogState::new("mudroom").unwrap();
+    expected_state.apply_events(&full_events).unwrap();
+    let rebuilt_store = SqliteCatalogStore::open_in_memory().unwrap();
+    rebuilt_store
+        .rebuild_from_state_and_events(&expected_state, &full_events)
+        .unwrap();
+
+    let inc_state = store.load_state().unwrap();
+    assert_eq!(inc_state.active_assets(), expected_state.active_assets());
+    assert_eq!(
+        inc_state.active_collections(),
+        expected_state.active_collections()
+    );
+    assert_eq!(inc_state.aliases, expected_state.aliases);
+    assert_eq!(
+        store
+            .search_with_query(&CatalogSearchQuery::new("HeroShot"))
+            .unwrap(),
+        rebuilt_store
+            .search_with_query(&CatalogSearchQuery::new("HeroShot"))
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .search_with_query(&CatalogSearchQuery::new("Frame 0099"))
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn local_sqlite_isolation_survives_library_wipe_and_pull_rebuild() {
+    let tmp = TempDir::new().unwrap();
+    let lib_path = tmp.path().join("studio/library.sqlite");
+    let local_path = local_sqlite_path_for(&lib_path);
+    let remote_dir = tmp.path().join("remote-store");
+    fs::create_dir_all(&remote_dir).unwrap();
+    let remote = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "iso-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", remote_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    let cfg = MudroomConfig::default();
+
+    let lib = LibraryStore::init(
+        &lib_path,
+        LibraryInitOptions {
+            catalog_id: Some("iso-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("studio")),
+            force: true,
+        },
+    )
+    .unwrap();
+    assert!(local_path.is_file());
+
+    // Populate machine-local state in local.sqlite (WalUploadQueue, ReadThroughMediaCache, WatcherSpec, RepoRemote)
+    lib.upsert_repo_remote(&remote).unwrap();
+    let w_id = WatcherId::parse("w-card").unwrap();
+    lib.upsert_watcher_spec(&WatcherSpec {
+        id: w_id.clone(),
+        name: "Card Drop".to_owned(),
+        enabled: true,
+        sources: vec![WatcherSource {
+            location_id: LocationId::parse("loc-a").unwrap(),
+            subpath: None,
+        }],
+        trigger_mode: Default::default(),
+        filter_mode: Default::default(),
+        quiescence_ms: 500,
+        poll_interval_ms: 2000,
+        emit_initial: true,
+        mode: TransferMode::Copy,
+        dest_location_ids: vec![LocationId::parse("loc-b").unwrap()],
+        path_transform: PathTransformConfig::default(),
+        stamp_ingest_tags: true,
+        resource_preset: Default::default(),
+    })
+    .unwrap();
+    let wal = lib.wal_upload_queue().unwrap();
+    wal.enqueue(EnqueueWalUpload {
+        id: None,
+        source_path: tmp.path().join("src.dng"),
+        asset_id: None,
+        dest_uri: EndpointUri::parse("s3://bucket").unwrap(),
+        dest_key: RelPath::parse("dest.dng").unwrap(),
+        collision: CollisionPolicy::SkipIfSameHash,
+        expected_bytes: Some(42),
+        expected_blake3: None,
+    })
+    .unwrap();
+    let cache_dir = tmp.path().join("media-cache");
+    let rt_cache = lib.read_through_cache(&cache_dir, 1024 * 1024).unwrap();
+    let _ = rt_cache;
+
+    let (events, aid1, _) = sample_events("studio");
+    lib.append_events(&events).unwrap();
+    push_to_remote(&lib, &remote, &cfg).unwrap();
+    drop(wal);
+    drop(rt_cache);
+    drop(lib);
+
+    // Wipe library.sqlite completely (leaving local.sqlite intact)
+    fs::remove_file(&lib_path).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let p = tmp
+            .path()
+            .join("studio")
+            .join(format!("library.sqlite{suffix}"));
+        if p.exists() {
+            fs::remove_file(p).unwrap();
+        }
+    }
+
+    // Reopen library.sqlite + pull --rebuild from remote; machine-local state in local.sqlite MUST survive!
+    let lib2 = LibraryStore::open(&lib_path).unwrap();
+    pull_from_remote(&lib2, &remote, &cfg, true).unwrap();
+    assert!(lib2.load_state().unwrap().get_asset(aid1).is_some());
+    assert_eq!(lib2.list_repo_remotes().unwrap().len(), 1);
+    assert_eq!(lib2.list_watcher_specs().unwrap().len(), 1);
+    assert_eq!(lib2.list_watcher_specs().unwrap()[0].id, w_id);
+    assert_eq!(lib2.wal_upload_queue().unwrap().pending_count().unwrap(), 1);
+}
+
+#[test]
+fn option_d_op_files_256_shard_ckpt_multi_hop_relay_gc_and_conflict_detection() {
+    let tmp = TempDir::new().unwrap();
+    let remote1_dir = tmp.path().join("remote-cloud");
+    let remote2_dir = tmp.path().join("remote-usb-relay");
+    fs::create_dir_all(&remote1_dir).unwrap();
+    fs::create_dir_all(&remote2_dir).unwrap();
+    let cfg = MudroomConfig::default();
+
+    let r1 = RepoRemote {
+        name: "cloud".to_owned(),
+        catalog_id: "relay-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", remote1_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    let r2 = RepoRemote {
+        name: "usb".to_owned(),
+        catalog_id: "relay-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", remote2_dir.display()),
+        auth_env: None,
+        role: RepoRole::ReadWriteMirror,
+        auto_sync: false,
+        priority: 20,
+    };
+
+    // 1. Device A creates 2 assets and pushes op-file to remote1 (cloud)
+    let lib_a = LibraryStore::init(
+        tmp.path().join("a/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("relay-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("dev-a")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let (evs_a, aid1, _) = sample_events("dev-a");
+    lib_a.append_events(&evs_a).unwrap();
+    let push_a = push_to_remote(&lib_a, &r1, &cfg).unwrap();
+    assert_eq!(push_a.pushed_batches, 1);
+    assert!(remote1_dir.join(STORE_MANIFEST_NAME).is_file());
+    let op_dir_a = remote1_dir.join(STORE_OPS_DIR).join("dev-a");
+    let op_files: Vec<_> = fs::read_dir(&op_dir_a)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(op_files.len(), 1);
+    assert!(op_files[0].starts_with("000000000001-"));
+    assert!(op_files[0].ends_with(".ndjson.gz"));
+
+    // 2. Laptop (Device B) pulls from cloud and relays cached op-files to USB (multi-hop!)
+    let (lib_b, _) = clone_from_remote(
+        &r1.redacted_uri,
+        tmp.path().join("b/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: None,
+            library_id: None,
+            actor_id: Some(actor("dev-b")),
+            force: true,
+        },
+        "cloud",
+        &cfg,
+    )
+    .unwrap();
+    let push_usb = push_to_remote(&lib_b, &r2, &cfg).unwrap();
+    assert_eq!(push_usb.pushed_batches, 1);
+    assert!(remote2_dir.join(STORE_OPS_DIR).join("dev-a").is_dir());
+
+    // 3. Studio (Device C) clones purely from USB relay
+    let (lib_c, _) = clone_from_remote(
+        &r2.redacted_uri,
+        tmp.path().join("c/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: None,
+            library_id: None,
+            actor_id: Some(actor("dev-c")),
+            force: true,
+        },
+        "usb",
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(lib_c.load_state().unwrap().active_assets().len(), 2);
+
+    // 4. GC compacts into 256-shard ckpt/<epoch>/ + prunes old remote ops & local flushed events
+    let gc_rep = gc_store(&lib_a, Some(&r1), 0, &cfg).unwrap();
+    let ckpt_rel = gc_rep.checkpoint_prefix.unwrap();
+    assert!(remote1_dir.join(&ckpt_rel).join("manifest.json").is_file());
+    assert!(
+        remote1_dir
+            .join(&ckpt_rel)
+            .join("globals.ndjson.gz")
+            .is_file()
+    );
+    assert!(gc_rep.shards_written >= 1);
+    assert_eq!(gc_rep.remote_ops_pruned, 1);
+    assert!(gc_rep.local_events_pruned > 0);
+    assert!(remote1_dir.join(STORE_CKPT_DIR).is_dir());
+
+    // Device A emits post-checkpoint delta -> Device D clones from checkpoint + post-ckpt delta
+    let mut clk_a = HlcClock::new(actor("dev-a"), 1_700_000_020_000);
+    lib_a
+        .append_events(&[CatalogEvent::new(
+            clk_a.tick(1_700_000_020_001),
+            CatalogOp::SetRating {
+                asset_id: aid1,
+                rating: Rating::new(5).unwrap(),
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    push_to_remote(&lib_a, &r1, &cfg).unwrap();
+    let (lib_d, clone_d) = clone_from_remote(
+        &r1.redacted_uri,
+        tmp.path().join("d/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: None,
+            library_id: None,
+            actor_id: Some(actor("dev-d")),
+            force: true,
+        },
+        "cloud",
+        &cfg,
+    )
+    .unwrap();
+    assert!(clone_d.checkpoint_applied);
+    assert_eq!(
+        lib_d
+            .load_state()
+            .unwrap()
+            .get_asset(aid1)
+            .unwrap()
+            .metadata
+            .rating,
+        Rating::new(5).unwrap()
+    );
+
+    // 5. Duplicate actor_id / same-(actor, seq)-different-hash conflict detection!
+    let conflict_dir = tmp.path().join("remote-conflict");
+    fs::create_dir_all(&conflict_dir).unwrap();
+    let rc = RepoRemote {
+        name: "conflict".to_owned(),
+        catalog_id: "relay-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", conflict_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: false,
+        priority: 30,
+    };
+    let lib_dup1 = LibraryStore::init(
+        tmp.path().join("dup1/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("relay-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("shared-actor")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let mut clk1 = HlcClock::new(actor("shared-actor"), 1_700_000_030_000);
+    lib_dup1
+        .append_events(&[CatalogEvent::new(
+            clk1.tick(1_700_000_030_001),
+            CatalogOp::UpsertAsset {
+                asset_id: asset_id(b"dup1"),
+                byte_len: Some(10),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    push_to_remote(&lib_dup1, &rc, &cfg).unwrap();
+
+    let lib_dup2 = LibraryStore::init(
+        tmp.path().join("dup2/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("relay-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("shared-actor")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let mut clk2 = HlcClock::new(actor("shared-actor"), 1_700_000_040_000);
+    lib_dup2
+        .append_events(&[CatalogEvent::new(
+            clk2.tick(1_700_000_040_001),
+            CatalogOp::UpsertAsset {
+                asset_id: asset_id(b"dup2-different-payload"),
+                byte_len: Some(20),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    let err = push_to_remote(&lib_dup2, &rc, &cfg).unwrap_err();
+    assert!(matches!(err, CatalogError::Conflict(_)));
 }

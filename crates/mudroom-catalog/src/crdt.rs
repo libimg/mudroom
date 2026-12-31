@@ -424,7 +424,7 @@ pub struct LinkSuggestionCrdt {
 }
 
 impl LinkSuggestionCrdt {
-    fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         merge_opt_reg(&mut self.proposal, &other.proposal);
         merge_opt_reg(&mut self.resolution, &other.resolution);
     }
@@ -1387,7 +1387,7 @@ impl AssetCrdt {
         self.active.as_ref().is_some_and(|r| r.value)
     }
 
-    fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         merge_opt_reg(&mut self.active, &other.active);
         merge_opt_reg(&mut self.byte_len, &other.byte_len);
         merge_opt_reg(&mut self.format, &other.format);
@@ -1624,7 +1624,7 @@ impl CollectionCrdt {
         self.active.as_ref().is_some_and(|r| r.value)
     }
 
-    fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         merge_opt_reg(&mut self.active, &other.active);
         merge_opt_reg(&mut self.name, &other.name);
         merge_opt_reg(&mut self.parent_id, &other.parent_id);
