@@ -255,6 +255,7 @@ fn scan_remote(source: &dyn SourceEndpoint) -> Result<RemoteScan> {
             let parts: Vec<&str> = rest.split('/').collect();
             if parts.len() == 3
                 && parts[2] == CKPT_MANIFEST_FILE
+                && ActorId::parse(parts[0]).is_ok()
                 && let Ok(ts_ms) = parts[1].parse::<i64>()
             {
                 scan.ckpts.push(RemoteCkptRef {
@@ -269,6 +270,98 @@ fn scan_remote(source: &dyn SourceEndpoint) -> Result<RemoteScan> {
     scan.ckpts
         .sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.actor.cmp(&a.actor)));
     Ok(scan)
+}
+
+fn is_valid_shard_hex(s: &str) -> bool {
+    s.len() == 2 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn next_ckpt_ts_ms(scan: &RemoteScan) -> i64 {
+    let max_existing = scan.ckpts.iter().map(|c| c.ts_ms).max().unwrap_or(0);
+    now_unix_ms().max(max_existing.saturating_add(1))
+}
+
+fn fetch_latest_ckpt_manifest(
+    src: &dyn SourceEndpoint,
+    scan: &RemoteScan,
+) -> Result<Option<(RemoteCkptRef, CheckpointManifest)>> {
+    for ckpt in &scan.ckpts {
+        let Some(m_bytes) = read_endpoint_bytes(
+            src,
+            &RelPath::parse(&ckpt.manifest_key)?,
+            "checkpoint manifest",
+            1024 * 1024,
+        )?
+        else {
+            continue;
+        };
+        let manifest: CheckpointManifest = serde_json::from_slice(&m_bytes)?;
+        if manifest.schema != STORE_REMOTE_SCHEMA {
+            return Err(CatalogError::Storage(format!(
+                "unsupported checkpoint schema {} at '{}' (expected {})",
+                manifest.schema, ckpt.manifest_key, STORE_REMOTE_SCHEMA
+            )));
+        }
+        return Ok(Some((ckpt.clone(), manifest)));
+    }
+    Ok(None)
+}
+
+fn contiguous_remote_seqs(
+    scan: &RemoteScan,
+    ckpt_manifest: Option<&CheckpointManifest>,
+) -> BTreeMap<ActorId, u64> {
+    let mut seqs: BTreeMap<ActorId, u64> = ckpt_manifest
+        .map(|m| m.covered_seq.clone())
+        .unwrap_or_default();
+    for (actor, seq_map) in &scan.ops {
+        let cur = seqs.entry(actor.clone()).or_insert(0);
+        for &seq in seq_map.keys() {
+            if seq <= *cur {
+                continue;
+            }
+            if seq == *cur + 1 {
+                *cur = seq;
+            } else {
+                break;
+            }
+        }
+    }
+    seqs
+}
+
+fn checkpoint_needed(
+    local_seqs: &BTreeMap<ActorId, u64>,
+    scan: &RemoteScan,
+    ckpt_manifest: Option<&CheckpointManifest>,
+) -> bool {
+    if scan.ops.iter().any(|(a, m)| {
+        m.keys()
+            .next()
+            .is_some_and(|&s| s > local_seqs.get(a).copied().unwrap_or(0) + 1)
+    }) {
+        return true;
+    }
+    if let Some(m) = ckpt_manifest {
+        for (actor, &cov) in &m.covered_seq {
+            let have = local_seqs.get(actor).copied().unwrap_or(0);
+            if cov > have {
+                let ops_cover = scan
+                    .ops
+                    .get(actor)
+                    .is_some_and(|ops| (have + 1..=cov).all(|s| ops.contains_key(&s)));
+                if !ops_cover {
+                    return true;
+                }
+            }
+        }
+        if m.covered_seq.is_empty() && scan.ops.is_empty() {
+            return true;
+        }
+    } else if scan.ops.is_empty() && !scan.ckpts.is_empty() {
+        return true;
+    }
+    false
 }
 
 fn decode_op_gz(gz: &[u8]) -> Result<Vec<CatalogEvent>> {
@@ -315,6 +408,12 @@ fn fetch_latest_checkpoint(
             continue;
         };
         let manifest: CheckpointManifest = serde_json::from_slice(&m_bytes)?;
+        if manifest.schema != STORE_REMOTE_SCHEMA {
+            return Err(CatalogError::Storage(format!(
+                "unsupported checkpoint schema {} at '{}' (expected {})",
+                manifest.schema, ckpt.manifest_key, STORE_REMOTE_SCHEMA
+            )));
+        }
         let mut state = CatalogState::new(&manifest.catalog_id)?;
         state.actor_watermarks = manifest.covered_watermarks.clone();
 
@@ -333,12 +432,14 @@ fn fetch_latest_checkpoint(
                 ckpt.prefix
             )));
         }
-        let globals_str = String::from_utf8(gunzip_limited(
+        let globals_raw = gunzip_limited(
             &globals_gz,
             DEFAULT_MAX_SNAPSHOT_BYTES,
             "checkpoint globals",
-        )?)
-        .map_err(|e| CatalogError::Io(format!("invalid UTF-8 in checkpoint globals: {e}")))?;
+        )?;
+        let mut cumulative_bytes = globals_raw.len();
+        let globals_str = String::from_utf8(globals_raw)
+            .map_err(|e| CatalogError::Io(format!("invalid UTF-8 in checkpoint globals: {e}")))?;
         for line in globals_str.lines().map(str::trim).filter(|l| !l.is_empty()) {
             match serde_json::from_str::<GlobalLine>(line)? {
                 GlobalLine::Collection { id, crdt } => {
@@ -358,6 +459,12 @@ fn fetch_latest_checkpoint(
 
         let mut complete = true;
         for (shard_hex, expected_hash) in &manifest.shards {
+            if !is_valid_shard_hex(shard_hex) {
+                return Err(CatalogError::Storage(format!(
+                    "invalid checkpoint shard name '{shard_hex}' at '{}'",
+                    ckpt.prefix
+                )));
+            }
             let Some(shard_gz) = read_endpoint_bytes(
                 src,
                 &RelPath::parse(&format!("{}/shard_{shard_hex}.ndjson.gz", ckpt.prefix))?,
@@ -374,12 +481,17 @@ fn fetch_latest_checkpoint(
                     ckpt.prefix
                 )));
             }
-            let shard_str = String::from_utf8(gunzip_limited(
-                &shard_gz,
-                DEFAULT_MAX_SNAPSHOT_BYTES,
-                "checkpoint shard",
-            )?)
-            .map_err(|e| CatalogError::Io(format!("invalid UTF-8 in checkpoint shard: {e}")))?;
+            let remaining = DEFAULT_MAX_SNAPSHOT_BYTES.saturating_sub(cumulative_bytes);
+            if remaining == 0 {
+                return Err(CatalogError::Storage(format!(
+                    "checkpoint total decompressed size exceeds {} bytes",
+                    DEFAULT_MAX_SNAPSHOT_BYTES
+                )));
+            }
+            let shard_raw = gunzip_limited(&shard_gz, remaining, "checkpoint shard")?;
+            cumulative_bytes = cumulative_bytes.saturating_add(shard_raw.len());
+            let shard_str = String::from_utf8(shard_raw)
+                .map_err(|e| CatalogError::Io(format!("invalid UTF-8 in checkpoint shard: {e}")))?;
             for line in shard_str.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let row: CheckpointAssetRow = serde_json::from_str(line)?;
                 state.assets.insert(AssetKey(row.asset_id), row.crdt);
@@ -514,9 +626,11 @@ pub fn push_to_remote(
     let ep = EndpointUri::parse(&remote.redacted_uri)?;
     let source = open_source_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas)?;
     let dest = open_dest_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas)?;
-    let scan = scan_remote(source.as_ref())?;
+    let mut scan = scan_remote(source.as_ref())?;
+    let ckpt_manifest = fetch_latest_ckpt_manifest(source.as_ref(), &scan)?.map(|(_, m)| m);
     let local_actor = lib.actor_id()?;
     let is_slice = lib.split_parent_library_id()?.is_some();
+    let local_seqs = lib.applied_contiguous_seqs()?;
 
     if let Some(remote_actor_ops) = scan.ops.get(&local_actor) {
         for (seq, rf) in remote_actor_ops {
@@ -531,28 +645,74 @@ pub fn push_to_remote(
             }
         }
     }
-
-    let unflushed = lib
-        .catalog_store()
-        .unflushed_events_for_actor(&local_actor)?;
-    if !unflushed.is_empty() {
-        let seq = lib.next_local_op_seq(&local_actor)?;
-        let raw = encode_events_ndjson(&unflushed)?;
-        let gz = gzip_bytes(raw.as_bytes())?;
-        let hash = blake3_32(&gz);
-        lib.record_applied_op_file(&local_actor, seq, &hash, Some(&gz))?;
-        lib.catalog_store().mark_events_flushed(&unflushed, seq)?;
+    if let Some(ref m) = ckpt_manifest
+        && let Some(&rem_cov) = m.covered_seq.get(&local_actor)
+        && rem_cov > local_seqs.get(&local_actor).copied().unwrap_or(0)
+    {
+        return Err(CatalogError::Conflict(format!(
+            "duplicate actor_id '{local_actor}' conflict: remote checkpoint covers seq {rem_cov}, local has {}",
+            local_seqs.get(&local_actor).copied().unwrap_or(0)
+        )));
     }
 
     let (mut pushed_batches, mut pushed_events) = (0usize, 0usize);
-    let mut remote_seqs: BTreeMap<ActorId, u64> = scan
-        .ops
-        .iter()
-        .filter_map(|(a, m)| m.keys().next_back().map(|s| (a.clone(), *s)))
-        .collect();
+    let unflushed = if is_slice {
+        lib.catalog_store()
+            .unflushed_events_for_actor(&local_actor)?
+    } else {
+        lib.catalog_store().unflushed_events()?
+    };
+    if !unflushed.is_empty() {
+        let raw = encode_events_ndjson(&unflushed)?;
+        if raw.len() > DEFAULT_MAX_NDJSON_BYTES {
+            return Err(CatalogError::Storage(format!(
+                "encoded op-file batch ({} bytes) exceeds limit ({} bytes)",
+                raw.len(),
+                DEFAULT_MAX_NDJSON_BYTES
+            )));
+        }
+        let gz = gzip_bytes(raw.as_bytes())?;
+        let hash = blake3_32(&gz);
+        let seq = lib.peek_next_local_op_seq(&local_actor)?;
+        if let Some(rf) = scan.ops.get(&local_actor).and_then(|m| m.get(&seq))
+            && rf.hash != hash
+        {
+            return Err(CatalogError::Conflict(format!(
+                "duplicate actor_id '{local_actor}' conflict at seq {seq}: {hash} vs {}",
+                rf.hash
+            )));
+        }
+        let key = format!("{STORE_OPS_DIR}/{local_actor}/{seq:012}-{hash}.ndjson.gz");
+        let rel = RelPath::parse(&key)?;
+        write_endpoint_bytes(dest.as_ref(), &rel, &gz, CollisionPolicy::SkipIfSameHash)?;
+        lib.commit_pushed_op_file(&local_actor, seq, &hash, &gz, &unflushed)?;
+        if !scan
+            .ops
+            .get(&local_actor)
+            .is_some_and(|m| m.contains_key(&seq))
+        {
+            pushed_batches += 1;
+            pushed_events += unflushed.len();
+        }
+        scan.ops.entry(local_actor.clone()).or_default().insert(
+            seq,
+            RemoteOpFile {
+                key,
+                hash,
+                mtime_ns: None,
+            },
+        );
+    }
 
     for (actor, seq, hash, gz) in lib.list_cached_op_files()? {
         if is_slice && actor != local_actor {
+            continue;
+        }
+        if ckpt_manifest
+            .as_ref()
+            .and_then(|m| m.covered_seq.get(&actor))
+            .is_some_and(|&cov| seq <= cov)
+        {
             continue;
         }
         if let Some(rf) = scan.ops.get(&actor).and_then(|m| m.get(&seq)) {
@@ -564,36 +724,68 @@ pub fn push_to_remote(
             }
             continue;
         }
-        let rel = RelPath::parse(&format!(
-            "{STORE_OPS_DIR}/{actor}/{seq:012}-{hash}.ndjson.gz"
-        ))?;
+        let key = format!("{STORE_OPS_DIR}/{actor}/{seq:012}-{hash}.ndjson.gz");
+        let rel = RelPath::parse(&key)?;
         let n_evs = decode_op_gz(&gz)?.len();
         write_endpoint_bytes(dest.as_ref(), &rel, &gz, CollisionPolicy::SkipIfSameHash)?;
         pushed_batches += 1;
         pushed_events += n_evs;
-        let cur = remote_seqs.entry(actor).or_insert(0);
-        if seq > *cur {
-            *cur = seq;
-        }
+        scan.ops.entry(actor).or_default().insert(
+            seq,
+            RemoteOpFile {
+                key,
+                hash,
+                mtime_ns: None,
+            },
+        );
     }
 
-    if scan.ops.is_empty() && scan.ckpts.is_empty() && pushed_batches == 0 && !is_slice {
-        let state = lib.load_state()?;
-        if !state.assets.is_empty() || !state.collections.is_empty() {
-            write_checkpoint(
-                dest.as_ref(),
-                &state,
-                &local_actor,
-                now_unix_ms(),
-                lib.applied_contiguous_seqs()?,
-            )?;
+    let mut remote_seqs = contiguous_remote_seqs(&scan, ckpt_manifest.as_ref());
+    let updated_local_seqs = lib.applied_contiguous_seqs()?;
+    if !is_slice {
+        let missing_remote_history = updated_local_seqs
+            .iter()
+            .any(|(a, &loc_cov)| loc_cov > 0 && remote_seqs.get(a).copied().unwrap_or(0) < loc_cov);
+        let empty_remote_with_state = scan.ops.is_empty() && scan.ckpts.is_empty();
+        if missing_remote_history || empty_remote_with_state {
+            let state = lib.load_state()?;
+            let has_state = !state.assets.is_empty()
+                || !state.collections.is_empty()
+                || !state.people.is_empty()
+                || !state.aliases.is_empty()
+                || !state.link_suggestions.is_empty()
+                || !state.batches.is_empty()
+                || !state.publish_records.is_empty()
+                || !state.publish_retracts.is_empty();
+            if has_state {
+                let ts_ms = next_ckpt_ts_ms(&scan);
+                write_checkpoint(
+                    dest.as_ref(),
+                    &state,
+                    &local_actor,
+                    ts_ms,
+                    updated_local_seqs.clone(),
+                )?;
+                for (a, cov) in updated_local_seqs {
+                    let entry = remote_seqs.entry(a).or_insert(0);
+                    if cov > *entry {
+                        *entry = cov;
+                    }
+                }
+            }
         }
     }
 
     let catalog_id = lib.catalog_id()?;
     ensure_root_manifest(dest.as_ref(), &scan, &catalog_id)?;
     lib.update_remote_sync_state(&remote.name, &remote_seqs, now_unix_ms())?;
-    let local_assets = lib.load_state()?.active_assets().len();
+    let local_assets = lib.catalog_store().active_asset_count()?;
+    let final_local_seqs = lib.applied_contiguous_seqs()?;
+    let has_remote_unpulled = checkpoint_needed(&final_local_seqs, &scan, ckpt_manifest.as_ref())
+        || scan.ops.iter().any(|(a, m)| {
+            let have = final_local_seqs.get(a).copied().unwrap_or(0);
+            m.keys().any(|&s| s > have)
+        });
     Ok(RemoteSyncReport {
         remote_name: remote.name.clone(),
         redacted_uri: redact_uri_credentials(&remote.redacted_uri),
@@ -604,7 +796,7 @@ pub fn push_to_remote(
         pulled_events: 0,
         checkpoint_applied: false,
         local_assets,
-        converged: true,
+        converged: !has_remote_unpulled,
     })
 }
 
@@ -613,6 +805,16 @@ pub fn pull_from_remote(
     remote: &RepoRemote,
     cfg: &MudroomConfig,
     fresh_clone: bool,
+) -> Result<RemoteSyncReport> {
+    pull_from_remote_inner(lib, remote, cfg, fresh_clone, false)
+}
+
+fn pull_from_remote_inner(
+    lib: &LibraryStore,
+    remote: &RepoRemote,
+    cfg: &MudroomConfig,
+    fresh_clone: bool,
+    is_new_clone: bool,
 ) -> Result<RemoteSyncReport> {
     let ep = EndpointUri::parse(&remote.redacted_uri)?;
     if ep.scheme() == EndpointScheme::File {
@@ -626,15 +828,22 @@ pub fn pull_from_remote(
     }
     let source = open_source_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas)?;
     let scan = scan_remote(source.as_ref())?;
+    let ckpt_manifest = fetch_latest_ckpt_manifest(source.as_ref(), &scan)?.map(|(_, m)| m);
+    let local_actor = lib.actor_id()?;
+    let is_slice = lib.split_parent_library_id()?.is_some();
 
     for (actor, seq_map) in &scan.ops {
         for (seq, rf) in seq_map {
-            if let Some(local_hash) = lib.lookup_applied_op_hash(actor, *seq)?
-                && local_hash != rf.hash
-            {
+            if let Some(local_hash) = lib.lookup_applied_op_hash(actor, *seq)? {
+                if local_hash != rf.hash {
+                    return Err(CatalogError::Conflict(format!(
+                        "op-file hash mismatch for ({actor}, seq {seq}): {local_hash} vs {}",
+                        rf.hash
+                    )));
+                }
+            } else if !is_new_clone && actor == &local_actor {
                 return Err(CatalogError::Conflict(format!(
-                    "op-file hash mismatch for ({actor}, seq {seq}): {local_hash} vs {}",
-                    rf.hash
+                    "duplicate actor_id '{local_actor}' conflict at remote seq {seq} (not emitted by this store)"
                 )));
             }
         }
@@ -645,20 +854,31 @@ pub fn pull_from_remote(
     } else {
         lib.applied_contiguous_seqs()?
     };
-    let need_ckpt = fresh_clone
-        || scan.ops.iter().any(|(a, m)| {
-            m.keys()
-                .next()
-                .is_some_and(|&s| s > local_seqs.get(a).copied().unwrap_or(0) + 1)
-        })
-        || (scan.ops.is_empty() && !scan.ckpts.is_empty());
+    if !is_new_clone
+        && let Some(ref m) = ckpt_manifest
+        && let Some(&rem_cov) = m.covered_seq.get(&local_actor)
+        && rem_cov
+            > lib
+                .applied_contiguous_seqs()?
+                .get(&local_actor)
+                .copied()
+                .unwrap_or(0)
+    {
+        return Err(CatalogError::Conflict(format!(
+            "duplicate actor_id '{local_actor}' conflict: remote checkpoint covers seq {rem_cov} not applied locally"
+        )));
+    }
+    let need_ckpt = fresh_clone || checkpoint_needed(&local_seqs, &scan, ckpt_manifest.as_ref());
 
     let mut checkpoint_applied = false;
+    let mut preserved_unflushed: Vec<CatalogEvent> = Vec::new();
     if need_ckpt
         && let Some((manifest, ckpt_state)) = fetch_latest_checkpoint(source.as_ref(), &scan)?
     {
         if fresh_clone {
-            lib.catalog_store().rebuild_from_state(&ckpt_state)?;
+            preserved_unflushed = lib
+                .catalog_store()
+                .reset_for_rebuild_preserving_unflushed(&ckpt_state)?;
         } else {
             lib.catalog_store().merge_checkpoint_state(&ckpt_state)?;
         }
@@ -672,11 +892,12 @@ pub fn pull_from_remote(
         checkpoint_applied = true;
     } else if fresh_clone {
         let empty = CatalogState::new(&lib.catalog_id()?)?;
-        lib.catalog_store().rebuild_from_state(&empty)?;
+        preserved_unflushed = lib
+            .catalog_store()
+            .reset_for_rebuild_preserving_unflushed(&empty)?;
     }
 
     let (mut pulled_batches, mut pulled_events) = (0usize, 0usize);
-    let mut remote_seqs = BTreeMap::new();
     for (actor, seq_map) in &scan.ops {
         let mut expected = local_seqs.get(actor).copied().unwrap_or(0) + 1;
         for (&seq, rf) in seq_map {
@@ -697,28 +918,44 @@ pub fn pull_from_remote(
             pulled_batches += 1;
             expected += 1;
         }
-        if let Some(&max_seq) = seq_map.keys().next_back() {
-            remote_seqs.insert(actor.clone(), max_seq);
-        }
+    }
+    if fresh_clone && !preserved_unflushed.is_empty() {
+        lib.catalog_store()
+            .apply_unflushed_materialized(&preserved_unflushed)?;
     }
 
+    let remote_seqs = contiguous_remote_seqs(&scan, ckpt_manifest.as_ref());
     lib.update_remote_sync_state(&remote.name, &remote_seqs, now_unix_ms())?;
-    let state_after = lib.load_state()?;
-    let unflushed = lib
-        .catalog_store()
-        .unflushed_events_for_actor(&lib.actor_id()?)?
-        .len();
+    let catalog_id = lib.catalog_id()?;
+    let local_assets = lib.catalog_store().active_asset_count()?;
+    let unflushed = if is_slice {
+        lib.catalog_store()
+            .unflushed_events_for_actor(&local_actor)?
+            .len()
+    } else {
+        lib.catalog_store().unflushed_events()?.len()
+    };
+    let has_unpushed_cached = lib.list_cached_op_files()?.into_iter().any(|(a, s, _, _)| {
+        if is_slice && a != local_actor {
+            return false;
+        }
+        let covered_by_ckpt = ckpt_manifest
+            .as_ref()
+            .and_then(|m| m.covered_seq.get(&a))
+            .is_some_and(|&cov| s <= cov);
+        !covered_by_ckpt && !scan.ops.get(&a).is_some_and(|m| m.contains_key(&s))
+    });
     Ok(RemoteSyncReport {
         remote_name: remote.name.clone(),
         redacted_uri: redact_uri_credentials(&remote.redacted_uri),
-        catalog_id: state_after.catalog_id.clone(),
+        catalog_id,
         pushed_batches: 0,
         pushed_events: 0,
         pulled_batches,
         pulled_events,
         checkpoint_applied,
-        local_assets: state_after.active_assets().len(),
-        converged: unflushed == 0,
+        local_assets,
+        converged: unflushed == 0 && !has_unpushed_cached,
     })
 }
 
@@ -756,8 +993,14 @@ pub fn clone_from_remote(
             "manifest",
             65_536,
         )?
-        && let Ok(m) = serde_json::from_slice::<StoreRemoteManifest>(&raw)
     {
+        let m: StoreRemoteManifest = serde_json::from_slice(&raw)?;
+        if m.schema != STORE_REMOTE_SCHEMA {
+            return Err(CatalogError::Storage(format!(
+                "unsupported remote manifest schema {} (expected {})",
+                m.schema, STORE_REMOTE_SCHEMA
+            )));
+        }
         opts.catalog_id = Some(m.catalog_id);
     }
     let lib = LibraryStore::init(dest_path, opts)?;
@@ -772,7 +1015,7 @@ pub fn clone_from_remote(
         priority: 10,
     };
     lib.upsert_repo_remote(&remote)?;
-    let rep = pull_from_remote(&lib, &remote, cfg, true)?;
+    let rep = pull_from_remote_inner(&lib, &remote, cfg, true, true)?;
     Ok((lib, rep))
 }
 
@@ -799,9 +1042,38 @@ pub fn gc_store(
         let source = open_source_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas)?;
         let dest = open_dest_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas)?;
         let scan = scan_remote(source.as_ref())?;
+        if let Some((_, ckpt_manifest)) = fetch_latest_ckpt_manifest(source.as_ref(), &scan)? {
+            for (rem_actor, &rem_cov) in &ckpt_manifest.covered_seq {
+                let loc_cov = covered_seq.get(rem_actor).copied().unwrap_or(0);
+                if rem_cov > loc_cov {
+                    return Err(CatalogError::Conflict(format!(
+                        "local store is behind remote '{}' checkpoint for actor '{rem_actor}' ({loc_cov} < {rem_cov}); pull before running gc",
+                        rem.name
+                    )));
+                }
+            }
+        }
+        for (op_actor, seq_map) in &scan.ops {
+            let max_cov = covered_seq.get(op_actor).copied().unwrap_or(0);
+            for (&seq, rf) in seq_map {
+                if seq > max_cov {
+                    continue;
+                }
+                if let Some(local_hash) = lib.lookup_applied_op_hash(op_actor, seq)?
+                    && local_hash != rf.hash
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "op-file hash mismatch on remote '{}' for ({op_actor}, seq {seq}): {local_hash} vs {}",
+                        rem.name, rf.hash
+                    )));
+                }
+            }
+        }
+        let ts_ms = next_ckpt_ts_ms(&scan);
         let (prefix, written) =
-            write_checkpoint(dest.as_ref(), &state, &actor, now_ms, covered_seq.clone())?;
+            write_checkpoint(dest.as_ref(), &state, &actor, ts_ms, covered_seq.clone())?;
         ensure_root_manifest(dest.as_ref(), &scan, &state.catalog_id)?;
+        lib.update_remote_sync_state(&rem.name, &covered_seq, ts_ms)?;
         checkpoint_prefix = Some(prefix);
         shards_written = written;
 
@@ -823,8 +1095,9 @@ pub fn gc_store(
         }
     }
 
+    let safe_seqs = lib.min_confirmed_remote_seqs()?.unwrap_or_default();
     let local_events_pruned = lib.catalog_store().prune_flushed_events()?;
-    let local_cache_pruned = lib.prune_cached_op_bytes_up_to(&covered_seq)?;
+    let local_cache_pruned = lib.prune_cached_op_bytes_up_to(&safe_seqs)?;
     Ok(StoreGcReport {
         remote_name: remote.map(|r| r.name.clone()),
         checkpoint_prefix,
@@ -854,20 +1127,28 @@ pub fn remote_sync_status_opfile(
     }
     let source = open_source_with(&ep, &HttpConfig::default(), &cfg.cloud, &cfg.nas)?;
     let scan = scan_remote(source.as_ref())?;
+    let ckpt_manifest = fetch_latest_ckpt_manifest(source.as_ref(), &scan)?.map(|(_, m)| m);
     let local_seqs = lib.applied_contiguous_seqs()?;
     let local_actor = lib.actor_id()?;
-    let unflushed = lib
-        .catalog_store()
-        .unflushed_events_for_actor(&local_actor)?
-        .len();
     let is_slice = lib.split_parent_library_id()?.is_some();
+    let unflushed = if is_slice {
+        lib.catalog_store()
+            .unflushed_events_for_actor(&local_actor)?
+            .len()
+    } else {
+        lib.catalog_store().unflushed_events()?.len()
+    };
 
     let mut ahead_events = usize::from(unflushed > 0);
     for (actor, seq, _, _) in lib.list_cached_op_files()? {
         if is_slice && actor != local_actor {
             continue;
         }
-        if !scan.ops.get(&actor).is_some_and(|m| m.contains_key(&seq)) {
+        let covered_by_ckpt = ckpt_manifest
+            .as_ref()
+            .and_then(|m| m.covered_seq.get(&actor))
+            .is_some_and(|&cov| seq <= cov);
+        if !covered_by_ckpt && !scan.ops.get(&actor).is_some_and(|m| m.contains_key(&seq)) {
             ahead_events += 1;
         }
     }
@@ -879,7 +1160,24 @@ pub fn remote_sync_status_opfile(
             m.keys().filter(|&&s| s > have).count()
         })
         .sum();
-    if behind_events == 0 && !scan.ckpts.is_empty() && lib.load_state()?.assets.is_empty() {
+    if let Some(ref m) = ckpt_manifest {
+        let missing_ckpt_actor = m.covered_seq.iter().any(|(a, &cov)| {
+            let have = local_seqs.get(a).copied().unwrap_or(0);
+            cov > have
+                && !scan
+                    .ops
+                    .get(a)
+                    .is_some_and(|ops| (have + 1..=cov).all(|s| ops.contains_key(&s)))
+        });
+        if missing_ckpt_actor
+            || (behind_events == 0 && m.covered_seq.is_empty() && scan.ops.is_empty())
+        {
+            behind_events = behind_events.max(1);
+        }
+    } else if behind_events == 0
+        && !scan.ckpts.is_empty()
+        && lib.catalog_store().active_asset_count()? == 0
+    {
         behind_events = 1;
     }
 
@@ -938,13 +1236,19 @@ pub fn load_remote_store_state(
             CatalogState::new(catalog_id)?
         };
     for (actor, seq_map) in &scan.ops {
-        let cov = covered_seq.get(actor).copied().unwrap_or(0);
+        let mut expected = covered_seq.get(actor).copied().unwrap_or(0) + 1;
         for (&seq, rf) in seq_map {
-            if seq <= cov {
+            if seq < expected {
                 continue;
+            }
+            if seq > expected {
+                return Err(CatalogError::Storage(format!(
+                    "missing op-file gap on remote for actor '{actor}' at seq {expected} (next {seq})"
+                )));
             }
             let (_, events) = fetch_and_verify_op(source.as_ref(), rf)?;
             state.apply_events(&events)?;
+            expected += 1;
         }
     }
     Ok(state)

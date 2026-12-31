@@ -459,7 +459,7 @@ impl CatalogTarget {
             return Ok((Self::CanonicalFile(path, Box::new(snap)), root));
         }
         let lib = LibraryStore::open_existing(&path)
-            .with_context(|| format!("open SQLite Store {}", path.display()))?;
+            .with_context(|| format!("open SQLite library {}", path.display()))?;
         let root = path.parent().map(Path::to_path_buf);
         Ok((Self::Library(lib), root))
     }

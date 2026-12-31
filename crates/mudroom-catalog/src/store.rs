@@ -499,7 +499,11 @@ impl SqliteCatalogStore {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if has_cat_id.is_some() {
+                let has_assets: bool = tx
+                    .query_row("SELECT 1 FROM assets LIMIT 1", [], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if has_cat_id.is_some() || has_assets {
                     let state = load_state_tx(&tx)?;
                     write_state_to_tx(&tx, &state)?;
                 }
@@ -565,6 +569,112 @@ impl SqliteCatalogStore {
         Ok(())
     }
 
+    /// Rebuilds materialized tables from `state` and `events`, preserving any existing `op_seq`
+    /// stamps on events already present in `catalog_events`.
+    pub(crate) fn rebuild_preserving_flushed_events(
+        &self,
+        state: &CatalogState,
+        events: &[CatalogEvent],
+    ) -> Result<()> {
+        state.validate()?;
+        for ev in events {
+            ev.validate()?;
+        }
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut existing_seqs: BTreeMap<(String, i64, u32), i64> = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT actor_id, wall_ms, logical, op_seq FROM catalog_events WHERE op_seq IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (actor, wall_ms, logical, seq) = row?;
+                existing_seqs.insert((actor, wall_ms, u32::try_from(logical).unwrap_or(0)), seq);
+            }
+        }
+        tx.execute("DELETE FROM catalog_events", [])?;
+        let mut flushed = Vec::new();
+        let mut unflushed = Vec::new();
+        for ev in events {
+            let key = (
+                ev.ts.actor_id.as_str().to_owned(),
+                ev.ts.wall_ms,
+                ev.ts.logical,
+            );
+            if let Some(&seq) = existing_seqs.get(&key) {
+                flushed.push((ev.clone(), seq));
+            } else {
+                unflushed.push(ev.clone());
+            }
+        }
+        for (ev, seq) in flushed {
+            insert_events_tx(&tx, &[ev], Some(seq))?;
+        }
+        if !unflushed.is_empty() {
+            insert_events_tx(&tx, &unflushed, None)?;
+        }
+        write_state_to_tx(&tx, state)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Resets materialized tables to `state`, clears all flushed (`op_seq IS NOT NULL`) events,
+    /// and preserves/re-applies any local unflushed (`op_seq IS NULL`) events.
+    pub(crate) fn reset_for_rebuild_preserving_unflushed(
+        &self,
+        base_state: &CatalogState,
+    ) -> Result<Vec<CatalogEvent>> {
+        base_state.validate()?;
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut unflushed = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT event_json FROM catalog_events WHERE op_seq IS NULL \
+                 ORDER BY wall_ms ASC, logical ASC, actor_id ASC",
+            )?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                let ev: CatalogEvent = serde_json::from_str(&row?)?;
+                ev.validate()?;
+                unflushed.push(ev);
+            }
+        }
+        tx.execute("DELETE FROM catalog_events WHERE op_seq IS NOT NULL", [])?;
+        write_state_to_tx(&tx, base_state)?;
+        tx.commit()?;
+        Ok(unflushed)
+    }
+
+    /// Re-applies local unflushed events (already in `catalog_events` with `op_seq IS NULL`)
+    /// onto materialized tables after a rebuild.
+    pub(crate) fn apply_unflushed_materialized(&self, events: &[CatalogEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        apply_events_incremental_tx(&tx, events)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Returns the compiled SQLite query plan string for [`CatalogPredicateQuery`] (`--explain`).
     pub fn explain_predicate_sql(&self, query: &CatalogPredicateQuery) -> Result<String> {
         let (sql, _) = build_sqlite_predicate_sql(query)?;
@@ -573,6 +683,39 @@ impl SqliteCatalogStore {
 
     pub(crate) fn shared_conn(&self) -> Arc<Mutex<Connection>> {
         Arc::clone(&self.conn)
+    }
+
+    /// Returns `O(1)` count of active assets in SQLite (`WHERE active = 1`).
+    pub fn active_asset_count(&self) -> Result<usize> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n: i64 = guard.query_row("SELECT COUNT(*) FROM assets WHERE active = 1", [], |r| {
+            r.get(0)
+        })?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Returns all unflushed (`op_seq IS NULL`) events across all actors in HLC order.
+    pub(crate) fn unflushed_events(&self) -> Result<Vec<CatalogEvent>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = guard.prepare(
+            "SELECT event_json FROM catalog_events \
+             WHERE op_seq IS NULL \
+             ORDER BY wall_ms ASC, logical ASC, actor_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let ev: CatalogEvent = serde_json::from_str(&row?)?;
+            ev.validate()?;
+            out.push(ev);
+        }
+        Ok(out)
     }
 
     /// Returns unflushed (`op_seq IS NULL`) events emitted by `actor_id` in HLC order.
@@ -1564,14 +1707,24 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
             }
             CatalogOp::ProposeLinkSuggestion { suggestion } => {
                 suggestion_ids.insert(suggestion.id.clone());
+                raw_assets.insert(suggestion.target_asset_id);
             }
             CatalogOp::ResolveLinkSuggestion { suggestion_id, .. } => {
                 suggestion_ids.insert(suggestion_id.clone());
             }
-            CatalogOp::RecordBatchMeta { .. }
-            | CatalogOp::UpsertPerson { .. }
-            | CatalogOp::MergePersons { .. }
-            | CatalogOp::DismissCluster { .. } => {
+            CatalogOp::RecordBatchMeta { meta, .. } => {
+                needs_ext = true;
+                for pv in &meta.prior_variants {
+                    raw_assets.insert(pv.asset_id);
+                }
+            }
+            CatalogOp::UpsertPerson { cover_region, .. } => {
+                needs_ext = true;
+                if let Some(Some((aid, _))) = cover_region {
+                    raw_assets.insert(*aid);
+                }
+            }
+            CatalogOp::MergePersons { .. } | CatalogOp::DismissCluster { .. } => {
                 needs_ext = true;
             }
             CatalogOp::NameCluster { region_refs, .. } => {
@@ -2041,6 +2194,175 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             };
             let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
             upsert_single_asset_tx(conn, key, &merged, &cols)?;
+        }
+    }
+
+    // Normalize CRDT aliases across assets, collections, link_suggestions, and publish records (P1-4).
+    let mut all_aliases: BTreeMap<AssetKey, LwwRegister<AssetAlias>> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT from_id, alias_crdt_json FROM asset_aliases")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (from_hex, json) = row?;
+            let key = AssetKey::from_hex(&from_hex)?;
+            let reg: LwwRegister<AssetAlias> = serde_json::from_str(&json)?;
+            all_aliases.insert(key, reg);
+        }
+    }
+    if !all_aliases.is_empty() {
+        let mut alias_state = CatalogState::new(&cur_cat_id)?;
+        alias_state.aliases = all_aliases;
+        let mut affected_pairs: Vec<(AssetId, AssetId, HlcTimestamp)> = Vec::new();
+        for reg in alias_state.aliases.values() {
+            let from_id = reg.value.from_id;
+            let to_id = alias_state.resolve_alias_id(reg.value.to_id);
+            if from_id == to_id {
+                continue;
+            }
+            let from_hex = from_id.to_hex();
+            let has_asset: bool = conn
+                .query_row(
+                    "SELECT 1 FROM assets WHERE asset_id = ?1",
+                    [&from_hex],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let has_col_item: bool = conn
+                .query_row(
+                    "SELECT 1 FROM collection_items WHERE asset_id = ?1 LIMIT 1",
+                    [&from_hex],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let like_pat = format!("%{from_hex}%");
+            let has_col_json: bool = conn
+                .query_row(
+                    "SELECT 1 FROM collections WHERE collection_crdt_json LIKE ?1 LIMIT 1",
+                    [&like_pat],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let has_ls: bool = conn
+                .query_row(
+                    "SELECT 1 FROM link_suggestions WHERE suggestion_crdt_json LIKE ?1 LIMIT 1",
+                    [&like_pat],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let has_pub = ext_state
+                .publish_records
+                .keys()
+                .any(|k| k.asset_id == from_id)
+                || ext_state
+                    .publish_retracts
+                    .keys()
+                    .any(|k| k.asset_id == from_id);
+            if has_asset || has_col_item || has_col_json || has_ls || has_pub {
+                affected_pairs.push((from_id, to_id, reg.ts.clone()));
+            }
+        }
+        if !affected_pairs.is_empty() {
+            let mut touched_assets: HashSet<AssetId> = HashSet::new();
+            let mut touched_cols: BTreeSet<CollectionId> = BTreeSet::new();
+            let mut touched_ls: BTreeSet<String> = BTreeSet::new();
+            for &(from_id, to_id, _) in &affected_pairs {
+                touched_assets.insert(from_id);
+                touched_assets.insert(to_id);
+                let from_hex = from_id.to_hex();
+                let like_pat = format!("%{from_hex}%");
+                let mut s1 = conn.prepare_cached(
+                    "SELECT DISTINCT collection_id FROM collection_items WHERE asset_id = ?1",
+                )?;
+                for r in s1.query_map([&from_hex], |r| r.get::<_, String>(0))? {
+                    touched_cols.insert(CollectionId::parse(&r?)?);
+                }
+                let mut s2 = conn.prepare_cached(
+                    "SELECT collection_id FROM collections WHERE collection_crdt_json LIKE ?1",
+                )?;
+                for r in s2.query_map([&like_pat], |r| r.get::<_, String>(0))? {
+                    touched_cols.insert(CollectionId::parse(&r?)?);
+                }
+                let mut s3 = conn.prepare_cached(
+                    "SELECT suggestion_id FROM link_suggestions WHERE suggestion_crdt_json LIKE ?1",
+                )?;
+                for r in s3.query_map([&like_pat], |r| r.get::<_, String>(0))? {
+                    touched_ls.insert(r?);
+                }
+            }
+            {
+                let mut a_stmt =
+                    conn.prepare_cached("SELECT asset_crdt_json FROM assets WHERE asset_id = ?1")?;
+                for &aid in &touched_assets {
+                    if let Some(json) = a_stmt
+                        .query_row([aid.to_hex()], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        alias_state
+                            .assets
+                            .insert(AssetKey(aid), serde_json::from_str(&json)?);
+                    }
+                }
+            }
+            {
+                let mut c_stmt = conn.prepare_cached(
+                    "SELECT collection_crdt_json FROM collections WHERE collection_id = ?1",
+                )?;
+                for cid in &touched_cols {
+                    if let Some(json) = c_stmt
+                        .query_row([cid.as_str()], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        alias_state
+                            .collections
+                            .insert(cid.clone(), serde_json::from_str(&json)?);
+                    }
+                }
+            }
+            {
+                let mut l_stmt = conn.prepare_cached(
+                    "SELECT suggestion_crdt_json FROM link_suggestions WHERE suggestion_id = ?1",
+                )?;
+                for sid in &touched_ls {
+                    if let Some(json) = l_stmt
+                        .query_row([sid.as_str()], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        alias_state
+                            .link_suggestions
+                            .insert(sid.clone(), serde_json::from_str(&json)?);
+                    }
+                }
+            }
+            alias_state.publish_records = ext_state.publish_records.clone();
+            alias_state.publish_retracts = ext_state.publish_retracts.clone();
+            for (from_id, to_id, ts) in &affected_pairs {
+                alias_state.migrate_alias_in_place(*from_id, *to_id, ts);
+            }
+            for (from_id, _, _) in &affected_pairs {
+                let fh = from_id.to_hex();
+                conn.execute("DELETE FROM assets WHERE asset_id = ?1", [&fh])?;
+                conn.execute("DELETE FROM catalog_fts WHERE asset_id = ?1", [&fh])?;
+            }
+            for (cid, cc) in &alias_state.collections {
+                upsert_single_collection_tx(conn, cid, cc)?;
+            }
+            for (sid, ls) in &alias_state.link_suggestions {
+                upsert_link_suggestion_tx(conn, sid, ls)?;
+            }
+            for (&akey, ac) in &alias_state.assets {
+                let cols = load_asset_collections_sqlite(conn, &akey.as_asset_id().to_hex())?;
+                upsert_single_asset_tx(conn, akey, ac, &cols)?;
+            }
+            ext_state.publish_records = alias_state.publish_records;
+            ext_state.publish_retracts = alias_state.publish_retracts;
+            let rewritten_ext = serde_json::to_string(&CatalogStateExt::from_state(&ext_state))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('state_ext_v1', ?1)",
+                [rewritten_ext.as_str()],
+            )?;
         }
     }
 

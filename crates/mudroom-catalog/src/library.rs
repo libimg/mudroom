@@ -373,6 +373,115 @@ fn migrate_legacy_local_tables(
             )?;
         }
     }
+    if has_table("wal_upload_queue")? {
+        let mut st = src_conn.prepare(
+            "SELECT id, source_path, asset_id, dest_uri, dest_key, collision, expected_bytes, expected_blake3, status, attempts, last_error, created_at_ms, updated_at_ms FROM wal_upload_queue",
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(12)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO wal_upload_queue VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10,
+                    row.11, row.12
+                ],
+            )?;
+        }
+    }
+    if has_table("read_through_cache")? {
+        let mut st = src_conn.prepare(
+            "SELECT asset_id, tier, byte_len, cache_path, pinned, cached_at_ms, last_accessed_ms, access_seq FROM read_through_cache",
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO read_through_cache VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7],
+            )?;
+        }
+    }
+    if has_table("source_cursors")? {
+        let mut st = src_conn
+            .prepare("SELECT source_uri, listing_etag, updated_at_ns FROM source_cursors")?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO source_cursors VALUES (?1,?2,?3)",
+                params![row.0, row.1, row.2],
+            )?;
+        }
+    }
+    if has_table("seen_entries")? {
+        let mut st = src_conn.prepare("SELECT source_uri, key, payload FROM seen_entries")?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO seen_entries VALUES (?1,?2,?3)",
+                params![row.0, row.1, row.2],
+            )?;
+        }
+    }
+    if has_table("transfers")? {
+        let mut st = src_conn.prepare(
+            "SELECT source_uri, source_key, dest_uri, status, retryable, updated_at_ns, payload FROM transfers",
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })? {
+            let row = r?;
+            dst_tx.execute(
+                "INSERT OR IGNORE INTO transfers VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![row.0, row.1, row.2, row.3, row.4, row.5, row.6],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -440,7 +549,6 @@ impl LibraryStore {
     /// modifying journal mode, running DDL, or creating `-wal`/`-shm` sidecars on foreign DBs.
     pub fn read_repo_remote_auth_envs(path: impl AsRef<Path>) -> Result<Vec<String>> {
         let p = path.as_ref();
-        let store = SqliteCatalogStore::open_readonly(p)?;
         let mut envs = BTreeSet::new();
         let read_from_conn = |conn: &Connection, out: &mut BTreeSet<String>| -> Result<()> {
             let has_repo_remotes: bool = conn
@@ -464,7 +572,8 @@ impl LibraryStore {
             Ok(())
         };
 
-        {
+        if p.is_file() {
+            let store = SqliteCatalogStore::open_readonly(p)?;
             let conn = store.shared_conn();
             let guard = conn
                 .lock()
@@ -624,10 +733,15 @@ impl LibraryStore {
         &self.catalog
     }
 
-    /// Returns the number of local unflushed events for this store's `actor_id`.
+    /// Returns the number of local unflushed events waiting to be pushed.
     pub fn pending_local_events_count(&self) -> Result<usize> {
-        let actor = self.actor_id()?;
-        Ok(self.catalog.unflushed_events_for_actor(&actor)?.len())
+        let is_slice = self.split_parent_library_id()?.is_some();
+        if is_slice {
+            let actor = self.actor_id()?;
+            Ok(self.catalog.unflushed_events_for_actor(&actor)?.len())
+        } else {
+            Ok(self.catalog.unflushed_events()?.len())
+        }
     }
 
     pub fn seen_store(&self) -> &SeenStore {
@@ -1769,11 +1883,18 @@ impl LibraryStore {
     }
 
     pub fn remove_repo_remote(&self, name: &str) -> Result<bool> {
-        let guard = self
+        let trimmed = name.trim();
+        let mut guard = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let n = guard.execute("DELETE FROM repo_remotes WHERE name = ?1", [name.trim()])?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute("DELETE FROM repo_remotes WHERE name = ?1", [trimmed])?;
+        tx.execute(
+            "DELETE FROM remote_sync_state WHERE remote_name = ?1",
+            [trimmed],
+        )?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -1799,19 +1920,18 @@ impl LibraryStore {
     // `local.sqlite` Sync State (`applied_op_files`, `remote_sync_state`)
     // -------------------------------------------------------------------------
 
-    pub(crate) fn next_local_op_seq(&self, actor: &ActorId) -> Result<u64> {
-        let mut guard = self
+    pub(crate) fn peek_next_local_op_seq(&self, actor: &ActorId) -> Result<u64> {
+        let guard = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let max_applied: i64 = tx.query_row(
+        let max_applied: i64 = guard.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM applied_op_files WHERE actor_id = ?1",
             [actor.as_str()],
             |r| r.get(0),
         )?;
         let meta_key = format!("local_op_seq:{}", actor.as_str());
-        let meta_cur: i64 = tx
+        let meta_cur: i64 = guard
             .query_row(
                 "SELECT value FROM library_meta WHERE key = ?1",
                 [&meta_key],
@@ -1820,13 +1940,68 @@ impl LibraryStore {
             .optional()?
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        let next = max_applied.max(meta_cur).saturating_add(1);
-        tx.execute(
-            "INSERT OR REPLACE INTO library_meta (key, value) VALUES (?1, ?2)",
-            params![meta_key, next.to_string()],
-        )?;
-        tx.commit()?;
+        let ckpt_key = format!("ckpt_covered_seq:{}", actor.as_str());
+        let ckpt_cur: i64 = guard
+            .query_row(
+                "SELECT value FROM library_meta WHERE key = ?1",
+                [&ckpt_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let next = max_applied.max(meta_cur).max(ckpt_cur).saturating_add(1);
         Ok(u64::try_from(next).unwrap_or(1))
+    }
+
+    pub(crate) fn commit_pushed_op_file(
+        &self,
+        actor: &ActorId,
+        seq: u64,
+        hash: &str,
+        gz_bytes: &[u8],
+        events: &[CatalogEvent],
+    ) -> Result<()> {
+        let seq_i64 = i64::try_from(seq)
+            .map_err(|_| CatalogError::Storage(format!("op_seq overflow: {seq}")))?;
+        {
+            let mut guard = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT hash FROM applied_op_files WHERE actor_id = ?1 AND seq = ?2",
+                    params![actor.as_str(), seq_i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(prev) = existing {
+                if prev != hash {
+                    return Err(CatalogError::Conflict(format!(
+                        "conflicting applied_op_files hash for ({actor}, seq {seq}): {prev} vs {hash}"
+                    )));
+                }
+                tx.execute(
+                    "UPDATE applied_op_files SET gz_bytes = COALESCE(gz_bytes, ?1) WHERE actor_id = ?2 AND seq = ?3",
+                    params![gz_bytes, actor.as_str(), seq_i64],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO applied_op_files (actor_id, seq, hash, gz_bytes, applied_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![actor.as_str(), seq_i64, hash, gz_bytes, now_unix_ms()],
+                )?;
+            }
+            let meta_key = format!("local_op_seq:{}", actor.as_str());
+            tx.execute(
+                "INSERT OR REPLACE INTO library_meta (key, value) VALUES (?1, ?2)",
+                params![meta_key, seq.to_string()],
+            )?;
+            tx.commit()?;
+        }
+        self.catalog.mark_events_flushed(events, seq)?;
+        Ok(())
     }
 
     pub(crate) fn lookup_applied_op_hash(
@@ -2023,8 +2198,11 @@ impl LibraryStore {
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (actor, &seq) in seqs {
             tx.execute(
-                "INSERT OR REPLACE INTO remote_sync_state (remote_name, actor_id, max_contiguous_seq, updated_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO remote_sync_state (remote_name, actor_id, max_contiguous_seq, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(remote_name, actor_id) DO UPDATE SET \
+                   max_contiguous_seq = MAX(remote_sync_state.max_contiguous_seq, excluded.max_contiguous_seq), \
+                   updated_at_ms = excluded.updated_at_ms",
                 params![remote_name, actor.as_str(), i64::try_from(seq).unwrap_or(i64::MAX), synced_ms],
             )?;
         }
@@ -2036,9 +2214,93 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// Returns the minimum `max_contiguous_seq` across ALL configured writable non-SQLite remotes
+    /// for every actor present locally, or `None` if no writable op-file remotes are configured.
+    pub(crate) fn min_confirmed_remote_seqs(&self) -> Result<Option<BTreeMap<ActorId, u64>>> {
+        let writable_remotes: Vec<String> = self
+            .list_repo_remotes()?
+            .into_iter()
+            .filter(|r| {
+                r.remote.role != RepoRole::ReadOnlyMirror
+                    && r.remote.kind != RepoBackendKind::SqliteReplica
+                    && !r.remote.redacted_uri.ends_with(".sqlite")
+                    && !r.remote.redacted_uri.ends_with(".db")
+            })
+            .map(|r| r.remote.name)
+            .collect();
+        if writable_remotes.is_empty() {
+            return Ok(None);
+        }
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut by_remote: BTreeMap<String, BTreeMap<ActorId, u64>> = BTreeMap::new();
+        for rname in &writable_remotes {
+            by_remote.insert(rname.clone(), BTreeMap::new());
+        }
+        let mut stmt = guard
+            .prepare("SELECT remote_name, actor_id, max_contiguous_seq FROM remote_sync_state")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (rname, a_str, seq_i64) = row?;
+            if let Some(m) = by_remote.get_mut(&rname)
+                && let Ok(actor) = ActorId::parse(&a_str)
+            {
+                m.insert(actor, u64::try_from(seq_i64).unwrap_or(0));
+            }
+        }
+        let mut all_actors: BTreeSet<ActorId> = BTreeSet::new();
+        for m in by_remote.values() {
+            all_actors.extend(m.keys().cloned());
+        }
+        let mut out = BTreeMap::new();
+        for actor in all_actors {
+            let min_seq = writable_remotes
+                .iter()
+                .map(|r| {
+                    by_remote
+                        .get(r)
+                        .and_then(|m| m.get(&actor).copied())
+                        .unwrap_or(0)
+                })
+                .min()
+                .unwrap_or(0);
+            if min_seq > 0 {
+                out.insert(actor, min_seq);
+            }
+        }
+        Ok(Some(out))
+    }
+
     // -------------------------------------------------------------------------
     // `mud store` Sync (`push`/`pull`/`sync` across Option D & SQLite remotes)
     // -------------------------------------------------------------------------
+
+    fn sqlite_events_cover(
+        src: &CatalogState,
+        dst: &CatalogState,
+        transferred: &[CatalogEvent],
+    ) -> bool {
+        for (actor, src_wm) in &src.actor_watermarks {
+            let dst_covers = dst.actor_watermarks.get(actor).is_some_and(|w| w >= src_wm);
+            if dst_covers {
+                continue;
+            }
+            let xfer_covers = transferred
+                .iter()
+                .any(|ev| &ev.ts.actor_id == actor && &ev.ts >= src_wm);
+            if !xfer_covers {
+                return false;
+            }
+        }
+        true
+    }
 
     fn sync_sqlite_replica(
         &self,
@@ -2088,13 +2350,26 @@ impl LibraryStore {
         } else {
             remote_store.append_events(&to_push)?
         };
+        let mut pushed_ckpt = false;
+        if matches!(effective_dir, MirrorDirection::Sync | MirrorDirection::Push)
+            && !is_slice
+            && !Self::sqlite_events_cover(&local_before, &remote_before, &to_push)
+        {
+            remote_store.merge_checkpoint_state(&local_before)?;
+            pushed_ckpt = true;
+        }
         let pulled = if to_pull.is_empty() {
             0
         } else {
             self.append_events(&to_pull)?
         };
+        if matches!(effective_dir, MirrorDirection::Sync | MirrorDirection::Pull)
+            && !Self::sqlite_events_cover(&remote_before, &local_before, &to_pull)
+        {
+            self.catalog.merge_checkpoint_state(&remote_before)?;
+        }
         let local_after = self.load_state()?;
-        let remote_after = if pushed > 0 {
+        let remote_after = if pushed > 0 || pushed_ckpt {
             remote_store.load_state()?
         } else {
             remote_before
@@ -2234,11 +2509,17 @@ impl LibraryStore {
                     Ok(st) => out.push(st),
                     Err(err) => {
                         let msg = redact_uri_credentials(&err.to_string());
-                        let ahead_events = self
-                            .catalog_store()
-                            .unflushed_events_for_actor(&local_actor)
-                            .map(|v| usize::from(!v.is_empty()))
-                            .unwrap_or(0);
+                        let ahead_events = if is_slice {
+                            self.catalog_store()
+                                .unflushed_events_for_actor(&local_actor)
+                                .map(|v| usize::from(!v.is_empty()))
+                                .unwrap_or(0)
+                        } else {
+                            self.catalog_store()
+                                .unflushed_events()
+                                .map(|v| usize::from(!v.is_empty()))
+                                .unwrap_or(0)
+                        };
                         out.push(RepoSyncStatus {
                             remote_name: r.name.clone(),
                             redacted_uri: r.redacted_uri.clone(),
@@ -2774,7 +3055,7 @@ impl LibraryStore {
 
         if !opts.dry_run {
             self.catalog_store()
-                .rebuild_from_state_and_events(&working, &collected_events)?;
+                .rebuild_preserving_flushed_events(&working, &collected_events)?;
             for loc in &merged_registry {
                 self.upsert_location(loc)?;
             }

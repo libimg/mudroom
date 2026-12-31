@@ -1995,7 +1995,7 @@ fn library_status_to_ui(lib: &LibraryStore) -> Result<CatalogCheckoutUiStatus, S
     };
     Ok(CatalogCheckoutUiStatus {
         catalog_id: st.catalog_id,
-        source_kind: "store".to_owned(),
+        source_kind: "library".to_owned(),
         mode,
         actor_id: Some(st.actor_id.to_string()),
         hub_uri,
@@ -2480,7 +2480,7 @@ impl CatalogEngineHandle {
                 (
                     state,
                     lib.catalog_store().clone(),
-                    "store (sqlite_fts5)".to_owned(),
+                    "library (sqlite_fts5)".to_owned(),
                     Some(ui_st),
                 )
             } else {
@@ -2813,7 +2813,7 @@ impl CatalogEngineHandle {
     pub fn sync(&self, req: &CatalogSyncRequest) -> Result<CatalogSyncResponse, String> {
         let raw_path = req.catalog_path.trim();
         if raw_path.is_empty() {
-            return Err("store path is required to sync".to_owned());
+            return Err("library path is required to sync".to_owned());
         }
         let raw = Path::new(raw_path);
         let lib_path = if raw.is_dir() {
@@ -2833,38 +2833,84 @@ impl CatalogEngineHandle {
         let remotes = lib
             .list_repo_remotes()
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let remote_cfg = if let Some(hub_uri) = req
-            .hub_uri
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let ep =
-                EndpointUri::parse(hub_uri).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-            RepoRemote {
-                name: remotes
+        let (hub_uri_out, catalog_id_out, pushed_events, pulled_events, local_assets, converged) =
+            if let Some(hub_uri) = req
+                .hub_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let ep = EndpointUri::parse(hub_uri)
+                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                let scrubbed = scrub_uri_query_secrets(ep.as_str());
+                if let Some(existing) = remotes.iter().find(|r| r.remote.redacted_uri == scrubbed) {
+                    let reps = lib
+                        .mirror(
+                            Some(&existing.remote.name),
+                            mudroom_catalog::MirrorDirection::Sync,
+                            &cfg,
+                        )
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    let rep = reps
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "mirror sync returned no report".to_owned())?;
+                    (
+                        rep.redacted_uri,
+                        rep.catalog_id,
+                        rep.pushed_events,
+                        rep.pulled_events,
+                        rep.local_assets,
+                        rep.converged,
+                    )
+                } else {
+                    let remote_cfg = RepoRemote {
+                        name: "_adhoc_hub".to_owned(),
+                        catalog_id: lib
+                            .catalog_id()
+                            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?,
+                        kind: RepoBackendKind::TransportBundle,
+                        redacted_uri: scrubbed,
+                        auth_env: None,
+                        role: RepoRole::PrimaryHub,
+                        auto_sync: false,
+                        priority: 0,
+                    };
+                    let rep = sync_with_remote(&lib, &remote_cfg, &cfg)
+                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    (
+                        rep.redacted_uri,
+                        rep.catalog_id,
+                        rep.pushed_events,
+                        rep.pulled_events,
+                        rep.local_assets,
+                        rep.converged,
+                    )
+                }
+            } else {
+                let first = remotes
                     .first()
-                    .map(|r| r.remote.name.clone())
-                    .unwrap_or_else(|| "origin".to_owned()),
-                catalog_id: lib
-                    .catalog_id()
-                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?,
-                kind: RepoBackendKind::TransportBundle,
-                redacted_uri: scrub_uri_query_secrets(ep.as_str()),
-                auth_env: None,
-                role: RepoRole::PrimaryHub,
-                auto_sync: false,
-                priority: 0,
-            }
-        } else {
-            remotes
-                .first()
-                .map(|r| r.remote.clone())
-                .ok_or_else(|| "no remote configured in store; pass hub_uri".to_owned())?
-        };
-
-        let rep = sync_with_remote(&lib, &remote_cfg, &cfg)
-            .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                    .ok_or_else(|| "no remote configured in library; pass hub_uri".to_owned())?;
+                let reps = lib
+                    .mirror(
+                        Some(&first.remote.name),
+                        mudroom_catalog::MirrorDirection::Sync,
+                        &cfg,
+                    )
+                    .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+                let rep = reps
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "mirror sync returned no report".to_owned())?;
+                (
+                    rep.redacted_uri,
+                    rep.catalog_id,
+                    rep.pushed_events,
+                    rep.pulled_events,
+                    rep.local_assets,
+                    rep.converged,
+                )
+            };
         let ui_status = library_status_to_ui(&lib)?;
         let state = lib
             .load_state()
@@ -2873,17 +2919,17 @@ impl CatalogEngineHandle {
         let hits = hits_from_state(&state, 200);
 
         let sync_summary = CatalogSyncSummary {
-            hub_uri: rep.redacted_uri,
+            hub_uri: hub_uri_out,
             mode: ui_status.mode,
-            catalog_id: rep.catalog_id,
-            pushed_events: rep.pushed_events,
-            pulled_events: rep.pulled_events,
+            catalog_id: catalog_id_out,
+            pushed_events,
+            pulled_events,
             pending_local_events: ui_status.pending_local_events,
-            local_assets: rep.local_assets,
-            remote_assets: rep.local_assets,
+            local_assets,
+            remote_assets: local_assets,
             local_collections: ui_status.collections,
             remote_collections: ui_status.collections,
-            converged: rep.converged,
+            converged,
         };
 
         let key = cache_key_for(raw_path, None, Some(&sync_summary.catalog_id));

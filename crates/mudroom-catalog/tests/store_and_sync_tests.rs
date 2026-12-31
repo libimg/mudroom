@@ -1923,12 +1923,18 @@ fn local_sqlite_isolation_survives_library_wipe_and_pull_rebuild() {
         expected_blake3: None,
     })
     .unwrap();
-    let cache_dir = tmp.path().join("media-cache");
-    let rt_cache = lib.read_through_cache(&cache_dir, 1024 * 1024).unwrap();
-    let _ = rt_cache;
-
     let (events, aid1, _) = sample_events("studio");
     lib.append_events(&events).unwrap();
+    let cache_dir = tmp.path().join("media-cache");
+    let rt_cache = lib.read_through_cache(&cache_dir, 1024 * 1024).unwrap();
+    rt_cache
+        .put_bytes(
+            aid1,
+            mudroom_core::CacheTier::EmbeddedPreview,
+            b"preview-bytes",
+            false,
+        )
+        .unwrap();
     push_to_remote(&lib, &remote, &cfg).unwrap();
     drop(wal);
     drop(rt_cache);
@@ -1954,6 +1960,13 @@ fn local_sqlite_isolation_survives_library_wipe_and_pull_rebuild() {
     assert_eq!(lib2.list_watcher_specs().unwrap().len(), 1);
     assert_eq!(lib2.list_watcher_specs().unwrap()[0].id, w_id);
     assert_eq!(lib2.wal_upload_queue().unwrap().pending_count().unwrap(), 1);
+    let rt_cache2 = lib2.read_through_cache(&cache_dir, 1024 * 1024).unwrap();
+    assert!(
+        rt_cache2
+            .get(aid1, mudroom_core::CacheTier::EmbeddedPreview)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -2161,4 +2174,436 @@ fn option_d_op_files_256_shard_ckpt_multi_hop_relay_gc_and_conflict_detection() 
         .unwrap();
     let err = push_to_remote(&lib_dup2, &rc, &cfg).unwrap_err();
     assert!(matches!(err, CatalogError::Conflict(_)));
+
+    // Duplicate actor_id must also fail on sync_with_remote (not silently adopt remote seq).
+    let sync_err = sync_with_remote(&lib_dup2, &rc, &cfg).unwrap_err();
+    assert!(matches!(sync_err, CatalogError::Conflict(_)));
+}
+
+#[test]
+fn pull_rebuild_on_existing_sqlite_preserves_unflushed_and_restores_post_ckpt_ops() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    fs::create_dir_all(&remote_dir).unwrap();
+    let cfg = MudroomConfig::default();
+    let r = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "reb-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", remote_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    let lib = LibraryStore::init(
+        tmp.path().join("lib/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("reb-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("dev")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let (evs, aid1, _) = sample_events("dev");
+    lib.append_events(&evs).unwrap();
+    push_to_remote(&lib, &r, &cfg).unwrap();
+
+    // Local unflushed edit added after push
+    let aid_local = asset_id(b"local-unflushed");
+    let mut clk = HlcClock::new(actor("dev"), 1_700_000_050_000);
+    lib.append_events(&[CatalogEvent::new(
+        clk.tick(1_700_000_050_001),
+        CatalogOp::UpsertAsset {
+            asset_id: aid_local,
+            byte_len: Some(123),
+            format: Some("DNG".to_owned()),
+            pair_key: None,
+        },
+    )
+    .unwrap()])
+        .unwrap();
+
+    // pull --rebuild WITHOUT deleting library.sqlite
+    let rep = pull_from_remote(&lib, &r, &cfg, true).unwrap();
+    assert_eq!(rep.pulled_batches, 1);
+    let st = lib.load_state().unwrap();
+    assert!(st.get_asset(aid1).is_some());
+    assert!(st.get_asset(aid_local).is_some());
+    assert_eq!(st.active_assets().len(), 3);
+}
+
+#[test]
+fn multi_remote_gc_retains_unreplicated_bytes_and_pushes_checkpoint_without_gaps() {
+    let tmp = TempDir::new().unwrap();
+    let cloud_dir = tmp.path().join("cloud");
+    let usb_dir = tmp.path().join("usb");
+    fs::create_dir_all(&cloud_dir).unwrap();
+    fs::create_dir_all(&usb_dir).unwrap();
+    let cfg = MudroomConfig::default();
+    let cloud = RepoRemote {
+        name: "cloud".to_owned(),
+        catalog_id: "multi-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", cloud_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+    let usb = RepoRemote {
+        name: "usb".to_owned(),
+        catalog_id: "multi-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", usb_dir.display()),
+        auth_env: None,
+        role: RepoRole::ReadWriteMirror,
+        auto_sync: false,
+        priority: 20,
+    };
+    let lib = LibraryStore::init(
+        tmp.path().join("lib/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("multi-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("dev")),
+            force: true,
+        },
+    )
+    .unwrap();
+    lib.upsert_repo_remote(&cloud).unwrap();
+    lib.upsert_repo_remote(&usb).unwrap();
+
+    // seq=1 pushed to cloud + usb
+    let (evs1, aid1, _) = sample_events("dev");
+    lib.append_events(&evs1).unwrap();
+    push_to_remote(&lib, &cloud, &cfg).unwrap();
+    push_to_remote(&lib, &usb, &cfg).unwrap();
+
+    // seq=2 pushed only to cloud, then gc cloud
+    let mut clk = HlcClock::new(actor("dev"), 1_700_000_060_000);
+    lib.append_events(&[CatalogEvent::new(
+        clk.tick(1_700_000_060_001),
+        CatalogOp::SetRating {
+            asset_id: aid1,
+            rating: Rating::new(4).unwrap(),
+        },
+    )
+    .unwrap()])
+        .unwrap();
+    push_to_remote(&lib, &cloud, &cfg).unwrap();
+    let gc_rep = gc_store(&lib, Some(&cloud), 0, &cfg).unwrap();
+    // seq=2 cached gz_bytes must NOT be pruned because usb is only at seq=1!
+    assert_eq!(gc_rep.local_cache_pruned, 1);
+
+    // Pushing to usb delivers seq=2 cleanly!
+    let push_usb = push_to_remote(&lib, &usb, &cfg).unwrap();
+    assert_eq!(push_usb.pushed_batches, 1);
+
+    // Cloning from cloud (after gc) with --actor dev-clone then pushing emits seq=3 (not seq=1!)
+    let (lib_clone, _) = clone_from_remote(
+        &cloud.redacted_uri,
+        tmp.path().join("clone/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: None,
+            library_id: None,
+            actor_id: Some(actor("dev")),
+            force: true,
+        },
+        "cloud",
+        &cfg,
+    )
+    .unwrap();
+    lib_clone
+        .append_events(&[CatalogEvent::new(
+            clk.tick(1_700_000_070_001),
+            CatalogOp::SetRating {
+                asset_id: aid1,
+                rating: Rating::new(5).unwrap(),
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    push_to_remote(&lib_clone, &cloud, &cfg).unwrap();
+    let ops_on_cloud: Vec<_> = fs::read_dir(cloud_dir.join(STORE_OPS_DIR).join("dev"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(ops_on_cloud.len(), 1);
+    assert!(ops_on_cloud[0].starts_with("000000000003-"));
+}
+
+#[test]
+fn pull_applies_checkpoint_when_actor_a_pruned_and_actor_b_has_ops() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    fs::create_dir_all(&remote_dir).unwrap();
+    let cfg = MudroomConfig::default();
+    let r = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "ab-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", remote_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+
+    let lib_a = LibraryStore::init(
+        tmp.path().join("a/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("ab-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("actor-a")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let (evs_a, aid_a, _) = sample_events("actor-a");
+    lib_a.append_events(&evs_a).unwrap();
+    push_to_remote(&lib_a, &r, &cfg).unwrap();
+    gc_store(&lib_a, Some(&r), 0, &cfg).unwrap();
+
+    let lib_b = LibraryStore::init(
+        tmp.path().join("b/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("ab-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("actor-b")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let mut clk_b = HlcClock::new(actor("actor-b"), 1_700_000_080_000);
+    let aid_b = asset_id(b"from-b");
+    lib_b
+        .append_events(&[CatalogEvent::new(
+            clk_b.tick(1_700_000_080_001),
+            CatalogOp::UpsertAsset {
+                asset_id: aid_b,
+                byte_len: Some(10),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    push_to_remote(&lib_b, &r, &cfg).unwrap();
+
+    // Actor C starts empty and pulls with fresh_clone=false: must get BOTH A's ckpt AND B's op!
+    let lib_c = LibraryStore::init(
+        tmp.path().join("c/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("ab-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("actor-c")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let rep_c = pull_from_remote(&lib_c, &r, &cfg, false).unwrap();
+    assert!(rep_c.checkpoint_applied);
+    let st_c = lib_c.load_state().unwrap();
+    assert!(st_c.get_asset(aid_a).is_some());
+    assert!(st_c.get_asset(aid_b).is_some());
+    assert_eq!(st_c.active_assets().len(), 3);
+}
+
+#[test]
+fn incremental_alias_normalization_and_merged_actor_push() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    fs::create_dir_all(&remote_dir).unwrap();
+    let cfg = MudroomConfig::default();
+    let r = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "alias-cat".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: format!("file://{}", remote_dir.display()),
+        auth_env: None,
+        role: RepoRole::PrimaryHub,
+        auto_sync: true,
+        priority: 10,
+    };
+
+    let lib1 = LibraryStore::init(
+        tmp.path().join("l1/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("alias-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("a1")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let s_id = asset_id(b"surrogate-s");
+    let c_id = asset_id(b"canonical-c");
+    let mut clk1 = HlcClock::new(actor("a1"), 1_700_000_090_000);
+    lib1.append_events(&[CatalogEvent::new(
+        clk1.tick(1_700_000_090_001),
+        CatalogOp::UpsertAsset {
+            asset_id: s_id,
+            byte_len: Some(10),
+            format: Some("JPEG".to_owned()),
+            pair_key: None,
+        },
+    )
+    .unwrap()])
+        .unwrap();
+
+    // lib2 promotes s_id -> c_id, gc's checkpoint to remote, and lib1 pulls checkpoint (fresh_clone=false)
+    let lib2 = LibraryStore::init(
+        tmp.path().join("l2/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("alias-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("a2")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let mut clk2 = HlcClock::new(actor("a2"), 1_700_000_091_000);
+    lib2.append_events(&[
+        CatalogEvent::new(
+            clk2.tick(1_700_000_091_001),
+            CatalogOp::UpsertAsset {
+                asset_id: c_id,
+                byte_len: Some(200),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clk2.tick(1_700_000_091_002),
+            CatalogOp::PromoteAsset {
+                from_id: s_id,
+                to_id: c_id,
+                reason: Some("matched".to_owned()),
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    push_to_remote(&lib2, &r, &cfg).unwrap();
+    gc_store(&lib2, Some(&r), 0, &cfg).unwrap();
+
+    pull_from_remote(&lib1, &r, &cfg, false).unwrap();
+    let st1 = lib1.load_state().unwrap();
+    assert_eq!(st1.active_assets().len(), 1);
+    assert!(st1.get_asset(c_id).is_some());
+
+    // Merging a field library into primary must allow push_to_remote to flush field's events!
+    let field = LibraryStore::init(
+        tmp.path().join("field/library.sqlite"),
+        LibraryInitOptions {
+            catalog_id: Some("alias-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("field")),
+            force: true,
+        },
+    )
+    .unwrap();
+    let f_id = asset_id(b"field-shot");
+    let mut clk_f = HlcClock::new(actor("field"), 1_700_000_095_000);
+    field
+        .append_events(&[CatalogEvent::new(
+            clk_f.tick(1_700_000_095_001),
+            CatalogOp::UpsertAsset {
+                asset_id: f_id,
+                byte_len: Some(99),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    let merge_opts = mudroom_catalog::LibraryMergeOptions::default();
+    lib1.merge_from(&[&field], &merge_opts).unwrap();
+    assert!(lib1.pending_local_events_count().unwrap() >= 1);
+    let push_merged = push_to_remote(&lib1, &r, &cfg).unwrap();
+    assert!(push_merged.pushed_events >= 1);
+}
+
+#[test]
+fn v1_to_v2_migration_preserves_wal_cache_and_seen_tables() {
+    let tmp = TempDir::new().unwrap();
+    let lib_path = tmp.path().join("v1/library.sqlite");
+    fs::create_dir_all(lib_path.parent().unwrap()).unwrap();
+    let v1_lib = LibraryStore::init(
+        &lib_path,
+        LibraryInitOptions {
+            catalog_id: Some("v1-cat".to_owned()),
+            library_id: None,
+            actor_id: Some(actor("v1")),
+            force: true,
+        },
+    )
+    .unwrap();
+    drop(v1_lib);
+
+    // Simulate a legacy v1 library.sqlite containing wal_upload_queue, read_through_cache,
+    // source_cursors, seen_entries, and transfers directly inside library.sqlite, without local.sqlite.
+    let local_p = local_sqlite_path_for(&lib_path);
+    fs::remove_file(&local_p).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&lib_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE read_through_cache (
+                asset_id TEXT NOT NULL, tier TEXT NOT NULL, byte_len INTEGER NOT NULL,
+                cache_path TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+                cached_at_ms INTEGER NOT NULL, last_accessed_ms INTEGER NOT NULL,
+                access_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, tier));
+             CREATE TABLE wal_upload_queue (
+                id TEXT PRIMARY KEY, source_path TEXT NOT NULL, asset_id TEXT,
+                dest_uri TEXT NOT NULL, dest_key TEXT NOT NULL, collision TEXT NOT NULL,
+                expected_bytes INTEGER, expected_blake3 TEXT, status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+             CREATE TABLE source_cursors (
+                source_uri TEXT PRIMARY KEY, listing_etag TEXT, updated_at_ns INTEGER NOT NULL);
+             CREATE TABLE seen_entries (
+                source_uri TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY (source_uri, key));
+             CREATE TABLE transfers (
+                source_uri TEXT NOT NULL, source_key TEXT NOT NULL, dest_uri TEXT NOT NULL,
+                status TEXT NOT NULL, retryable INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY (source_uri, source_key, dest_uri));
+             INSERT INTO wal_upload_queue VALUES ('u1','/tmp/a.dng',NULL,'s3://b','a.dng','skip',10,NULL,'pending',0,NULL,1,1);
+             INSERT INTO read_through_cache VALUES ('00000000000000000000000000000001','preview',5,'/tmp/p',0,1,1,1);
+             INSERT INTO source_cursors VALUES ('file:///src','etag1',10);
+             INSERT INTO seen_entries VALUES ('file:///src','k1','{}');
+             INSERT INTO transfers VALUES ('file:///src','k1','file:///dst','done',0,10,'{}');
+             INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('schema_version', '1');",
+        )
+        .unwrap();
+    }
+
+    let migrated = LibraryStore::open(&lib_path).unwrap();
+    assert_eq!(
+        migrated
+            .wal_upload_queue()
+            .unwrap()
+            .pending_count()
+            .unwrap(),
+        1
+    );
+    let local_conn =
+        rusqlite::Connection::open_with_flags(&local_p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let rt_cnt: i64 = local_conn
+        .query_row("SELECT COUNT(*) FROM read_through_cache", [], |r| r.get(0))
+        .unwrap();
+    let sc_cnt: i64 = local_conn
+        .query_row("SELECT COUNT(*) FROM source_cursors", [], |r| r.get(0))
+        .unwrap();
+    let se_cnt: i64 = local_conn
+        .query_row("SELECT COUNT(*) FROM seen_entries", [], |r| r.get(0))
+        .unwrap();
+    let tx_cnt: i64 = local_conn
+        .query_row("SELECT COUNT(*) FROM transfers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((rt_cnt, sc_cnt, se_cnt, tx_cnt), (1, 1, 1, 1));
 }

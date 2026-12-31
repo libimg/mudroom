@@ -309,6 +309,8 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
             "lib",
             "gc",
             "cloud",
+            "--grace-secs",
+            "0",
             "--library",
             lib_default.to_str().unwrap(),
             "--json",

@@ -65,7 +65,7 @@ pub(crate) enum CatalogCmd {
     Tag(TagArgs),
     /// List, create, and manage static or smart catalog collections.
     Collection(CollectionArgs),
-    /// Incrementally ingest local media files or folders into a SQLite Store or canonical catalog with 3-tier matching.
+    /// Incrementally ingest local media files or folders into a SQLite library or canonical catalog with 3-tier matching.
     Ingest(IngestArgs),
     /// Scan search roots to relink offline/missing asset locations and promote offline surrogates.
     Relink(RelinkArgs),

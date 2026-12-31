@@ -3189,7 +3189,12 @@ impl CatalogState {
         cur
     }
 
-    fn migrate_alias_in_place(&mut self, from_id: AssetId, to_id: AssetId, ts: &HlcTimestamp) {
+    pub(crate) fn migrate_alias_in_place(
+        &mut self,
+        from_id: AssetId,
+        to_id: AssetId,
+        ts: &HlcTimestamp,
+    ) {
         if from_id == to_id {
             return;
         }

@@ -178,8 +178,8 @@ pub(crate) struct PullArgs {
 pub(crate) struct GcArgs {
     /// Optional remote to write a compacted 256-shard checkpoint to before pruning local state.
     remote: Option<String>,
-    /// Minimum age in seconds before pruning covered remote op-files (0 = prune immediately).
-    #[arg(long, default_value_t = 0)]
+    /// Minimum age in seconds before pruning covered remote op-files (default 24h; 0 = prune immediately).
+    #[arg(long, default_value_t = 86_400)]
     grace_secs: u64,
 }
 
@@ -342,9 +342,7 @@ pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
         }
     }
     let resolved_lib_path = resolve_library_path(args.library.as_deref(), loaded.as_ref());
-    if resolved_lib_path.is_file()
-        && let Ok(envs) = LibraryStore::read_repo_remote_auth_envs(&resolved_lib_path)
-    {
+    if let Ok(envs) = LibraryStore::read_repo_remote_auth_envs(&resolved_lib_path) {
         extra_envs.extend(envs);
     }
     let redactor = build_catalog_redactor_with_extra(loaded.as_ref(), &extra_envs);
@@ -600,8 +598,17 @@ fn run_library(
                     bail!("matching remote not found in library");
                 }
                 let mut reports = Vec::with_capacity(selected.len());
-                for rec in selected {
-                    reports.push(pull_from_remote(&lib, &rec.remote, &cfg, true)?);
+                for (idx, rec) in selected.into_iter().enumerate() {
+                    let is_sqlite_peer = rec.remote.kind == RepoBackendKind::SqliteReplica
+                        || rec.remote.redacted_uri.ends_with(".sqlite")
+                        || rec.remote.redacted_uri.ends_with(".db");
+                    if is_sqlite_peer {
+                        bail!(
+                            "--rebuild requires an op-file remote, not SqliteReplica '{}'",
+                            rec.remote.name
+                        );
+                    }
+                    reports.push(pull_from_remote(&lib, &rec.remote, &cfg, idx == 0)?);
                 }
                 emit(json, &reports, || {
                     let t = Theme::stdout();
