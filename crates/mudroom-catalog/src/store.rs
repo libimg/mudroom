@@ -29,7 +29,7 @@ use crate::{
     },
 };
 
-const STORE_SCHEMA_VERSION: &str = "6";
+const STORE_SCHEMA_VERSION: &str = "5";
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 10_000;
 
@@ -453,12 +453,7 @@ impl SqliteCatalogStore {
             )
             .optional()?;
         match cur.as_deref() {
-            Some(STORE_SCHEMA_VERSION)
-            | Some("1")
-            | Some("2")
-            | Some("3")
-            | Some("4")
-            | Some("5") => {}
+            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") | Some("3") | Some("4") => {}
             Some(other) => {
                 return Err(CatalogError::Storage(format!(
                     "unsupported catalog cache schema_version '{other}' (expected {STORE_SCHEMA_VERSION})"
@@ -2499,7 +2494,13 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
                     .publish_retracts
                     .keys()
                     .any(|k| k.asset_id == from_id);
-            if has_asset || has_col_item || has_col_json || has_ls || has_pub {
+            if has_asset
+                || has_col_item
+                || has_col_json
+                || has_ls
+                || has_pub
+                || incoming.assets.contains_key(&AssetKey(from_id))
+            {
                 affected_pairs.push((from_id, to_id, reg.ts.clone()));
             }
         }
@@ -3060,7 +3061,7 @@ fn compile_sqlite_pred(pred: &SmartPredicate, params: &mut Vec<Value>) -> Result
             Ok("EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND INSTR(LOWER(RTRIM(l.endpoint_uri, '/') || '/' || l.rel_path), LOWER(?)) > 0)".to_owned())
         }
         SmartPredicate::HasPresentLocation(want) => {
-            let cond = "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1) OR EXISTS (SELECT 1 FROM asset_replicas ar LEFT JOIN location_defs ld ON ld.location_id = ar.location_id WHERE ar.asset_id = a.asset_id AND ar.presence IN ('present', 'present_last_scan') AND (ld.location_id IS NULL OR (ld.active = 1 AND ld.trust != '\"dead\"' AND ld.retired = 0))))";
+            let cond = "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1) OR EXISTS (SELECT 1 FROM asset_replicas ar LEFT JOIN location_defs ld ON ld.location_id = ar.location_id WHERE ar.asset_id = a.asset_id AND ar.presence IN ('present', 'present_last_scan') AND (ld.location_id IS NULL OR ld.active = 0 OR (ld.trust != '\"dead\"' AND ld.retired = 0))))";
             if *want {
                 Ok(cond.to_owned())
             } else {
@@ -3075,7 +3076,7 @@ fn compile_sqlite_pred(pred: &SmartPredicate, params: &mut Vec<Value>) -> Result
                 WHERE ar.asset_id = a.asset_id \
                   AND ar.role IN ('original', 'backup_copy') \
                   AND ar.presence IN ('present', 'present_last_scan') \
-                  AND (ld.location_id IS NULL OR (ld.active = 1 AND ld.trust != '\"dead\"' AND ld.retired = 0)) \
+                  AND (ld.location_id IS NULL OR ld.active = 0 OR (ld.trust != '\"dead\"' AND ld.retired = 0)) \
                 UNION \
                 SELECT DISTINCT l.endpoint_uri AS lid \
                 FROM locations l \
@@ -3294,7 +3295,7 @@ fn compile_sqlite_pred(pred: &SmartPredicate, params: &mut Vec<Value>) -> Result
                 "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id) OR EXISTS (SELECT 1 FROM asset_replicas ar WHERE ar.asset_id = a.asset_id AND ar.presence != 'dead'))".to_owned()
             }
             AssetFieldKind::PresentLocation => {
-                "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1) OR EXISTS (SELECT 1 FROM asset_replicas ar LEFT JOIN location_defs ld ON ld.location_id = ar.location_id WHERE ar.asset_id = a.asset_id AND ar.presence IN ('present', 'present_last_scan') AND (ld.location_id IS NULL OR (ld.active = 1 AND ld.trust != '\"dead\"' AND ld.retired = 0))))".to_owned()
+                "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1) OR EXISTS (SELECT 1 FROM asset_replicas ar LEFT JOIN location_defs ld ON ld.location_id = ar.location_id WHERE ar.asset_id = a.asset_id AND ar.presence IN ('present', 'present_last_scan') AND (ld.location_id IS NULL OR ld.active = 0 OR (ld.trust != '\"dead\"' AND ld.retired = 0))))".to_owned()
             }
             AssetFieldKind::Named(k) => {
                 params.push(Value::Text(k.canonical_key()));

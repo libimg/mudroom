@@ -1569,3 +1569,241 @@ fn p1_symmetric_catalog_state_merge_across_alias_promotion_and_gc() {
     assert!(resolved.variant_conflicts.is_empty());
     assert_eq!(resolved.variants[&master].edit_delta.ev_delta, Some(1.5));
 }
+
+#[test]
+fn r2_mixed_causal_and_legacy_same_actor_ops_commute_and_coalesced_alias_merge_symmetrizes() {
+    let aid = AssetId(blake3::hash(b"r2-mixed-causal-legacy"));
+    let master = VariantId::master();
+    let actor_a = ActorId::parse("actor-a").unwrap();
+    let actor_b = ActorId::parse("actor-b").unwrap();
+    let ts = |a: &ActorId, wall: i64| HlcTimestamp::new(wall, 0, a.clone());
+
+    let asset_ev = CatalogEvent::new(
+        ts(&actor_a, 1),
+        CatalogOp::UpsertAsset {
+            asset_id: aid,
+            byte_len: Some(100),
+            format: Some("DNG".to_owned()),
+            pair_key: None,
+        },
+    )
+    .unwrap();
+    let e1 = CatalogEvent::new(
+        ts(&actor_a, 10),
+        CatalogOp::UpsertVariant {
+            asset_id: aid,
+            variant: Variant {
+                id: master.clone(),
+                name: None,
+                is_master: true,
+                look_profile_id: None,
+                edit_delta: EditDelta {
+                    ev_delta: Some(0.5),
+                    ..Default::default()
+                },
+                foreign_passthrough: BTreeMap::new(),
+            },
+            base_revs: vec![ts(&actor_b, 5)],
+        },
+    )
+    .unwrap();
+    let e2 = CatalogEvent::new(
+        ts(&actor_a, 20),
+        CatalogOp::UpsertVariant {
+            asset_id: aid,
+            variant: Variant {
+                id: master.clone(),
+                name: None,
+                is_master: true,
+                look_profile_id: None,
+                edit_delta: EditDelta {
+                    ev_delta: Some(1.5),
+                    ..Default::default()
+                },
+                foreign_passthrough: BTreeMap::new(),
+            },
+            base_revs: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let mut s1 = CatalogState::new("r2-mix").unwrap();
+    s1.apply_events(&[asset_ev.clone(), e1.clone(), e2.clone()])
+        .unwrap();
+    let mut s2 = CatalogState::new("r2-mix").unwrap();
+    s2.apply_events(&[asset_ev, e2, e1]).unwrap();
+    assert_eq!(s1, s2);
+    let empty = CatalogState::new("r2-mix").unwrap();
+    assert_eq!(s2.merged(&empty), s2);
+    let resolved = s1.get_asset(aid).unwrap();
+    assert!(resolved.variant_conflicts.is_empty());
+    assert_eq!(resolved.variants[&master].edit_delta.ev_delta, Some(1.5));
+
+    // P1-2: `self` has alias `from -> to`; compacted `other` holds BOTH `from` (v_a@10) and `to` (no master).
+    let from_id = AssetId(blake3::hash(b"r2-from-aaa"));
+    let to_id = AssetId(blake3::hash(b"r2-to-zzz"));
+    let mut self_st = CatalogState::new("r2-alias-coal").unwrap();
+    self_st
+        .apply_events(&[
+            CatalogEvent::new(
+                ts(&actor_a, 1),
+                CatalogOp::UpsertAsset {
+                    asset_id: from_id,
+                    byte_len: Some(100),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                ts(&actor_a, 2),
+                CatalogOp::UpsertAsset {
+                    asset_id: to_id,
+                    byte_len: Some(200),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                ts(&actor_a, 3),
+                CatalogOp::PromoteAsset {
+                    from_id,
+                    to_id,
+                    reason: Some("link".to_owned()),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    let mut other_st = CatalogState::new("r2-alias-coal").unwrap();
+    let t_va = ts(&actor_a, 10);
+    other_st
+        .apply_events(&[
+            CatalogEvent::new(
+                ts(&actor_a, 5),
+                CatalogOp::UpsertAsset {
+                    asset_id: from_id,
+                    byte_len: Some(100),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                t_va.clone(),
+                CatalogOp::UpsertVariant {
+                    asset_id: from_id,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(0.75),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                ts(&actor_b, 20),
+                CatalogOp::UpsertAsset {
+                    asset_id: to_id,
+                    byte_len: Some(200),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    other_st.compact_covered_watermarks(&BTreeMap::from([(actor_a, t_va)]));
+
+    let ab = self_st.merged(&other_st);
+    let ba = other_st.merged(&self_st);
+    assert_eq!(ab, ba);
+    assert_eq!(
+        ab.get_asset(to_id).unwrap().variants[&master]
+            .edit_delta
+            .ev_delta,
+        Some(0.75)
+    );
+}
+
+#[test]
+fn r2_3way_library_merge_hlc_lww_converges_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let aid = AssetId(blake3::hash(b"r2-3way-lib-merge"));
+    let master = VariantId::master();
+    let actor_a = ActorId::parse("actor-a").unwrap();
+    let actor_b = ActorId::parse("actor-b").unwrap();
+    let actor_c = ActorId::parse("actor-c").unwrap();
+    let ts = |a: &ActorId, wall: i64| HlcTimestamp::new(wall, 0, a.clone());
+
+    let mk_lib = |name: &str, act: &ActorId, ev: f64, wall: i64| {
+        let lib = LibraryStore::init(
+            dir.path().join(name),
+            LibraryInitOptions {
+                actor_id: Some(act.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        lib.append_events(&[
+            CatalogEvent::new(
+                ts(act, 1),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(128),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                ts(act, wall),
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(ev),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        lib
+    };
+
+    let lib_a = mk_lib("a.sqlite", &actor_a, 0.5, 10);
+    let lib_b = mk_lib("b.sqlite", &actor_b, 2.0, 20);
+    let lib_c = mk_lib("c.sqlite", &actor_c, 1.0, 15);
+
+    let report = lib_a
+        .merge_from(
+            &[&lib_b, &lib_c],
+            &mudroom_catalog::LibraryMergeOptions {
+                policy: mudroom_catalog::EditConflictPolicy::HlcLww,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.virtual_copies_preserved, 0);
+    let merged = lib_a.load_state().unwrap().get_asset(aid).unwrap();
+    assert!(merged.variant_conflicts.is_empty());
+    assert_eq!(merged.variants[&master].edit_delta.ev_delta, Some(2.0));
+}

@@ -1114,7 +1114,7 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool, ndjson: bool) -> Result<()> {
                     is_master: false,
                     look_profile_id: base.look_profile_id,
                     edit_delta: base.edit_delta,
-                    foreign_passthrough: BTreeMap::new(),
+                    foreign_passthrough: base.foreign_passthrough,
                 };
                 events.push(CatalogEvent::with_batch(
                     clock.tick(now_ms),

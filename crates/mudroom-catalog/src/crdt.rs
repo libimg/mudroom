@@ -550,11 +550,15 @@ impl VariantRecipeMvr {
                     self.heads.remove(&old_ts);
                     self.head_batches.remove(&old_ts);
                 }
-                if &ts < max_ts {
-                    self.superseded.insert(ts);
-                    return;
-                }
             }
+        }
+        if self
+            .legacy_max_by_actor
+            .get(&ts.actor_id)
+            .is_some_and(|m| &ts < m)
+        {
+            self.superseded.insert(ts);
+            return;
         }
         if self.legacy_remove_ts.as_ref().is_some_and(|rts| &ts <= rts) {
             self.superseded.insert(ts);
@@ -3938,36 +3942,47 @@ impl CatalogState {
                 }
             }
         }
-        // Normalize existing aliases BEFORE watermark-filtered asset merge so stale pre-promotion
-        // assets on `self` align with compacted post-promotion assets on `other` symmetrically.
+        // Normalize existing aliases and coalesce `other.assets` by canonical ID BEFORE
+        // watermark-filtered merge so compacted post-promotion and uncoalesced pre-promotion
+        // states converge symmetrically without dropping live heads.
         self.normalize_aliases_after_merge();
         let self_covered_before = self.covered_watermarks.clone();
         let empty_asset = AssetCrdt::default();
-        let mut other_resolved_keys: BTreeSet<AssetKey> = BTreeSet::new();
-
+        let mut other_by_canon: BTreeMap<AssetKey, std::borrow::Cow<'_, AssetCrdt>> =
+            BTreeMap::new();
         for (id, other_asset) in &other.assets {
             let canon_key = AssetKey(self.resolve_alias_id(id.as_asset_id()));
-            other_resolved_keys.insert(canon_key);
-            match self.assets.get_mut(&canon_key) {
+            match other_by_canon.entry(canon_key) {
+                std::collections::btree_map::Entry::Occupied(mut ent) => {
+                    ent.get_mut().to_mut().merge(other_asset);
+                }
+                std::collections::btree_map::Entry::Vacant(ent) => {
+                    ent.insert(std::borrow::Cow::Borrowed(other_asset));
+                }
+            }
+        }
+
+        for (canon_key, other_asset) in &other_by_canon {
+            match self.assets.get_mut(canon_key) {
                 Some(cur) => cur.merge_with_watermarks(
-                    other_asset,
+                    other_asset.as_ref(),
                     &self_covered_before,
                     &other.covered_watermarks,
                 ),
                 None => {
                     let mut merged = AssetCrdt::default();
                     merged.merge_with_watermarks(
-                        other_asset,
+                        other_asset.as_ref(),
                         &self_covered_before,
                         &other.covered_watermarks,
                     );
-                    self.assets.insert(canon_key, merged);
+                    self.assets.insert(*canon_key, merged);
                 }
             }
         }
         if !other.covered_watermarks.is_empty() {
             for (key, cur) in &mut self.assets {
-                if !other_resolved_keys.contains(key) {
+                if !other_by_canon.contains_key(key) {
                     cur.merge_with_watermarks(
                         &empty_asset,
                         &self_covered_before,
@@ -4441,17 +4456,16 @@ impl CatalogState {
             .get(&AssetKey(canon))
             .and_then(|ac| ac.variants.get(variant_id))
             .ok_or_else(|| CatalogError::NotFound(format!("variant ({canon}, {variant_id})")))?;
-        let raw_win = vc.recipe.heads.get(&target.winning_rev);
-        let raw_alt = vc.recipe.heads.get(&target.conflict_rev);
         let mut base_revs: Vec<HlcTimestamp> = vc
             .recipe
             .heads
             .iter()
             .filter(|(ts, r)| {
-                *ts == &target.winning_rev
-                    || *ts == &target.conflict_rev
-                    || raw_win.is_some_and(|w| *r == w)
-                    || raw_alt.is_some_and(|a| *r == a)
+                if *ts == &target.winning_rev || *ts == &target.conflict_rev {
+                    return true;
+                }
+                let eff = vc.effective_recipe_for_head(ts, r);
+                eff == target.winning_recipe || eff == target.conflict_recipe
             })
             .map(|(ts, _)| ts.clone())
             .collect();
