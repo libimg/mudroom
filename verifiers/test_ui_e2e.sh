@@ -7,11 +7,12 @@ ROOT=""
 WEB_DIR_OVERRIDE=""
 MUD_BIN="${MUD_TEST_BIN:-}"
 JSON_OUT="${E2E_COVERAGE_JSON:-}"
+SCREENSHOT_DIR=""
 SKIP_IF_NO_CHROME=0
 
 usage() {
   cat <<'EOF'
-Usage: verifiers/test_ui_e2e.sh [--root <DIR>] [--web-dir <DIR>] [--mud-bin <PATH>] [--json <PATH>] [--skip-if-no-chrome] [-h|--help]
+Usage: verifiers/test_ui_e2e.sh [--root <DIR>] [--web-dir <DIR>] [--mud-bin <PATH>] [--json <PATH>] [--save-screenshots <DIR>] [--skip-if-no-chrome] [-h|--help]
 
 Boots `mud ui --web` over an isolated temporary SQLite Library with PNG fixtures,
 drives headless Chrome via raw CDP WebSockets across all 6 desktop & mobile views,
@@ -36,6 +37,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --json)
       JSON_OUT="${2:-}"
+      shift 2
+      ;;
+    --save-screenshots)
+      SCREENSHOT_DIR="${2:-}"
       shift 2
       ;;
     --skip-if-no-chrome)
@@ -91,7 +96,7 @@ fi
 
 echo "=== [UI E2E] Chrome=$CHROME_BIN mud=$MUD_BIN ==="
 
-python3 - "$ROOT" "$MUD_BIN" "$CHROME_BIN" "$JSON_OUT" "${WEB_DIR_OVERRIDE:-$ROOT/web}" <<'PY'
+python3 - "$ROOT" "$MUD_BIN" "$CHROME_BIN" "$JSON_OUT" "${WEB_DIR_OVERRIDE:-$ROOT/web}" "$SCREENSHOT_DIR" <<'PY'
 import base64
 import binascii
 import json
@@ -114,20 +119,47 @@ MUD_BIN = sys.argv[2]
 CHROME_BIN = sys.argv[3]
 JSON_OUT = sys.argv[4] or ""
 WEB_DIR = pathlib.Path(sys.argv[5]).resolve()
+SCREENSHOT_DIR = pathlib.Path(sys.argv[6]).resolve() if sys.argv[6] else None
+if SCREENSHOT_DIR:
+    SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def make_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+def make_scenic_png(width: int, height: int, mode: str) -> bytes:
     def chunk(ctype: bytes, data: bytes) -> bytes:
         crc = binascii.crc32(ctype + data) & 0xFFFFFFFF
         return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
 
-    row = b"\x00" + bytes(rgb) * width
-    raw = row * height
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        fy = y / max(1, height - 1)
+        for x in range(width):
+            fx = x / max(1, width - 1)
+            if mode == "sunset":
+                r = int(235 - 120 * fy + 20 * fx)
+                g = int(125 - 70 * fy + 35 * (1 - abs(fx - 0.5)))
+                b = int(75 + 110 * (1 - fy) * fx)
+                if fy > 0.65:
+                    r, g, b = int(35 + 20 * fx), int(42 + 18 * fy), int(58 + 25 * fx)
+            elif mode == "portrait":
+                r, g, b = int(38 + 30 * fx), int(52 + 40 * (1 - fy)), int(72 + 45 * fy)
+                dx, dy = fx - 0.5, fy - 0.42
+                if dx * dx + dy * dy < 0.06:
+                    r, g, b = 224, 178, 148
+                elif dx * dx + (fy - 0.78) * (fy - 0.78) < 0.11:
+                    r, g, b = 68, 118, 168
+            else:
+                r = int(40 + 90 * (1 - fy) + 40 * fx)
+                g = int(110 + 90 * fy * (1 - fx * 0.4))
+                b = int(85 + 120 * (1 - fy) * (1 - fx * 0.3))
+                if fy > 0.58 and abs(fx - 0.5) < 0.28:
+                    r, g, b = int(52 + 40 * fx), int(145 + 35 * fy), int(95 + 30 * fx)
+            rows.extend((max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))))
     ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(raw, level=1))
+        + chunk(b"IDAT", zlib.compress(bytes(rows), level=1))
         + chunk(b"IEND", b"")
     )
 
@@ -282,6 +314,14 @@ class CdpClient:
             }})()"""
         )
 
+    def snap(self, name: str):
+        if not SCREENSHOT_DIR:
+            return
+        res = self.call("Page.captureScreenshot", {"format": "png"})
+        data = res.get("data")
+        if data:
+            (SCREENSHOT_DIR / f"{name}.png").write_bytes(base64.b64decode(data))
+
 
 def compute_v8_coverage(js_scripts: dict[str, int], js_cov: list[dict], css_sheets: dict[str, int], css_cov: list[dict]):
     # Chrome DevTools innermost-range-wins algorithm across all snapshots:
@@ -395,22 +435,28 @@ def main():
         for d in (card_src, import_src, archive_dst, publish_dst):
             d.mkdir(parents=True, exist_ok=True)
 
-        (card_src / "IMG_001.png").write_bytes(make_png(96, 64, (220, 90, 40)))
-        (card_src / "IMG_002.png").write_bytes(make_png(96, 64, (40, 140, 210)))
-        (import_src / "IMG_003.png").write_bytes(make_png(96, 64, (70, 190, 110)))
-        (import_src / "IMG_003.xmp").write_text(
-            '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
-            '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
-            ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
-            '  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
-            'xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="3">\n'
-            '   <dc:subject><rdf:Bag><rdf:li>Nature|Forest</rdf:li></rdf:Bag></dc:subject>\n'
-            '  </rdf:Description>\n'
-            ' </rdf:RDF>\n'
-            '</x:xmpmeta>\n'
-            '<?xpacket end="w"?>\n',
-            encoding="utf-8",
-        )
+        (card_src / "IMG_001.png").write_bytes(make_scenic_png(240, 160, "sunset"))
+        (card_src / "IMG_002.png").write_bytes(make_scenic_png(240, 160, "portrait"))
+        (import_src / "IMG_003.png").write_bytes(make_scenic_png(240, 160, "forest"))
+        (import_src / "IMG_004.png").write_bytes(make_scenic_png(240, 160, "sunset"))
+        (import_src / "IMG_005.png").write_bytes(make_scenic_png(240, 160, "portrait"))
+        for idx, (fname, rating, tag) in enumerate([
+            ("IMG_003", 3, "Nature|Forest"),
+            ("IMG_004", 4, "Place|Japan|Tokyo"),
+            ("IMG_005", 5, "People|Studio"),
+        ]):
+            (import_src / f"{fname}.xmp").write_text(
+                '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+                '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
+                ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+                f'  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="{rating}">\n'
+                f'   <dc:subject><rdf:Bag><rdf:li>{tag}</rdf:li></rdf:Bag></dc:subject>\n'
+                '  </rdf:Description>\n'
+                ' </rdf:RDF>\n'
+                '</x:xmpmeta>\n'
+                '<?xpacket end="w"?>\n',
+                encoding="utf-8",
+            )
 
         # Boot `mud ui --web --port 0`
         server_proc = subprocess.Popen(
@@ -545,6 +591,7 @@ def main():
             if "Imported" not in import_txt:
                 raise RuntimeError(f"onboard-import-btn failed: {import_txt!r}")
             print(f"  ✓ Onboarding: {import_txt}")
+        cdp.snap("01_onboarding_desktop")
 
         # 3. I/O View across all 5 subtabs
         cdp.click('[data-testid="nav-io"]')
@@ -563,6 +610,7 @@ def main():
         # Scan TestCard if scan button is rendered
         cdp.eval_js("document.querySelector('[data-testid^=\"scan-loc-\"]')?.click()")
         time.sleep(0.5)
+        cdp.snap("02_io_locations_desktop")
 
         # Watchers subtab -> add & run -> auto-handoff to Cull
         cdp.click('[data-testid="io-subtab-watchers"]')
@@ -570,6 +618,7 @@ def main():
         cdp.fill('[data-testid="watcher-name-input"]', "E2ECardWatcher")
         cdp.click('[data-testid="watcher-add-btn"]')
         time.sleep(0.4)
+        cdp.snap("03_io_watchers_desktop")
         cdp.eval_js("document.querySelector('[data-testid^=\"watcher-run-\"]')?.click()")
         time.sleep(0.6)
 
@@ -582,6 +631,7 @@ def main():
         cdp.wait_for('[data-testid="ingest-plan-card"]', timeout=8.0)
         cdp.click('[data-testid="ingest-start-btn"]')
         time.sleep(0.8)
+        cdp.snap("04_io_ingest_desktop")
 
         # Cull subtab -> Pick + 5* + Loupe
         cdp.click('[data-testid="io-subtab-cull"]')
@@ -590,12 +640,14 @@ def main():
         time.sleep(0.25)
         cdp.click('[data-testid="cull-star-5"]')
         time.sleep(0.25)
+        cdp.snap("05_io_cull_desktop")
 
         # Repos & Sync subtab
         cdp.click('[data-testid="io-subtab-repos"]')
         cdp.wait_for('[data-testid="cache-prune-btn"]')
         cdp.click('[data-testid="cache-prune-btn"]')
         time.sleep(0.25)
+        cdp.snap("06_io_repos_desktop")
         print("  ✓ I/O View: all 5 subtabs verified")
 
         # 4. Catalog View: Tag CRUD, Smart Collection, SEARCH_DSL, Inspector, Links, Publish + Reload Persistence
@@ -620,6 +672,10 @@ def main():
         cdp.fill('[data-testid="collection-name-input"]', "TopKyoto")
         cdp.click('[data-testid="collection-save-btn"]')
         time.sleep(0.4)
+        cdp.fill('[data-testid="catalog-search-input"]', "")
+        cdp.click('[data-testid="catalog-search-btn"]')
+        time.sleep(0.3)
+        cdp.snap("07_catalog_desktop")
 
         # Tag CRUD modal: create, rename, and negative CycleDetected (409) check
         cdp.click('[data-testid="tag-crud-open-btn"]')
@@ -671,6 +727,7 @@ def main():
         cdp.fill('[data-testid="edit-slider-ev_delta"]', "0.75")
         cdp.click('[data-testid="edit-preview-btn"]')
         time.sleep(0.4)
+        cdp.snap("08_edit_desktop")
         cdp.click('[data-testid="edit-apply-batch-btn"]')
         time.sleep(0.4)
         cdp.click('[data-testid="edit-auto-level-btn"]')
@@ -710,13 +767,15 @@ def main():
             cdp.fill('[data-testid="people-split-name"]', "Bob Split")
             cdp.click('[data-testid="people-split-btn"]')
             time.sleep(0.4)
+        cdp.snap("09_people_desktop")
         print("  ✓ People View: face box draw, person creation & split verified")
 
         # 7. Settings View: theme toggle + TOML editor + Library migrate dry run
         cdp.click('[data-testid="nav-settings"]')
         cdp.wait_for('[data-testid="settings-theme-btn"]')
         cdp.click('[data-testid="settings-theme-btn"]')
-        time.sleep(0.2)
+        time.sleep(0.25)
+        cdp.snap("10_settings_desktop_light")
         theme_light = cdp.eval_js("document.documentElement.dataset.theme")
         meta_light = cdp.eval_js("document.getElementById('theme-color-meta')?.getAttribute('content')")
         if theme_light != "light" or meta_light != "#f6f8fa":
@@ -737,7 +796,8 @@ def main():
         time.sleep(0.3)
         for view_id in ("io", "catalog", "edit", "people", "settings"):
             cdp.click(f'#mobile-nav [data-testid="mobile-nav-{view_id}"]')
-            time.sleep(0.25)
+            time.sleep(0.3)
+            cdp.snap(f"11_mobile_{view_id}")
             overflow = cdp.eval_js("document.documentElement.scrollWidth > window.innerWidth")
             if overflow:
                 raise RuntimeError(f"Horizontal overflow at 390x844 on view={view_id}")

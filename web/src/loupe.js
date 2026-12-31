@@ -282,7 +282,8 @@ export function renderLoupeDetailView(opts) {
   const canvas = /** @type {HTMLCanvasElement} */ (
     el('canvas', { class: 'loupe-canvas', 'data-testid': 'loupe-canvas' })
   );
-  const stage = el('div', { class: 'loupe-stage', 'data-testid': 'loupe-stage' }, canvas);
+  const frame = el('div', { class: 'loupe-frame' }, canvas);
+  const stage = el('div', { class: 'loupe-stage', 'data-testid': 'loupe-stage' }, frame);
 
   // Face RegionRect overlay
   if (showFaces && (faceRegions.length > 0 || addFaceMode)) {
@@ -341,23 +342,23 @@ export function renderLoupeDetailView(opts) {
       );
       overlay.appendChild(box);
     }
-    stage.appendChild(overlay);
+    frame.appendChild(overlay);
   }
 
   if (addFaceMode && onAddFaceRect) {
     /** @type {{ x: number, y: number } | null} */
     let dragStart = null;
-    stage.style.cursor = 'crosshair';
-    stage.addEventListener('pointerdown', (e) => {
-      const r = stage.getBoundingClientRect();
+    frame.style.cursor = 'crosshair';
+    frame.addEventListener('pointerdown', (e) => {
+      const r = frame.getBoundingClientRect();
       dragStart = {
         x: Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width))),
         y: Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height))),
       };
     });
-    stage.addEventListener('pointerup', (e) => {
+    frame.addEventListener('pointerup', (e) => {
       if (!dragStart) return;
-      const r = stage.getBoundingClientRect();
+      const r = frame.getBoundingClientRect();
       const ex = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
       const ey = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
       const x = Math.min(dragStart.x, ex);
@@ -379,10 +380,10 @@ export function renderLoupeDetailView(opts) {
   img.crossOrigin = 'same-origin';
   img.onload = () => {
     const scale = zoomMode === '2:1' ? 2 : zoomMode === '1:1' ? 1 : 1;
-    const maxW = zoomMode === 'fit' ? 920 : Math.min(2048, img.naturalWidth * scale);
-    const maxH = zoomMode === 'fit' ? 620 : Math.min(2048, img.naturalHeight * scale);
+    const maxW = zoomMode === 'fit' ? 880 : Math.min(2048, img.naturalWidth * scale);
+    const maxH = zoomMode === 'fit' ? 540 : Math.min(2048, img.naturalHeight * scale);
     const ratio = zoomMode === 'fit'
-      ? Math.min(maxW / Math.max(1, img.naturalWidth), maxH / Math.max(1, img.naturalHeight), 1)
+      ? Math.min(maxW / Math.max(1, img.naturalWidth), maxH / Math.max(1, img.naturalHeight), 3)
       : scale;
     const cw = Math.max(240, Math.round(img.naturalWidth * ratio));
     const ch = Math.max(180, Math.round(img.naturalHeight * ratio));

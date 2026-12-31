@@ -5,6 +5,24 @@ import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from
 /** @type {'grid' | 'loupe' | 'compare'} */
 let cullSurface = 'grid';
 
+/** @param {any} r @returns {string} */
+function formatReachability(r) {
+  if (!r) return 'unknown';
+  if (typeof r === 'string') return r;
+  if (r.Online) return 'online';
+  if (r.Offline) return 'offline';
+  if (r.Degraded) return 'degraded';
+  if (r.AuthNeeded) return 'auth needed';
+  return 'unknown';
+}
+
+const DUMMY_ROUTE_URIS = new Set([
+  'file:///photos/card',
+  'file:///photos/raw',
+  'smb://nas.local/photos',
+  's3://mudroom-archive/2026',
+]);
+
 /**
  * Render the 5-subtab I/O Workspace (Locations, Watchers, Ingest, Cull, Repos & Sync).
  * @param {{
@@ -113,8 +131,9 @@ function renderLocationsSubtab(ctx) {
     )
   );
 
-  const locRows = (store.locations || []).map((/** @type {any} */ loc) =>
-    el(
+  const locRows = (store.locations || []).map((/** @type {any} */ loc) => {
+    const reach = formatReachability(loc.reachability);
+    return el(
       'tr',
       { 'data-testid': `location-row-${loc.id}` },
       el('td', null, el('strong', null, loc.name || loc.id), el('div', { class: 'muted mono' }, loc.id)),
@@ -125,8 +144,8 @@ function renderLocationsSubtab(ctx) {
         null,
         el(
           'span',
-          { class: `badge ${loc.reachability === 'online' ? 'badge-ok' : 'badge-warn'}` },
-          loc.reachability || 'unknown'
+          { class: `badge ${reach === 'online' ? 'badge-ok' : 'badge-warn'}` },
+          reach
         ),
         el('div', { class: 'muted' }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
       ),
@@ -143,6 +162,7 @@ function renderLocationsSubtab(ctx) {
               try {
                 await bridge.scanLocation({ id: loc.id });
                 await refreshIo();
+                rerender();
                 toast(`Scanned ${loc.name}`, 'ok');
               } catch (err) {
                 toast(/** @type {Error} */ (err).message, 'err');
@@ -152,8 +172,8 @@ function renderLocationsSubtab(ctx) {
           'Scan'
         )
       )
-    )
-  );
+    );
+  });
 
   const indexRows = (store.indexEntries || []).slice(0, 80).map((/** @type {any} */ entry) =>
     el(
@@ -199,6 +219,7 @@ function renderLocationsSubtab(ctx) {
                   locName.value = '';
                   locUri.value = '';
                   await refreshIo();
+                  rerender();
                   toast('Location saved', 'ok');
                 } catch (err) {
                   toast(/** @type {Error} */ (err).message, 'err');
@@ -320,18 +341,21 @@ function renderLocationsSubtab(ctx) {
 function renderWatchersSubtab(ctx) {
   const { store, bridge, refreshIo, refreshCatalog, rerender } = ctx;
   const wName = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Card Auto-Ingest', 'data-testid': 'watcher-name-input' }));
+  const locs = store.locations || [];
+  const defaultSrcId = (locs.find((/** @type {any} */ l) => l.role === 'source_only') || locs[0])?.id || '';
+  const defaultDstId = (locs.find((/** @type {any} */ l) => l.id !== defaultSrcId) || locs[0])?.id || '';
   const wSrcLoc = /** @type {HTMLSelectElement} */ (
     el(
       'select',
       { 'data-testid': 'watcher-src-select' },
-      ...(store.locations || []).map((/** @type {any} */ l) => el('option', { value: l.id }, `${l.name} (${l.id})`))
+      ...locs.map((/** @type {any} */ l) => el('option', { value: l.id, selected: l.id === defaultSrcId }, `${l.name} (${l.id})`))
     )
   );
   const wDstLoc = /** @type {HTMLSelectElement} */ (
     el(
       'select',
       { 'data-testid': 'watcher-dst-select' },
-      ...(store.locations || []).map((/** @type {any} */ l) => el('option', { value: l.id }, `${l.name} (${l.id})`))
+      ...locs.map((/** @type {any} */ l) => el('option', { value: l.id, selected: l.id === defaultDstId }, `${l.name} (${l.id})`))
     )
   );
   const wTrigger = /** @type {HTMLSelectElement} */ (
@@ -443,6 +467,7 @@ function renderWatchersSubtab(ctx) {
               });
               wName.value = '';
               await refreshIo();
+              rerender();
               toast('Watcher saved', 'ok');
             } catch (err) {
               toast(/** @type {Error} */ (err).message, 'err');
@@ -470,23 +495,50 @@ function renderWatchersSubtab(ctx) {
 function renderIngestSubtab(ctx) {
   const { store, bridge, rerender } = ctx;
   const rt = store.defaultRoute || {};
+  const realLocations = store.locations || [];
+  const cfgSrc = rt.source_input && !DUMMY_ROUTE_URIS.has(rt.source_input) ? rt.source_input : '';
+  const cfgDsts = (rt.dest_inputs || []).filter((/** @type {string} */ u) => u && !DUMMY_ROUTE_URIS.has(u));
+  const locSrcs = realLocations
+    .filter((/** @type {any} */ l) => l.role === 'source_only' && l.redacted_uri)
+    .map((/** @type {any} */ l) => l.redacted_uri);
+  const locDsts = realLocations
+    .filter((/** @type {any} */ l) => l.role !== 'source_only' && l.redacted_uri)
+    .map((/** @type {any} */ l) => l.redacted_uri);
+  const initialSrc = (cfgSrc ? [cfgSrc] : locSrcs).join('\n');
+  const initialDst = (cfgDsts.length ? cfgDsts : locDsts).join('\n');
+  if (typeof store.ingestSourcesText !== 'string') store.ingestSourcesText = initialSrc;
+  if (typeof store.ingestDestsText !== 'string') store.ingestDestsText = initialDst;
+  if (typeof store.ingestTemplateText !== 'string') store.ingestTemplateText = rt.template_input || '';
+
   const sourcesInput = /** @type {HTMLTextAreaElement} */ (
     el('textarea', {
-      value: rt.source_input || 'file:///photos/card',
+      value: store.ingestSourcesText,
+      placeholder: 'Enter source URI(s), one per line (or register a Location first)',
       'data-testid': 'ingest-sources-input',
+      onInput: () => {
+        store.ingestSourcesText = sourcesInput.value;
+      },
     })
   );
   const destsInput = /** @type {HTMLTextAreaElement} */ (
     el('textarea', {
-      value: (rt.dest_inputs || ['file:///photos/raw']).join('\n'),
+      value: store.ingestDestsText,
+      placeholder: 'Enter destination URI(s), one per line',
       'data-testid': 'ingest-dests-input',
+      onInput: () => {
+        store.ingestDestsText = destsInput.value;
+      },
     })
   );
   const templateInput = /** @type {HTMLInputElement} */ (
     el('input', {
       type: 'text',
-      value: rt.template_input || '{yyyy}/{mm}/{dd}/{camera}/{stem}.{ext_lower}',
+      value: store.ingestTemplateText,
+      placeholder: '{yyyy}/{mm}/{dd}/{camera}/{stem}.{ext_lower}',
       'data-testid': 'ingest-template-input',
+      onInput: () => {
+        store.ingestTemplateText = templateInput.value;
+      },
     })
   );
   const modeSelect = /** @type {HTMLSelectElement} */ (

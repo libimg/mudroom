@@ -35,7 +35,7 @@ export function renderOnboardingView(ctx) {
   );
 
   const mirrorName = /** @type {HTMLInputElement} */ (
-    el('input', { type: 'text', placeholder: 'origin', value: 'origin', 'data-testid': 'onboard-mirror-name' })
+    el('input', { type: 'text', placeholder: 'e.g. origin', 'data-testid': 'onboard-mirror-name' })
   );
   const mirrorUri = /** @type {HTMLInputElement} */ (
     el('input', { type: 'text', placeholder: 'postgres://hub.local/mudroom or file:///nas/hub', 'data-testid': 'onboard-mirror-uri' })

@@ -37,7 +37,7 @@ export function renderSettingsView(ctx) {
   const migTo = /** @type {HTMLSelectElement} */ (
     el('select', { 'data-testid': 'lib-migrate-to' }, el('option', { value: 'sqlite' }, 'SQLite'), el('option', { value: 'in_place' }, 'In-Place'))
   );
-  const splitQuery = /** @type {HTMLInputElement} */ (el('input', { type: 'text', value: 'rating:>=3', placeholder: 'SEARCH_DSL query', 'data-testid': 'lib-split-query' }));
+  const splitQuery = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'SEARCH_DSL query (e.g. rating:>=3)', 'data-testid': 'lib-split-query' }));
   const splitOut = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: '/path/to/travel_slice', 'data-testid': 'lib-split-out' }));
   const mergeOther = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: '/path/to/other_library.sqlite', 'data-testid': 'lib-merge-other' }));
   const libOpOut = el('div', { class: 'muted mono', 'data-testid': 'lib-lifecycle-result' });

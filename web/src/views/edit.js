@@ -102,18 +102,18 @@ export function renderEditView(ctx) {
   const applyEditPatch = async (/** @type {boolean} */ dryRun = false) => {
     try {
       const patch = {
-        ev: { Set: Number(store.editDelta.ev_delta || 0) },
-        wb_temp_k: { Set: Number(store.editDelta.wb_temp_k || 5500) },
-        wb_tint: { Set: Number(store.editDelta.wb_tint || 0) },
-        contrast: { Set: Number(store.editDelta.contrast || 0) },
-        highlights: { Set: Number(store.editDelta.highlights || 0) },
-        shadows: { Set: Number(store.editDelta.shadows || 0) },
-        whites: { Set: Number(store.editDelta.whites || 0) },
-        blacks: { Set: Number(store.editDelta.blacks || 0) },
-        clarity: { Set: Number(store.editDelta.clarity || 0) },
-        vibrance: { Set: Number(store.editDelta.vibrance || 0) },
-        saturation: { Set: Number(store.editDelta.saturation || 0) },
-        rotation_deg: { Set: Number(store.editDelta.rotation_deg || 0) },
+        ev: { op: 'set', value: Number(store.editDelta.ev_delta || 0) },
+        wb_temp_k: { op: 'set', value: Number(store.editDelta.wb_temp_k || 5500) },
+        wb_tint: { op: 'set', value: Number(store.editDelta.wb_tint || 0) },
+        contrast: { op: 'set', value: Number(store.editDelta.contrast || 0) },
+        highlights: { op: 'set', value: Number(store.editDelta.highlights || 0) },
+        shadows: { op: 'set', value: Number(store.editDelta.shadows || 0) },
+        whites: { op: 'set', value: Number(store.editDelta.whites || 0) },
+        blacks: { op: 'set', value: Number(store.editDelta.blacks || 0) },
+        clarity: { op: 'set', value: Number(store.editDelta.clarity || 0) },
+        vibrance: { op: 'set', value: Number(store.editDelta.vibrance || 0) },
+        saturation: { op: 'set', value: Number(store.editDelta.saturation || 0) },
+        rotation_deg: { op: 'set', value: Number(store.editDelta.rotation_deg || 0) },
       };
       const res = await bridge.editApply({
         asset_ids: targetIds,

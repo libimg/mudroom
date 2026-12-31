@@ -25,6 +25,7 @@
       </div>
       <nav id="primary-nav" class="primary-nav" aria-label="Workspace views"></nav>
       <div class="header-actions">
+        <button id="install-btn" type="button" class="btn btn-primary btn-sm" hidden title="Install Mudroom PWA">Install</button>
         <span id="sse-indicator" class="badge badge-muted" title="Server event stream status">SSE</span>
         <button id="theme-toggle-btn" type="button" class="btn btn-ghost btn-sm" title="Toggle Dark/Light theme">Theme</button>
       </div>
@@ -33,14 +34,6 @@
     <main id="app-main" class="app-main" role="main"></main>
 
     <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation"></nav>
-
-    <div id="install-bar" class="install-bar" hidden>
-      <span>Install Mudroom as a standalone app</span>
-      <div class="install-bar-actions">
-        <button id="install-btn" type="button" class="btn btn-primary btn-sm">Install App</button>
-        <button id="install-dismiss" type="button" class="btn btn-ghost btn-sm" aria-label="Dismiss install prompt">&times;</button>
-      </div>
-    </div>
   </div>
 
   <form id="auth-overlay" class="auth-overlay" hidden>
@@ -61,16 +54,11 @@
       navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {});
     }
     let deferredInstallPrompt = null;
-    let dismissedInstall = false;
-    const installBar = document.getElementById('install-bar');
     const installBtn = document.getElementById('install-btn');
-    const installDismiss = document.getElementById('install-dismiss');
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       deferredInstallPrompt = e;
-      if (!dismissedInstall && installBar) {
-        installBar.hidden = false;
-      }
+      if (installBtn) installBtn.hidden = false;
     });
     if (installBtn) {
       installBtn.addEventListener('click', async () => {
@@ -78,18 +66,12 @@
         deferredInstallPrompt.prompt();
         await deferredInstallPrompt.userChoice;
         deferredInstallPrompt = null;
-        if (installBar) installBar.hidden = true;
-      });
-    }
-    if (installDismiss) {
-      installDismiss.addEventListener('click', () => {
-        dismissedInstall = true;
-        if (installBar) installBar.hidden = true;
+        installBtn.hidden = true;
       });
     }
     window.addEventListener('appinstalled', () => {
       deferredInstallPrompt = null;
-      if (installBar) installBar.hidden = true;
+      if (installBtn) installBtn.hidden = true;
     });
   </script>
   <script type="module" src="./src/app.js"></script>

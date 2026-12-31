@@ -73,11 +73,14 @@ export function mount(node, ...children) {
 export function toast(msg, kind = 'info') {
   const root = document.getElementById('toast-root');
   if (!root) return;
+  while (root.children.length >= 2 && root.firstElementChild) {
+    root.firstElementChild.remove();
+  }
   const item = el('div', { class: `toast ${kind}` }, msg);
   root.appendChild(item);
   window.setTimeout(() => {
     item.remove();
-  }, 4200);
+  }, 2200);
 }
 
 /**

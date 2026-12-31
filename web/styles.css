@@ -358,6 +358,13 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 12
   align-items: center;
   justify-content: center;
 }
+.loupe-frame {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+}
 .loupe-canvas {
   max-width: 100%;
   max-height: 100%;
@@ -532,38 +539,27 @@ details.inspector-card > summary {
 .toast-root {
   position: fixed;
   right: 14px;
-  bottom: 60px;
+  top: 54px;
   z-index: 50;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: min(360px, calc(100vw - 28px));
+  max-width: min(340px, calc(100vw - 28px));
+  pointer-events: none;
 }
 .toast {
+  pointer-events: auto;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-left: 4px solid var(--accent);
   border-radius: 6px;
-  padding: 8px 12px;
+  padding: 6px 11px;
   box-shadow: var(--shadow);
   font-size: 12px;
 }
 .toast.ok { border-left-color: var(--ok); }
 .toast.warn { border-left-color: var(--warn); }
 .toast.err { border-left-color: var(--err); }
-
-.install-bar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-}
-.install-bar-actions { display: inline-flex; gap: 6px; align-items: center; }
 
 /* Tablet breakpoint (720px..1024px) */
 @media (max-width: 1024px) {
@@ -583,6 +579,7 @@ details.inspector-card > summary {
     padding: 4px 2px;
     font-size: 11px;
   }
+  .subtab-bar { flex-wrap: wrap; gap: 6px; }
   .app-main { padding: 8px; overflow-x: hidden; }
   .btn, input[type="text"], input[type="number"], input[type="password"], input[type="search"], select {
     min-height: 44px;
@@ -592,6 +589,10 @@ details.inspector-card > summary {
     grid-template-columns: minmax(0, 1fr);
     height: auto;
   }
+  .edit-workspace { height: auto; overflow: visible; }
+  .edit-center, .edit-loupe-card { overflow: visible; }
+  .edit-filmstrip { overflow-x: auto; flex-wrap: nowrap; }
+  .catalog-center { order: -1; }
   .catalog-sidebar, .catalog-inspector, .edit-panel { max-height: none; overflow: visible; }
   .contact-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
