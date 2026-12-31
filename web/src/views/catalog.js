@@ -1,5 +1,5 @@
 // @ts-check
-import { closeModal, colorLabelHex, el, openModal, toast } from '../dom.js';
+import { closeModal, colorLabelHex, el, openModal, plural, toast } from '../dom.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @type {string | null} */
@@ -81,7 +81,7 @@ export function renderCatalogView(ctx) {
             if (payload.type === 'assets' && Array.isArray(payload.asset_ids)) {
               await bridge.catalogAddTag({ asset_ids: payload.asset_ids, tag: node.path });
               await refreshCatalog();
-              toast(`Tagged ${payload.asset_ids.length} photo(s) with "${node.label}"`, 'ok');
+              toast(`Tagged ${plural(payload.asset_ids.length, 'photo')} with "${node.label}"`, 'ok');
             } else if (payload.type === 'tag' && payload.path) {
               await bridge.catalogReparentTag({ from_tag: payload.path, new_parent: node.path });
               await refreshCatalog();
@@ -327,7 +327,7 @@ export function renderCatalogView(ctx) {
                 if (payload.type === 'assets' && Array.isArray(payload.asset_ids)) {
                   await bridge.mutateCollectionItems({ action: 'add_items', id: c.id, asset_ids: payload.asset_ids });
                   await refreshCatalog();
-                  toast(`Added ${payload.asset_ids.length} photo(s) to "${c.name}"`, 'ok');
+                  toast(`Added ${plural(payload.asset_ids.length, 'photo')} to "${c.name}"`, 'ok');
                 }
               } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
             },
@@ -403,7 +403,7 @@ export function renderCatalogView(ctx) {
           summaryEl.textContent = `Plan: new=${s.new_count}, modified=${s.modified_count}, unchanged=${s.unchanged_count}, offline_blocked=${s.offline_blocked_count}, removed=${s.removed_count}`;
         } else if (res.report) {
           summaryEl.textContent = `Published=${res.report.published}, skipped_unchanged=${res.report.skipped_unchanged}, skipped_offline=${res.report.skipped_offline}`;
-          toast(`Published ${res.report.published} item(s)`, 'ok');
+          toast(`Published ${plural(res.report.published, 'item')}`, 'ok');
         }
       } catch (err) {
         toast(/** @type {Error} */ (err).message, 'err');
@@ -445,7 +445,7 @@ export function renderCatalogView(ctx) {
     el(
       'div',
       { class: 'row-between' },
-      el('span', { class: 'muted' }, `${assets.length} asset(s) · ${selectedIds.length} selected`),
+      el('span', { class: 'muted' }, `${plural(assets.length, 'asset')} \u00b7 ${selectedIds.length} selected`),
       el(
         'div',
         { class: 'row' },
@@ -530,7 +530,7 @@ export function renderCatalogView(ctx) {
         try {
           await bridge.catalogAddTag({ asset_ids: targetIds, tag: tagPath });
           await refreshCatalog();
-          toast(`Tagged ${targetIds.length} asset(s)`, 'ok');
+          toast(`Tagged ${plural(targetIds.length, 'asset')}`, 'ok');
         } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
       },
       onSelectionChange: () => rerender(),

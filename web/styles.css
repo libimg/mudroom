@@ -538,13 +538,13 @@ details.inspector-card > summary {
 .auth-error { color: var(--err); font-size: 12px; min-height: 16px; }
 .toast-root {
   position: fixed;
-  right: 14px;
-  top: 54px;
+  right: 16px;
+  bottom: 16px;
   z-index: 50;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: min(340px, calc(100vw - 28px));
+  max-width: min(340px, calc(100vw - 32px));
   pointer-events: none;
 }
 .toast {
@@ -585,6 +585,13 @@ details.inspector-card > summary {
     min-height: 44px;
   }
   .btn-sm { min-height: 44px; padding: 6px 10px; }
+  .app-header .btn, .app-header .btn-sm {
+    min-height: 28px;
+    padding: 4px 10px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .toast-root { bottom: 72px; right: 12px; }
   .catalog-layout, .edit-main, .grid-2, .grid-3, .compare-grid {
     grid-template-columns: minmax(0, 1fr);
     height: auto;

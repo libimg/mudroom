@@ -67,16 +67,30 @@ export function mount(node, ...children) {
 }
 
 /**
+ * @param {number} count
+ * @param {string} singular
+ * @param {string} [pluralWord]
+ * @returns {string}
+ */
+export function plural(count, singular, pluralWord) {
+  return `${count} ${count === 1 ? singular : pluralWord || `${singular}s`}`;
+}
+
+/**
  * @param {string} msg
  * @param {'info' | 'ok' | 'warn' | 'err'} [kind]
  */
 export function toast(msg, kind = 'info') {
   const root = document.getElementById('toast-root');
   if (!root) return;
+  const last = /** @type {HTMLElement | null} */ (root.lastElementChild);
+  if (last && last.dataset.msg === msg && last.classList.contains(kind)) {
+    return;
+  }
   while (root.children.length >= 2 && root.firstElementChild) {
     root.firstElementChild.remove();
   }
-  const item = el('div', { class: `toast ${kind}` }, msg);
+  const item = el('div', { class: `toast ${kind}`, 'data-msg': msg }, msg);
   root.appendChild(item);
   window.setTimeout(() => {
     item.remove();
