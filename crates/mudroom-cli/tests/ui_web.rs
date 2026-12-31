@@ -1919,7 +1919,7 @@ fn cli_ui_web_wave_3a_library_io_catalog_edit_people_and_settings_endpoints() {
     p3_icc[36..40].copy_from_slice(b"acsp");
     p3_icc[128..138].copy_from_slice(b"Display P3");
     let mut rgba = vec![0u8; 64 * 48 * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = 150;
         px[1] = 100;
         px[2] = 80;

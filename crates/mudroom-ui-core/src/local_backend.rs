@@ -4350,7 +4350,7 @@ fn compute_rgba8_histogram_64(rgba: &[u8]) -> EditHistogramPayload {
     let mut g = vec![0u32; BINS];
     let mut b = vec![0u32; BINS];
     let mut luma = vec![0u32; BINS];
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let rv = px[0] as usize;
         let gv = px[1] as usize;
         let bv = px[2] as usize;

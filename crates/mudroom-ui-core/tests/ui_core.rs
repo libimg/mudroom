@@ -1921,7 +1921,7 @@ fn catalog_engine_render_edited_preview_preserves_display_p3_and_histogram() {
     p3_icc[128..138].copy_from_slice(b"Display P3");
 
     let mut rgba = vec![0u8; 64 * 48 * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = 180;
         px[1] = 120;
         px[2] = 60;
