@@ -885,7 +885,13 @@ export function renderEditView(ctx) {
                     dry_run: false,
                   });
                   const count = res.report?.published ?? 0;
-                  bridge.upsertWorkspaceDoc('edit', 'export-preset', { format: fmtSel.value }).catch(() => {});
+                  bridge.upsertWorkspaceDoc('edit', 'export-preset', { schema_version: 1, payload: { format: fmtSel.value } })
+                    .then((doc) => {
+                      const list = (store.workspaceDocs || []).filter((d) => !(d.namespace === 'edit' && d.doc_id === 'export-preset'));
+                      list.push(doc);
+                      store.workspaceDocs = list;
+                    })
+                    .catch(() => {});
                   outEl.textContent = `Exported ${plural(count, 'file')} as ${fmtSel.value.toUpperCase()} to ${rawDest}`;
                   w.done(`Exported ${plural(count, 'file')}`, 'ok');
                 } catch (err) {
