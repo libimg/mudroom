@@ -1,0 +1,1 @@
+@human person:Alice -@rejected pass.face_count:>=2 has:regions

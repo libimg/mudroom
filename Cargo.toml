@@ -8,6 +8,7 @@ members = [
     "crates/mudroom-ui-core",
     "crates/mudroom-ui",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -44,6 +45,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = "0.3"
 notify = "8.2"
 percent-encoding = "2.3"
+proptest = "1.12"
 rayon = "1.10"
 regex = "1.13"
 roxmltree = "0.20"

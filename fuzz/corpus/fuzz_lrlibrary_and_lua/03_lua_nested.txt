@@ -1,0 +1,1 @@
+s = { settings = { ToneCurvePV2012 = { 0, 0, 128, 140, 255, 255 }, Saturation = -20 } }

@@ -35,6 +35,7 @@ walkdir.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

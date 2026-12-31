@@ -1,0 +1,1 @@
+{yyyy}/{mm}/{dd}/{camera}/{seq:04}_{stem}.{ext_lower}

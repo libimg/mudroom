@@ -1,0 +1,13 @@
+s = {
+	id = "abc",
+	settings = {
+		Exposure2012 = 0.75,
+		Contrast2012 = 15,
+		Temperature = 5600,
+		Tint = 8,
+		CropTop = 0.1,
+		CropLeft = 0.1,
+		CropBottom = 0.9,
+		CropRight = 0.9,
+	},
+}

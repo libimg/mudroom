@@ -1,0 +1,1 @@
+(rating:5 OR flag:pick) AND -(color:blue OR missing:gps)

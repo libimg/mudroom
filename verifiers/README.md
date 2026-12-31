@@ -46,7 +46,22 @@ Or invoke scripts directly from any directory:
 bash verifiers/doctor.sh --strict
 bash verifiers/compile.sh
 bash verifiers/test.sh --fast
+bash verifiers/fuzz.sh --check
+bash verifiers/coverage.sh
+bash verifiers/mutants.sh --list
 ```
+
+## Coverage, Fuzz, Mutation & Property/Variant Suites
+
+- **`verifiers/coverage.sh`**: Measures and ratchets all three Mudroom layers:
+  1. **Library crates** (`crates/mudroom-core`, `crates/mudroom-io`, `crates/mudroom-catalog`, `crates/mudroom-ui-core`) via `cargo-llvm-cov` (or native `-C instrument-coverage` + `llvm-profdata`/`llvm-cov`),
+  2. **CLI** (`crates/mudroom-cli` line coverage + `mud --help` subcommand tree introspection), and
+  3. **UI** (`crates/mudroom-ui-core` + Chrome CDP V8 JS & CSS coverage via `Profiler.takePreciseCoverage` and `CSS.startRuleUsageTracking`, plus optional `test_ui_e2e.sh` integration when present).
+  Enforces `COVERAGE_MIN_LINE_PCT`, `COVERAGE_MIN_LIB_PCT`, `COVERAGE_MIN_CLI_PCT`, `COVERAGE_MIN_UI_PCT`, `COVERAGE_MIN_CLI_SURFACE_PCT`, `COVERAGE_MIN_V8_JS_PCT`, and `COVERAGE_MIN_CSS_PCT`, and emits JSON + `$GITHUB_STEP_SUMMARY` tables.
+- **`verifiers/fuzz.sh` & `fuzz/`**: Standalone fuzz crate (`exclude = ["fuzz"]` in `Cargo.toml`) covering untrusted parser boundaries (`fuzz_search_dsl`, `fuzz_template_and_endpoint`, `fuzz_xmp_sidecar`, `fuzz_lrlibrary_and_lua`, `fuzz_crdt_and_http`) with checked-in seed corpora, deterministic stable-Rust corpus replay (`--replay` / `--check`), and optional bounded libFuzzer runs (`--run`).
+- **`verifiers/mutants.sh`**: Hermetic `cargo-mutants` wrapper supporting `--scoped`, `--in-diff <PATH>`, `--full`, `--shard <K/N>`, timeout protection, `$GITHUB_STEP_SUMMARY` tables, and `MUTANTS_MIN_KILL_PCT` ratchet.
+- **Property & Variant Suites (`proptest`)**: `crates/mudroom-core/tests/proptest_core.rs`, `crates/mudroom-catalog/tests/proptest_crdt_edit.rs`, and `crates/mudroom-io/tests/proptest_io.rs` verifying `SEARCH_DSL`, `PathTransform`/`RelPath`, `EndpointUri`, `CaptureFingerprint`, CRDT algebraic laws (commutativity, associativity, idempotency, `WrongPerson` lock, publish/retract, `BatchId`/`undo_batch`), `CheckoutSlice` split-mutate-merge invariance, `EditDelta`/multi-variant isolation, and `TransportEngine`+`SeenStore` invariants.
+- **CI Gates (`.github/workflows/ci.yml`)**: Runs `fmt`, `check`, `test`, `coverage`, `fuzz-and-variants`, and `mutants` directly in GitHub Actions.
 
 ## Stage 0 Invariants (`verifiers/doctor.sh --strict`)
 

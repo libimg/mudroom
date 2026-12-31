@@ -1,0 +1,1 @@
+rating:>=4 flag:pick color:red tag:Travel|Japan #"street photo"

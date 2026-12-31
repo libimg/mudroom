@@ -1,0 +1,1 @@
+s3://archive-bucket/raw/2026/day1

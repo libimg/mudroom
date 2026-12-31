@@ -230,6 +230,11 @@ if [[ "${#POSITIONAL[@]}" -gt 0 ]]; then
     echo "  ✓ Stage 2 targeted installer tests passed"
     exit 0
   fi
+  if [[ "${TARGET}" == "fuzz" || "${TARGET}" == "fuzz/" || "${TARGET}" == "verifiers/fuzz.sh" ]]; then
+    bash "${SCRIPT_DIR}/fuzz.sh" --replay
+    echo "  ✓ Stage 2 targeted fuzz replay passed"
+    exit 0
+  fi
   RESOLVED="$(resolve_target "${TARGET}")"
   IFS='|' read -r KIND PKG TEST_BIN <<< "${RESOLVED}"
   cd "${ROOT}"
@@ -278,9 +283,10 @@ if [[ "${FAST}" == "1" ]]; then
     exit 0
   fi
 
-  echo "  [fast] Running full workspace cargo test"
+  echo "  [fast] Running full workspace cargo test + fuzz corpus replay"
   cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --no-fail-fast
   run_verifier_self_tests
+  bash "${SCRIPT_DIR}/fuzz.sh" --replay
   echo "  ✓ Stage 2 (--fast) passed"
   exit 0
 fi
@@ -288,4 +294,5 @@ fi
 cd "${ROOT}"
 run_verifier_self_tests
 cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --no-fail-fast
+bash "${SCRIPT_DIR}/fuzz.sh" --replay
 echo "  ✓ Stage 2 full test suite passed"

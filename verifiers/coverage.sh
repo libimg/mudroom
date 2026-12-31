@@ -1,0 +1,790 @@
+#!/usr/bin/env bash
+# Multi-layer Mudroom test coverage & ratchet verifier across:
+#   1. Library crates (mudroom-core, mudroom-io, mudroom-catalog, mudroom-ui-core)
+#   2. CLI (mudroom-cli Rust coverage + `mud` subcommand surface introspection)
+#   3. UI (mudroom-ui-core + Chrome CDP V8 JS/CSS coverage + test_ui_e2e.sh integration)
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=_cargo_env.sh
+source "${SCRIPT_DIR}/_cargo_env.sh"
+
+RUN_CODE=0
+RUN_CLI=0
+RUN_UI=0
+JSON_OUT=0
+CHECK_RATCHET=1
+OUT_PATH=""
+SUMMARY_MD=""
+TARGET_DIR=""
+
+MIN_LINE_PCT="${COVERAGE_MIN_LINE_PCT:-0}"
+MIN_LIB_PCT="${COVERAGE_MIN_LIB_PCT:-0}"
+MIN_CLI_PCT="${COVERAGE_MIN_CLI_PCT:-0}"
+MIN_UI_PCT="${COVERAGE_MIN_UI_PCT:-0}"
+MIN_CLI_SURFACE_PCT="${COVERAGE_MIN_CLI_SURFACE_PCT:-100}"
+MIN_V8_JS_PCT="${COVERAGE_MIN_V8_JS_PCT:-0}"
+MIN_CSS_PCT="${COVERAGE_MIN_CSS_PCT:-0}"
+REQUIRE_UI_CDP="${REQUIRE_UI_CDP:-0}"
+
+usage() {
+  cat <<'EOF'
+Usage: verifiers/coverage.sh [OPTIONS]
+
+Multi-layer test coverage & ratchet verifier for Mudroom:
+  --all                    Run all 3 layers: Library, CLI, and UI coverage (default).
+  --code                   Run Library + CLI + UI Rust coverage (`cargo-llvm-cov` or
+                           native `-C instrument-coverage` fallback).
+  --cli                    Run CLI `--help` subcommand tree introspection.
+  --ui                     Run UI Chrome CDP V8 JS & CSS coverage (and
+                           `verifiers/test_ui_e2e.sh` when present).
+  --no-check               Do not enforce `COVERAGE_MIN_*` ratchet thresholds.
+  --json                   Emit JSON report to stdout.
+  --out <PATH>             Write JSON report to PATH.
+  --summary-md <PATH>      Write Markdown summary table to PATH (also appends to
+                           $GITHUB_STEP_SUMMARY when set).
+  --target-dir <DIR>       Optional CARGO_TARGET_DIR override.
+  -h, --help               Show this help message.
+
+Ratchet environment variables:
+  COVERAGE_MIN_LINE_PCT          Minimum workspace production line % (default: 0)
+  COVERAGE_MIN_LIB_PCT           Minimum library crates line % (default: 0)
+  COVERAGE_MIN_CLI_PCT           Minimum mudroom-cli line % (default: 0)
+  COVERAGE_MIN_UI_PCT            Minimum mudroom-ui-core line % (default: 0)
+  COVERAGE_MIN_CLI_SURFACE_PCT   Minimum CLI subcommand surface % (default: 100)
+  COVERAGE_MIN_V8_JS_PCT         Minimum UI Chrome CDP V8 JS byte % (default: 0)
+  COVERAGE_MIN_CSS_PCT           Minimum UI Chrome CDP CSS byte % (default: 0)
+  REQUIRE_UI_CDP=1               Fail if headless Chrome is unavailable for UI CDP
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --all) RUN_CODE=1; RUN_CLI=1; RUN_UI=1; shift ;;
+    --code) RUN_CODE=1; shift ;;
+    --cli) RUN_CLI=1; shift ;;
+    --ui) RUN_UI=1; shift ;;
+    --no-check) CHECK_RATCHET=0; shift ;;
+    --json) JSON_OUT=1; shift ;;
+    --out)
+      [[ $# -lt 2 ]] && { echo "  ✗ --out requires a path" >&2; exit 2; }
+      OUT_PATH="$2"; shift 2
+      ;;
+    --summary-md)
+      [[ $# -lt 2 ]] && { echo "  ✗ --summary-md requires a path" >&2; exit 2; }
+      SUMMARY_MD="$2"; shift 2
+      ;;
+    --target-dir)
+      [[ $# -lt 2 ]] && { echo "  ✗ --target-dir requires a path" >&2; exit 2; }
+      TARGET_DIR="$2"; shift 2
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      echo "  ✗ Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "${RUN_CODE}" -eq 0 && "${RUN_CLI}" -eq 0 && "${RUN_UI}" -eq 0 ]]; then
+  RUN_CODE=1
+  RUN_CLI=1
+  RUN_UI=1
+fi
+
+if [[ -n "${TARGET_DIR}" ]]; then
+  export CARGO_TARGET_DIR="${TARGET_DIR}"
+else
+  scope_cargo_target_dir "${ROOT}"
+fi
+
+OFFLINE_FLAG=()
+if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
+  OFFLINE_FLAG=(--offline)
+fi
+LOCK_FLAG=()
+if [[ -f "${ROOT}/Cargo.lock" ]]; then
+  LOCK_FLAG=(--locked)
+fi
+
+SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mudroom_coverage.XXXXXX")"
+trap 'rm -rf "${SCRATCH_DIR}"' EXIT
+
+RAW_COV_JSON="${SCRATCH_DIR}/llvm_cov.json"
+CLI_SURFACE_JSON="${SCRATCH_DIR}/cli_surface.json"
+UI_CDP_JSON="${SCRATCH_DIR}/ui_cdp.json"
+
+# --- Layer 1 & Rust Code Coverage (cargo-llvm-cov or native llvm-tools-preview) ---
+COV_BACKEND="skipped"
+if [[ "${RUN_CODE}" -eq 1 ]]; then
+  echo "=== [Coverage: Rust] Collecting Library, CLI & UI-Core coverage ==="
+  cd "${ROOT}"
+  if command -v cargo-llvm-cov >/dev/null 2>&1; then
+    COV_BACKEND="cargo-llvm-cov"
+    CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
+    CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
+      cargo llvm-cov ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
+        --workspace --no-fail-fast --json --summary-only --output-path "${RAW_COV_JSON}"
+  else
+    SYSROOT="$(rustc --print sysroot)"
+    HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+    LLVM_BIN_DIR="${SYSROOT}/lib/rustlib/${HOST_TRIPLE}/bin"
+    LLVM_PROFDATA="${LLVM_BIN_DIR}/llvm-profdata"
+    LLVM_COV="${LLVM_BIN_DIR}/llvm-cov"
+    if [[ ! -x "${LLVM_PROFDATA}" || ! -x "${LLVM_COV}" ]]; then
+      echo "  ✗ Neither cargo-llvm-cov nor llvm-tools-preview (${LLVM_BIN_DIR}) is installed" >&2
+      exit 1
+    fi
+    COV_BACKEND="llvm-tools-preview"
+    PROF_DIR="${SCRATCH_DIR}/profraw"
+    mkdir -p "${PROF_DIR}"
+    export LLVM_PROFILE_FILE="${PROF_DIR}/mudroom_%p_%m.profraw"
+    export RUSTFLAGS="${RUSTFLAGS:-} -C instrument-coverage"
+    export CARGO_INCREMENTAL=0
+    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
+      --workspace --no-fail-fast
+    PROFDATA="${SCRATCH_DIR}/mudroom.profdata"
+    "${LLVM_PROFDATA}" merge -sparse "${PROF_DIR}"/*.profraw -o "${PROFDATA}"
+    BINS_LIST=()
+    while IFS= read -r bin_path; do
+      [[ -n "${bin_path}" && -x "${bin_path}" ]] && BINS_LIST+=("--object" "${bin_path}")
+    done < <(
+      cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
+        --workspace --no-run --message-format=json \
+      | "${PYTHON3_BIN:-python3}" -c '
+import json, sys
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("executable"):
+        print(msg["executable"])
+' | sort -u
+    )
+    if [[ "${#BINS_LIST[@]}" -eq 0 ]]; then
+      echo "  ✗ No instrumented test binaries discovered for llvm-cov export" >&2
+      exit 1
+    fi
+    "${LLVM_COV}" export -format=text -summary-only -instr-profile="${PROFDATA}" \
+      "${BINS_LIST[@]}" > "${RAW_COV_JSON}"
+  fi
+fi
+
+# --- Layer 2: CLI Surface Introspection (`mud --help` & subcommands) ---
+if [[ "${RUN_CLI}" -eq 1 ]]; then
+  echo "=== [Coverage: CLI] Building & introspecting mud CLI surface ==="
+  cd "${ROOT}"
+  MUD_BIN="$(
+    cargo build ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
+      -p mudroom-cli --bin mud --message-format=json \
+    | "${PYTHON3_BIN:-python3}" -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "mud":
+        exe = m.get("executable") or ""
+print(exe)
+'
+  )"
+  if [[ -z "${MUD_BIN}" || ! -x "${MUD_BIN}" ]]; then
+    echo "  ✗ Failed to locate built mud binary" >&2
+    exit 1
+  fi
+  "${PYTHON3_BIN:-python3}" - "${ROOT}" "${MUD_BIN}" "${CLI_SURFACE_JSON}" <<'PY'
+import json, pathlib, re, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+mud_bin = sys.argv[2]
+out_path = pathlib.Path(sys.argv[3])
+
+main_rs = (root / "crates" / "mudroom-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+m = re.search(r"\benum\s+Cmd\s*\{([^}]*)\}", main_rs, re.DOTALL)
+variants = []
+if m:
+    for line in m.group(1).splitlines():
+        s = line.strip()
+        if s and not s.startswith(("#[", "//")):
+            vm = re.match(r"^([A-Z][A-Za-z0-9_]*)\b", s)
+            if vm:
+                snake = re.sub(r"(?<!^)(?=[A-Z])", "_", vm.group(1)).lower().replace("_", "-")
+                variants.append(snake)
+
+root_help = subprocess.run([mud_bin, "--help"], text=True, capture_output=True, check=False)
+if root_help.returncode != 0:
+    print(f"error: mud --help failed ({root_help.returncode}): {root_help.stderr}", file=sys.stderr)
+    sys.exit(1)
+
+exercised = []
+missing = []
+for sub in variants:
+    res = subprocess.run([mud_bin, sub, "--help"], text=True, capture_output=True, check=False)
+    if res.returncode == 0 and sub in root_help.stdout:
+        exercised.append(sub)
+    else:
+        missing.append(sub)
+
+total = len(variants)
+pct = (100.0 * len(exercised) / total) if total > 0 else 100.0
+out_path.write_text(json.dumps({
+    "subcommands_total": total,
+    "subcommands_exercised": len(exercised),
+    "subcommands_missing": missing,
+    "pct": round(pct, 2),
+}, indent=2), encoding="utf-8")
+PY
+fi
+
+# --- Layer 3: UI Chrome CDP V8 JS/CSS Coverage & test_ui_e2e.sh Integration ---
+if [[ "${RUN_UI}" -eq 1 ]]; then
+  echo "=== [Coverage: UI] Measuring Chrome CDP V8 JS/CSS coverage ==="
+  cd "${ROOT}"
+  UI_E2E_STATUS="absent"
+  if [[ -x "${SCRIPT_DIR}/test_ui_e2e.sh" ]]; then
+    echo "  [ui] Found verifiers/test_ui_e2e.sh; running UI E2E suite"
+    if bash "${SCRIPT_DIR}/test_ui_e2e.sh"; then
+      UI_E2E_STATUS="passed"
+    else
+      echo "  ✗ verifiers/test_ui_e2e.sh failed" >&2
+      exit 1
+    fi
+  fi
+
+  if [[ -z "${MUD_BIN:-}" ]]; then
+    MUD_BIN="$(
+      cargo build ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
+        -p mudroom-cli --bin mud --message-format=json \
+      | "${PYTHON3_BIN:-python3}" -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "mud":
+        exe = m.get("executable") or ""
+print(exe)
+'
+    )"
+  fi
+
+  CHROME_BIN="${CHROME_BIN:-}"
+  if [[ -z "${CHROME_BIN}" ]]; then
+    for cand in google-chrome chromium chromium-browser; do
+      if command -v "${cand}" >/dev/null 2>&1; then
+        CHROME_BIN="$(command -v "${cand}")"
+        break
+      fi
+    done
+  fi
+
+  "${PYTHON3_BIN:-python3}" - "${ROOT}" "${MUD_BIN}" "${CHROME_BIN}" "${UI_E2E_STATUS}" "${REQUIRE_UI_CDP}" "${SCRATCH_DIR}" "${UI_CDP_JSON}" <<'PY'
+import json, os, pathlib, re, subprocess, sys, time, urllib.parse
+
+root = pathlib.Path(sys.argv[1])
+mud_bin = sys.argv[2]
+chrome_bin = sys.argv[3]
+ui_e2e_status = sys.argv[4]
+require_cdp = sys.argv[5] == "1"
+scratch = pathlib.Path(sys.argv[6])
+out_path = pathlib.Path(sys.argv[7])
+
+# Prefer web/dist or web/ if present (Wave 3B), otherwise crates/mudroom-ui/pwa/dist or crates/mudroom-ui/pwa/.
+ui_dir = None
+for cand in ("web/dist", "web", "crates/mudroom-ui/pwa/dist", "crates/mudroom-ui/pwa"):
+    p = root / cand
+    if (p / "index.html").is_file():
+        ui_dir = p
+        break
+
+if ui_dir is None:
+    out_path.write_text(json.dumps({
+        "status": "skipped",
+        "reason": "no web or pwa index.html directory found",
+        "ui_e2e_status": ui_e2e_status,
+        "v8_js_pct": 0.0,
+        "css_pct": 0.0,
+    }, indent=2), encoding="utf-8")
+    sys.exit(0)
+
+ui_rel = str(ui_dir.relative_to(root))
+serve_dir = ui_dir
+# If serving unbuilt pwa/ source before Wave 3B lands, stage a minimal stub wasm/js in scratch
+# so `mud ui --web --pwa-dir` passes directory validation without mutating the repo.
+if ui_rel == "crates/mudroom-ui/pwa" and not (ui_dir / "mudroom_ui_bg.wasm").is_file():
+    import shutil
+    serve_dir = scratch / "pwa_stage"
+    shutil.copytree(ui_dir, serve_dir)
+    if not (serve_dir / "mudroom_ui.js").is_file():
+        (serve_dir / "mudroom_ui.js").write_text("export default async function() {}\n", encoding="utf-8")
+    (serve_dir / "mudroom_ui_bg.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+if not chrome_bin:
+    if require_cdp:
+        print("error: headless Chrome not found and REQUIRE_UI_CDP=1", file=sys.stderr)
+        sys.exit(1)
+    out_path.write_text(json.dumps({
+        "status": "skipped",
+        "reason": "chrome binary unavailable",
+        "ui_dir": str(ui_dir.relative_to(root)),
+        "ui_e2e_status": ui_e2e_status,
+        "v8_js_pct": 0.0,
+        "css_pct": 0.0,
+    }, indent=2), encoding="utf-8")
+    sys.exit(0)
+
+class CdpPipe:
+    def __init__(self, binary: str, profile_dir: pathlib.Path) -> None:
+        r_in, w_in = os.pipe()
+        r_out, w_out = os.pipe()
+        self._stderr = (scratch / "chrome_stderr.log").open("wb")
+        def _fds() -> None:
+            ri, wo = r_in, w_out
+            if wo == 3:
+                wo = os.dup(wo)
+            os.dup2(ri, 3)
+            os.dup2(wo, 4)
+            os.set_inheritable(3, True)
+            os.set_inheritable(4, True)
+            for fd in (ri, wo, r_in, w_out):
+                if fd not in (3, 4):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        resolved_chrome = pathlib.Path(binary).resolve()
+        sibling_chrome = resolved_chrome.parent / "chrome"
+        exec_chrome = (
+            str(sibling_chrome)
+            if resolved_chrome.name == "google-chrome" and sibling_chrome.is_file() and os.access(sibling_chrome, os.X_OK)
+            else binary
+        )
+        os.set_inheritable(r_in, True)
+        os.set_inheritable(w_out, True)
+        self.proc = subprocess.Popen(
+            [
+                exec_chrome,
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-extensions",
+                f"--user-data-dir={profile_dir}",
+                "--remote-debugging-pipe",
+                "about:blank",
+            ],
+            pass_fds=tuple(sorted({3, 4, r_in, w_out})),
+            preexec_fn=_fds,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=self._stderr,
+        )
+        os.close(r_in)
+        os.close(w_out)
+        self._w = os.fdopen(w_in, "wb", buffering=0)
+        self._r = os.fdopen(r_out, "rb", buffering=0)
+        self._buf = bytearray()
+        self._next_id = 1
+        self.events: list[dict] = []
+
+    def _read_msg(self, timeout: float = 15.0) -> dict:
+        import select
+        deadline = time.monotonic() + timeout
+        while True:
+            idx = self._buf.find(b"\x00")
+            if idx != -1:
+                raw = bytes(self._buf[:idx])
+                del self._buf[:idx + 1]
+                if raw:
+                    return json.loads(raw.decode("utf-8", errors="replace"))
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("CDP pipe read timed out")
+            rdy, _, _ = select.select([self._r.fileno()], [], [], min(rem, 0.5))
+            if rdy:
+                chunk = os.read(self._r.fileno(), 65536)
+                if not chunk:
+                    raise EOFError("CDP pipe closed")
+                self._buf.extend(chunk)
+
+    def call(self, method: str, params: dict | None = None, session_id: str | None = None, timeout: float = 15.0) -> dict:
+        cid = self._next_id
+        self._next_id += 1
+        msg: dict = {"id": cid, "method": method}
+        if params is not None:
+            msg["params"] = params
+        if session_id is not None:
+            msg["sessionId"] = session_id
+        self._w.write(json.dumps(msg).encode("utf-8") + b"\x00")
+        while True:
+            ev = self._read_msg(timeout=timeout)
+            if ev.get("id") == cid:
+                if "error" in ev:
+                    raise RuntimeError(f"CDP {method} error: {ev['error']}")
+                return ev.get("result", {})
+            self.events.append(ev)
+
+    def close(self) -> None:
+        try:
+            self.call("Browser.close", timeout=3.0)
+        except Exception:
+            pass
+        for h in (self._w, self._r, self._stderr):
+            try:
+                h.close()
+            except Exception:
+                pass
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=3)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+srv = subprocess.Popen(
+    [mud_bin, "ui", "--web", "--no-config", "--port", "0", "--pwa-dir", str(serve_dir)],
+    cwd=str(root),
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+base_url = ""
+try:
+    deadline = time.monotonic() + 10.0
+    assert srv.stdout is not None
+    while time.monotonic() < deadline:
+        line = srv.stdout.readline()
+        if not line:
+            break
+        if "Mudroom Web UI listening on " in line:
+            base_url = line.split("Mudroom Web UI listening on ", 1)[1].strip().rstrip("/")
+            break
+    if not base_url:
+        err_msg = srv.stderr.read() if srv.stderr is not None else ""
+        raise RuntimeError(f"mud ui --web did not emit listening URL (stderr: {err_msg.strip()})")
+
+    cdp = CdpPipe(chrome_bin, scratch / "chrome_profile")
+    try:
+        targets = cdp.call("Target.getTargets").get("targetInfos", [])
+        page_id = next((t["targetId"] for t in targets if t.get("type") == "page"), None)
+        if not page_id:
+            page_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        sid = cdp.call("Target.attachToTarget", {"targetId": page_id, "flatten": True})["sessionId"]
+
+        cdp.call("Page.enable", session_id=sid)
+        cdp.call("DOM.enable", session_id=sid)
+        cdp.call("CSS.enable", session_id=sid)
+        cdp.call("CSS.startRuleUsageTracking", session_id=sid)
+        cdp.call("Profiler.enable", session_id=sid)
+        cdp.call("Profiler.startPreciseCoverage", {"callCount": True, "detailed": True}, session_id=sid)
+
+        js_masks: dict[str, bytearray] = {}
+        css_sheets: dict[str, int] = {}
+        css_used: dict[str, bytearray] = {}
+
+        def record_js_cov(res: dict) -> None:
+            for sc in res.get("result") or []:
+                url = sc.get("url") or ""
+                if url and not url.startswith(base_url):
+                    continue
+                key = url or f"inline:{sc.get('scriptId')}"
+                max_end = 0
+                ranges = []
+                for fn in sc.get("functions") or []:
+                    for r in fn.get("ranges") or []:
+                        s, e, c = int(r["startOffset"]), int(r["endOffset"]), int(r["count"])
+                        max_end = max(max_end, e)
+                        ranges.append((s, e, c))
+                if max_end == 0:
+                    continue
+                mask = js_masks.setdefault(key, bytearray(max_end))
+                if len(mask) < max_end:
+                    mask.extend(bytearray(max_end - len(mask)))
+                snap = bytearray(max_end)
+                for s, e, c in sorted(ranges, key=lambda t: (-(t[1] - t[0]), t[0])):
+                    s = max(0, min(s, max_end))
+                    e = max(s, min(e, max_end))
+                    if e > s:
+                        snap[s:e] = (b"\x01" if c > 0 else b"\x00") * (e - s)
+                for i in range(max_end):
+                    if snap[i]:
+                        mask[i] = 1
+
+        for vw, vh in ((1440, 900), (390, 844)):
+            cdp.call("Emulation.setDeviceMetricsOverride", {
+                "width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": vw < 720,
+            }, session_id=sid)
+            cdp.call("Page.navigate", {"url": f"{base_url}/"}, session_id=sid)
+            time.sleep(0.8)
+            record_js_cov(cdp.call("Profiler.takePreciseCoverage", session_id=sid))
+
+        # Gather CSS rule usage and sheet lengths.
+        rule_usage = cdp.call("CSS.stopRuleUsageTracking", session_id=sid).get("ruleUsage", [])
+        for ev in cdp.events:
+            if ev.get("method") == "CSS.styleSheetAdded":
+                hdr = ev.get("params", {}).get("header", {})
+                sid_css = hdr.get("styleSheetId")
+                length = int(hdr.get("length") or 0)
+                if sid_css and length > 0:
+                    css_sheets[sid_css] = length
+                    css_used.setdefault(sid_css, bytearray(length))
+        for ru in rule_usage:
+            sid_css = ru.get("styleSheetId")
+            if sid_css in css_used and ru.get("used"):
+                s = max(0, int(ru["startOffset"]))
+                e = min(len(css_used[sid_css]), int(ru["endOffset"]))
+                for i in range(s, e):
+                    css_used[sid_css][i] = 1
+
+        js_total = sum(len(m) for m in js_masks.values())
+        js_cov = sum(m.count(1) for m in js_masks.values())
+        css_total = sum(css_sheets.values())
+        css_cov = sum(m.count(1) for m in css_used.values())
+
+        js_pct = (100.0 * js_cov / js_total) if js_total > 0 else 100.0
+        css_pct = (100.0 * css_cov / css_total) if css_total > 0 else 100.0
+
+        out_path.write_text(json.dumps({
+            "status": "passed",
+            "ui_dir": ui_rel,
+            "ui_e2e_status": ui_e2e_status,
+            "v8_js_bytes_covered": js_cov,
+            "v8_js_bytes_total": js_total,
+            "v8_js_pct": round(js_pct, 2),
+            "css_bytes_covered": css_cov,
+            "css_bytes_total": css_total,
+            "css_pct": round(css_pct, 2),
+            "scripts_measured": len(js_masks),
+            "stylesheets_measured": len(css_sheets),
+        }, indent=2), encoding="utf-8")
+    finally:
+        cdp.close()
+finally:
+    srv.terminate()
+    try:
+        srv.wait(timeout=3)
+    except Exception:
+        srv.kill()
+PY
+fi
+
+# --- Aggregate Multi-Layer Report & Enforce Ratchets ---
+"${PYTHON3_BIN:-python3}" - \
+  "${ROOT}" \
+  "${RAW_COV_JSON}" \
+  "${CLI_SURFACE_JSON}" \
+  "${UI_CDP_JSON}" \
+  "${COV_BACKEND}" \
+  "${CHECK_RATCHET}" \
+  "${MIN_LINE_PCT}" \
+  "${MIN_LIB_PCT}" \
+  "${MIN_CLI_PCT}" \
+  "${MIN_UI_PCT}" \
+  "${MIN_CLI_SURFACE_PCT}" \
+  "${MIN_V8_JS_PCT}" \
+  "${MIN_CSS_PCT}" \
+  "${JSON_OUT}" \
+  "${OUT_PATH}" \
+  "${SUMMARY_MD}" <<'PY'
+import json, os, pathlib, sys
+
+root = pathlib.Path(sys.argv[1]).resolve()
+raw_cov_path = pathlib.Path(sys.argv[2])
+cli_surf_path = pathlib.Path(sys.argv[3])
+ui_cdp_path = pathlib.Path(sys.argv[4])
+cov_backend = sys.argv[5]
+check_ratchet = sys.argv[6] == "1"
+min_line_pct = float(sys.argv[7])
+min_lib_pct = float(sys.argv[8])
+min_cli_pct = float(sys.argv[9])
+min_ui_pct = float(sys.argv[10])
+min_cli_surf_pct = float(sys.argv[11])
+min_v8_js_pct = float(sys.argv[12])
+min_css_pct = float(sys.argv[13])
+json_out = sys.argv[14] == "1"
+out_path = sys.argv[15]
+summary_md = sys.argv[16]
+
+crates_order = [
+    ("mudroom-core", "library"),
+    ("mudroom-io", "library"),
+    ("mudroom-catalog", "library"),
+    ("mudroom-ui-core", "library_ui"),
+    ("mudroom-cli", "cli"),
+]
+
+per_crate = {
+    name: {"layer": layer, "lines_covered": 0, "lines_total": 0, "regions_covered": 0, "regions_total": 0, "functions_covered": 0, "functions_total": 0}
+    for name, layer in crates_order
+}
+
+if raw_cov_path.is_file():
+    raw = json.loads(raw_cov_path.read_text(encoding="utf-8"))
+    for item in raw.get("data", []):
+        for f in item.get("files", []):
+            fp = f.get("filename", "").replace("\\", "/")
+            for cname, _ in crates_order:
+                marker = f"/crates/{cname}/src/"
+                if marker in fp or fp.startswith(f"crates/{cname}/src/"):
+                    s = f.get("summary", {})
+                    for metric, key in (("lines", "lines"), ("regions", "regions"), ("functions", "functions")):
+                        mobj = s.get(metric, {})
+                        per_crate[cname][f"{key}_covered"] += int(mobj.get("covered", 0))
+                        per_crate[cname][f"{key}_total"] += int(mobj.get("count", 0))
+                    break
+
+def pct(cov: int, tot: int) -> float:
+    return round((100.0 * cov / tot), 2) if tot > 0 else 0.0
+
+for cname, st in per_crate.items():
+    st["line_pct"] = pct(st["lines_covered"], st["lines_total"])
+    st["region_pct"] = pct(st["regions_covered"], st["regions_total"])
+    st["function_pct"] = pct(st["functions_covered"], st["functions_total"])
+
+lib_cov = sum(per_crate[c]["lines_covered"] for c in ("mudroom-core", "mudroom-io", "mudroom-catalog", "mudroom-ui-core"))
+lib_tot = sum(per_crate[c]["lines_total"] for c in ("mudroom-core", "mudroom-io", "mudroom-catalog", "mudroom-ui-core"))
+ws_cov = sum(st["lines_covered"] for st in per_crate.values())
+ws_tot = sum(st["lines_total"] for st in per_crate.values())
+
+lib_pct = pct(lib_cov, lib_tot)
+cli_pct = per_crate["mudroom-cli"]["line_pct"]
+ui_rust_pct = per_crate["mudroom-ui-core"]["line_pct"]
+ws_pct = pct(ws_cov, ws_tot)
+
+cli_surface = json.loads(cli_surf_path.read_text(encoding="utf-8")) if cli_surf_path.is_file() else None
+ui_cdp = json.loads(ui_cdp_path.read_text(encoding="utf-8")) if ui_cdp_path.is_file() else None
+
+failures: list[str] = []
+if check_ratchet:
+    if raw_cov_path.is_file():
+        if ws_pct + 1e-9 < min_line_pct:
+            failures.append(f"workspace line coverage {ws_pct:.2f}% < min {min_line_pct:.2f}%")
+        if lib_pct + 1e-9 < min_lib_pct:
+            failures.append(f"library crates line coverage {lib_pct:.2f}% < min {min_lib_pct:.2f}%")
+        if cli_pct + 1e-9 < min_cli_pct:
+            failures.append(f"CLI line coverage {cli_pct:.2f}% < min {min_cli_pct:.2f}%")
+        if ui_rust_pct + 1e-9 < min_ui_pct:
+            failures.append(f"UI-core line coverage {ui_rust_pct:.2f}% < min {min_ui_pct:.2f}%")
+    if cli_surface is not None and float(cli_surface["pct"]) + 1e-9 < min_cli_surf_pct:
+        failures.append(f"CLI subcommand surface {cli_surface['pct']}% < min {min_cli_surf_pct:.2f}%")
+    if ui_cdp is not None and ui_cdp.get("status") == "passed":
+        if float(ui_cdp["v8_js_pct"]) + 1e-9 < min_v8_js_pct:
+            failures.append(f"UI V8 JS coverage {ui_cdp['v8_js_pct']}% < min {min_v8_js_pct:.2f}%")
+        if float(ui_cdp["css_pct"]) + 1e-9 < min_css_pct:
+            failures.append(f"UI CSS coverage {ui_cdp['css_pct']}% < min {min_css_pct:.2f}%")
+
+report = {
+    "schema": "mudroom.coverage@v1",
+    "status": "failed" if failures else "passed",
+    "rust_backend": cov_backend,
+    "layers": {
+        "library": {
+            "crates": {c: per_crate[c] for c in ("mudroom-core", "mudroom-io", "mudroom-catalog", "mudroom-ui-core")},
+            "lines_covered": lib_cov,
+            "lines_total": lib_tot,
+            "line_pct": lib_pct,
+        },
+        "cli": {
+            "crate": per_crate["mudroom-cli"],
+            "surface": cli_surface,
+        },
+        "ui": {
+            "crate": per_crate["mudroom-ui-core"],
+            "cdp": ui_cdp,
+        },
+    },
+    "workspace_production": {
+        "lines_covered": ws_cov,
+        "lines_total": ws_tot,
+        "line_pct": ws_pct,
+    },
+    "thresholds": {
+        "COVERAGE_MIN_LINE_PCT": min_line_pct,
+        "COVERAGE_MIN_LIB_PCT": min_lib_pct,
+        "COVERAGE_MIN_CLI_PCT": min_cli_pct,
+        "COVERAGE_MIN_UI_PCT": min_ui_pct,
+        "COVERAGE_MIN_CLI_SURFACE_PCT": min_cli_surf_pct,
+        "COVERAGE_MIN_V8_JS_PCT": min_v8_js_pct,
+        "COVERAGE_MIN_CSS_PCT": min_css_pct,
+    },
+    "failures": failures,
+}
+
+md_lines = [
+    "### Mudroom Multi-Layer Coverage Report",
+    "",
+    "| Layer / Target | Covered / Total | Line / Byte % | Functions % | Regions % |",
+    "|---|---:|---:|---:|---:|",
+]
+for cname, _ in crates_order:
+    st = per_crate[cname]
+    md_lines.append(
+        f"| `{cname}` | {st['lines_covered']}/{st['lines_total']} | {st['line_pct']:.2f}% | "
+        f"{st['function_pct']:.2f}% | {st['region_pct']:.2f}% |"
+    )
+md_lines.append(
+    f"| **Library Aggregate** | {lib_cov}/{lib_tot} | **{lib_pct:.2f}%** | - | - |"
+)
+md_lines.append(
+    f"| **Workspace Production** | {ws_cov}/{ws_tot} | **{ws_pct:.2f}%** | - | - |"
+)
+if cli_surface is not None:
+    md_lines.append(
+        f"| CLI Surface (`mud --help`) | {cli_surface['subcommands_exercised']}/{cli_surface['subcommands_total']} | {cli_surface['pct']:.1f}% | - | - |"
+    )
+if ui_cdp is not None:
+    if ui_cdp.get("status") == "passed":
+        md_lines.append(
+            f"| UI Chrome CDP V8 JS (`{ui_cdp.get('ui_dir','')}`) | {ui_cdp['v8_js_bytes_covered']}/{ui_cdp['v8_js_bytes_total']} B | {ui_cdp['v8_js_pct']:.2f}% | - | - |"
+        )
+        md_lines.append(
+            f"| UI Chrome CDP CSS (`{ui_cdp.get('ui_dir','')}`) | {ui_cdp['css_bytes_covered']}/{ui_cdp['css_bytes_total']} B | {ui_cdp['css_pct']:.2f}% | - | - |"
+        )
+    else:
+        md_lines.append(f"| UI Chrome CDP | - | {ui_cdp.get('status')} ({ui_cdp.get('reason','')}) | - | - |")
+
+md_lines.append("")
+md_lines.append(f"**Status:** `{report['status']}` (`backend`: `{cov_backend}`)")
+md_text = "\n".join(md_lines) + "\n"
+
+if out_path:
+    p = pathlib.Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+if summary_md:
+    p = pathlib.Path(summary_md)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(md_text)
+
+gh_summary = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+if gh_summary and gh_summary != summary_md:
+    with open(gh_summary, "a", encoding="utf-8") as fh:
+        fh.write(md_text)
+
+if json_out:
+    print(json.dumps(report, indent=2))
+else:
+    print(md_text)
+
+if failures:
+    for f in failures:
+        print(f"  ✗ Coverage ratchet failed: {f}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+echo "  ✓ Multi-layer coverage passed"

@@ -100,3 +100,154 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --locked --workspace --no-fail-fast
+
+  coverage:
+    name: Multi-layer Coverage (Library + CLI + UI CDP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain & llvm-tools-preview
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-coverage
+
+      - name: Run Library, CLI & UI Chrome CDP coverage + ratchet
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          COVERAGE_MIN_LINE_PCT: "70"
+          COVERAGE_MIN_LIB_PCT: "72"
+          COVERAGE_MIN_CLI_PCT: "55"
+          COVERAGE_MIN_UI_PCT: "65"
+          COVERAGE_MIN_CLI_SURFACE_PCT: "100"
+          REQUIRE_UI_CDP: "1"
+        run: |
+          bash verifiers/coverage.sh --all \
+            --target-dir "${RUNNER_TEMP}/cov-target" \
+            --out "${RUNNER_TEMP}/coverage.json" \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage JSON artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mudroom-coverage
+          path: ${{ runner.temp }}/coverage.json
+          if-no-files-found: warn
+
+  fuzz-and-variants:
+    name: Fuzz Corpus Replay & Property/Variant Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-fuzz-variants
+          workspaces: |
+            .
+            fuzz
+
+      - name: Run deterministic fuzz corpus replay & binary checks
+        run: |
+          bash verifiers/fuzz.sh --check \
+            --target-dir "${RUNNER_TEMP}/fuzz-target" \
+            --out "${RUNNER_TEMP}/fuzz.json" \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Run proptest property & variant suites
+        env:
+          PROPTEST_CASES: "128"
+        run: |
+          cargo test --locked --workspace --test 'proptest_*' --no-fail-fast
+
+      - name: Upload fuzz JSON artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mudroom-fuzz
+          path: ${{ runner.temp }}/fuzz.json
+          if-no-files-found: warn
+
+  mutants:
+    name: Mutation Testing (cargo-mutants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-mutants
+          cache-targets: false
+
+      - name: Run PR diff mutation testing
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          MUTANTS_MIN_KILL_PCT: "75"
+        run: |
+          git diff "${BASE_SHA}..HEAD" -- 'crates/**/*.rs' > "${RUNNER_TEMP}/pr.diff"
+          bash verifiers/mutants.sh \
+            --in-diff "${RUNNER_TEMP}/pr.diff" \
+            -j 4 \
+            --out "${RUNNER_TEMP}/mutants.json" \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Run scoped core mutation testing on main
+        if: github.event_name != 'pull_request'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          MUTANTS_MIN_KILL_PCT: "60"
+        run: |
+          bash verifiers/mutants.sh \
+            --scoped \
+            --shard 1/4 \
+            -j 4 \
+            --out "${RUNNER_TEMP}/mutants.json" \
+            --summary-md "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mutation testing JSON artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mudroom-mutants
+          path: ${{ runner.temp }}/mutants.json
+          if-no-files-found: warn

@@ -1,0 +1,6 @@
+schema_version = 1
+[transport]
+preset = "balanced"
+max_mbps = "100MB/s"
+[path_transform]
+template = "{yyyy}/{stem}.{ext_lower}"
