@@ -419,7 +419,7 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
         .unwrap();
     assert!(state_after_watch.get_asset(aid_w).is_some());
 
-    // 8. Multi-source `mud library merge s1 s2 --dry-run` counts both sources & `mirror sync` scrubs stored `auth_env`.
+    // 8. Multi-source `mud lib sync --from s1 --from s2 --dry-run` counts both sources & `sync` scrubs stored `auth_env`.
     let s1 = tmp.path().join("src_merge_1.sqlite");
     let s2 = tmp.path().join("src_merge_2.sqlite");
     let lib_s1 = LibraryStore::init(

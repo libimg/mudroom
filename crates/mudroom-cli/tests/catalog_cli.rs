@@ -1677,3 +1677,254 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
         Some("green")
     );
 }
+
+#[test]
+fn cli_lib_r2_dry_run_over200_tag_split_records_and_global_flags() {
+    let tmp = TempDir::new().unwrap();
+    let lib_path = tmp.path().join("r2.sqlite");
+    let lib = LibraryStore::init(
+        &lib_path,
+        mudroom_catalog::LibraryInitOptions {
+            catalog_id: Some("r2-cli".to_owned()),
+            library_id: None,
+            actor_id: Some(ActorId::parse("r2-seed").unwrap()),
+            force: true,
+        },
+    )
+    .unwrap();
+
+    // Seed 215 picked assets (> 200 search default limit) + 1 surrogate.
+    let mut clk = HlcClock::new(ActorId::parse("r2-seed").unwrap(), 1_700_000_000_000);
+    let mut evs = Vec::with_capacity(432);
+    let mut first_id = None;
+    for i in 0..215u32 {
+        let aid = AssetId(blake3::hash(format!("r2-asset-{i}").as_bytes()));
+        if first_id.is_none() {
+            first_id = Some(aid);
+        }
+        evs.push(
+            CatalogEvent::new(
+                clk.tick(1_700_000_000_001 + i64::from(i)),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(1024),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+        );
+        evs.push(
+            CatalogEvent::new(
+                clk.tick(1_700_000_000_001 + i64::from(i)),
+                CatalogOp::SetFlag {
+                    asset_id: aid,
+                    flag: mudroom_catalog::Flag::Pick,
+                },
+            )
+            .unwrap(),
+        );
+    }
+    let surr_id = AssetId(blake3::hash(b"r2-surrogate"));
+    evs.push(
+        CatalogEvent::new(
+            clk.tick(1_700_000_001_000),
+            CatalogOp::UpsertAsset {
+                asset_id: surr_id,
+                byte_len: None,
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    evs.push(
+        CatalogEvent::new(
+            clk.tick(1_700_000_001_001),
+            CatalogOp::SetAssetSurrogate {
+                asset_id: surr_id,
+                is_surrogate: true,
+            },
+        )
+        .unwrap(),
+    );
+    lib.append_events(&evs).unwrap();
+    let target_id = first_id.unwrap();
+
+    // P1-2: `mud lib query` mutation without --limit mutates ALL 215 (> 200) matching assets.
+    let mut_all = Command::new(bin())
+        .args(["lib", "query", "flag:pick", "--library"])
+        .arg(&lib_path)
+        .args(["--rate", "5", "--tag", "+beta", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        mut_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mut_all.stderr)
+    );
+    let ma_v: Value = serde_json::from_slice(&mut_all.stdout).unwrap();
+    assert_eq!(ma_v["matched_assets"], 215);
+
+    // P1-3: `--tag +alpha,-beta` adds `alpha` and removes `beta`, while `--tag-kind geo` preserves lat,lon commas.
+    let pfx = &target_id.to_hex()[..12];
+    let tag_split = Command::new(bin())
+        .args(["lib", "query", "--library"])
+        .arg(&lib_path)
+        .args(["--assets", pfx, "--tag", "+alpha,-beta", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        tag_split.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tag_split.stderr)
+    );
+    let tag_geo = Command::new(bin())
+        .args(["lib", "query", "--library"])
+        .arg(&lib_path)
+        .args([
+            "--assets",
+            pfx,
+            "--tag",
+            "+geo.loc=35.0,-122.4",
+            "--tag-kind",
+            "geo",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tag_geo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tag_geo.stderr)
+    );
+    let st_after_tags = lib.load_state().unwrap();
+    let a0 = st_after_tags.get_asset(target_id).unwrap();
+    assert!(
+        a0.metadata.tags.iter().any(|t| t.to_string() == "alpha"),
+        "expected alpha tag, got {:?}",
+        a0.metadata.tags
+    );
+    assert!(
+        !a0.metadata.tags.iter().any(|t| t.to_string() == "beta"),
+        "expected beta tag removed, got {:?}",
+        a0.metadata.tags
+    );
+    let geo_key = mudroom_catalog::TagKey::parse_user("geo.loc").unwrap();
+    assert!(a0.metadata.typed_tags.contains_key(&geo_key));
+
+    // P1-1: `--dry-run` on `sync --compact`, `import --promote`, and `query --save-smart`.
+    let compact_dry = Command::new(bin())
+        .args(["lib", "sync", "--compact", "--dry-run", "--library"])
+        .arg(&lib_path)
+        .output()
+        .unwrap();
+    assert!(
+        !compact_dry.status.success(),
+        "sync --compact --dry-run must fail closed"
+    );
+
+    let promote_dry = Command::new(bin())
+        .args(["lib", "import", "--promote", "--library"])
+        .arg(&lib_path)
+        .args([
+            "--from",
+            &surr_id.to_hex()[..12],
+            "--to",
+            &target_id.to_hex(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        promote_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&promote_dry.stderr)
+    );
+    let pd_v: Value = serde_json::from_slice(&promote_dry.stdout).unwrap();
+    assert_eq!(pd_v["dry_run"], true);
+    assert!(
+        lib.load_state().unwrap().get_asset(surr_id).is_some(),
+        "surrogate must remain active after --promote --dry-run"
+    );
+
+    let smart_dry = Command::new(bin())
+        .args(["lib", "query", "flag:pick", "--library"])
+        .arg(&lib_path)
+        .args(["--save-smart", "Dry Smart", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        smart_dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&smart_dry.stderr)
+    );
+    let sd_v: Value = serde_json::from_slice(&smart_dry.stdout).unwrap();
+    assert!(sd_v["saved_smart_collection"].is_null());
+    assert!(
+        lib.load_state().unwrap().active_collections().is_empty(),
+        "--save-smart --dry-run must not write collection"
+    );
+
+    // P1-4 & P2-3: `mud lib export --records --target-id <ID>` without `--to` AND trailing `--config`.
+    let cfg_path = tmp.path().join("mudroom.toml");
+    fs::write(&cfg_path, "").unwrap();
+    let rec_out = Command::new(bin())
+        .args([
+            "lib",
+            "export",
+            "--records",
+            "--target-id",
+            "file:///tmp/unused-export",
+            "--library",
+        ])
+        .arg(&lib_path)
+        .args(["--config"])
+        .arg(&cfg_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        rec_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let rec_v: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    assert_eq!(rec_v, serde_json::json!([]));
+
+    // P2-4: `mud lib --library <snap.mudroom.cat.json> status --verify --json`.
+    let snap_path = tmp.path().join("verify_snap.mudroom.cat.json");
+    mudroom_catalog::CanonicalCatalogSnapshot::new(lib.load_state().unwrap(), None)
+        .unwrap()
+        .write_to_file(&snap_path)
+        .unwrap();
+    let snap_verify = Command::new(bin())
+        .args(["lib", "--library"])
+        .arg(&snap_path)
+        .args(["status", "--verify", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        snap_verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&snap_verify.stderr)
+    );
+    let sv_v: Value = serde_json::from_slice(&snap_verify.stdout).unwrap();
+    assert_eq!(sv_v["ok"], true);
+
+    // P2-5: `mud lib query --list-collections --format json`.
+    let lc_out = Command::new(bin())
+        .args(["lib", "query", "--library"])
+        .arg(&lib_path)
+        .args(["--list-collections", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        lc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lc_out.stderr)
+    );
+    let lc_v: Value = serde_json::from_slice(&lc_out.stdout).unwrap();
+    assert_eq!(lc_v, serde_json::json!([]));
+}

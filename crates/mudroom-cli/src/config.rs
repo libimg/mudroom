@@ -10,10 +10,10 @@ use serde::Serialize;
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct ConfigArgs {
     /// Path to TOML config file (overrides $MUDROOM_CONFIG and auto-discovery).
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub config: Option<PathBuf>,
     /// Skip all config auto-discovery and $MUDROOM_CONFIG; use built-in defaults.
-    #[arg(long, conflicts_with = "config")]
+    #[arg(long, global = true, conflicts_with = "config")]
     pub no_config: bool,
 }
 

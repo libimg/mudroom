@@ -15,8 +15,8 @@
 # Via the unified CLI (auto-discovers .mudroom.toml / config.toml)
 cargo run -p mudroom-cli -- ui
 
-# Pre-open a catalog directory or snapshot
-cargo run -p mudroom-cli -- ui --catalog /path/to/catalog
+# Pre-open a SQLite Library or snapshot
+cargo run -p mudroom-cli -- ui --library /path/to/library.sqlite
 
 # Or directly from the UI crate
 cargo run -p mudroom-ui
@@ -33,8 +33,8 @@ Build the PWA bundle into `crates/mudroom-ui/pwa/dist/` and serve it together wi
 ```bash
 bash crates/mudroom-ui/pwa/build-wasm.sh
 cargo run -p mudroom-cli -- ui --web --open
-# Or pre-open a catalog directly in Catalog mode:
-cargo run -p mudroom-cli -- ui --web --catalog /path/to/catalog --open
+# Or pre-open a SQLite Library directly:
+cargo run -p mudroom-cli -- ui --web --library /path/to/library.sqlite --open
 ```
 
 By default `mud ui --web` binds strictly to `127.0.0.1:7878` (never exposing raw env-var secrets over HTTP). For LAN or Tailscale access, pass `--bind <IP> --allow-remote` and optionally protect `/api/*` with a bearer token env var:

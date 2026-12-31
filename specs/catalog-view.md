@@ -277,7 +277,7 @@ Without duplicating `UiMode::People`'s full dedicated workspace, `Catalog` expos
 
 ### 7.2 Cross-Ingest & Late-Original `LinkSuggestion` UI Triage (`[planned]`)
 
-When cross-ingest reconciliation encounters ambiguous ties (e.g., rapid burst shots with identical camera/timestamp or fuzzy matches below auto-link confidence), `mudroom-catalog` (`crates/mudroom-catalog/src/matching.rs`, CLI `mud catalog link {list, confirm, reject}`) emits `LinkSuggestion` records (`pending`, `confirmed`, `rejected`) rather than silently merging; the UI/PWA triage drawer (`CatalogWorkspaceState.pending_links` & `/api/catalog/links*`) remains `[planned]`:
+When cross-ingest reconciliation encounters ambiguous ties (e.g., rapid burst shots with identical camera/timestamp or fuzzy matches below auto-link confidence), `mudroom-catalog` (`crates/mudroom-catalog/src/matching.rs`, CLI `mud lib import {--list-links, --confirm-link, --reject-link}`) emits `LinkSuggestion` records (`pending`, `confirmed`, `rejected`) rather than silently merging; the UI/PWA triage drawer (`CatalogWorkspaceState.pending_links` & `/api/catalog/links*`) remains `[planned]`:
 
 - **Triage Badge (`Links (N)`):** Whenever `pending_links` is non-empty, `Catalog` displays an unobtrusive header badge (`Links (N)`).
 - **Side-by-Side Verification:** Opening the `LinkSuggestions` drawer/surface renders each candidate pair using the **shared `CompareView`** (offline `.lrcat`/proxy surrogate vs. newly scanned RAW/backup), displaying confidence score, perceptual `dHash`/`pHash` Hamming distance, EXIF delta, and candidate `Location`s.
@@ -309,7 +309,7 @@ Clicking `Publish...` opens a non-blocking **Publish Sheet** (`Desktop`/`Tablet`
 
 ### 8.2 Strict Layering & Workflow Coordination (`Catalog` View Coordinates; Engines Stay Workflow-Agnostic)
 
-Consistent with [`architecture.md`](architecture.md) §1.1, `mudroom-catalog`, `mudroom-io`, and `mudroom-edit` stay strictly **workflow-agnostic**: **`Catalog` View (`mudroom-ui` + `mudroom-ui-core`)** (and `mud catalog publish` / `mud io publish` CLI orchestrators) coordinates the 5-stage pipeline:
+Consistent with [`architecture.md`](architecture.md) §1.1, `mudroom-catalog`, `mudroom-io`, and `mudroom-edit` stay strictly **workflow-agnostic**: **`Catalog` View (`mudroom-ui` + `mudroom-ui-core`)** (and `mud lib export` CLI orchestrator) coordinates the 5-stage pipeline:
 
 ```text
 Catalog View (PublishScope: Selection | Collection | TagFilter | SearchQuery)
@@ -388,9 +388,9 @@ To preserve strict `mudroom-catalog` vs. View separation, `mudroom-catalog` stor
 | **Search & Facets** | `mud lib query "<DSL>" --library <LIBRARY> --json` | `POST /api/catalog/search`, `POST /api/catalog/facets` (returns hierarchical tree counts + `auto_pending_count`) |
 | **Tag & Hierarchy CRUD** | `mud lib query ... --tag ...` / `--list-tags` | `[planned]` `POST /api/catalog/tags/batch` (assign, remove, provenance confirm/reject, atomic rename/re-parent/merge/delete with cycle & collision checks) |
 | **Collections CRUD (Static / Smart / Set)** | `mud lib query ... --collection ...` / `--save-smart` | `[planned]` `GET/POST/PATCH/DELETE /api/catalog/collections`, `POST /api/catalog/collections/{id}/items` |
-| **Export / Publish from `Catalog` View** | `mud lib export <QUERY> --to <DST> [--library <LIBRARY>] [--preset <NAME>] [--retract-removed] [--allow-proxy-fallback] [--force] [--dry-run]` | `[planned]` `POST /api/catalog/publish/plan` (incremental + `PublishOffline` diff), `POST /api/catalog/publish/run` (render + `mudroom-io` WAL upload, progress via `/api/events` SSE), `GET /api/catalog/publish/records` |
+| **Export / Publish from `Catalog` View** | `mud lib export <QUERY> --to <DST> [--library <LIBRARY>] [--format jpeg\|png\|tiff] [--retract-removed] [--allow-proxy-fallback] [--force] [--dry-run]` | `[planned]` `POST /api/catalog/publish/plan` (incremental + `PublishOffline` diff), `POST /api/catalog/publish/run` (render + `mudroom-io` WAL upload, progress via `/api/events` SSE), `GET /api/catalog/publish/records` |
 | **Shared Previews & Lazy Escalation** | `mud io preview-remote <url>` / `libimg.probe@v1` | `[planned]` `GET /api/io/preview?asset_id=...&tier=embedded\|512\|2048\|roi` (shared with `I/O -> Cull` & `Edit`; `frame_epoch` cancellation headers) |
-| **People & `LinkSuggestion` Triage** | `mud lib import --list-links` / `--confirm-link` / `--reject-link`, `mud lib query --people` | `[planned]` `GET /api/catalog/links`, `POST /api/catalog/links/{id}/{confirm,reject}`, `POST /api/catalog/people/cluster` |
+| **People & `LinkSuggestion` Triage** | `mud lib import --list-links` / `--confirm-link` / `--reject-link`, `mud lib query --list-people` / `--person` | `[planned]` `GET /api/catalog/links`, `POST /api/catalog/links/{id}/{confirm,reject}`, `POST /api/catalog/people/cluster` |
 | **Init, Sync & 8-Format Convert** | `mud lib {init, status, remote, sync, convert}` | `GET /api/catalog/config`, `POST /api/catalog/{open,convert,sync}` |
 
 All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=/api`), `Redactor` secret scrubbing (`crates/mudroom-cli/src/ui.rs`), `RelPath` traversal jailing, and fail-closed offline behavior for destructive deletes/merges in PWA mode (`specs/ui-platforms.md` §3.4–3.5).

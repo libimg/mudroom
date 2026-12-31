@@ -802,7 +802,7 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
         &[
             "--auth-token-env",
             "MUDROOM_CATALOG_UI_TOKEN",
-            "--catalog",
+            "--library",
             &cat_arg,
         ],
         &[
@@ -1421,7 +1421,7 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
         tmp.path(),
         &pwa_dir,
         &[
-            "--catalog",
+            "--library",
             &cat_dir.display().to_string(),
             "--auth-token-env",
             "MUDROOM_MEDIA_TEST_TOKEN",
@@ -2432,7 +2432,7 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
             "--pwa-dir",
         ])
         .arg(&pwa_dir)
-        .arg("--catalog")
+        .arg("--library")
         .arg(&lib_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

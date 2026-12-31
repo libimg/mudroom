@@ -50,8 +50,8 @@ and `--head` (or run `mud upgrade` anytime).
     `remote`, `sync`, `import`, `export`, `convert`, `query`) across
     Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos,
     XMP, and Canonical.
--   `mud edit` — apply, adjust, inspect, undo/redo, batch, and copy non-destructive
-    edits and styles.
+-   `mud edit` — non-destructive bulk image editing (`apply`, `match-look`,
+    `apply-style`, `auto-level`, `crop`, `variants`, `undo-batch`, `triage`).
 -   `mud ui` — launch the bundled default set of views (native `wgpu` desktop
     workbench or `--web` HTTP/SSE PWA server).
 

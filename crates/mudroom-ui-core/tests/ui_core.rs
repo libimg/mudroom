@@ -1697,7 +1697,7 @@ fn local_backend_search_dsl_parity_and_inline_parse_errors() {
     assert_eq!(resp.hits.len(), 1);
     assert_eq!(resp.hits[0].primary_filename, "FUJI_001.RAF");
 
-    // Boolean OR / NOT works identically to mud catalog search
+    // Boolean OR / NOT works identically to mud lib query
     let bool_resp = cat_handle
         .search(&CatalogSearchRequest {
             catalog_path: cat_file.display().to_string(),

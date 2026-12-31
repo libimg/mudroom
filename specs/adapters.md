@@ -7,7 +7,7 @@ updated: 2026-12-30
 
 # Mudroom — Bidirectional Catalog & Sidecar Adapters
 
-- **Status:** Wave 1 (`mudroom-catalog` canonical CRDT, lossless `.xmp`, adapter contract), Wave 2 (Lightroom Classic + Capture One bidirectional adapters, `ConversionPolicy`, `mud catalog` CLI), and Wave 3A (`darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos` bidirectional adapters + 6-app cross-format star-topology suite) implemented.
+- **Status:** Wave 1 (`mudroom-catalog` canonical CRDT, lossless `.xmp`, adapter contract), Wave 2 (Lightroom Classic + Capture One bidirectional adapters, `ConversionPolicy`, `mud lib convert` CLI), and Wave 3A (`darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos` bidirectional adapters + 6-app cross-format star-topology suite) implemented.
 - **Companion document:** [`architecture.md`](architecture.md).
 - **Clean-room note:** All adapters must be implemented strictly from public
   specifications (Adobe XMP Parts 1–3, IPTC Photo Metadata, MWG Guidelines,
@@ -382,5 +382,5 @@ When catalogs are imported offline (`.lrcat`, `.xmp`, `.photoslibrary`) or photo
 3. **3-Tier Matching & Safe Promotion (`mudroom-catalog::matching`):**
    - **Tier 1 (Exact `blake3`):** Attaches duplicate/moved replicas (`BackupCopy` / `Original`) onto the existing canonical `AssetId`.
    - **Tier 2 (Unambiguous Auto-Match):** Matches unique `xmpMM:DocumentID`/`external_id`, strong perceptual agreement (`dHash`/`pHash` Hamming `<= 8` without timestamp/camera conflict), or unique `(filename/stem + capture_time_utc ± 2s)` against an offline surrogate (`is_surrogate = true`). Offline surrogates promote atomically via `CatalogOp::PromoteAsset`, recording a commutative `AssetAlias` tombstone so CRDT sync converges without resurrecting retired surrogate IDs or losing ratings, tags, collections, or variants.
-   - **Tier 3 (Ambiguous / Burst Ties):** Ties (`< 0.15` confidence margin) or fuzzy candidates never auto-merge; they emit `LinkSuggestion` (`pending` / `confirmed` / `rejected`) for explicit CLI confirmation (`mud catalog link list|confirm|reject`, `mud catalog ingest`, `mud catalog relink`, `mud catalog promote`).
+   - **Tier 3 (Ambiguous / Burst Ties):** Ties (`< 0.15` confidence margin) or fuzzy candidates never auto-merge; they emit `LinkSuggestion` (`pending` / `confirmed` / `rejected`) for explicit CLI confirmation (`mud lib import --list-links|--confirm-link|--reject-link`, `mud lib import`, `mud lib import --relink`, `mud lib import --promote`).
 

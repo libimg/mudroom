@@ -81,7 +81,7 @@ coordination layer**:
     schemas or fetch policies into `mudroom-catalog`, `mudroom-io`, or
     `mudroom-edit`.
 - **`Library` vs. `Catalog` Terminology ([`library-and-onboarding.md`](library-and-onboarding.md)):**
-  - Unlike Lightroom (which conflates Library and Catalog into a single `.lrcat` concept), Mudroom distinguishes **`Library`** — the complete unified persistent state holding `I/O` state (locations, offline path/file index, watchers), `Catalog` state (hierarchical tags and collections that are many-to-many with photos), and `Edit` state (non-destructive variants/recipes) in a zero-config local SQLite DB (`$XDG_DATA_HOME/mudroom/library.sqlite`) — from **`Catalog`** (strictly the hierarchical tags and collections layer). Existing crate and CLI identifiers (`mudroom-catalog`, `mud catalog`, `CatalogState`) remain preserved for backward compatibility.
+  - Unlike Lightroom (which conflates Library and Catalog into a single `.lrcat` concept), Mudroom distinguishes **`Library`** — the complete unified persistent state holding `I/O` state (locations, offline path/file index, watchers), `Catalog` state (hierarchical tags and collections that are many-to-many with photos), and `Edit` state (non-destructive variants/recipes) in a zero-config local SQLite DB (`$XDG_DATA_HOME/mudroom/library.sqlite`) — from **`Catalog`** (strictly the hierarchical tags and collections layer). Existing Rust crate and API identifiers (`mudroom-catalog`, `CatalogState`) remain preserved for backward compatibility, while the CLI surface uses minimal `mud {io, lib, edit, ui}`.
 
 ## 2. The Four-Step Pipeline
 
@@ -324,7 +324,7 @@ lossy intermediate round-trips).
 
 ## 3. Store & Catalog Architecture: CRDT Truth, SQLite Index, & `.xmp` Interchange
 
-*(Terminology note per [`library-and-onboarding.md`](library-and-onboarding.md): **`Store`** (`mud store`) is the unified persistent state holding `I/O` locations/watchers + `Catalog` hierarchical many-to-many tags/collections + `Edit` variants/recipes + synced `WorkspaceDoc` views; **`Catalog`** refers strictly to the hierarchical tags & collections layer, while `mudroom-catalog` / `mud library` / `mud catalog` identifiers transition cleanly across implementation slices.)*
+*(Terminology note per [`library-and-onboarding.md`](library-and-onboarding.md): **`Library` / `Store`** (`mud lib`) is the unified persistent state holding `I/O` locations/watchers + `Catalog` hierarchical many-to-many tags/collections + `Edit` variants/recipes + synced `WorkspaceDoc` views; **`Catalog`** refers strictly to the hierarchical tags & collections layer, while `mudroom-catalog` crate identifiers remain unchanged.)*
 
 - **Truth: CRDT Op-Files + Checkpoints (`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` + 256-Shard `ckpt/` + `globals.ndjson.gz`):**
   - Every rating, pick/reject flag, color label, hierarchical keyword, typed tag (`Keyword`, `Number`, `Timestamp`, `Geo`) with split `Auto`/`Human`/`Rejected` provenance, caption, copyright, GPS tag, crop, causal atomic `EditRecipe`/`VariantRecipeMvr`, synced `LocationDef`/`ReplicaState`, `WorkspaceDoc` view, and static/smart collection lives in HLC/CRDT state serialized as immutable gzipped NDJSON op-files (`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz`) and periodic 256-shard checkpoints (`ckpt/<actor>/<ts_ms>/shard_00..ff.ndjson.gz` + `globals.ndjson.gz`) across all 11 `mudroom-io` backends.

@@ -712,7 +712,7 @@ fn cli_five_step_personal_workflow_end_to_end() {
     let edit_v = run_mud(&[
         "edit",
         "apply",
-        "--catalog",
+        "--library",
         lib_s,
         "--collection",
         "Workflow Selects",
@@ -740,7 +740,7 @@ fn cli_five_step_personal_workflow_end_to_end() {
         "edit",
         "variants",
         "list",
-        "--catalog",
+        "--library",
         lib_s,
         "--assets",
         &a1_hash.to_hex(),

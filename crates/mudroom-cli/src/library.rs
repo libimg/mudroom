@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -218,28 +218,44 @@ pub(crate) struct SyncArgs {
     /// Remote name (defaults to the sole configured remote or use `--all`).
     name: Option<String>,
     /// Sync with all configured remotes.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["compact", "from_sources", "rebind_prefixes", "to_sqlite", "split_out"]
+    )]
     all: bool,
     /// Push local unflushed events as immutable gzipped NDJSON op-files to remote(s).
-    #[arg(long, conflicts_with = "pull")]
+    #[arg(
+        long,
+        conflicts_with_all = ["pull", "compact", "from_sources", "rebind_prefixes", "to_sqlite", "split_out"]
+    )]
     push: bool,
     /// Pull remote checkpoints/op-files into the local SQLite Library.
-    #[arg(long, conflicts_with = "push")]
+    #[arg(
+        long,
+        conflicts_with_all = ["push", "compact", "from_sources", "rebind_prefixes", "to_sqlite", "split_out"]
+    )]
     pull: bool,
     /// With `--pull`: rebuild `library.sqlite` from remote checkpoints + op-files (preserving `local.sqlite`).
-    #[arg(long)]
+    #[arg(long, requires = "pull")]
     rebuild: bool,
     /// Compact remote 256-shard checkpoints (`ckpt/`) and prune flushed local event/op caches.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["push", "pull", "all", "from_sources", "rebind_prefixes", "to_sqlite", "split_out"]
+    )]
     compact: bool,
     /// With `--compact`: minimum age in seconds before pruning covered remote op-files (default 24h; 0 = immediate).
     #[arg(long, default_value_t = 86_400)]
     grace_secs: u64,
     /// Deterministically merge one or more Libraries, canonical snapshots, or external files into the Library.
-    #[arg(long = "from", value_name = "PATH")]
+    #[arg(
+        long = "from",
+        value_name = "PATH",
+        conflicts_with_all = ["push", "pull", "all", "compact", "rebind_prefixes", "to_sqlite", "split_out"]
+    )]
     from_sources: Vec<PathBuf>,
     /// With `--from`: optional separate output `.sqlite` or `.mudroom.cat.json` path.
-    #[arg(long)]
+    #[arg(long, requires = "from_sources")]
     out: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = EditConflictArg::PreserveVirtualCopy)]
     edit_conflict: EditConflictArg,
@@ -249,27 +265,37 @@ pub(crate) struct SyncArgs {
     #[arg(long)]
     ignore_locks: bool,
     /// Rewrite storage URI/path prefixes (`<FROM>=<TO>`, repeatable).
-    #[arg(long = "rebind-prefix", value_name = "FROM=TO")]
+    #[arg(
+        long = "rebind-prefix",
+        value_name = "FROM=TO",
+        conflicts_with_all = ["push", "pull", "all", "compact", "from_sources", "split_out"]
+    )]
     rebind_prefixes: Vec<String>,
     /// Migrate active Library to a new SQLite file path.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["push", "pull", "all", "compact", "from_sources", "split_out"]
+    )]
     to_sqlite: Option<PathBuf>,
     /// Verify reachable `file://` targets (`byte_len`, `blake3`) before committing prefix rebinds.
-    #[arg(long)]
+    #[arg(long, requires = "rebind_prefixes")]
     verify: bool,
     /// Extract a scoped sub-Library SQLite file to `<PATH>`.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["push", "pull", "all", "compact", "from_sources", "rebind_prefixes", "to_sqlite"]
+    )]
     split_out: Option<PathBuf>,
     /// Optional Search DSL filter selecting assets for `--split-out`.
-    #[arg(long)]
+    #[arg(long, requires = "split_out")]
     split_query: Option<String>,
     #[arg(long, value_enum, default_value_t = SplitModeArg::CheckoutSlice)]
     split_mode: SplitModeArg,
     /// Explicit ActorId for the extracted sub-Library (`--split-out`).
-    #[arg(long)]
+    #[arg(long, requires = "split_out")]
     split_actor: Option<String>,
-    /// Tombstone extracted assets from the source Library (`archive-extract` only).
-    #[arg(long)]
+    /// Tombstone extracted assets from the source Library (`archive-extract` with `--split-out`).
+    #[arg(long, requires = "split_out")]
     prune_source: bool,
     #[arg(long, default_value = "mudroom-cli")]
     actor: String,
@@ -278,7 +304,7 @@ pub(crate) struct SyncArgs {
     /// Overwrite an existing target file.
     #[arg(long)]
     force: bool,
-    /// Preview actions without writing files or mutating state.
+    /// Preview merge (`--from`), prefix rebind (`--rebind-prefix`), or split (`--split-out`) without writing files or mutating state.
     #[arg(long)]
     dry_run: bool,
 }
@@ -317,31 +343,46 @@ pub(crate) struct ImportArgs {
     /// Media files or directories to ingest (or search roots when `--relink` is set).
     paths: Vec<PathBuf>,
     /// Scan `<PATHS>` to relink offline/missing asset locations and promote offline surrogates.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["list_links", "confirm_link", "reject_link", "promote"])]
     relink: bool,
     /// With `--relink`: remove previously missing (`present=false`) bindings on relinked assets.
-    #[arg(long)]
+    #[arg(long, requires = "relink")]
     replace_missing: bool,
     /// List Tier 3 ambiguous/fuzzy link suggestions instead of ingesting.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["relink", "confirm_link", "reject_link", "promote", "paths"]
+    )]
     list_links: bool,
     /// Status filter for `--list-links` (`pending`, `confirmed`, `rejected`, `all`).
     #[arg(long, value_enum, default_value_t = LinkStatusFilterArg::Pending)]
     link_status: LinkStatusFilterArg,
     /// Confirm a pending Tier 3 link suggestion by ID (`ls-...`).
-    #[arg(long, value_name = "ID")]
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["relink", "list_links", "reject_link", "promote", "paths"]
+    )]
     confirm_link: Option<String>,
     /// Reject a pending Tier 3 link suggestion by ID (`ls-...`).
-    #[arg(long, value_name = "ID")]
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["relink", "list_links", "confirm_link", "promote", "paths"]
+    )]
     reject_link: Option<String>,
     /// Manually promote an offline surrogate asset ID (`--from <ID> --to <ID>`).
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = ["relink", "list_links", "confirm_link", "reject_link", "paths"],
+        requires_all = ["from", "to"]
+    )]
     promote: bool,
     /// Existing surrogate/preview asset ID or unambiguous hex prefix (for `--promote`).
-    #[arg(long)]
+    #[arg(long, requires = "promote")]
     from: Option<String>,
     /// Target canonical 64-char blake3 hex asset ID or prefix (for `--promote`).
-    #[arg(long)]
+    #[arg(long, requires = "promote")]
     to: Option<String>,
     /// Optional promotion rationale (for `--promote`).
     #[arg(long)]
@@ -805,9 +846,9 @@ pub(crate) struct QueryArgs {
     /// Number of hits to skip before returning results.
     #[arg(long, default_value_t = 0)]
     offset: usize,
-    /// Maximum hits to return (1..=10000).
-    #[arg(long, default_value_t = 200)]
-    limit: usize,
+    /// Maximum hits to return (default: 200 for search; all matches for mutations and `--list-tags`).
+    #[arg(long)]
+    limit: Option<usize>,
     /// Output format (`table`, `compact`, `paths`, `json`). Global `--json` overrides this flag.
     #[arg(long, value_enum, default_value_t = SearchFormatArg::Table)]
     format: SearchFormatArg,
@@ -1012,6 +1053,7 @@ struct LinkResolveReport {
     catalog_id: String,
     suggestion_id: String,
     status: LinkSuggestionStatus,
+    dry_run: bool,
 }
 
 #[derive(Serialize)]
@@ -1019,6 +1061,7 @@ struct PromoteReport {
     catalog_id: String,
     from_id: String,
     to_id: String,
+    dry_run: bool,
 }
 
 #[derive(Serialize)]
@@ -1133,6 +1176,12 @@ pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
     }
     let resolved_lib_path = resolve_library_path(args.library.as_deref(), loaded.as_ref());
     if let Ok(envs) = LibraryStore::read_repo_remote_auth_envs(&resolved_lib_path) {
+        extra_envs.extend(envs);
+    }
+    if let LibraryCmd::Status(ref st) = args.cmd
+        && let Some(ref p) = st.path
+        && let Ok(envs) = LibraryStore::read_repo_remote_auth_envs(p)
+    {
         extra_envs.extend(envs);
     }
     let redactor = build_catalog_redactor_with_extra(loaded.as_ref(), &extra_envs);
@@ -1322,17 +1371,22 @@ fn cmd_status(
     cfg: &MudroomConfig,
     json: bool,
 ) -> Result<()> {
+    let target = resolve_library_path(a.path.as_deref().or(cli_lib), Some(cfg));
     if a.verify {
-        if let Some(ref p) = a.path
-            && (a.from.is_some()
-                || p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                || CatalogFormat::infer_from_path(p).is_ok())
+        if a.from.is_some()
+            || target
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
-            return verify_external_path(p, &a, json);
+            return verify_external_path(&target, &a, json);
         }
-        let target = resolve_library_path(a.path.as_deref().or(cli_lib), Some(cfg));
-        let lib = LibraryStore::open_existing(&target)?;
+        let lib = match LibraryStore::open_existing(&target) {
+            Ok(lib) => lib,
+            Err(_) if CatalogFormat::infer_from_path(&target).is_ok() => {
+                return verify_external_path(&target, &a, json);
+            }
+            Err(e) => return Err(e.into()),
+        };
         let state = lib.load_state()?;
         let validation_error = state.validate().err().map(|e| e.to_string());
         let ok = validation_error.is_none();
@@ -1533,12 +1587,21 @@ fn cmd_remote(
 
 fn cmd_sync(cli_lib: Option<&Path>, a: SyncArgs, cfg: &MudroomConfig, json: bool) -> Result<()> {
     if !a.from_sources.is_empty() {
+        if a.name.is_some() {
+            bail!("cannot combine positional remote <NAME> with --from");
+        }
         return cmd_sync_merge(cli_lib, &a, cfg, json);
     }
     if !a.rebind_prefixes.is_empty() || a.to_sqlite.is_some() {
+        if a.name.is_some() {
+            bail!("cannot combine positional remote <NAME> with --rebind-prefix/--to-sqlite");
+        }
         return cmd_sync_migrate(cli_lib, &a, cfg, json);
     }
     if let Some(ref split_out) = a.split_out {
+        if a.name.is_some() {
+            bail!("cannot combine positional remote <NAME> with --split-out");
+        }
         let target = resolve_library_path(cli_lib, Some(cfg));
         let lib = LibraryStore::open_existing(&target)?;
         let actor = a.split_actor.as_deref().map(ActorId::parse).transpose()?;
@@ -1569,6 +1632,12 @@ fn cmd_sync(cli_lib: Option<&Path>, a: SyncArgs, cfg: &MudroomConfig, json: bool
                 ))
             );
         });
+    }
+
+    if a.dry_run {
+        bail!(
+            "--dry-run is only supported with --from, --rebind-prefix/--to-sqlite, or --split-out"
+        );
     }
 
     let target = resolve_library_path(cli_lib, Some(cfg));
@@ -1876,7 +1945,7 @@ fn cmd_import(
     }
 
     if let Some(ref id) = a.confirm_link {
-        let (after, _) = mutate_writable_catalog_batch(&target, false, |state| {
+        let (after, _) = mutate_writable_catalog_batch(&target, a.dry_run, |state| {
             let evs = resolve_link_suggestion(state, &actor, id, true)?;
             Ok((evs, ()))
         })?;
@@ -1884,14 +1953,18 @@ fn cmd_import(
             catalog_id: after.catalog_id,
             suggestion_id: id.clone(),
             status: LinkSuggestionStatus::Confirmed,
+            dry_run: a.dry_run,
         };
         return emit(json, &rep, || {
-            println!("link {} -> {}", rep.suggestion_id, rep.status);
+            println!(
+                "link {} -> {} (dry_run={})",
+                rep.suggestion_id, rep.status, rep.dry_run
+            );
         });
     }
 
     if let Some(ref id) = a.reject_link {
-        let (after, _) = mutate_writable_catalog_batch(&target, false, |state| {
+        let (after, _) = mutate_writable_catalog_batch(&target, a.dry_run, |state| {
             let evs = resolve_link_suggestion(state, &actor, id, false)?;
             Ok((evs, ()))
         })?;
@@ -1899,9 +1972,13 @@ fn cmd_import(
             catalog_id: after.catalog_id,
             suggestion_id: id.clone(),
             status: LinkSuggestionStatus::Rejected,
+            dry_run: a.dry_run,
         };
         return emit(json, &rep, || {
-            println!("link {} -> {}", rep.suggestion_id, rep.status);
+            println!(
+                "link {} -> {} (dry_run={})",
+                rep.suggestion_id, rep.status, rep.dry_run
+            );
         });
     }
 
@@ -1913,26 +1990,29 @@ fn cmd_import(
         let to_raw =
             a.to.as_deref()
                 .ok_or_else(|| anyhow!("--to <CANONICAL_ID> is required with --promote"))?;
-        let (after, (from_id, to_id)) = mutate_writable_catalog_batch(&target, false, |state| {
-            let from_id = resolve_asset_by_prefix(state, from_raw)?;
-            let to_id = if to_raw.trim().len() == 64 {
-                AssetId::from_hex(to_raw.trim())?
-            } else {
-                resolve_asset_by_prefix(state, to_raw)?
-            };
-            let evs = promote_asset_in_state(state, &actor, from_id, to_id, a.reason.clone())?;
-            Ok((evs, (from_id, to_id)))
-        })?;
+        let (after, (from_id, to_id)) =
+            mutate_writable_catalog_batch(&target, a.dry_run, |state| {
+                let from_id = resolve_asset_by_prefix(state, from_raw)?;
+                let to_id = if to_raw.trim().len() == 64 {
+                    AssetId::from_hex(to_raw.trim())?
+                } else {
+                    resolve_asset_by_prefix(state, to_raw)?
+                };
+                let evs = promote_asset_in_state(state, &actor, from_id, to_id, a.reason.clone())?;
+                Ok((evs, (from_id, to_id)))
+            })?;
         let rep = PromoteReport {
             catalog_id: after.catalog_id,
             from_id: from_id.to_hex(),
             to_id: to_id.to_hex(),
+            dry_run: a.dry_run,
         };
         return emit(json, &rep, || {
             println!(
-                "promoted {} -> {}",
+                "promoted {} -> {} (dry_run={})",
                 from_id.short_hex_8(),
-                to_id.short_hex_8()
+                to_id.short_hex_8(),
+                rep.dry_run
             );
         });
     }
@@ -2018,6 +2098,50 @@ fn cmd_export(
     let (mut cat, root) = CatalogTarget::open_existing(Some(&target))?;
     let (mut state, _) = cat.load_state_and_events()?;
 
+    if a.records {
+        let target_id = if let Some(ref tid) = a.target_id {
+            mudroom_catalog::sanitize_publish_uri(tid)
+        } else if let Some(ref loc_name) = a.location {
+            let configured: Vec<(String, String)> = cfg
+                .library
+                .repo_remotes
+                .iter()
+                .map(|r| (r.name.clone(), r.redacted_uri.clone()))
+                .collect();
+            let resolved =
+                mudroom_catalog::resolve_existing_location_uri(&state, loc_name, &configured)?;
+            mudroom_catalog::sanitize_publish_uri(&resolved)
+        } else if let Some(ref raw) = a.to {
+            let dest = if raw.contains("://") {
+                raw.clone()
+            } else {
+                let p = Path::new(raw);
+                let abs = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    std::env::current_dir()?.join(p)
+                };
+                format!("file://{}", abs.display())
+            };
+            mudroom_catalog::sanitize_publish_uri(&dest)
+        } else {
+            bail!("--records requires --target-id, --to, or --location");
+        };
+        let recs = mudroom_catalog::list_publish_records(&state, &target_id, a.scope.as_deref());
+        return emit(json, &recs, || {
+            println!("export_records={} target={}", recs.len(), target_id);
+            for r in &recs {
+                println!(
+                    "  {}:{} {:?} {:?}",
+                    r.asset_id.short_hex_8(),
+                    r.variant_id,
+                    r.status,
+                    r.remote_url
+                );
+            }
+        });
+    }
+
     let (raw_destination, target_kind) = if let Some(ref loc_name) = a.location {
         let configured: Vec<(String, String)> = cfg
             .library
@@ -2055,22 +2179,6 @@ fn cmd_export(
     let clean_dest = mudroom_catalog::sanitize_publish_uri(&raw_destination);
     let target_id =
         mudroom_catalog::sanitize_publish_uri(a.target_id.as_deref().unwrap_or(&clean_dest));
-
-    if a.records {
-        let recs = mudroom_catalog::list_publish_records(&state, &target_id, a.scope.as_deref());
-        return emit(json, &recs, || {
-            println!("export_records={} target={}", recs.len(), target_id);
-            for r in &recs {
-                println!(
-                    "  {}:{} {:?} {:?}",
-                    r.asset_id.short_hex_8(),
-                    r.variant_id,
-                    r.status,
-                    r.remote_url
-                );
-            }
-        });
-    }
 
     let query_str = a.query.or(a.query_flag);
     let selector = if let Some(q) = query_str {
@@ -2329,7 +2437,30 @@ fn cmd_convert(a: ConvertArgs, json: bool) -> Result<()> {
 }
 
 fn cmd_query(cli_lib: Option<&Path>, a: QueryArgs, cfg: &MudroomConfig, json: bool) -> Result<()> {
+    let json = json || a.format == SearchFormatArg::Json;
     let target = resolve_library_path(cli_lib, Some(cfg));
+
+    let has_mutations = a.rate.is_some()
+        || a.flag.is_some()
+        || a.color.is_some()
+        || !a.tag_ops.is_empty()
+        || !a.collection_ops.is_empty();
+    let mode_count = u8::from(a.list_collections)
+        + u8::from(a.list_people)
+        + u8::from(a.list_tags)
+        + u8::from(!a.person_ops.is_empty())
+        + u8::from(has_mutations);
+    if mode_count > 1 {
+        bail!(
+            "cannot combine --list-collections, --list-people, --list-tags, --person, or metadata/tag/collection mutations"
+        );
+    }
+    if !a.assets.is_empty() && !a.query.trim().is_empty() {
+        bail!("cannot combine --assets with a positional <QUERY>");
+    }
+    if mode_count > 0 && a.save_smart.is_some() {
+        bail!("--save-smart can only be used with plain search queries");
+    }
 
     if a.list_collections {
         return cmd_query_list_collections(&target, json);
@@ -2343,14 +2474,13 @@ fn cmd_query(cli_lib: Option<&Path>, a: QueryArgs, cfg: &MudroomConfig, json: bo
     if !a.person_ops.is_empty() {
         return cmd_query_people_ops(&target, &a, json);
     }
-
-    let has_mutations = a.rate.is_some()
-        || a.flag.is_some()
-        || a.color.is_some()
-        || !a.tag_ops.is_empty()
-        || !a.collection_ops.is_empty();
     if has_mutations {
         return cmd_query_mutate(&target, &a, json);
+    }
+    if !a.assets.is_empty() {
+        bail!(
+            "--assets requires --list-tags, --person, or a mutation flag (--rate/--flag/--color/--tag/--collection)"
+        );
     }
 
     cmd_query_search(cli_lib, target, a, cfg, json)
@@ -2426,7 +2556,16 @@ fn resolve_target_asset_ids(
             .collect();
     }
     let (_, pq) = build_cli_predicate_query(a)?;
-    if pq.predicate.is_some() {
+    if let Some(ref pred) = pq.predicate {
+        if a.limit.is_none() && a.offset == 0 {
+            pred.validate()?;
+            return Ok(state
+                .active_assets()
+                .into_iter()
+                .filter(|asst| pred.matches_in(asst, state))
+                .map(|asst| asst.id)
+                .collect());
+        }
         let hits = search_catalog_state_with_predicate(state, &pq)?;
         return Ok(hits.into_iter().map(|h| h.asset_id).collect());
     }
@@ -2733,6 +2872,8 @@ fn cmd_query_mutate(target: &Path, a: &QueryArgs, json: bool) -> Result<()> {
         Vec::new()
     };
 
+    let expanded_tag_ops = expand_tag_ops(&a.tag_ops, a.tag_kind);
+
     for &aid in &target_ids {
         if let Some(r) = a.rate {
             let ev = CatalogEvent::new(
@@ -2773,7 +2914,7 @@ fn cmd_query_mutate(target: &Path, a: &QueryArgs, json: bool) -> Result<()> {
             events.push(ev);
         }
 
-        for spec in &a.tag_ops {
+        for spec in &expanded_tag_ops {
             let op = parse_tag_op_for_asset(&state, aid, &actor, spec, a)?;
             let ev = CatalogEvent::new(clock.tick(now_ms), op)?;
             state.apply_event(&ev)?;
@@ -2792,9 +2933,9 @@ fn cmd_query_mutate(target: &Path, a: &QueryArgs, json: bool) -> Result<()> {
         if col_spec.is_empty() {
             bail!("collection name/ID cannot be empty");
         }
-        let col_id = match resolve_collection_id(&state, col_spec) {
-            Ok(id) => id,
-            Err(_) if is_add => {
+        let col_id = match find_collection_id(&state, col_spec)? {
+            Some(id) => id,
+            None if is_add => {
                 let id = slugify_collection_id_with_prefix("col-", col_spec)?;
                 let ev = CatalogEvent::new(
                     clock.tick(now_ms),
@@ -2811,7 +2952,7 @@ fn cmd_query_mutate(target: &Path, a: &QueryArgs, json: bool) -> Result<()> {
                 events.push(ev);
                 id
             }
-            Err(e) => return Err(e),
+            None => bail!("collection '{col_spec}' not found"),
         };
         let existing_len = match state
             .active_collections()
@@ -2863,6 +3004,23 @@ fn cmd_query_mutate(target: &Path, a: &QueryArgs, json: bool) -> Result<()> {
             rep.matched_assets, rep.events_emitted, rep.dry_run
         );
     })
+}
+
+fn expand_tag_ops(raw_ops: &[String], tag_kind: TagKindArg) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_ops.len());
+    for spec in raw_ops {
+        if !matches!(tag_kind, TagKindArg::Geo) && !spec.contains('=') && spec.contains(',') {
+            for part in spec.split(',') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    out.push(t.to_owned());
+                }
+            }
+        } else {
+            out.push(spec.clone());
+        }
+    }
+    out
 }
 
 fn parse_tag_op_for_asset(
@@ -3033,19 +3191,23 @@ fn cmd_query_search(
             }
             (candidate, None, 0)
         };
-        apply_op_to_writable_catalog(
-            write_target,
-            &actor,
-            CatalogOp::UpsertCollection {
-                id: col_id.clone(),
-                name: name.to_owned(),
-                parent_id,
-                role: CollectionRole::SmartAlbum,
-                sort_order,
-                smart_query: Some(pred),
-            },
-        )?;
-        Some(col_id.as_str().to_owned())
+        if !a.dry_run {
+            apply_op_to_writable_catalog(
+                write_target,
+                &actor,
+                CatalogOp::UpsertCollection {
+                    id: col_id.clone(),
+                    name: name.to_owned(),
+                    parent_id,
+                    role: CollectionRole::SmartAlbum,
+                    sort_order,
+                    smart_query: Some(pred),
+                },
+            )?;
+            Some(col_id.as_str().to_owned())
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -3473,17 +3635,10 @@ fn build_cli_predicate_query(
         predicate,
         sort: a.sort.into(),
         desc: a.desc,
-        limit: a.limit,
+        limit: a.limit.unwrap_or(200),
         offset: a.offset,
     };
     Ok((parsed_root, pq))
-}
-
-fn now_wall_ms() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn apply_op_to_writable_catalog(
@@ -3500,7 +3655,7 @@ fn apply_op_to_writable_catalog(
         .max()
         .unwrap_or(0);
     let mut clock = HlcClock::new(actor.clone(), max_wall);
-    let ts = clock.tick(now_wall_ms().max(max_wall.saturating_add(1)));
+    let ts = clock.tick(now_utc_ms().max(max_wall.saturating_add(1)));
     let ev = CatalogEvent::new(ts, op)?;
     state.apply_events(std::slice::from_ref(&ev))?;
     target.commit_events(std::slice::from_ref(&ev), &state)?;
@@ -3541,7 +3696,7 @@ fn slugify_collection_id_with_prefix(prefix: &str, name: &str) -> Result<Collect
     let trimmed = slug.trim_end_matches('-');
     let base = prefix.trim_end_matches('-');
     let final_id = if trimmed == base || trimmed.is_empty() {
-        format!("{prefix}{:08x}", now_wall_ms() as u32)
+        format!("{prefix}{:08x}", now_utc_ms() as u32)
     } else {
         trimmed.to_owned()
     };
@@ -3552,12 +3707,12 @@ fn slugify_collection_id(name: &str) -> Result<CollectionId> {
     slugify_collection_id_with_prefix("smart-", name)
 }
 
-fn resolve_collection_id(state: &CatalogState, spec: &str) -> Result<CollectionId> {
+fn find_collection_id(state: &CatalogState, spec: &str) -> Result<Option<CollectionId>> {
     let trimmed = spec.trim();
     if let Ok(cid) = CollectionId::parse(trimmed)
         && state.active_collections().iter().any(|c| c.id == cid)
     {
-        return Ok(cid);
+        return Ok(Some(cid));
     }
     let matches: Vec<CollectionId> = state
         .active_collections()
@@ -3566,8 +3721,8 @@ fn resolve_collection_id(state: &CatalogState, spec: &str) -> Result<CollectionI
         .map(|c| c.id)
         .collect();
     match matches.len() {
-        1 => Ok(matches[0].clone()),
-        0 => bail!("collection '{spec}' not found"),
+        1 => Ok(Some(matches[0].clone())),
+        0 => Ok(None),
         n => bail!("collection name '{spec}' is ambiguous across {n} collections; pass its ID"),
     }
 }

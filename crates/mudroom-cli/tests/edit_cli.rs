@@ -109,7 +109,7 @@ fn cli_edit_people_and_publish_end_to_end() {
         .args([
             "edit",
             "apply",
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--ev-rel",
             "0.5",
@@ -132,7 +132,7 @@ fn cli_edit_people_and_publish_end_to_end() {
         .args([
             "edit",
             "apply",
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--ev-rel",
             "0.5",
@@ -160,7 +160,7 @@ fn cli_edit_people_and_publish_end_to_end() {
             "edit",
             "variants",
             "fork",
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--assets",
             &a_id.to_hex(),
@@ -182,7 +182,7 @@ fn cli_edit_people_and_publish_end_to_end() {
             "edit",
             "variants",
             "list",
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--assets",
             &a_id.to_hex(),
@@ -200,7 +200,7 @@ fn cli_edit_people_and_publish_end_to_end() {
             "edit",
             "undo-batch",
             &batch_id,
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--json",
         ])
@@ -220,7 +220,7 @@ fn cli_edit_people_and_publish_end_to_end() {
             "edit",
             "undo-batch",
             redo_id,
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--json",
         ])
@@ -341,7 +341,7 @@ fn cli_edit_people_and_publish_end_to_end() {
             "edit",
             "--ndjson",
             "apply",
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--ev",
             "0.25",
@@ -366,7 +366,7 @@ fn cli_edit_people_and_publish_end_to_end() {
         .args([
             "edit",
             "apply",
-            "--catalog",
+            "--library",
             missing_db.to_str().unwrap(),
             "--ev",
             "0.1",
@@ -384,7 +384,7 @@ fn cli_edit_people_and_publish_end_to_end() {
         .args([
             "edit",
             "apply-style",
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--fit-pairs",
             &format!(
@@ -411,7 +411,7 @@ fn cli_edit_people_and_publish_end_to_end() {
         .args([
             "edit",
             "apply-style",
-            "--catalog",
+            "--library",
             lib_path.to_str().unwrap(),
             "--lut",
             bad_lut_path.to_str().unwrap(),
