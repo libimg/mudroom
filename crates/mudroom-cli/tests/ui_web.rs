@@ -777,7 +777,6 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
             actor_id: actor,
             mode: CheckoutMode::Offline,
             hub_uri: Some(hub_uri),
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -786,7 +785,7 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
     )
     .unwrap();
 
-    let pg_secret = "PG_SUPER_SECRET_SENTINEL_98765";
+    let hub_secret = "HUB_SUPER_SECRET_SENTINEL_98765";
     let auth_token = "catalog-ui-bearer-token";
     let cat_arg = checkout_dir.display().to_string();
     let (_guard, base_url) = spawn_web_ui(
@@ -800,7 +799,7 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
         ],
         &[
             ("MUDROOM_CATALOG_UI_TOKEN", auth_token),
-            ("MUDROOM_TEST_PG_PW", pg_secret),
+            ("MUDROOM_TEST_HUB_TOKEN", hub_secret),
         ],
     );
 
@@ -911,40 +910,24 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
         assert!(!dry_dst.exists());
     }
 
-    // 3. Invalid pg_password_env rejected with 400; secret values scrubbed on failing Postgres URI.
-    let bad_pg_env = agent
+    // 3. Secret values scrubbed on failing remote hub URI.
+    let mut fail_hub_sync = agent
         .post(&format!("{base_url}/api/catalog/sync"))
         .header("Authorization", &format!("Bearer {auth_token}"))
         .header("Content-Type", "application/json")
         .send(
             &serde_json::json!({
                 "catalog_path": cat_arg,
-                "hub_uri": "postgres://user@127.0.0.1:1/db",
-                "pg_password_env": "INVALID ENV NAME",
+                "hub_uri": format!("https://alice:{hub_secret}@127.0.0.1:1/mudroom"),
             })
             .to_string(),
         )
         .unwrap();
-    assert_eq!(bad_pg_env.status().as_u16(), 400);
-
-    let mut fail_pg_sync = agent
-        .post(&format!("{base_url}/api/catalog/sync"))
-        .header("Authorization", &format!("Bearer {auth_token}"))
-        .header("Content-Type", "application/json")
-        .send(
-            &serde_json::json!({
-                "catalog_path": cat_arg,
-                "hub_uri": format!("postgres://alice:{pg_secret}@127.0.0.1:1/mudroom"),
-                "pg_password_env": "MUDROOM_TEST_PG_PW",
-            })
-            .to_string(),
-        )
-        .unwrap();
-    assert_eq!(fail_pg_sync.status().as_u16(), 400);
-    let fail_pg_text = fail_pg_sync.body_mut().read_to_string().unwrap();
+    assert_eq!(fail_hub_sync.status().as_u16(), 400);
+    let fail_hub_text = fail_hub_sync.body_mut().read_to_string().unwrap();
     assert!(
-        !fail_pg_text.contains(pg_secret),
-        "PG secret leaked in HTTP error: {fail_pg_text}"
+        !fail_hub_text.contains(hub_secret),
+        "Hub secret leaked in HTTP error: {fail_hub_text}"
     );
 
     // 4. RemoteHttpBackend end-to-end: auto-configures --catalog, loads, searches, converts (all formats dry-run & real), and syncs!
@@ -981,7 +964,7 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
     let searched_json = serde_json::to_string(&(&ui.catalog.hits, &ui.catalog.facets)).unwrap();
     assert!(!searched_json.contains("URL_SIG_SECRET"));
 
-    // Explicit query containing env secret must be scrubbed on /api/catalog/search.
+    // Explicit query containing auth token secret must be scrubbed on /api/catalog/search.
     let mut sec_search = agent
         .post(&format!("{base_url}/api/catalog/search"))
         .header("Authorization", &format!("Bearer {auth_token}"))
@@ -989,15 +972,14 @@ fn cli_ui_web_catalog_api_enforces_security_redacts_secrets_and_runs_remote_roun
         .send(
             &serde_json::json!({
                 "catalog_path": cat_arg,
-                "query": pg_secret,
-                "pg_password_env": "MUDROOM_TEST_PG_PW",
+                "query": auth_token,
             })
             .to_string(),
         )
         .unwrap();
     assert_eq!(sec_search.status().as_u16(), 200);
     let sec_search_raw = sec_search.body_mut().read_to_string().unwrap();
-    assert!(!sec_search_raw.contains(pg_secret));
+    assert!(!sec_search_raw.contains(auth_token));
     assert!(!sec_search_raw.contains("URL_SIG_SECRET"));
 
     // Non-matching search query verifies empty hits + elapsed_us.
@@ -1419,7 +1401,6 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
             actor_id: actor,
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -1778,7 +1759,7 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     let _ = sup_thread.join();
     assert!(saw_sup, "expected RemoteHttpBackend HTTP 204 -> Superseded");
 
-    // 10. P2.3: dynamic POST /api/catalog/open caches pg_password_env so /api/media/detail scrubs it
+    // 10. P2.3: dynamic POST /api/catalog/open caches library repo_remotes auth_env so /api/media/detail scrubs it
     let leaked_uri = EndpointUri::parse(&format!("s3://test-bucket/{secret_val}/media")).unwrap();
     let mut sec_state = CatalogState::new("cat-sec").unwrap();
     let sec_id = AssetId::from_hex(&"55".repeat(32)).unwrap();
@@ -1814,31 +1795,41 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
         .unwrap(),
     ];
     sec_state.apply_events(&sec_events).unwrap();
-    let sec_cat_dir = tmp.path().join("sec_checkout");
-    CatalogCheckout::init(
-        &sec_cat_dir,
-        CheckoutInitOptions {
-            cache_db_path: None,
-            catalog_id: sec_state.catalog_id.clone(),
-            actor_id: sec_actor,
-            mode: CheckoutMode::Offline,
-            hub_uri: None,
-            pg_password_env: Some(secret_env.to_owned()),
-            seeded_from_hub: false,
-            force: false,
+    let sec_lib_path = tmp.path().join("sec_library.sqlite");
+    let sec_lib = mudroom_catalog::LibraryStore::init(
+        &sec_lib_path,
+        mudroom_catalog::LibraryInitOptions {
+            catalog_id: Some(sec_state.catalog_id.clone()),
+            library_id: None,
+            actor_id: Some(sec_actor),
+            force: true,
         },
-        &sec_state,
-        &sec_events,
     )
     .unwrap();
+    sec_lib
+        .catalog_store()
+        .rebuild_from_state_and_events(&sec_state, &sec_events)
+        .unwrap();
+    sec_lib
+        .upsert_repo_remote(&mudroom_core::RepoRemote {
+            name: "sec-origin".to_owned(),
+            catalog_id: sec_state.catalog_id.clone(),
+            kind: mudroom_core::RepoBackendKind::TransportBundle,
+            redacted_uri: "s3://test-bucket/mudroom".to_owned(),
+            auth_env: Some(secret_env.to_owned()),
+            role: mudroom_core::RepoRole::PrimaryHub,
+            auto_sync: false,
+            priority: 10,
+        })
+        .unwrap();
+    drop(sec_lib);
     let open_sec = agent
         .post(&format!("{base_url}/api/catalog/open"))
         .header("Authorization", &auth_header)
         .header("Content-Type", "application/json")
         .send(
             serde_json::json!({
-                "catalog_path": sec_cat_dir.display().to_string(),
-                "pg_password_env": secret_env,
+                "catalog_path": sec_lib_path.display().to_string(),
             })
             .to_string(),
         )
@@ -1855,7 +1846,7 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
     assert!(!sec_detail_body.contains(secret_val));
     assert!(sec_detail_body.contains("[REDACTED]"));
 
-    // P2.1: failed open & search omitting pg_password_env must preserve dynamic secret in Redactor
+    // P2.1: failed open & search preserve dynamic secret in Redactor
     let bad_open = agent
         .post(&format!("{base_url}/api/catalog/open"))
         .header("Authorization", &auth_header)
@@ -1874,7 +1865,7 @@ fn cli_ui_web_media_endpoints_auth_etag_formats_p3_and_epoch_cancel() {
         .header("Content-Type", "application/json")
         .send(
             serde_json::json!({
-                "catalog_path": sec_cat_dir.display().to_string(),
+                "catalog_path": sec_lib_path.display().to_string(),
                 "query": "",
             })
             .to_string(),
@@ -2698,9 +2689,9 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
         .send(
             serde_json::json!({
                 "name": "origin",
-                "kind": "postgres",
-                "uri": "postgres://user:SUPERSECRET@db/mud",
-                "auth_env": "MUDROOM_PG_PW",
+                "kind": "transport_bundle",
+                "uri": "https://user:SUPERSECRET@hub.example/mud",
+                "auth_env": "MUDROOM_HUB_TOKEN",
             })
             .to_string(),
         );
@@ -3054,9 +3045,9 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
     bad_cfg["library"]["repo_remotes"] = serde_json::json!([{
         "name": "origin",
         "catalog_id": "c1",
-        "kind": "postgres",
-        "redacted_uri": "postgres://u:INLINE_SECRET@db/mud",
-        "auth_env": "MUDROOM_PG_PW",
+        "kind": "transport_bundle",
+        "redacted_uri": "https://u:INLINE_SECRET@hub.example/mud",
+        "auth_env": "MUDROOM_HUB_TOKEN",
         "role": "mirror",
         "auto_sync": false,
         "priority": 100
@@ -3128,9 +3119,9 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
         cfg_ok["library"]["repo_remotes"] = serde_json::json!([{
             "name": "norm-ok",
             "catalog_id": "c1",
-            "kind": "postgres_hub",
+            "kind": "transport_bundle",
             "redacted_uri": valid_uri,
-            "auth_env": "MUDROOM_PG_PW",
+            "auth_env": "MUDROOM_HUB_TOKEN",
             "role": "read_write_mirror",
             "auto_sync": false,
             "priority": 100
@@ -3154,15 +3145,15 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
     for secret_uri in [
         "https://example.com/path?sig=abc",
         "https://example.com/path?sig=abc[REDACTED]",
-        " postgres://u:pw@db/mud ",
+        " https://u:pw@hub.example/mud ",
     ] {
         let mut cfg_bad = settings_get["config"].clone();
         cfg_bad["library"]["repo_remotes"] = serde_json::json!([{
             "name": "secret-bad",
             "catalog_id": "c1",
-            "kind": "postgres_hub",
+            "kind": "transport_bundle",
             "redacted_uri": secret_uri,
-            "auth_env": "MUDROOM_PG_PW",
+            "auth_env": "MUDROOM_HUB_TOKEN",
             "role": "read_write_mirror",
             "auto_sync": false,
             "priority": 100
@@ -3218,8 +3209,8 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
                 serde_json::json!({
                     "path": lib_other.display().to_string(),
                     "name": "other-origin",
-                    "kind": "postgres_hub",
-                    "uri": "postgres://user@db.example/mud",
+                    "kind": "transport_bundle",
+                    "uri": "https://user@hub.example/mud",
                     "auth_env": "OTHER_LIB_REPO_AUTH_ENV",
                     "role": "read_write_mirror",
                 })

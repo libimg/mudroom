@@ -2,14 +2,14 @@
 title: People Search, Face Regions, & Provenance-Safe Auto-Tagging
 status: review
 summary: Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes.
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # People Search, Face Regions, & Provenance-Safe Auto-Tagging
 
 - **Status:** `review` — Architecture and CRDT/XMP contract ready for owner sign-off before implementation.
 - **Companion specs:** [`search-and-tags.md`](search-and-tags.md) (unified typed-tag & DSL foundation), [`adapters.md`](adapters.md) (6-ecosystem fidelity & sidecar policies), [`architecture.md`](architecture.md) (`libimg` pure-image boundary).
-- **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs`, `crates/mudroom-catalog/src/crdt.rs`, `crates/mudroom-catalog/src/xmp.rs`, `crates/mudroom-catalog/src/digikam.rs` (`NS_MWG_RS`), `crates/mudroom-catalog/src/store.rs`, `crates/mudroom-catalog/src/postgres_store.rs`, and `crates/mudroom-ui/src/catalog_panel.rs`.
+- **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs`, `crates/mudroom-catalog/src/crdt.rs`, `crates/mudroom-catalog/src/xmp.rs`, `crates/mudroom-catalog/src/digikam.rs` (`NS_MWG_RS`), `crates/mudroom-catalog/src/store.rs`, and `crates/mudroom-ui/src/catalog_panel.rs`.
 
 ---
 
@@ -170,8 +170,8 @@ boxes and person names while keeping unknown foreign region fields verbatim.
 ## 5. Cluster Merge, Split, Rename, & Dismiss Operations Across Checkouts
 
 All people/cluster mutations are first-class `CatalogOp` variants appended to
-sharded `events/<actor_id>.ndjson` logs and synced through `CatalogCheckout` /
-`PostgresCatalogStore` across NAS, S3, and offline laptop checkouts.
+gzipped CRDT op-files (`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz`) and synced
+through the Store across NAS, S3, and offline laptop checkouts.
 
 ### 5.1 Event Operations (`CatalogOp` Extensions)
 
@@ -198,7 +198,7 @@ foreground UI rendering:
 1. **Strict `libimg` Boundary:** ML inference runtimes (ONNX Runtime, CoreML, Candle, or external worker subprocess) live in Mudroom pipeline adapters — **never** inside `libimg` crates (`specs/architecture.md` §1 & §5).
 2. **Foreground Priority Guard:** Pipeline workers read cached Tier-1 `SmartRAW` / JPEG proxies (`<= 1024–2048 px`) through `SlabPriority::Bulk` (`IoBudget` + `FgGuard`), yielding immediately whenever the user navigates in the grid or loupe.
 3. **Idempotency Ledger (`pipeline_passes`):**
-   - Keyed by `(asset_blake3, pass_id, model_version)` in SQLite/Postgres cache tables:
+   - Keyed by `(asset_blake3, pass_id, model_version)` in local SQLite (`local.sqlite` / `library.sqlite`) tables:
      - `pass_id = "face.detect_embed"` (`model_version = "scrfd_10g+arcface_r100@v1"`)
      - `pass_id = "face.cluster"` (`model_version = "chinese_whispers_hdbscan@v1"` — runs incrementally over un-locked embeddings)
      - `pass_id = "semantic.autotag"` (`model_version = "siglip2@v1"`)

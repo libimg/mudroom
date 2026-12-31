@@ -60,25 +60,25 @@ _No specs currently in `draft`._
 
 | Spec | Summary | Updated |
 |---|---|---|
-| [`catalog-view.md`](catalog-view.md) | Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, People/LinkSuggestion triage, and Publish from Catalog View. | 2026-12-30 |
-| [`edit.md`](edit.md) | Query-driven bulk editing, bounded parallel proxy execution, atomic CRDT batch undo, human/agent CLI, editor matrix, and Stock Edit View. | 2026-12-30 |
-| [`io-view.md`](io-view.md) | I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component. | 2026-12-30 |
-| [`library-and-onboarding.md`](library-and-onboarding.md) | Library vs. Catalog terminology, zero-config local SQLite Library onboarding, and first-class mirror, migrate, merge, and split lifecycle operations. | 2026-12-30 |
-| [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-30 |
-| [`ui-platforms.md`](ui-platforms.md) | Native Rust Core (mud + libimg, Display-P3/HDR) + Unified TypeScript/JS Web UI (web/, Tauri-ready across Web, PWA, macOS, Linux, iOS, Android) with full REST/SSE APIs and Chrome CDP gates. | 2026-12-30 |
+| [`catalog-view.md`](catalog-view.md) | Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, People/LinkSuggestion triage, and Publish from Catalog View. | 2026-12-31 |
+| [`edit.md`](edit.md) | Query-driven bulk editing, bounded parallel proxy execution, atomic CRDT batch undo, human/agent CLI, editor matrix, and Stock Edit View. | 2026-12-31 |
+| [`io-view.md`](io-view.md) | I/O View state, Locations CRUD, offline path/file index, multi-repo CRDT op-file sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component. | 2026-12-31 |
+| [`library-and-onboarding.md`](library-and-onboarding.md) | Store vs. Catalog terminology, zero-config local SQLite Store onboarding, append-only .ndjson.gz op-file sync, and mirror, migrate, merge, and split lifecycle operations. | 2026-12-31 |
+| [`people-search.md`](people-search.md) | Better-Google-Photos people naming, mwg-rs:Regions XMP round-trip, CRDT auto/human/rejected provenance, cluster ops, and async pipeline passes. | 2026-12-31 |
+| [`ui-platforms.md`](ui-platforms.md) | Native Rust Core (mud + libimg, Display-P3/HDR) + Unified TypeScript/JS Web UI (web/, Tauri-ready across Web, PWA, macOS, Linux, iOS, Android) with full REST/SSE APIs and Chrome CDP gates. | 2026-12-31 |
 
 ### `active`
 
 | Spec | Summary | Updated |
 |---|---|---|
-| [`search-and-tags.md`](search-and-tags.md) | Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks. | 2026-12-30 |
+| [`search-and-tags.md`](search-and-tags.md) | Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks. | 2026-12-31 |
 
 ### `landed`
 
 | Spec | Summary | Updated |
 |---|---|---|
 | [`adapters.md`](adapters.md) | Six-ecosystem bidirectional adapter contract, lossless XMP sidecars, and fidelity/conversion policies. | 2026-12-30 |
-| [`architecture.md`](architecture.md) | Four-stage photo workflow, libimg pure-image boundary, .xmp truth, and rebuildable SQLite/Postgres store. | 2026-12-30 |
+| [`architecture.md`](architecture.md) | Four-stage photo workflow, libimg pure-image boundary, .xmp truth, and unified SQLite + append-only .ndjson.gz Store. | 2026-12-31 |
 
 ## Deferred Backlog
 

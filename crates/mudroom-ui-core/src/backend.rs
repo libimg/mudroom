@@ -368,7 +368,7 @@ pub trait TransportUiBackend: Send {
         Err("Catalog backend unavailable".to_owned())
     }
 
-    /// Bidirectionally syncs a local `CatalogCheckout` with a Postgres or I/O hub asynchronously.
+    /// Bidirectionally syncs a local `CatalogCheckout` with an I/O hub asynchronously.
     fn sync_catalog(&mut self, _req: CatalogSyncRequest) -> Result<u64, String> {
         Err("Catalog backend unavailable".to_owned())
     }

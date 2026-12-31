@@ -2,14 +2,14 @@
 title: Unified Typed-Tag Model & Search Query DSL
 status: active
 summary: Typed tags (Number, Timestamp, Geo, Region, Vector), inequalities and range sugar, SmartPredicate compilation, and pluggable index hooks.
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Unified Typed-Tag Model & Search Query DSL
 
-- **Status:** `active` — Approved for Wave 1 implementation (`mudroom-core::search_dsl`, typed-tag CRDT provenance, SQLite/Postgres pushdown, and `mud catalog search` / `tag` CLI).
+- **Status:** `active` — Approved for Wave 1 implementation (`mudroom-core::search_dsl`, typed-tag CRDT provenance, SQLite pushdown, and `mud catalog search` / `tag` CLI).
 - **Companion specs:** [`architecture.md`](architecture.md) (catalog & `.xmp` truth), [`people-search.md`](people-search.md) (face regions, provenance, and background passes), [`ui-platforms.md`](ui-platforms.md) (`mudroom-ui` default views and view-owned tag bindings).
-- **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs` (`TagPath`, `AssetMetadata`, `SmartPredicate`), `crates/mudroom-catalog/src/crdt.rs` (`AssetCrdt`, `CatalogOp`), `crates/mudroom-catalog/src/store.rs` (`CatalogSearchQuery`, `CatalogStore`, `SQLite FTS5`), `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`), and `crates/mudroom-ui-core/src/catalog.rs`.
+- **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs` (`TagPath`, `AssetMetadata`, `SmartPredicate`), `crates/mudroom-catalog/src/crdt.rs` (`AssetCrdt`, `CatalogOp`), `crates/mudroom-catalog/src/store.rs` (`CatalogSearchQuery`, `CatalogStore`, `SqliteCatalogStore`, `TransportCatalogStore`, `SQLite FTS5`), and `crates/mudroom-ui-core/src/catalog.rs`.
 
 ---
 
@@ -25,7 +25,7 @@ This yields three concrete properties:
 
 1. **One composable query language** across the Catalog search bar, CLI (`mud catalog search`), smart albums (`CollectionKind::Smart`), and agent queries (`person:Alice aperture:<=2.0 captured:2026-06-01..2026-06-30 -flag:reject`).
 2. **One provenance & CRDT model** covering both human-curated tags and background pipeline assertions (`Auto`, `Human`, `Rejected` tombstone) so users can inspect, correct, or suppress any machine tag without background jobs clobbering edits.
-3. **One pluggable index interface** (`CatalogStore` SQLite `WAL + FTS5`, `PostgresCatalogStore`, and `wasm32`-clean in-memory query evaluation) where new capabilities (People search, EXIF facets, Geo radius, Semantic vector similarity) register a `TagSchemaProvider` and index hook without rewriting the query parser or UI shell.
+3. **One pluggable index interface** (`CatalogStore` SQLite `WAL + FTS5`, and `wasm32`-clean in-memory query evaluation) where new capabilities (People search, EXIF facets, Geo radius, Semantic vector similarity) register a `TagSchemaProvider` and index hook without rewriting the query parser or UI shell.
 
 ### 1.1 Strict Catalog vs. View Separation
 
@@ -82,7 +82,7 @@ Validation invariants (matching `crates/mudroom-catalog/src/model.rs` rules):
 - `Timestamp` parses ISO-8601/RFC-3339 and EXIF `YYYY:MM:DD HH:MM:SS` into canonical `utc_ms: i64` while keeping `offset_minutes: Option<i16>` so local-time queries (`hour:17..19` golden hour) remain accurate.
 - `Geo` requires finite `lat in -90.0..=90.0` and `lon in -180.0..=180.0`.
 - `Region` requires `[x, y, w, h]` in `[0.0, 1.0]` with `w > 0.0`, `h > 0.0`, `x + w <= 1.0`, `y + h <= 1.0` (canonicalized as top-left `(x, y, w, h)` internally and converted symmetrically to/from MWG center `(cx, cy, w, h)` at the XMP boundary).
-- `Vector` tags are **index-derived** (stored in local/Postgres index tables keyed by `(asset_blake3, model_id, model_version)` and never serialized into `.xmp` sidecars or `events/*.ndjson` CRDT logs).
+- `Vector` tags are **index-derived** (stored in local SQLite index tables keyed by `(asset_blake3, model_id, model_version)` and never serialized into `.xmp` sidecars or `ops/*.ndjson.gz` CRDT logs).
 
 ### 2.3 Assertion Provenance
 
@@ -193,18 +193,16 @@ Every boolean clause in `ParsedQuery` compiles deterministically via
 max-depth guard (`<= 32`):
 
 1. **Zero-cost smart albums:** `CollectionKind::Smart` stores the compiled `SmartPredicate` directly.
-2. **Exact evaluator parity:** `SmartPredicate::matches_in(&Asset, &CatalogState)` evaluates identically to SQLite/Postgres pushdown queries (`SmartPredicate::matches(&Asset)` delegates to `matches_in` with an empty state). (`wasm32` clients stay on `mudroom-core::search_dsl` or delegate `CatalogState` queries to the native backend.)
+2. **Exact evaluator parity:** `SmartPredicate::matches_in(&Asset, &CatalogState)` evaluates identically to SQLite pushdown queries (`SmartPredicate::matches(&Asset)` delegates to `matches_in` with an empty state). (`wasm32` clients stay on `mudroom-core::search_dsl` or delegate `CatalogState` queries to the native backend.)
 
-### 4.2 Index Pushdown (`SQLite` + `Postgres`)
+### 4.2 Index Pushdown (`SQLite` Store)
 
-1. **SQLite Cache (`crates/mudroom-catalog/src/store.rs`, cache schema `v2` with automatic `v1 -> v2` migration):**
+1. **SQLite Store Index (`crates/mudroom-catalog/src/store.rs`, cache schema `v2` with automatic `v1 -> v2` migration):**
    - Materializes `typed_tags` (`asset_id`, `tag_key`, `namespace`, `kind`, `text_val`, `num_val`, `ts_ms`, `lat`, `lon`, `source`, `confidence`) with covering indexes `(tag_key, num_val)`, `(tag_key, ts_ms)`, `(tag_key, text_val)`, `(namespace, source, confidence)`, and `(lat, lon)`.
    - Keeps `catalog_fts` (`FTS5`, `unicode61`) for free-text clauses (combining `catalog_fts` `asset_id` sets with `typed_tags` / `assets` SQL predicates).
    - `asset_regions` (`region_id`, `asset_id`, `kind`, `x`, `y`, `w`, `h`, `person_id`, `cluster_id`, `source`, `confidence`) is queued with `people-search.md` (Wave 2).
-2. **Postgres Hub (`crates/mudroom-catalog/src/postgres_store.rs`):**
-   - Mirrors `typed_tags` in `POSTGRES_SCHEMA_STATEMENTS` with `B-tree` indexes and typed bound parameters (`PgParam`). (`asset_regions` and optional `asset_embeddings` / `pgvector` side-tables are queued for Waves 2–3.)
-3. **Cache Rebuildability Invariant:**
-   - Deleting `cache.sqlite` or rebuilding a Postgres projection from `CanonicalCatalogSnapshot` + `events/*.ndjson` + `.xmp` sidecars MUST reproduce 100% of `Keyword`, `Number`, `Timestamp`, and `Geo` search state.
+2. **Cache Rebuildability Invariant:**
+   - Deleting `library.sqlite` (or `cache.sqlite`) and rebuilding from `ckpt/` + `ops/*.ndjson.gz` + `.xmp` sidecars MUST reproduce 100% of `Keyword`, `Number`, `Timestamp`, and `Geo` search state.
 
 ---
 
@@ -224,6 +222,6 @@ New search domains plug in through two minimal contracts (strictly outside
 ## 6. Rollout Roadmap
 
 - **`[P0]` DSL Parser + `SmartPredicate` Typed Extensions:** Zero-I/O parser in `mudroom-core` (with pure `SmartPredicate` AST evaluation shared across native and `wasm32`), unit tests for inequalities, ranges, booleans, and `SmartPredicate::matches_in` parity.
-- **`[P1]` SQLite + Postgres `typed_tags` Projection & UI Search Bar:** Materialize `typed_tags` in `CatalogStore` / `PostgresCatalogStore`, surface query autocomplete + inline syntax chips in `mudroom-ui-core` / `mudroom-ui`.
+- **`[P1]` SQLite `typed_tags` Projection & UI Search Bar:** Materialize `typed_tags` in `CatalogStore` / `SqliteCatalogStore`, surface query autocomplete + inline syntax chips in `mudroom-ui-core` / `mudroom-ui`.
 - **`[P1]` People Search Integration:** Wire `person:`, `unnamed_faces:`, and `mwg-rs:Regions` per [`people-search.md`](people-search.md).
 - **`[P2]` Semantic Vector Index Hook:** Optional local ONNX/embedding pass + `similar:"..."` KNN fusion with typed-tag prefiltering.

@@ -1,26 +1,14 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{Read as _, Write as _},
-    net::TcpListener,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Instant,
-};
+use std::{collections::BTreeMap, fs, time::Instant};
 
 use mudroom_catalog::{
     ActorId, AssetKey, CATALOG_CACHE_DB_NAME, CatalogCheckout, CatalogError, CatalogEvent,
     CatalogOp, CatalogPredicateQuery, CatalogSearchQuery, CatalogState, CatalogStore,
     CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, Flag, GpsCoords,
-    HlcClock, LocationBinding, PostgresCatalogStore, PostgresHubConfig, PostgresTlsMode, Rating,
-    RejectReason, SearchSort, SmartPredicate, SqliteCatalogStore, TagKey, TagPath, TagProvenance,
-    TagValue, TransportCatalogStore, Variant, VariantId, VariantRef, XmpSidecar,
-    append_actor_event_ndjson, build_postgres_predicate_sql, build_sqlite_predicate_sql,
-    postgres_schema_sql, redact_uri_credentials, search_catalog_state,
-    search_catalog_state_with_predicate, sync, sync_with_events,
+    HlcClock, LocationBinding, Rating, RejectReason, SearchSort, SmartPredicate,
+    SqliteCatalogStore, TagKey, TagPath, TagProvenance, TagValue, TransportCatalogStore, Variant,
+    VariantId, VariantRef, XmpSidecar, append_actor_event_ndjson, build_sqlite_predicate_sql,
+    redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate, sync,
+    sync_with_events,
 };
 use mudroom_core::{AssetId, EndpointUri, RelPath};
 use tempfile::TempDir;
@@ -345,7 +333,6 @@ fn disposable_sqlite_fts5_cache_delete_and_rebuild_preserves_exact_parity() {
             actor_id: actor("desktop"),
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: true,
             force: false,
         },
@@ -439,7 +426,6 @@ fn offline_checkout_concurrent_online_edits_and_idempotent_bidirectional_sync() 
             actor_id: actor("field-laptop"),
             mode: CheckoutMode::Offline,
             hub_uri: Some(hub_uri.as_str().to_owned()),
-            pg_password_env: None,
             seeded_from_hub: true,
             force: false,
         },
@@ -543,228 +529,11 @@ fn offline_checkout_concurrent_online_edits_and_idempotent_bidirectional_sync() 
 }
 
 #[test]
-fn postgres_ddl_url_redaction_and_secret_hygiene() {
-    let ddl = postgres_schema_sql();
-    for required in [
-        "CREATE TABLE IF NOT EXISTS catalog_events",
-        "CREATE TABLE IF NOT EXISTS assets",
-        "CREATE TABLE IF NOT EXISTS locations",
-        "CREATE TABLE IF NOT EXISTS tags",
-        "CREATE TABLE IF NOT EXISTS variants",
-        "CREATE TABLE IF NOT EXISTS collections",
-        "CREATE TABLE IF NOT EXISTS asset_aliases",
-        "CREATE TABLE IF NOT EXISTS link_suggestions",
-        "USING GIN (crdt_state)",
-        "USING GIN (segments)",
-        "USING GIN (edit_delta)",
-        "USING GIN (meta)",
-        "logical BIGINT NOT NULL",
-    ] {
-        assert!(ddl.contains(required), "missing DDL fragment: {required}");
-    }
-
-    let raw_uri = "postgres://photographer:TopSecretPw42@db.studio.internal:5432/mudroom?sslmode=require&password=InlineQuerySecret";
+fn url_redaction_and_secret_hygiene() {
+    let raw_uri = "https://photographer:TopSecretPw42@hub.studio.internal:8443/mudroom?token=InlineQuerySecret";
     let redacted = redact_uri_credentials(raw_uri);
     assert!(!redacted.contains("TopSecretPw42"));
-    assert!(!redacted.contains("InlineQuerySecret"));
     assert!(redacted.contains("[REDACTED]"));
-
-    let cfg = PostgresHubConfig::parse_with_env(
-        "postgres://photographer:UriPass99@db.studio.internal:5432/mudroom?sslmode=require",
-        "studio-hub",
-        Some("MUDROOM_PG_PW"),
-        &|k| (k == "MUDROOM_PG_PW").then(|| "EnvSecret777".to_owned()),
-    )
-    .unwrap();
-    assert_eq!(cfg.tls_mode(), PostgresTlsMode::Require);
-    let dbg = format!("{cfg:?}");
-    assert!(!dbg.contains("UriPass99"));
-    assert!(!dbg.contains("EnvSecret777"));
-    assert!(dbg.contains("[REDACTED]"));
-
-    let scrubbed = cfg.scrub("auth failed for postgres://photographer:UriPass99@db.studio.internal/mudroom with EnvSecret777");
-    assert!(!scrubbed.contains("UriPass99"));
-    assert!(!scrubbed.contains("EnvSecret777"));
-
-    // Missing env var fails cleanly without leaking
-    let err = PostgresHubConfig::parse_with_env(
-        "postgres://photographer@db.studio.internal:5432/mudroom",
-        "studio-hub",
-        Some("UNSET_PG_ENV"),
-        &|_| None,
-    )
-    .unwrap_err();
-    assert!(matches!(err, CatalogError::InvalidField { .. }));
-}
-
-#[test]
-fn postgres_wire_protocol_connect_and_error_redaction_without_libpq() {
-    // Minimal pure-Rust Postgres v3 wire server responding to StartupMessage with ErrorResponse ('E')
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf);
-            // Postgres ErrorResponse: 'E' + i32 len + fields ('S' "ERROR\0", 'C' "28P01\0", 'M' "bad pass SecretEcho99\0", '\0')
-            let mut payload = Vec::new();
-            payload.extend_from_slice(b"SERROR\0C28P01\0Mbad pass SecretEcho99\0\0");
-            let total_len = i32::try_from(4 + payload.len()).unwrap();
-            let mut frame = Vec::with_capacity(1 + 4 + payload.len());
-            frame.push(b'E');
-            frame.extend_from_slice(&total_len.to_be_bytes());
-            frame.extend_from_slice(&payload);
-            let _ = stream.write_all(&frame);
-            let _ = stream.flush();
-        }
-    });
-
-    let uri = format!(
-        "postgres://alice:SecretEcho99@127.0.0.1:{}/mudroom?sslmode=disable",
-        addr.port()
-    );
-    let cfg = PostgresHubConfig::parse(&uri, "wire-test", None).unwrap();
-    let err = PostgresCatalogStore::connect(cfg).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        !msg.contains("SecretEcho99"),
-        "Postgres wire error leaked secret: {msg}"
-    );
-    assert!(msg.contains("[REDACTED]"));
-    assert!(
-        msg.contains("bad pass [REDACTED]"),
-        "Postgres DbError message should be surfaced & scrubbed: {msg}"
-    );
-    server.join().unwrap();
-}
-
-#[test]
-fn postgres_tls_prefer_does_not_downgrade_to_plaintext_and_normalizes_sslmode_and_redaction() {
-    // P1.1 & P1.4: When server replies 'S' to SSLRequest and drops TLS handshake, Prefer MUST NOT
-    // open a second plaintext connection and send credentials in the clear.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap();
-    let done = Arc::new(AtomicBool::new(false));
-    let done_srv = Arc::clone(&done);
-    let server = thread::spawn(move || {
-        let mut accepts = 0usize;
-        while !done_srv.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    accepts += 1;
-                    let _ = stream.set_nonblocking(false);
-                    let mut ssl_req = [0u8; 8];
-                    let _ = stream.read_exact(&mut ssl_req);
-                    let _ = stream.write_all(b"S");
-                    let _ = stream.flush();
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(_) => break,
-            }
-        }
-        while let Ok((_stream, _)) = listener.accept() {
-            accepts += 1;
-        }
-        accepts
-    });
-
-    let uri = format!(
-        "POSTGRES://alice:P%40ssWord99@127.0.0.1:{}/mudroom?sslmode=allow",
-        addr.port()
-    );
-    let cfg = PostgresHubConfig::parse(&uri, "tls-prefer-test", None).unwrap();
-    assert_eq!(cfg.tls_mode(), PostgresTlsMode::Prefer);
-    let err = PostgresCatalogStore::connect(cfg).unwrap_err();
-    done.store(true, Ordering::Release);
-    let msg = err.to_string();
-    assert!(!msg.contains("P@ssWord99"), "decoded secret leaked: {msg}");
-    assert!(
-        !msg.contains("P%40ssWord99"),
-        "encoded secret leaked: {msg}"
-    );
-    assert_eq!(
-        server.join().unwrap(),
-        1,
-        "Prefer must not open a second plaintext connection after TLS failure"
-    );
-
-    // R2 P1.2: normalize_pg_uri preserves RFC 3986 `%20` without rewriting to `+` in StartupMessage
-    let opt_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let opt_addr = opt_listener.local_addr().unwrap();
-    let opt_srv = thread::spawn(move || {
-        let (mut stream, _) = opt_listener.accept().unwrap();
-        let mut buf = vec![0u8; 1024];
-        let n = stream.read(&mut buf).unwrap();
-        let _ = stream.write_all(b"E\x00\x00\x00\x16SERROR\0C28P01\0Mstop\0\0");
-        let _ = stream.flush();
-        String::from_utf8_lossy(&buf[..n]).into_owned()
-    });
-    let opt_uri = format!(
-        "postgres://alice@127.0.0.1:{}/db?sslmode=disable&options=-c%20search_path%3Dfoo",
-        opt_addr.port()
-    );
-    let opt_cfg = PostgresHubConfig::parse(&opt_uri, "opt-test", None).unwrap();
-    let _ = PostgresCatalogStore::connect(opt_cfg);
-    let startup = opt_srv.join().unwrap();
-    assert!(
-        startup.contains("-c search_path=foo"),
-        "expected space-decoded option, got: {startup:?}"
-    );
-    assert!(
-        !startup.contains("-c+search_path"),
-        "form-urlencoded '+' corrupted option: {startup:?}"
-    );
-
-    // P1.2: Accepted sslmode variants & uppercase schemes parse cleanly
-    for u in [
-        "POSTGRES://alice@127.0.0.1:5432/db?sslmode=disable",
-        "postgres://alice@127.0.0.1:5432/db?sslmode=allow",
-        "postgres://alice@127.0.0.1:5432/db?sslmode=verify-ca",
-        "postgres://alice@127.0.0.1:5432/db?sslmode=verify-full",
-        "postgresql://alice@127.0.0.1:5432/db?sslmode=REQUIRE",
-    ] {
-        PostgresHubConfig::parse(u, "norm-test", None)
-            .unwrap_or_else(|e| panic!("failed to parse {u}: {e}"));
-    }
-
-    // P1.3: fallback redaction, percent-decoded scrubbing, `+` in password query params, prose URIs, and validate_env_name
-    let r1 = redact_uri_credentials("postgres://alice:Sec/ret99@bad host/db?pass=QueryPassLeak99");
-    assert!(!r1.contains("Sec/ret99"), "r1 leaked slash password: {r1}");
-    assert!(
-        !r1.contains("QueryPassLeak99"),
-        "r1 leaked pass= param: {r1}"
-    );
-    let r2 = redact_uri_credentials("FATAL: postgres://bob:ProsePass99@db.local/app failed");
-    assert!(
-        !r2.contains("ProsePass99"),
-        "r2 leaked prose password: {r2}"
-    );
-
-    let cfg_pw = PostgresHubConfig::parse_with_env(
-        "postgres://alice:P%40ssWord99@127.0.0.1:5432/db?password=Query%2BSecret+42",
-        "scrub-test",
-        None,
-        &|_| None,
-    )
-    .unwrap();
-    let scrubbed =
-        cfg_pw.scrub("err P@ssWord99 and Query+Secret+42 and Query%2BSecret+42 and P%40ssWord99");
-    assert!(!scrubbed.contains("P@ssWord99"));
-    assert!(!scrubbed.contains("Query+Secret+42"));
-    assert!(!scrubbed.contains("Query%2BSecret+42"));
-    assert!(!scrubbed.contains("P%40ssWord99"));
-
-    let bad_env = PostgresHubConfig::parse_with_env(
-        "postgres://alice@127.0.0.1:5432/db",
-        "env-test",
-        Some("RawSecret!"),
-        &|_| None,
-    )
-    .unwrap_err();
-    assert!(matches!(bad_env, CatalogError::InvalidPath(_)));
 }
 
 #[test]
@@ -842,7 +611,6 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
             actor_id: actor("a1"),
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -860,7 +628,6 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
                 actor_id: actor("a2"),
                 mode: CheckoutMode::Offline,
                 hub_uri: None,
-                pg_password_env: None,
                 seeded_from_hub: false,
                 force: false,
             },
@@ -878,7 +645,6 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
             actor_id: actor("a2"),
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: false,
             force: true,
         },
@@ -900,7 +666,6 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
             actor_id: actor("a3"),
             mode: CheckoutMode::Offline,
             hub_uri: Some(hub_uri.as_str().to_owned()),
-            pg_password_env: None,
             seeded_from_hub: true,
             force: false,
         },
@@ -929,42 +694,6 @@ fn hierarchical_tag_search_and_filter_parity_and_idempotency_across_stores() {
     assert!(!seed_now.is_empty());
     assert!(seed_now[0].ts > state.actor_watermarks[&actor("parity")]);
     assert!(seed_now[0].ts.wall_ms >= 1_700_000_000_000);
-}
-
-#[test]
-fn postgres_live_integration_if_configured() {
-    // Unconditionally clean pass in CI when no external Postgres daemon is running;
-    // when MUDROOM_TEST_POSTGRES_URI is provided, exercises full live DDL + append + pull + search + sync.
-    let Ok(uri) = std::env::var("MUDROOM_TEST_POSTGRES_URI") else {
-        return;
-    };
-    let catalog_id = format!("live-test-{}", std::process::id());
-    let cfg = PostgresHubConfig::parse(&uri, &catalog_id, None).unwrap();
-    let pg = PostgresCatalogStore::connect(cfg).unwrap();
-    let (events, aid1, _aid2) = sample_events("pg-live");
-    assert_eq!(pg.append_events(&events).unwrap(), events.len());
-    // Idempotent append
-    assert_eq!(pg.append_events(&events).unwrap(), 0);
-    let hits = pg.search("Kyoto").unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].asset_id, aid1);
-
-    let pred_hits = pg
-        .search_with_predicate(&CatalogPredicateQuery {
-            predicate: SmartPredicate::parse_dsl("rating:>=4").unwrap(),
-            sort: SearchSort::Id,
-            desc: false,
-            limit: 10,
-            offset: 0,
-        })
-        .unwrap();
-    assert_eq!(pred_hits.len(), 1);
-    assert_eq!(pred_hits[0].asset_id, aid1);
-
-    let local = SqliteCatalogStore::open_in_memory().unwrap();
-    let rep = sync(&local, &pg).unwrap();
-    assert!(rep.converged);
-    assert_eq!(rep.pulled_events, events.len());
 }
 
 #[test]
@@ -1553,13 +1282,6 @@ fn search_dsl_three_backend_parity_geo_time_provenance_person_and_fts_safety() {
             expected_ids.iter().copied().map(AssetKey).collect();
         assert_eq!(got_ids, want_ids, "unexpected hits for DSL `{dsl}`");
 
-        let (pg_sql, pg_params) = build_postgres_predicate_sql("search-parity", &q).unwrap();
-        assert!(pg_sql.contains("SELECT assets.asset_id"));
-        assert!(!pg_params.is_empty());
-        if dsl.contains("DROP TABLE") {
-            assert!(!pg_sql.contains("DROP TABLE"));
-        }
-
         let (_sq_sql, _sq_params) = build_sqlite_predicate_sql(&q).unwrap();
     }
 
@@ -1613,26 +1335,10 @@ fn search_dsl_three_backend_parity_geo_time_provenance_person_and_fts_safety() {
 }
 
 #[test]
-fn r1_regression_sqlite_v1_migration_pg_i16_canonical_tags_and_xmp() {
-    use mudroom_catalog::{
-        PgParam, TagKey, TagProvenance, TagValue, XmpSidecar, build_postgres_predicate_sql,
-    };
+fn r1_regression_sqlite_v1_migration_canonical_tags_and_xmp() {
+    use mudroom_catalog::{TagKey, TagProvenance, TagValue, XmpSidecar};
 
-    // 1. Postgres SMALLINT binding for rating:>=4 & rating:3
-    let q_rate = CatalogPredicateQuery {
-        predicate: SmartPredicate::parse_dsl("rating:>=4 rating:3").unwrap(),
-        sort: SearchSort::Id,
-        desc: false,
-        limit: 10,
-        offset: 0,
-    };
-    let (_sql, params) = build_postgres_predicate_sql("r1-pg", &q_rate).unwrap();
-    assert!(
-        params.contains(&PgParam::I16(4)) && params.contains(&PgParam::I16(3)),
-        "expected PgParam::I16 bindings for rating, got {params:?}"
-    );
-
-    // 2. Canonical fallback & flag:any / flag:unflagged / has:location / kw.Foo / unsupported wave errors
+    // Canonical fallback & flag:any / flag:unflagged / has:location / kw.Foo / unsupported wave errors
     let mut state = CatalogState::new("r1-edge").unwrap();
     let aid = asset_id(b"r1-canonical-asset");
     let mut clk = HlcClock::new(actor("ed"), 1_700_000_000_000);

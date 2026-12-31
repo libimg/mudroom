@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
-use mudroom_catalog::CatalogCheckout;
 use mudroom_core::{CloudConfig, EndpointUri, MudroomConfig, NasConfig, validate_env_name};
 use mudroom_ui_core::{
     BackendEvent, CatalogConvertRequest, CatalogOpenRequest, CatalogSearchRequest,
@@ -382,7 +381,7 @@ pub(crate) struct ServerState {
     pub(crate) config_source: Mutex<String>,
     pub(crate) default_route: Mutex<RouteBuilderState>,
     pub(crate) default_catalog: Option<String>,
-    pub(crate) active_catalog_ctx: Mutex<Option<(String, Option<String>)>>,
+    pub(crate) active_catalog_ctx: Mutex<Option<String>>,
     pub(crate) active_library_path: Mutex<Option<PathBuf>>,
     pub(crate) catalog_write_lock: Mutex<()>,
     pub(crate) cull_sessions: Mutex<HashMap<String, crate::ui_api::CullSessionState>>,
@@ -440,7 +439,7 @@ impl WebUiServer {
             shutdown: Arc::clone(&shutdown),
         });
         if let Some(default_cat) = default_catalog_for_ctx.as_deref() {
-            record_active_catalog_ctx(&state, default_cat, None);
+            record_active_catalog_ctx(&state, default_cat);
         }
 
         let pump_state = Arc::clone(&state);
@@ -519,40 +518,16 @@ fn build_redactor(
     }
 }
 
-pub(crate) fn record_active_catalog_ctx(
-    state: &ServerState,
-    catalog_path: &str,
-    pg_password_env: Option<&str>,
-) {
+pub(crate) fn record_active_catalog_ctx(state: &ServerState, catalog_path: &str) {
     let clean_path = catalog_path.trim();
     if clean_path.is_empty() {
         return;
-    }
-    let mut env_name = pg_password_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    if env_name.is_none()
-        && let Ok(co) = CatalogCheckout::open(clean_path, None)
-        && let Some(m_env) = co.manifest().pg_password_env.as_deref()
-    {
-        let trimmed = m_env.trim();
-        if !trimmed.is_empty() {
-            env_name = Some(trimmed.to_owned());
-        }
     }
     let mut guard = state
         .active_catalog_ctx
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    // Preserve prior env_name for the same catalog_path when omitted by search/facets/sync.
-    if env_name.is_none()
-        && let Some((prev_path, prev_env)) = guard.as_ref()
-        && prev_path == clean_path
-    {
-        env_name = prev_env.clone();
-    }
-    *guard = Some((clean_path.to_owned(), env_name));
+    *guard = Some(clean_path.to_owned());
 }
 
 pub(crate) fn validate_no_inline_uri_secrets(raw: &str) -> std::result::Result<(), String> {
@@ -691,52 +666,53 @@ fn parse_and_validate_multi_sources(
 
 pub(crate) fn build_catalog_redactor(
     state: &ServerState,
-    pg_password_env: Option<&str>,
+    extra_auth_env: Option<&str>,
     catalog_path: Option<&str>,
 ) -> Redactor {
-    let mut extra_envs: Vec<String> = vec!["PGPASSWORD".to_owned()];
+    build_catalog_redactor_with_lookup(state, extra_auth_env, catalog_path, &|k| {
+        std::env::var(k).ok()
+    })
+}
+
+fn build_catalog_redactor_with_lookup(
+    state: &ServerState,
+    extra_auth_env: Option<&str>,
+    catalog_path: Option<&str>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Redactor {
+    let mut extra_envs: Vec<String> = Vec::new();
     if let Some(auth_env) = state.auth_token_env.as_deref() {
         extra_envs.push(auth_env.to_owned());
     }
-    if let Some((_active_path, Some(env_name))) = state
+    if let Some(env_name) = extra_auth_env.map(str::trim).filter(|s| !s.is_empty()) {
+        extra_envs.push(env_name.to_owned());
+    }
+    let mut candidate_paths: std::collections::BTreeSet<PathBuf> =
+        std::collections::BTreeSet::new();
+    if let Some(active_path) = state
         .active_catalog_ctx
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone()
     {
-        extra_envs.push(env_name);
-    }
-    if let Some(env_name) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
-        extra_envs.push(env_name.to_owned());
+        candidate_paths.insert(PathBuf::from(active_path));
     }
     if let Some(path) = catalog_path.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(co) = CatalogCheckout::open(path, None)
-            && let Some(m_env) = co.manifest().pg_password_env.as_deref()
-        {
-            extra_envs.push(m_env.to_owned());
-        }
-        if let Ok(lib) = mudroom_catalog::LibraryStore::open_existing(Path::new(path))
-            && let Ok(remotes) = lib.list_repo_remotes()
-        {
-            for r in remotes {
-                if let Some(ae) = r.remote.auth_env {
-                    extra_envs.push(ae);
-                }
-            }
-        }
+        candidate_paths.insert(PathBuf::from(path));
     }
     if let Some(lib_path) = state
         .active_library_path
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone()
-        && let Ok(lib) = mudroom_catalog::LibraryStore::open_existing(&lib_path)
-        && let Ok(remotes) = lib.list_repo_remotes()
     {
-        for r in remotes {
-            if let Some(ae) = r.remote.auth_env {
-                extra_envs.push(ae);
-            }
+        candidate_paths.insert(lib_path);
+    }
+    for path in candidate_paths {
+        if path.is_file()
+            && let Ok(envs) = mudroom_catalog::LibraryStore::read_repo_remote_auth_envs(&path)
+        {
+            extra_envs.extend(envs);
         }
     }
     let cfg = state
@@ -750,8 +726,7 @@ pub(crate) fn build_catalog_redactor(
         }
     }
     let extra_refs: Vec<&str> = extra_envs.iter().map(String::as_str).collect();
-    let lookup = |k: &str| std::env::var(k).ok();
-    Redactor::from_parts(&cfg.cloud, &cfg.nas, None, &extra_refs, &lookup)
+    Redactor::from_parts(&cfg.cloud, &cfg.nas, None, &extra_refs, lookup)
 }
 
 pub(crate) fn scrub_catalog_str(redactor: &Redactor, input: &str) -> String {
@@ -1173,37 +1148,25 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(open_req) => {
-                    let redactor = build_catalog_redactor(
-                        state,
-                        open_req.pg_password_env.as_deref(),
-                        Some(&open_req.catalog_path),
-                    );
-                    if let Err(msg) = validate_pg_password_env(open_req.pg_password_env.as_deref())
-                    {
-                        error_json(400, scrub_catalog_str(&redactor, &msg))
-                    } else {
-                        let handle = {
-                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
-                            backend.catalog_handle()
-                        };
-                        match handle.open(&open_req) {
-                            Ok(mut out) => {
-                                record_active_catalog_ctx(
-                                    state,
-                                    &open_req.catalog_path,
-                                    open_req.pg_password_env.as_deref(),
-                                );
-                                if let Some(st) = &mut out.checkout_status
-                                    && let Some(hub) = &mut st.hub_uri
-                                {
-                                    *hub = scrub_catalog_str(&redactor, hub);
-                                }
-                                scrub_catalog_hits(&redactor, &mut out.hits);
-                                scrub_catalog_facets(&redactor, &mut out.facets);
-                                json_response(200, &out)
+                    let redactor =
+                        build_catalog_redactor(state, None, Some(&open_req.catalog_path));
+                    let handle = {
+                        let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                        backend.catalog_handle()
+                    };
+                    match handle.open(&open_req) {
+                        Ok(mut out) => {
+                            record_active_catalog_ctx(state, &open_req.catalog_path);
+                            if let Some(st) = &mut out.checkout_status
+                                && let Some(hub) = &mut st.hub_uri
+                            {
+                                *hub = scrub_catalog_str(&redactor, hub);
                             }
-                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                            scrub_catalog_hits(&redactor, &mut out.hits);
+                            scrub_catalog_facets(&redactor, &mut out.facets);
+                            json_response(200, &out)
                         }
+                        Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
                     }
                 }
                 Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
@@ -1214,36 +1177,23 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogSearchRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(search_req) => {
-                    let redactor = build_catalog_redactor(
-                        state,
-                        search_req.pg_password_env.as_deref(),
-                        Some(&search_req.catalog_path),
-                    );
-                    if let Err(msg) =
-                        validate_pg_password_env(search_req.pg_password_env.as_deref())
-                    {
-                        error_json(400, scrub_catalog_str(&redactor, &msg))
-                    } else {
-                        let handle = {
-                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
-                            backend.catalog_handle()
-                        };
-                        match handle.search(&search_req) {
-                            Ok(mut out) => {
-                                record_active_catalog_ctx(
-                                    state,
-                                    &search_req.catalog_path,
-                                    search_req.pg_password_env.as_deref(),
-                                );
-                                out.query = scrub_catalog_str(&redactor, &out.query);
-                                scrub_catalog_hits(&redactor, &mut out.hits);
-                                if let Some(facets) = &mut out.facets {
-                                    scrub_catalog_facets(&redactor, facets);
-                                }
-                                json_response(200, &out)
+                    let redactor =
+                        build_catalog_redactor(state, None, Some(&search_req.catalog_path));
+                    let handle = {
+                        let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                        backend.catalog_handle()
+                    };
+                    match handle.search(&search_req) {
+                        Ok(mut out) => {
+                            record_active_catalog_ctx(state, &search_req.catalog_path);
+                            out.query = scrub_catalog_str(&redactor, &out.query);
+                            scrub_catalog_hits(&redactor, &mut out.hits);
+                            if let Some(facets) = &mut out.facets {
+                                scrub_catalog_facets(&redactor, facets);
                             }
-                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                            json_response(200, &out)
                         }
+                        Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
                     }
                 }
                 Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
@@ -1254,31 +1204,19 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogOpenRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(open_req) => {
-                    let redactor = build_catalog_redactor(
-                        state,
-                        open_req.pg_password_env.as_deref(),
-                        Some(&open_req.catalog_path),
-                    );
-                    if let Err(msg) = validate_pg_password_env(open_req.pg_password_env.as_deref())
-                    {
-                        error_json(400, scrub_catalog_str(&redactor, &msg))
-                    } else {
-                        let handle = {
-                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
-                            backend.catalog_handle()
-                        };
-                        match handle.facets(&open_req) {
-                            Ok(mut facets) => {
-                                record_active_catalog_ctx(
-                                    state,
-                                    &open_req.catalog_path,
-                                    open_req.pg_password_env.as_deref(),
-                                );
-                                scrub_catalog_facets(&redactor, &mut facets);
-                                json_response(200, &facets)
-                            }
-                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                    let redactor =
+                        build_catalog_redactor(state, None, Some(&open_req.catalog_path));
+                    let handle = {
+                        let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                        backend.catalog_handle()
+                    };
+                    match handle.facets(&open_req) {
+                        Ok(mut facets) => {
+                            record_active_catalog_ctx(state, &open_req.catalog_path);
+                            scrub_catalog_facets(&redactor, &mut facets);
+                            json_response(200, &facets)
                         }
+                        Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
                     }
                 }
                 Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
@@ -1310,38 +1248,26 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let base_redactor = build_catalog_redactor(state, None, None);
             let resp = match read_json_body::<CatalogSyncRequest>(&mut req, MAX_JSON_BODY_BYTES) {
                 Ok(sync_req) => {
-                    let redactor = build_catalog_redactor(
-                        state,
-                        sync_req.pg_password_env.as_deref(),
-                        Some(&sync_req.catalog_path),
-                    );
-                    if let Err(msg) = validate_pg_password_env(sync_req.pg_password_env.as_deref())
-                    {
-                        error_json(400, scrub_catalog_str(&redactor, &msg))
-                    } else {
-                        let handle = {
-                            let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
-                            backend.catalog_handle()
-                        };
-                        match handle.sync(&sync_req) {
-                            Ok(mut out) => {
-                                record_active_catalog_ctx(
-                                    state,
-                                    &sync_req.catalog_path,
-                                    sync_req.pg_password_env.as_deref(),
-                                );
-                                out.sync.hub_uri = scrub_catalog_str(&redactor, &out.sync.hub_uri);
-                                if let Some(st) = &mut out.checkout_status
-                                    && let Some(hub) = &mut st.hub_uri
-                                {
-                                    *hub = scrub_catalog_str(&redactor, hub);
-                                }
-                                scrub_catalog_hits(&redactor, &mut out.hits);
-                                scrub_catalog_facets(&redactor, &mut out.facets);
-                                json_response(200, &out)
+                    let redactor =
+                        build_catalog_redactor(state, None, Some(&sync_req.catalog_path));
+                    let handle = {
+                        let backend = state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                        backend.catalog_handle()
+                    };
+                    match handle.sync(&sync_req) {
+                        Ok(mut out) => {
+                            record_active_catalog_ctx(state, &sync_req.catalog_path);
+                            out.sync.hub_uri = scrub_catalog_str(&redactor, &out.sync.hub_uri);
+                            if let Some(st) = &mut out.checkout_status
+                                && let Some(hub) = &mut st.hub_uri
+                            {
+                                *hub = scrub_catalog_str(&redactor, hub);
                             }
-                            Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
+                            scrub_catalog_hits(&redactor, &mut out.hits);
+                            scrub_catalog_facets(&redactor, &mut out.facets);
+                            json_response(200, &out)
                         }
+                        Err(err) => error_json(400, scrub_catalog_str(&redactor, &err)),
                     }
                 }
                 Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
@@ -1368,13 +1294,6 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let _ = req.respond(error_json(405, "method not allowed"));
         }
     }
-}
-
-fn validate_pg_password_env(env_name: Option<&str>) -> std::result::Result<(), String> {
-    if let Some(name) = env_name.map(str::trim).filter(|s| !s.is_empty()) {
-        validate_env_name(name).map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 fn validate_endpoint_configs(
@@ -2868,7 +2787,7 @@ mod tests {
             agent
                 .post(&format!("{base}/api/catalog/open"))
                 .header("Content-Type", "application/json")
-                .send(serde_json::json!({ "catalog_path": lib_path.display().to_string(), "pg_password_env": "bad env!" }).to_string())
+                .send(serde_json::json!({ "catalog_path": "" }).to_string())
                 .unwrap()
                 .status()
                 .as_u16(),
@@ -3165,5 +3084,74 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("--allow-remote"));
         assert!(load_auth_token(Some("invalid env name!")).is_err());
+    }
+
+    #[test]
+    fn build_catalog_redactor_preserves_foreign_files_and_scrubs_library_auth_envs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let foreign_lrcat = dir.path().join("shoot.lrcat");
+        let stub_bytes = b"foreign-lrcat-placeholder";
+        fs::write(&foreign_lrcat, stub_bytes).unwrap();
+
+        let lib_path = dir.path().join("library.sqlite");
+        let lib = mudroom_catalog::LibraryStore::init(
+            &lib_path,
+            mudroom_catalog::LibraryInitOptions::default(),
+        )
+        .unwrap();
+        let env_name = "MUDROOM_UI_UNIT_REDACTOR_ENV_P1";
+        let secret_val = "UnitTestRedactorSecretValue42";
+        let lookup = |k: &str| (k == env_name).then(|| secret_val.to_owned());
+        lib.upsert_repo_remote(&mudroom_core::RepoRemote {
+            name: "origin".to_owned(),
+            catalog_id: "default".to_owned(),
+            kind: mudroom_core::RepoBackendKind::TransportBundle,
+            redacted_uri: "s3://bucket/mudroom".to_owned(),
+            auth_env: Some(env_name.to_owned()),
+            role: mudroom_core::RepoRole::ReadWriteMirror,
+            auto_sync: false,
+            priority: 10,
+        })
+        .unwrap();
+        drop(lib);
+
+        let state = ServerState {
+            bound_addr: "127.0.0.1:0".parse().unwrap(),
+            allow_remote: false,
+            pwa_root: dir.path().to_path_buf(),
+            backend: Mutex::new(LocalBackend::new()),
+            mudroom_config: Mutex::new(MudroomConfig::default()),
+            config_path: Mutex::new(None),
+            config_source: Mutex::new("default".to_owned()),
+            default_route: Mutex::new(RouteBuilderState::default()),
+            default_catalog: None,
+            active_catalog_ctx: Mutex::new(Some(foreign_lrcat.display().to_string())),
+            active_library_path: Mutex::new(None),
+            catalog_write_lock: Mutex::new(()),
+            cull_sessions: Mutex::new(HashMap::new()),
+            auth_token: None,
+            auth_token_env: None,
+            job_redactors: Mutex::new(HashMap::new()),
+            sse: Mutex::new(SseHub::new()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. Foreign file via active_catalog_ctx + catalog_path stays byte-identical with no sidecars.
+        let _r0 = build_catalog_redactor_with_lookup(
+            &state,
+            None,
+            Some(&foreign_lrcat.display().to_string()),
+            &lookup,
+        );
+        assert_eq!(fs::read(&foreign_lrcat).unwrap(), stub_bytes);
+        assert!(!dir.path().join("shoot.lrcat-wal").exists());
+        assert!(!dir.path().join("shoot.lrcat-shm").exists());
+
+        // 2. Real LibraryStore recorded in active_catalog_ctx scrubs repo_remotes.auth_env even when catalog_path=None.
+        record_active_catalog_ctx(&state, &lib_path.display().to_string());
+        let r1 = build_catalog_redactor_with_lookup(&state, None, None, &lookup);
+        let scrubbed = scrub_catalog_str(&r1, &format!("leaked {secret_val}"));
+        assert!(!scrubbed.contains(secret_val));
+        assert!(scrubbed.contains("[REDACTED]"));
     }
 }

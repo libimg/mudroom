@@ -12,10 +12,9 @@ use std::{
 use mudroom_core::{
     AssetId, CommittedTransfer, EndpointScheme, EndpointUri, IndexedFileRecord, LocationId,
     LocationKind, LocationPresence, LocationRecord, LocationUsageRole, MudroomConfig,
-    ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth,
-    TransferError, TransferMode, WatcherId, WatcherSpec, is_postgres_uri,
-    normalize_location_uri_prefix, normalize_volume_identity, parse_query, redact_uri_credentials,
-    resolve_library_path_pure, strip_uri_credentials, uri_has_inline_password,
+    ReachabilityState, RelPath, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth, TransferError,
+    TransferMode, WatcherId, WatcherSpec, normalize_location_uri_prefix, normalize_volume_identity,
+    parse_query, redact_uri_credentials, resolve_library_path_pure,
 };
 use mudroom_io::{
     HttpConfig, ListingResult, ReadThroughMediaCache, SeenStore, TransferCommitObserver,
@@ -38,10 +37,10 @@ use crate::{
         LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey, LocationRole,
         SmartPredicate, TagKey, TagProvenance, TagValue, Variant, VariantId,
     },
-    postgres_store::{
-        PostgresCatalogStore, PostgresHubConfig, TransportCatalogStore, sync_with_events,
+    store::{
+        CatalogCheckout, CatalogStore, CheckoutInitOptions, CheckoutMode, SqliteCatalogStore,
+        TransportCatalogStore, sync_with_events,
     },
-    store::{CatalogCheckout, CatalogStore, CheckoutInitOptions, CheckoutMode, SqliteCatalogStore},
 };
 
 const LIBRARY_SCHEMA_VERSION: &str = "1";
@@ -242,6 +241,36 @@ impl LibraryStore {
             )));
         }
         Self::open(p)
+    }
+
+    /// Reads configured `repo_remotes.auth_env` variable names strictly read-only without
+    /// modifying journal mode, running DDL, or creating `-wal`/`-shm` sidecars on foreign DBs.
+    pub fn read_repo_remote_auth_envs(path: impl AsRef<Path>) -> Result<Vec<String>> {
+        let store = SqliteCatalogStore::open_readonly(path)?;
+        let conn = store.shared_conn();
+        let guard = conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_repo_remotes: bool = guard
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_remotes'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_repo_remotes {
+            return Ok(Vec::new());
+        }
+        let mut stmt = guard.prepare(
+            "SELECT DISTINCT auth_env FROM repo_remotes WHERE auth_env IS NOT NULL AND auth_env != ''",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut envs = Vec::new();
+        for row in rows {
+            envs.push(row?);
+        }
+        Ok(envs)
     }
 
     /// Opens an ephemeral in-memory unified `Library` (useful for tests & dry-run plans).
@@ -1436,15 +1465,6 @@ impl LibraryStore {
     }
 
     pub fn upsert_repo_remote(&self, remote: &RepoRemote) -> Result<()> {
-        if is_postgres_uri(&remote.redacted_uri)
-            && uri_has_inline_password(&remote.redacted_uri)
-            && remote.auth_env.is_none()
-        {
-            return Err(CatalogError::invalid_field(
-                "redacted_uri",
-                "Postgres mirror URI contains an inline password; omit the password from the URI and pass --auth-env <ENV_VAR>",
-            ));
-        }
         let mut clean = remote.clone();
         clean.validate()?;
         let guard = self
@@ -1593,7 +1613,6 @@ impl LibraryStore {
             let (remote_store, redacted_uri) = open_remote_hub(
                 &remote_cfg.redacted_uri,
                 &remote_cfg.catalog_id,
-                remote_cfg.auth_env.as_deref(),
                 cfg,
                 effective_dir == MirrorDirection::Pull,
             )?;
@@ -1762,13 +1781,7 @@ impl LibraryStore {
 
         for rec in selected {
             let r = &rec.remote;
-            match open_remote_hub(
-                &r.redacted_uri,
-                &r.catalog_id,
-                r.auth_env.as_deref(),
-                cfg,
-                true,
-            ) {
+            match open_remote_hub(&r.redacted_uri, &r.catalog_id, cfg, true) {
                 Ok((remote_store, _)) => {
                     let remote_state = match remote_store.load_state() {
                         Ok(s) => s,
@@ -1930,7 +1943,7 @@ impl LibraryStore {
     }
 
     // -------------------------------------------------------------------------
-    // `migrate` (`SQLite <-> Postgres`, `SQLite <-> Checkout`, `--rebind-prefix`)
+    // `migrate` (`SQLite <-> Checkout`, `--rebind-prefix`)
     // -------------------------------------------------------------------------
 
     /// Migrates this `Library` across backends and/or rebinds storage URI prefixes.
@@ -2152,9 +2165,6 @@ impl LibraryStore {
         let target_label = match &opts.target {
             MigrateTarget::InPlace => "in_place".to_owned(),
             MigrateTarget::Sqlite(p) => format!("sqlite:{}", p.display()),
-            MigrateTarget::Postgres { uri, .. } => {
-                format!("postgres:{}", redact_uri_credentials(uri))
-            }
             MigrateTarget::Checkout(p) => format!("checkout:{}", p.display()),
         };
 
@@ -2169,11 +2179,9 @@ impl LibraryStore {
                 locations_rebound,
                 registry_rebound,
                 events_emitted: rebind_events.len(),
-                origin_bound: false,
             });
         }
 
-        let mut origin_bound = false;
         match &opts.target {
             MigrateTarget::InPlace => {
                 if !rebind_events.is_empty() {
@@ -2216,53 +2224,6 @@ impl LibraryStore {
                     target_lib.upsert_repo_remote_record(&rem)?;
                 }
             }
-            MigrateTarget::Postgres {
-                uri,
-                pg_password_env,
-                bind_origin,
-            } => {
-                use crate::store::CatalogStore;
-                let cfg = PostgresHubConfig::parse(
-                    uri,
-                    working_state.catalog_id.clone(),
-                    pg_password_env.as_deref(),
-                )?;
-                let pg = PostgresCatalogStore::connect(cfg)?;
-                let events_to_replay = if all_events.is_empty() && assets_migrated > 0 {
-                    working_state.to_seed_events_now(&actor_id)?
-                } else {
-                    all_events
-                };
-                pg.append_events(&events_to_replay)?;
-                let pg_state = pg.load_state()?;
-                if pg_state.active_assets().len() < assets_migrated {
-                    return Err(CatalogError::Storage(format!(
-                        "Postgres migration parity check failed: expected >= {assets_migrated} assets, got {}",
-                        pg_state.active_assets().len()
-                    )));
-                }
-                if !rebind_events.is_empty() {
-                    self.append_events(&rebind_events)?;
-                }
-                if registry_rebound > 0 {
-                    for loc in &updated_locations {
-                        self.upsert_location(loc)?;
-                    }
-                }
-                if *bind_origin {
-                    self.upsert_repo_remote(&RepoRemote {
-                        name: "origin".to_owned(),
-                        catalog_id: working_state.catalog_id.clone(),
-                        kind: RepoBackendKind::PostgresHub,
-                        redacted_uri: strip_uri_credentials(uri),
-                        auth_env: pg_password_env.clone(),
-                        role: RepoRole::PrimaryHub,
-                        auto_sync: true,
-                        priority: 10,
-                    })?;
-                    origin_bound = true;
-                }
-            }
             MigrateTarget::Checkout(dst_dir) => {
                 let events_to_replay = if all_events.is_empty() && assets_migrated > 0 {
                     working_state.to_seed_events_now(&actor_id)?
@@ -2276,7 +2237,6 @@ impl LibraryStore {
                         actor_id,
                         mode: CheckoutMode::Offline,
                         hub_uri: None,
-                        pg_password_env: None,
                         cache_db_path: None,
                         seeded_from_hub: false,
                         force: opts.force,
@@ -2297,78 +2257,6 @@ impl LibraryStore {
             locations_rebound,
             registry_rebound,
             events_emitted: rebind_events.len(),
-            origin_bound,
-        })
-    }
-
-    /// Offboards / pulls a Postgres hub into a new standalone SQLite `Library` (`Postgres -> SQLite`).
-    pub fn import_from_postgres(opts: &PostgresImportOptions<'_>) -> Result<LibraryMigrateReport> {
-        use crate::store::CatalogStore;
-        let cfg = PostgresHubConfig::parse(opts.pg_uri, opts.catalog_id, opts.pg_password_env)?;
-        let pg = PostgresCatalogStore::connect_readonly(cfg)?;
-        let state = pg.load_state()?;
-        let events = pg.pull_events_since(&BTreeMap::new())?;
-        let assets_migrated = state.active_assets().len();
-        let collections_migrated = state.active_collections().len();
-        let variants_migrated: usize = state.active_assets().iter().map(|a| a.variants.len()).sum();
-
-        if opts.dry_run {
-            return Ok(LibraryMigrateReport {
-                target: format!("sqlite:{}", opts.target_sqlite.display()),
-                dry_run: true,
-                assets_migrated,
-                collections_migrated,
-                variants_migrated,
-                assets_rebound: 0,
-                locations_rebound: 0,
-                registry_rebound: 0,
-                events_emitted: 0,
-                origin_bound: opts.bind_origin,
-            });
-        }
-
-        let target_lib = Self::init(
-            opts.target_sqlite,
-            LibraryInitOptions {
-                catalog_id: Some(state.catalog_id.clone()),
-                library_id: None,
-                actor_id: opts.actor_id.clone(),
-                force: opts.force,
-            },
-        )?;
-        let replay = if events.is_empty() && assets_migrated > 0 {
-            state.to_seed_events_now(&target_lib.actor_id()?)?
-        } else {
-            events
-        };
-        target_lib
-            .catalog_store()
-            .rebuild_from_state_and_events(&state, &replay)?;
-        let mut origin_bound = false;
-        if opts.bind_origin {
-            target_lib.upsert_repo_remote(&RepoRemote {
-                name: "origin".to_owned(),
-                catalog_id: state.catalog_id,
-                kind: RepoBackendKind::PostgresHub,
-                redacted_uri: strip_uri_credentials(opts.pg_uri),
-                auth_env: opts.pg_password_env.map(str::to_owned),
-                role: RepoRole::PrimaryHub,
-                auto_sync: true,
-                priority: 10,
-            })?;
-            origin_bound = true;
-        }
-        Ok(LibraryMigrateReport {
-            target: format!("sqlite:{}", opts.target_sqlite.display()),
-            dry_run: false,
-            assets_migrated,
-            collections_migrated,
-            variants_migrated,
-            assets_rebound: 0,
-            locations_rebound: 0,
-            registry_rebound: 0,
-            events_emitted: replay.len(),
-            origin_bound,
         })
     }
 
@@ -3069,27 +2957,10 @@ pub struct MirrorSyncReport {
     pub converged: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct PostgresImportOptions<'a> {
-    pub target_sqlite: &'a Path,
-    pub pg_uri: &'a str,
-    pub catalog_id: &'a str,
-    pub pg_password_env: Option<&'a str>,
-    pub actor_id: Option<ActorId>,
-    pub bind_origin: bool,
-    pub force: bool,
-    pub dry_run: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrateTarget {
     InPlace,
     Sqlite(PathBuf),
-    Postgres {
-        uri: String,
-        pg_password_env: Option<String>,
-        bind_origin: bool,
-    },
     Checkout(PathBuf),
 }
 
@@ -3113,7 +2984,6 @@ pub struct LibraryMigrateReport {
     pub locations_rebound: usize,
     pub registry_rebound: usize,
     pub events_emitted: usize,
-    pub origin_bound: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3253,30 +3123,14 @@ impl TransferCommitObserver for LibraryIngestObserver {
     }
 }
 
-/// Opens a remote catalog hub (`postgres://`, `file://...sqlite`, or `mudroom-io` endpoint).
+/// Opens a remote catalog hub (`file://...sqlite` or `mudroom-io` endpoint).
 pub fn open_remote_hub(
     uri: &str,
     catalog_id: &str,
-    pg_password_env: Option<&str>,
     cfg: &MudroomConfig,
     readonly: bool,
 ) -> Result<(Box<dyn crate::store::CatalogStore>, String)> {
     let redacted = redact_uri_credentials(uri);
-    if is_postgres_uri(uri) {
-        let connect_uri = if pg_password_env.is_some() && uri.contains("[REDACTED]") {
-            strip_uri_credentials(uri)
-        } else {
-            uri.to_owned()
-        };
-        let pg_cfg = PostgresHubConfig::parse(&connect_uri, catalog_id, pg_password_env)?;
-        let store = if readonly {
-            PostgresCatalogStore::connect_readonly(pg_cfg)?
-        } else {
-            PostgresCatalogStore::connect(pg_cfg)?
-        };
-        return Ok((Box::new(store), strip_uri_credentials(uri)));
-    }
-
     let trimmed = uri.trim();
     if !trimmed.contains("://") {
         let p = Path::new(trimmed);

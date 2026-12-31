@@ -481,7 +481,6 @@ fn local_catalog_media_pipeline_preserves_display_p3_handles_surrogates_and_epoc
             actor_id: actor,
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -497,7 +496,6 @@ fn local_catalog_media_pipeline_preserves_display_p3_handles_surrogates_and_epoc
             catalog_path: cat_dir.display().to_string(),
             catalog_id: None,
             hub_uri: None,
-            pg_password_env: None,
             ignore_locks: false,
             rebuild_cache: false,
         })
@@ -872,7 +870,6 @@ fn r1_regressions_stream_epochs_cache_invalidation_icc_scaling_and_embedded_jpeg
             actor_id: actor.clone(),
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -894,7 +891,6 @@ fn r1_regressions_stream_epochs_cache_invalidation_icc_scaling_and_embedded_jpeg
             actor_id: actor,
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -910,7 +906,6 @@ fn r1_regressions_stream_epochs_cache_invalidation_icc_scaling_and_embedded_jpeg
             catalog_path: cat_a.display().to_string(),
             catalog_id: None,
             hub_uri: None,
-            pg_password_env: None,
             ignore_locks: false,
             rebuild_cache: false,
         })
@@ -988,7 +983,6 @@ fn r1_regressions_stream_epochs_cache_invalidation_icc_scaling_and_embedded_jpeg
             catalog_path: cat_b.display().to_string(),
             catalog_id: None,
             hub_uri: None,
-            pg_password_env: None,
             ignore_locks: false,
             rebuild_cache: false,
         })
@@ -1074,7 +1068,6 @@ fn r2_regressions_26mp_jpeg_preflight_scale_and_dos_scan_bounds() {
             actor_id: actor,
             mode: CheckoutMode::Offline,
             hub_uri: None,
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -1090,7 +1083,6 @@ fn r2_regressions_26mp_jpeg_preflight_scale_and_dos_scan_bounds() {
             catalog_path: cat_dir.display().to_string(),
             catalog_id: None,
             hub_uri: None,
-            pg_password_env: None,
             ignore_locks: false,
             rebuild_cache: false,
         })

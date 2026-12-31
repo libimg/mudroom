@@ -227,8 +227,6 @@ pub struct CatalogCheckoutUiStatus {
     pub actor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pg_password_env: Option<String>,
     pub pending_local_events: usize,
     pub total_events: usize,
     pub assets: usize,
@@ -323,8 +321,6 @@ pub struct CatalogOpenRequest {
     pub hub_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pg_password_env: Option<String>,
     #[serde(default)]
     pub ignore_locks: bool,
     #[serde(default)]
@@ -351,8 +347,6 @@ pub struct CatalogSearchRequest {
     pub hub_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pg_password_env: Option<String>,
     #[serde(default)]
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,7 +377,6 @@ impl Default for CatalogSearchRequest {
             catalog_path: String::new(),
             hub_uri: None,
             catalog_id: None,
-            pg_password_env: None,
             query: String::new(),
             min_rating: None,
             flag: None,
@@ -434,8 +427,6 @@ pub struct CatalogSyncRequest {
     pub catalog_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pg_password_env: Option<String>,
 }
 
 /// Response returned by `POST /api/catalog/sync`.
@@ -496,7 +487,6 @@ pub struct CatalogUiState {
     pub allow_db_copy_write: bool,
     pub last_report: Option<CatalogConversionSummary>,
     pub sync_hub_uri: String,
-    pub pg_password_env: String,
     pub last_sync: Option<CatalogSyncSummary>,
     pub converter_open: bool,
     pub active_job_id: Option<u64>,
@@ -532,7 +522,6 @@ impl Default for CatalogUiState {
             allow_db_copy_write: false,
             last_report: None,
             sync_hub_uri: String::new(),
-            pg_password_env: String::new(),
             last_sync: None,
             converter_open: false,
             active_job_id: None,
@@ -583,7 +572,6 @@ impl CatalogUiState {
             catalog_path: path,
             hub_uri: hub,
             catalog_id: None,
-            pg_password_env: clean_opt(&self.pg_password_env),
             ignore_locks: self.ignore_locks,
             rebuild_cache,
         })
@@ -603,7 +591,6 @@ impl CatalogUiState {
             catalog_path: path,
             hub_uri: hub,
             catalog_id: None,
-            pg_password_env: clean_opt(&self.pg_password_env),
             query: q,
             min_rating: self.min_rating,
             flag: self.selected_flag.clone(),
@@ -644,7 +631,6 @@ impl CatalogUiState {
         Ok(CatalogSyncRequest {
             catalog_path: path.to_owned(),
             hub_uri: clean_opt(&self.sync_hub_uri),
-            pg_password_env: clean_opt(&self.pg_password_env),
         })
     }
 }

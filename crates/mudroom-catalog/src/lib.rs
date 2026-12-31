@@ -17,7 +17,6 @@ pub mod matching;
 pub mod model;
 pub mod people;
 pub mod photo_mechanic;
-pub mod postgres_store;
 pub mod publish;
 pub mod store;
 pub mod xmp;
@@ -68,9 +67,9 @@ pub use library::{
     EditConflictPolicy, LibraryIngestObserver, LibraryInitOptions, LibraryMergeOptions,
     LibraryMergeReport, LibraryMigrateOptions, LibraryMigrateReport, LibrarySplitOptions,
     LibrarySplitReport, LibraryStatus, LibraryStore, MigrateTarget, MirrorDirection,
-    MirrorSyncReport, PostgresImportOptions, ReconcileIngestOptions, ReconcileIngestReport,
-    RepoRemoteRecord, SplitMode, deterministic_conflict_variant_id, open_remote_hub,
-    reconcile_ingest_into_state, resolve_default_library_path, resolve_library_path,
+    MirrorSyncReport, ReconcileIngestOptions, ReconcileIngestReport, RepoRemoteRecord, SplitMode,
+    deterministic_conflict_variant_id, open_remote_hub, reconcile_ingest_into_state,
+    resolve_default_library_path, resolve_library_path,
 };
 pub use lightroom::{LightroomAdapter, NS_CRS};
 pub use matching::{
@@ -101,11 +100,6 @@ pub use photo_mechanic::{
     NS_PHOTOMECHANIC, PhotoMechanicAdapter, photo_mechanic_color_from_urgency,
     photo_mechanic_urgency_from_color,
 };
-pub use postgres_store::{
-    CatalogSyncDetail, CatalogSyncReport, POSTGRES_SCHEMA_STATEMENTS, PgParam,
-    PostgresCatalogStore, PostgresHubConfig, PostgresTlsMode, TransportCatalogStore,
-    build_postgres_predicate_sql, postgres_schema_sql, sync, sync_with_events,
-};
 pub use publish::{
     ApplePhotosBundlePublisher, LocalDirectoryPublisher, PUBLISH_PLAN_SCHEMA,
     PUBLISH_REPORT_SCHEMA, PublishDestination, PublishDiffKind, PublishOffline, PublishPlan,
@@ -118,9 +112,10 @@ pub use publish::{
 pub use store::{
     CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CATALOG_MANIFEST_NAME, CATALOG_SNAPSHOT_NAME,
     CatalogCheckout, CatalogCheckoutManifest, CatalogCheckoutStatus, CatalogPredicateQuery,
-    CatalogSearchHit, CatalogSearchQuery, CatalogStore, CheckoutInitOptions, CheckoutMode,
-    SearchSort, SqliteCatalogStore, build_sqlite_predicate_sql, explain_sqlite_predicate_sql,
-    redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate,
+    CatalogSearchHit, CatalogSearchQuery, CatalogStore, CatalogSyncDetail, CatalogSyncReport,
+    CheckoutInitOptions, CheckoutMode, SearchSort, SqliteCatalogStore, TransportCatalogStore,
+    build_sqlite_predicate_sql, explain_sqlite_predicate_sql, redact_uri_credentials,
+    search_catalog_state, search_catalog_state_with_predicate, sync, sync_with_events,
     tokenize_search_text,
 };
 pub use xmp::{

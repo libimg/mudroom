@@ -12,7 +12,7 @@ set of views and workflow coordination:
 -   **Catalog & Search (`catalog`)** — workflow-agnostic HLC/CRDT event log
     storing raw assets, edits, collections, and typed key-value tags (zero
     view/workflow state), lossless `.xmp` sidecars, 6-ecosystem adapters, and
-    SQLite/Postgres search.
+    SQLite WAL+FTS5 search.
 -   **Bundled UI & Agent Workbench (`ui`)** — the default set of views shipped
     with Mudroom (native `wgpu` desktop window and installable `wasm32` PWA
     `--web`) holding workflow coordination (tag views, smart-preview vs. on-demand

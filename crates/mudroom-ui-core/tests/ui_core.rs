@@ -1280,7 +1280,7 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     assert!(rep.lossless_count > 0 || rep.approximate_count > 0);
     assert!(!rep.judgment_calls.is_empty());
 
-    // 4. Checkout + Transport Hub Sync + switching checkouts updates hub_uri/pg_password_env
+    // 4. Checkout + Transport Hub Sync + switching checkouts updates hub_uri
     let hub_dir = tmp.path().join("hub");
     let hub_dir_b = tmp.path().join("hub-b");
     std::fs::create_dir_all(&hub_dir).unwrap();
@@ -1297,7 +1297,6 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
             actor_id: actor.clone(),
             mode: CheckoutMode::Offline,
             hub_uri: Some(hub_uri.clone()),
-            pg_password_env: Some("MUDROOM_CO_A_PW".to_owned()),
             seeded_from_hub: false,
             force: false,
         },
@@ -1313,7 +1312,6 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
             actor_id: actor,
             mode: CheckoutMode::Offline,
             hub_uri: Some(hub_uri_b.clone()),
-            pg_password_env: None,
             seeded_from_hub: false,
             force: false,
         },
@@ -1324,7 +1322,6 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
 
     ui.catalog.catalog_path = co_dir.display().to_string();
     ui.catalog.sync_hub_uri.clear();
-    ui.catalog.pg_password_env.clear();
     ui.request_load_catalog(&mut backend, false);
     let deadline = Instant::now() + Duration::from_secs(5);
     while ui.catalog.busy && Instant::now() < deadline {
@@ -1332,7 +1329,6 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(ui.catalog.sync_hub_uri, hub_uri);
-    assert_eq!(ui.catalog.pg_password_env, "MUDROOM_CO_A_PW");
     let st = ui
         .catalog
         .checkout_status
@@ -1352,7 +1348,7 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
     assert_eq!(sync.pending_local_events, 0);
     assert!(sync.pushed_events > 0);
 
-    // Switching to checkout B updates auto-filled sync_hub_uri & clears stale pg_password_env!
+    // Switching to checkout B updates auto-filled sync_hub_uri!
     ui.catalog.catalog_path = co_dir_b.display().to_string();
     ui.request_load_catalog(&mut backend, false);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1361,13 +1357,6 @@ fn local_backend_catalog_open_search_convert_and_sync_non_blocking() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(ui.catalog.sync_hub_uri, hub_uri_b);
-    assert!(ui.catalog.pg_password_env.is_empty());
-
-    // 5. Invalid pg_password_env rejected cleanly
-    ui.catalog.pg_password_env = "BAD ENV".to_owned();
-    ui.request_sync_catalog(&mut backend);
-    assert!(!ui.catalog.busy);
-    assert!(ui.catalog.last_error.is_some());
 }
 
 #[test]

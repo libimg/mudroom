@@ -47,7 +47,7 @@ pub enum CatalogError {
     #[error("catalog I/O error: {0}")]
     Io(String),
 
-    /// SQLite or Postgres catalog storage operation failed.
+    /// SQLite catalog storage operation failed.
     #[error("catalog storage error: {0}")]
     Storage(String),
 

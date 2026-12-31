@@ -4,13 +4,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use mudroom_catalog::{
     ActorId, EditConflictPolicy, LibraryInitOptions, LibraryMergeOptions, LibraryMigrateOptions,
-    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, PostgresImportOptions,
-    SplitMode, resolve_library_path,
+    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, SplitMode,
+    resolve_library_path,
 };
-use mudroom_core::{
-    RepoBackendKind, RepoRemote, RepoRole, is_postgres_uri, redact_uri_credentials,
-    strip_uri_credentials, uri_has_inline_password,
-};
+use mudroom_core::{RepoBackendKind, RepoRemote, RepoRole, redact_uri_credentials};
 use serde::Serialize;
 
 use crate::catalog::build_catalog_redactor_with_extra;
@@ -23,7 +20,7 @@ Examples:
   mud library init
   mud library status --json
   mud library open ./my-studio.sqlite
-  mud library mirror add origin postgres://db.internal/mudroom --auth-env MUDROOM_PG_PW
+  mud library mirror add origin s3://studio-archive/mudroom-hub --auth-env AWS_SECRET_ACCESS_KEY
   mud library mirror sync --all
   mud library migrate --rebind-prefix file:///Volumes/Old=file:///mnt/nas --dry-run
   mud library split --query \"rating:>=3\" --out ./field.sqlite --mode checkout-slice
@@ -51,7 +48,7 @@ pub(crate) enum LibraryCmd {
     Open(OpenArgs),
     /// Manage Git-model Library remotes (`add`, `list`, `remove`, `sync`, `push`, `pull`).
     Mirror(MirrorArgs),
-    /// Migrate a Library across SQLite, Postgres, Checkout, or rebind storage path prefixes.
+    /// Migrate a Library across SQLite, Checkout, or rebind storage path prefixes.
     Migrate(MigrateArgs),
     /// Merge one or more Libraries or external catalogs into the target Library.
     Merge(MergeArgs),
@@ -153,31 +150,18 @@ pub(crate) enum MirrorCmd {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum MigrateToArg {
     Sqlite,
-    Postgres,
     Checkout,
     InPlace,
 }
 
 #[derive(Args)]
 pub(crate) struct MigrateArgs {
-    /// Target backend (`sqlite`, `postgres`, `checkout`, or `in-place`).
+    /// Target backend (`sqlite`, `checkout`, or `in-place`).
     #[arg(long, value_enum)]
     to: Option<MigrateToArg>,
-    /// Target file path, checkout directory, or `postgres://` URI.
+    /// Target file path or checkout directory.
     #[arg(long)]
     target: Option<String>,
-    /// Pull/offboard from an existing Postgres hub into a new SQLite Library.
-    #[arg(long)]
-    from_postgres: Option<String>,
-    /// Logical catalog ID when importing from Postgres.
-    #[arg(long)]
-    catalog_id: Option<String>,
-    /// Env var holding Postgres password.
-    #[arg(long)]
-    pg_password_env: Option<String>,
-    /// Register the Postgres hub as `origin` in `repo_remotes`.
-    #[arg(long)]
-    bind_origin: bool,
     /// Rewrite storage URI/path prefixes (`<from>=<to>`, repeatable).
     #[arg(long = "rebind-prefix", value_name = "FROM=TO")]
     rebind_prefixes: Vec<String>,
@@ -266,14 +250,16 @@ pub(crate) struct SplitArgs {
 
 pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
     let loaded = load_cfg(&args.cfg).ok().map(|l| l.config);
-    let pg_env = match &args.cmd {
-        LibraryCmd::Migrate(m) => m.pg_password_env.as_deref(),
-        LibraryCmd::Mirror(MirrorArgs {
-            cmd: MirrorCmd::Add { auth_env, .. },
-        }) => auth_env.as_deref(),
-        _ => None,
-    };
     let mut extra_envs: Vec<String> = Vec::new();
+    if let LibraryCmd::Mirror(MirrorArgs {
+        cmd: MirrorCmd::Add {
+            auth_env: Some(env_name),
+            ..
+        },
+    }) = &args.cmd
+    {
+        extra_envs.push(env_name.clone());
+    }
     if let Some(ref cfg) = loaded {
         for r in &cfg.library.repo_remotes {
             if let Some(ref env_name) = r.auth_env {
@@ -292,7 +278,7 @@ pub(crate) fn cmd_library(args: LibraryArgs, json: bool) -> Result<()> {
             }
         }
     }
-    let redactor = build_catalog_redactor_with_extra(loaded.as_ref(), pg_env, None, &extra_envs);
+    let redactor = build_catalog_redactor_with_extra(loaded.as_ref(), &extra_envs);
     let res = run_library(args, loaded, json);
     res.map_err(|e| {
         anyhow!(
@@ -487,9 +473,6 @@ fn emit_status(json: bool, st: &mudroom_catalog::LibraryStatus, label: &str) -> 
 
 fn normalize_remote_uri(raw: &str) -> Result<(RepoBackendKind, String)> {
     let trimmed = raw.trim();
-    if is_postgres_uri(trimmed) {
-        return Ok((RepoBackendKind::PostgresHub, strip_uri_credentials(trimmed)));
-    }
     if trimmed.contains("://") {
         let kind = if trimmed.ends_with(".sqlite") || trimmed.ends_with(".db") {
             RepoBackendKind::SqliteReplica
@@ -540,11 +523,6 @@ fn cmd_mirror(
             auto_sync,
             priority,
         } => {
-            if is_postgres_uri(&uri) && uri_has_inline_password(&uri) && auth_env.is_none() {
-                bail!(
-                    "Postgres mirror URI contains an inline password; omit the password from the URI and pass --auth-env <ENV_VAR>"
-                );
-            }
             let (kind, redacted_uri) = normalize_remote_uri(&uri)?;
             let cat_id = match catalog_id {
                 Some(id) => id,
@@ -667,31 +645,6 @@ fn cmd_migrate(
         .map(|s| parse_rebind_pair(s))
         .collect::<Result<Vec<_>>>()?;
 
-    if let Some(ref pg_uri) = m.from_postgres {
-        let dst_sqlite = m
-            .target
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| resolve_library_path(cli_lib, Some(cfg)));
-        let cat_id = m.catalog_id.as_deref().unwrap_or("mudroom");
-        let rep = LibraryStore::import_from_postgres(&PostgresImportOptions {
-            target_sqlite: &dst_sqlite,
-            pg_uri,
-            catalog_id: cat_id,
-            pg_password_env: m.pg_password_env.as_deref(),
-            actor_id: cfg
-                .library
-                .actor_id
-                .as_deref()
-                .map(ActorId::parse)
-                .transpose()?,
-            bind_origin: m.bind_origin,
-            force: m.force,
-            dry_run: m.dry_run,
-        })?;
-        return emit_migrate_report(&rep, json);
-    }
-
     let src_path = resolve_library_path(cli_lib, Some(cfg));
     let lib = LibraryStore::open_existing(&src_path)?;
     let to = m.to.unwrap_or(if !rebind_prefixes.is_empty() {
@@ -707,17 +660,6 @@ fn cmd_migrate(
                 .as_deref()
                 .ok_or_else(|| anyhow!("--target <PATH> is required with --to sqlite"))?;
             MigrateTarget::Sqlite(PathBuf::from(p))
-        }
-        MigrateToArg::Postgres => {
-            let uri = m
-                .target
-                .as_deref()
-                .ok_or_else(|| anyhow!("--target <POSTGRES_URI> is required with --to postgres"))?;
-            MigrateTarget::Postgres {
-                uri: uri.to_owned(),
-                pg_password_env: m.pg_password_env.clone(),
-                bind_origin: m.bind_origin,
-            }
         }
         MigrateToArg::Checkout => {
             let p = m

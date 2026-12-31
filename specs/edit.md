@@ -2,7 +2,7 @@
 title: Mudroom Edit Engine, Bulk Batching, & Stock Visual Editor
 status: review
 summary: Query-driven bulk editing, bounded parallel proxy execution, atomic CRDT batch undo, human/agent CLI, editor matrix, and Stock Edit View.
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Mudroom Edit Engine, Bulk Batching, & Stock Visual Editor
@@ -80,7 +80,7 @@ Preserving the boundary in [`architecture.md`](architecture.md) §1 ensures `lib
 | **`compose_contact_sheet`** | Renders deterministic `4×4` / `5×4` grids (`Fit` or `1:1 FocusCrop`) with frame-index badges and ROI metadata. | Selects per-cluster reps or outlier frames, invokes `compose_contact_sheet`, and emits sheet paths in `BatchEditReport` for human/agent inspection. |
 | **`MetadataPolicy`** (`KeepAll`, `WebSafe`, `StripAllExceptColor`) + `libimg.dag@v1` | Pure byte/image scrubbing (`scrub_exif`, `scrub_xmp_preserving_gain_map`) and multi-branch `srcset` / UltraHDR / CMYK TIFF encoding. | Consumed by **`mud io export` / `mud io publish` / `mud io book`**, which composes catalog `.xmp` metadata, non-destructive `EditDelta` / `StyleProfile` recipes from `mud edit`, and delivery/book presets into `libimg.dag@v1` graphs. |
 
-**Hard Invariant:** `libimg` crates NEVER open SQLite/Postgres catalogs, parse `SEARCH_DSL`, create `Variant` records, manage `batch_id` undo stacks, or spawn shoot-wide job schedulers.
+**Hard Invariant:** `libimg` crates NEVER open SQLite Stores, parse `SEARCH_DSL`, create `Variant` records, manage `batch_id` undo stacks, or spawn shoot-wide job schedulers.
 
 ---
 
@@ -90,7 +90,7 @@ Preserving the boundary in [`architecture.md`](architecture.md) §1 ensures `lib
 
 Every bulk `mud edit` subcommand accepts a **target selector** evaluated deterministically before any edit runs:
 
-1. **Unified Search DSL (`"<SEARCH_DSL>"`):** Parsed via `mudroom_core::parse_query` (`crates/mudroom-core/src/search_dsl.rs`) and executed via SQLite `WAL + FTS5` / Postgres `typed_tags` pushdown (`specs/search-and-tags.md`), e.g.:
+1. **Unified Search DSL (`"<SEARCH_DSL>"`):** Parsed via `mudroom_core::parse_query` (`crates/mudroom-core/src/search_dsl.rs`) and executed via SQLite `WAL + FTS5` `typed_tags` pushdown (`specs/search-and-tags.md`), e.g.:
    - `mud edit apply "flag:pick rating:>=4 captured:2026-12-30T16:00:00Z..2026-12-30T18:00:00Z" --ev-rel +0.35`
    - `mud edit match-look "camera:EOS_R5 -tag:bw" --from a1b2c3d4`
 2. **Explicit Target Forms:**
@@ -230,7 +230,7 @@ pub struct BatchMeta {
 
 Bulk editing spans I/O (reading proxies, catalog queries, `.xmp` atomic writes) and CPU/GPU compute (`SmartRAW` proxy decode, `solve_look_profile`, `develop_raw_with_style`, `compose_contact_sheet`). Mudroom separates them strictly:
 
-1. **Async Control Plane (`tokio`):** Resolves `SEARCH_DSL` targets, streams `.xmp` / sidecar writes, updates SQLite/Postgres projections, and emits `--ndjson` progress events.
+1. **Async Control Plane (`tokio`):** Resolves `SEARCH_DSL` targets, streams `.xmp` / sidecar writes, updates SQLite Store projections, and emits `--ndjson` progress events.
 2. **Bounded Compute Pool (`rayon`):** Fixed worker count derived from `TransportConfig::threads` (`crates/mudroom-core/src/schema.rs:155`, capped by `ResourcePreset::{Quiet => 2, Balanced => min(cores, 16), Ludicrous => 16}` unless overridden by `--threads`), partitioning `max_ram_bytes` across active workers (`max_ram_bytes / threads` or a shared slab allocator) with each worker enforcing `libimg_core::ResourceBudget` (RAM ceiling, pixel-dimension caps, and bounded metadata limits).
 3. **`FgGuard` Foreground Yielding:**
    - All bulk compute reads cached **Tier-1 proxies (`512–2048 px`)** from `libimg-store` (`ImageStore` / `TileSource`) using `IdleSyncPolicy` + `FgGuard` (`libimg-store`), with transport/blob fetches queued at `libimg_io::SlabPriority::Bulk`.
@@ -251,7 +251,7 @@ Following [`architecture.md`](architecture.md) §2 Step 3's 4-tier workflow, Mud
    - Mudroom flags frames where `SolveResult.status` is `Clamped` or `Outlier`, OR `clipped_fraction > threshold`, shadow crush `% > threshold`, or `|estimated_tilt_deg| > threshold`.
    - Only flagged outliers are rendered into compact before/after contact strips (`384 px` cells) + `SolveResult` JSON (`OutlierReason` variants from `libimg_ops`: `degenerate_input`, `clamped_exposure`, `clamped_white_balance`, `clamped_tone`, `clamped_chroma`, `high_luminance_residual`, `high_chroma_residual`, `excessive_clipping`, `extreme_key`, `monochrome_mismatch`, `bimodal_mixed_lighting`, plus proposed Mudroom triage codes `horizon_tilt` and `shadow_clip`) and surfaced to `mud edit batch inspect --outliers-only` / UI **Agent Outliers** queue / agent visual-review loop.
 4. **Tier 4 — Non-Destructive Persist & `mud io` Delivery Handoff:**
-   - Approved batch edits commit atomically to CRDT `events/*.ndjson` + SQLite/Postgres cache + `.xmp` sidecars; final full-res rendering and publishing hand off cleanly to **`mud io export` / `mud io publish` / `mud io book`**.
+   - Approved batch edits commit atomically to CRDT op-files + SQLite Store index (`library.sqlite`) + `.xmp` sidecars; final full-res rendering and publishing hand off cleanly to **`mud io export` / `mud io publish` / `mud io book`**.
 
 ---
 
@@ -494,7 +494,7 @@ Every slider uses double-click-to-reset, numeric entry on click, and right-click
   - Wire `rayon`, `libimg-raw`, `libimg-ops`, `libimg-store`, and `libimg-agent` into `Cargo.toml` (keeping `mudroom-core` strictly zero-I/O and `wasm32`-clean).
   - Implement `EditPatch` resolution, `SEARCH_DSL` target selection, bounded `rayon`/`tokio` execution over Tier-1 proxies (`FgGuard`/`ResourceBudget`), scene/burst clustering, `compose_contact_sheet` output, and `mud edit {apply, sync, match-look, fit-style}` with `--dry-run`, `--diff`, `--explain`, `--json`/`--agent`, and `--ndjson` (handing off rendered `libimg.dag@v1` delivery to `mud io export` / `mud io publish` / `mud io book`).
 - **`[P1]` `EditDelta` CRDT `batch_id` Grouping, Atomic `undo-batch`, & Sidecar Projection:**
-  - Add optional `batch_id` on `CatalogEvent` + `CatalogOp::RecordBatchMeta`, conflict-aware compensating `mud edit undo --batch <id>` (`undo-batch`), `mud edit variant`, `mud edit batch {list, inspect, contact-sheet}`, and versioned `EditDelta.extra["mudroom.*_v1"]` XMP/SQLite/Postgres persistence.
+  - Add optional `batch_id` on `CatalogEvent` + `CatalogOp::RecordBatchMeta`, conflict-aware compensating `mud edit undo --batch <id>` (`undo-batch`), `mud edit variant`, `mud edit batch {list, inspect, contact-sheet}`, and versioned `EditDelta.extra["mudroom.*_v1"]` XMP/SQLite Store persistence.
 - **`[P2]` Stock Visual Editor in `mudroom-ui-core` / `mudroom-ui`:**
   - Wire `libimg-wgpu` tiled loupe rendering, `UiMode::Edit`, live Histogram/Waveform/Vectorscope scopes, Filmstrip 1-to-N selective Sync bar, the 5 collapsible inspector cards, Capture-One-style `Speed-Edit` hold-key+drag, `<720px` mobile knob drawer, and `wasm32` remote proxy parity.
 

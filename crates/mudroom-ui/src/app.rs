@@ -1396,15 +1396,13 @@ mod tests {
         app.state.catalog.catalog_id = Some("wedding-2026".to_owned());
         app.state.catalog.backend_label = Some("sqlite_fts5".to_owned());
         app.state.catalog.converter_open = true;
-        app.state.catalog.sync_hub_uri = "postgres://studio@db.local:5432/mudroom".to_owned();
-        app.state.catalog.pg_password_env = "MUDROOM_PG_PASSWORD".to_owned();
+        app.state.catalog.sync_hub_uri = "s3://studio-archive/mudroom-hub".to_owned();
         app.state.catalog.checkout_status = Some(CatalogCheckoutUiStatus {
             catalog_id: "wedding-2026".to_owned(),
             source_kind: "checkout".to_owned(),
             mode: CatalogCheckoutMode::Offline,
             actor_id: Some("mbp-field".to_owned()),
-            hub_uri: Some("postgres://studio@db.local:5432/mudroom".to_owned()),
-            pg_password_env: Some("MUDROOM_PG_PASSWORD".to_owned()),
+            hub_uri: Some("s3://studio-archive/mudroom-hub".to_owned()),
             pending_local_events: 3,
             total_events: 42,
             assets: 2,

@@ -489,35 +489,51 @@ fn cli_catalog_search_checkout_sync_and_secret_redaction() {
     assert_eq!(s2_json["pushed_events"], 0);
     assert_eq!(s2_json["pulled_events"], 0);
 
-    // 4. Secret hygiene: Postgres password in URI and --pg-password-env must NEVER leak in stderr/stdout
-    let fail_pg = Command::new(bin())
+    // 4. Secret hygiene: passwords in remote hub URIs must NEVER leak in stderr/stdout
+    let fail_hub = Command::new(bin())
         .args(["catalog", "checkout"])
-        .arg(tmp.path().join("pg-fail"))
+        .arg(tmp.path().join("hub-fail"))
         .args([
             "--hub",
-            "postgres://alice:CliUriSecret99@127.0.0.1:1/mudroom?sslmode=disable",
-            "--pg-password-env",
-            "MUDROOM_TEST_PG_PW",
+            "https://alice:CliUriSecret99@127.0.0.1:1/mudroom",
             "--json",
         ])
-        .env("MUDROOM_TEST_PG_PW", "CliEnvSecret888")
         .output()
         .unwrap();
-    assert!(!fail_pg.status.success());
+    assert!(!fail_hub.status.success());
     let combined = format!(
         "{}{}",
-        String::from_utf8_lossy(&fail_pg.stdout),
-        String::from_utf8_lossy(&fail_pg.stderr)
+        String::from_utf8_lossy(&fail_hub.stdout),
+        String::from_utf8_lossy(&fail_hub.stderr)
     );
     assert!(
         !combined.contains("CliUriSecret99"),
         "URI secret leaked in CLI output: {combined}"
     );
-    assert!(
-        !combined.contains("CliEnvSecret888"),
-        "env secret leaked in CLI output: {combined}"
+    let fail_query_hub = Command::new(bin())
+        .args(["catalog", "checkout"])
+        .arg(tmp.path().join("hub-query-fail"))
+        .args([
+            "--hub",
+            "https://alice@bad host/mudroom?password=CliQuerySecret99",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_query_hub.status.success());
+    let query_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&fail_query_hub.stdout),
+        String::from_utf8_lossy(&fail_query_hub.stderr)
     );
-    assert!(combined.contains("[REDACTED]"));
+    assert!(
+        !query_combined.contains("CliQuerySecret99"),
+        "query secret leaked in CLI output: {query_combined}"
+    );
+    assert!(
+        query_combined.contains("[REDACTED]"),
+        "expected [REDACTED] in CLI output: {query_combined}"
+    );
 
     // 5. P1.6: Hierarchical pipe-delimited tag search on --hub file://...
     let hub_tag_search = Command::new(bin())

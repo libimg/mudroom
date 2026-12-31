@@ -1,8 +1,8 @@
 ---
 title: Mudroom I/O View, Locations, Offline Index, Multi-Repo Sync, Watchers, & Culling
 status: review
-summary: I/O View state, Locations CRUD, offline path/file index, Git-model multi-repo CRDT sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component.
-updated: 2026-12-30
+summary: I/O View state, Locations CRUD, offline path/file index, multi-repo CRDT op-file sync and read-through cache, Watcher CRUD, Ingest Composer, Photo-Mechanic-speed Culling, and shared Loupe/Detail component.
+updated: 2026-12-31
 ---
 
 # Mudroom `I/O` View, Locations, Offline Index, Multi-Repo Sync, Watchers, & Culling
@@ -16,7 +16,7 @@ updated: 2026-12-30
   - `crates/mudroom-io/src/endpoint.rs` (`SourceEndpoint`, `DestEndpoint`, `StagedSink`, `ListingResult`)
   - `crates/mudroom-io/src/watcher.rs` (`Watcher`, `WatcherHandle`, `WatchConfig`, `QuiescenceGate`)
   - `crates/mudroom-io/src/journal.rs` (`SeenStore`) & `crates/mudroom-io/src/engine.rs` (`TransportEngine`, `TransferRequest`, `BatchTransferRequest`)
-  - `crates/mudroom-catalog/src/model.rs` (`LocationKey`, `LocationBinding`, `ActorId`), `crates/mudroom-catalog/src/crdt.rs` (`HlcTimestamp`, `HlcClock`, `CatalogOp`, `CatalogEvent`, `CatalogState`), `crates/mudroom-catalog/src/store.rs` (`CatalogCheckout`, `SqliteCatalogStore`), `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`, `TransportCatalogStore`, `sync`, `sync_with_events`)
+  - `crates/mudroom-catalog/src/model.rs` (`LocationKey`, `LocationBinding`, `ActorId`), `crates/mudroom-catalog/src/crdt.rs` (`HlcTimestamp`, `HlcClock`, `CatalogOp`, `CatalogEvent`, `CatalogState`), `crates/mudroom-catalog/src/store.rs` (`SqliteCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, `sync`, `sync_with_events`)
   - `crates/mudroom-ui-core/src/state.rs` (`UiState`, `RouteBuilderState`), `crates/mudroom-ui-core/src/plan.rs` (`PlanPreview`), `crates/mudroom-ui-core/src/backend.rs` (`TransportUiBackend`, `TransferSnapshot`, `PoolTelemetry`), `crates/mudroom-ui-core/src/layout.rs` (`UiMode`)
   - `crates/mudroom-cli/src/io.rs` (`mud io`) & `crates/mudroom-cli/src/catalog.rs` (`mud catalog`)
 
@@ -24,7 +24,7 @@ updated: 2026-12-30
 
 ## 1. Purpose, Core Invariants & Grounded Baseline
 
-Photographers work across **multiple machines** (field laptop, studio workstation, tablet/phone PWA) and **intermittent storage** (SD/CFexpress cards, USB SSDs, home NAS, cloud buckets, Postgres hubs). The **`I/O` View** (`UiMode::Io`, superseding the legacy `Transport` label) is Mudroom's unified workspace for managing where files live (`Locations` CRUD), where library state is stored and synced (`Repos & Sync`), what automated watchers are active (`Watchers` CRUD), **queued human filter/cull requests (`I/O -> Cull`)**, and **many-to-many (`M -> N`) deduplicated ingest** (`Queue -> Human Filter -> Path Transformations -> [todo.md: Image Transforms] -> M -> N Commit`).
+Photographers work across **multiple machines** (field laptop, studio workstation, tablet/phone PWA) and **intermittent storage** (SD/CFexpress cards, USB SSDs, home NAS, cloud buckets, HTTP remotes). The **`I/O` View** (`UiMode::Io`, superseding the legacy `Transport` label) is Mudroom's unified workspace for managing where files live (`Locations` CRUD), where Store state is persisted and synced (`Store & Sync`), what automated watchers are active (`Watchers` CRUD), **queued human filter/cull requests (`I/O -> Cull`)**, and **many-to-many (`M -> N`) deduplicated ingest** (`Queue -> Human Filter -> Path Transformations -> [todo.md: Image Transforms] -> M -> N Commit`).
 
 Four foundational invariants govern this design:
 
@@ -38,7 +38,7 @@ Four foundational invariants govern this design:
    - **All known `Location`s for each file** (every physical replica, mirror, or read-through cache entry for a file, its per-location reachability, and local cache residency tier).
 3. **Read-Through Media Cache + Centralized / Mirrored Library State (Git Model):**
    - Media bytes follow a **local read-through cache + centralized/mirrored canonical store** pattern: UI/Edit/Cull workflows read from fast local cache (`EmbeddedPreview`, `SmartProxy`, or cached `FullOriginal`), transparently fetching missing bytes on demand from the highest-priority `Online` `Location` holding that file, and queueing/spooling writes durably when centralized destinations are offline.
-   - Library metadata (`CatalogState`, including `.xmp` edits, ratings/flags, tags, `LocationBinding`s, and external imports such as Lightroom `.lrcat` updates) uses a **Git-model multi-repo CRDT sync**: every machine operates on a local `CatalogCheckout` and syncs (`fetch` + commutative HLC/CRDT merge + `push`) across **1 or more named Library Repositories** (`PostgresCatalogStore` hubs, `TransportCatalogStore` cloud/NAS bundles, and mirrors) whenever reachable.
+   - Store metadata (`CatalogState`, including `.xmp` edits, ratings/flags, tags, synced `LocationDef`/`ReplicaState` multi-path ledger, causal atomic `EditRecipe`s, `WorkspaceDoc` views, and external imports such as Lightroom `.lrcat` updates) uses a **distributed CRDT op-file sync** (`mud store`): every machine operates on a local SQLite Store (`library.sqlite` rebuildable `O(Δ)` index + `local.sqlite` machine-local I/O state) and syncs (`pull` + commutative HLC/CRDT merge + `push`) immutable gzipped NDJSON op-files (`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` + 256-shard `ckpt/` + `globals.ndjson.gz`) across **1 or more named Store remotes** over all 11 `mudroom-io` backends whenever reachable.
 4. **Zero-Secret Persistence & Deferred Image/Agentic Pipelines:**
    - Credentials never touch disk in `.mudroom.toml`, location registries, repo manifests, SQLite caches, or UI state (`redact_uri_credentials` / env-var bindings / OS Keychain only).
    - Both **Agentic Culling filter providers** (automated agent filter requests on ingest/watcher queues) and **arbitrary image transforms / pipeline hooks** (`libimg` / `mudroom-edit` / external filter DAG hooks) are **explicitly deferred** to [`../todo.md`](../todo.md); no stub pipeline code or dead config fields are added in this phase.
@@ -49,7 +49,7 @@ Four foundational invariants govern this design:
 | :--- | :--- | :--- |
 | Endpoint schemes (`file`, `http(s)`, `smb`, `sftp`, `s3`, `gs`, `az`, `gdrive`, `dropbox`, `box`, `onedrive`) & `SourceEndpoint::probe()` | **Implemented** in `mudroom-core` & `mudroom-io` | R2 and S3-compatible stores run over `s3://` with `CloudConfig.s3.endpoint`; NFS runs via OS mount `file://` (optional native `nfs://` adapter planned). Gap: no persisted named `Location` registry or offline inventory index in `IoViewState`. |
 | Streaming `1 -> N` copy/move, `PathTransform`, `SeenStore` WAL, & `QuiescenceGate` watcher | **Implemented** in `mudroom-io` & `mudroom-cli` | `mud io {plan, copy, move, watch, status}` and `RouteBuilderState` / `PlanPreview` currently take **1 source -> `N` destinations** (`TransferRequest`). **Target gap:** upgrade to persisted Watcher CRUD rules, queued **human filter requests** before path transforms, and **Many-to-Many (`M -> N`)** ingest with `blake3`/fingerprint deduplication. |
-| HLC/CRDT `CatalogCheckout`, `SqliteCatalogStore`, `PostgresCatalogStore`, `TransportCatalogStore`, & `sync_with_events` | **Implemented** in `mudroom-catalog` | Bidirectional CRDT sync works for one `--hub` at a time via CLI/UI button. Gap: no multi-repo remote registry (`origin` + `mirrors`), ahead/behind status, opportunistic auto-sync loop, or UI `Repos & Sync` panel. |
+| HLC/CRDT `SqliteCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, & `sync_with_events` | **Implemented** in `mudroom-catalog` (transitioning to `mud store` op-files in Slice 2) | Bidirectional CRDT sync works over `mudroom-io` remotes and SQLite files via CLI/UI; `PostgresCatalogStore` was removed in Slice 1. Slice 2 replaces `O(N)` `CatalogCheckout`/`TransportCatalogStore` with `O(Δ)` `library.sqlite` + `local.sqlite` + `ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` + 256-shard `ckpt/`. |
 | `LocationKey` & `LocationBinding` per `AssetId` | **Implemented** in `mudroom-catalog` | `CatalogState` tracks per-asset `LocationBinding`s (`(asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3)`). Gap: needs pre-hash uningested path indexing (`IndexedFileRecord`) and unified per-file replica + cache-residency projection in `IoViewState`. |
 | `I/O` View (`UiMode::Io`), `Locations`, `Watchers`, `Ingest`, `Cull`, `Repos & Sync`, & read-through media cache | **Proposed** (`[P0]`–`[P2]`) | Replaces legacy `UiMode::Transport` with a 5-subtab `I/O` workspace wired identically across native desktop, mobile, and `wasm32` PWA (`RemoteHttpBackend`), including Photo-Mechanic-speed culling and the shared `LoupeDetailView` / `CompareView` component. |
 
@@ -152,53 +152,53 @@ Mudroom separates **Library Metadata State** (the unified persistent state holdi
 ```text
   Machine A (Field Laptop)                     Machine B (Studio Workstation)
   ┌───────────────────────────┐                ┌───────────────────────────┐
-  │ Local CatalogCheckout     │                │ Local CatalogCheckout     │
-  │  • events/<actorA>.ndjson │                │  • events/<actorB>.ndjson │
-  │  • snapshot.mudroom.cat   │                │  • snapshot.mudroom.cat   │
-  │  • cache.sqlite (FTS5)    │                │  • cache.sqlite (FTS5)    │
-  │  • repos[] remotes        │                │  • repos[] remotes        │
+  │ Local Store (Machine A)   │                │ Local Store (Machine B)   │
+  │  • library.sqlite (O(Δ))  │                │  • library.sqlite (O(Δ))  │
+  │  • local.sqlite (I/O)     │                │  • local.sqlite (I/O)     │
+  │  • ops/<actorA>/*.ndjson.gz│               │  • ops/<actorB>/*.ndjson.gz│
+  │  • remotes[]              │                │  • remotes[]              │
   └──────┬─────────────┬──────┘                └──────┬─────────────┬──────┘
          │             │                              │             │
          │ auto-sync   │ auto-sync (on reachability)  │ auto-sync   │
          ▼             ▼                              ▼             ▼
   ┌──────────────┐    ┌────────────────────────┐     ┌───────────────────┐
-  │ origin (Hub) │    │ mirror-nas (Bundle)    │◄───►│ mirror-s3 (Cloud) │
-  │ PostgresStore│    │ TransportCatalogStore  │sync │ TransportCatalog  │
-  │ (Central DB) │    │ smb://nas/mudroom-lib  │     │ s3://lib-mirror   │
+  │ origin (NAS) │    │ mirror-usb (Bundle)    │◄───►│ mirror-s3 (Cloud) │
+  │ ops/ + ckpt/ │    │ ops/ + ckpt/           │sync │ ops/ + ckpt/      │
+  │ smb://nas/st │    │ file:///Volumes/Shuttle│     │ s3://store-mirror │
   └──────────────┘    └────────────────────────┘     └───────────────────┘
 ```
 
-Each machine maintains a `CatalogCheckout` (`.mudroom/catalog/`) configured with **1 or more named `RepoRemote`s** (the Git remote model):
+Each machine maintains a local Store configured with **1 or more named `RepoRemote`s** (`mud store remote`):
 
 ```rust
 pub struct RepoRemote {
     pub name: String,                  // e.g. "origin", "nas-mirror", "cloud-mirror"
-    pub catalog_id: String,            // Must match CatalogCheckoutManifest.catalog_id
-    pub kind: RepoBackendKind,         // PostgresHub | TransportBundle
+    pub catalog_id: String,            // Must match Store catalog_id
+    pub kind: RepoBackendKind,         // TransportBundle | SqliteReplica
     pub redacted_uri: String,          // Credentials scrubbed; password/token via env or Keychain
-    pub auth_env: Option<String>,      // e.g. "MUDROOM_PG_PASSWORD"
+    pub auth_env: Option<String>,      // e.g. "MUDROOM_REMOTE_TOKEN"
     pub role: RepoRole,                // PrimaryHub | ReadWriteMirror | ReadOnlyMirror
-    pub auto_sync: bool,               // Opportunistic fetch+merge+push when reachable
+    pub auto_sync: bool,               // Opportunistic pull+merge+push when reachable
     pub priority: u16,                 // Sync preference order when multiple remotes are online
 }
 ```
 
-- **`PrimaryHub` (`PostgresCatalogStore` or primary `TransportCatalogStore`):** Centralized team/multi-machine hub.
-- **`ReadWriteMirror` (`TransportCatalogStore` on `smb://`, `sftp://`, `s3://`, `gs://`, `file://` USB shuttle):** Full `.mudroom/catalog/` CRDT mirror (`events/<actor>.ndjson` + `snapshot.mudroom.cat.json`) that can accept pushes when the primary hub is down or unreachable, and later reconcile back into `origin`.
+- **`PrimaryHub` (primary `mudroom-io` Store remote):** Shared studio or primary NAS/cloud remote (`ops/` + `ckpt/`).
+- **`ReadWriteMirror` (`mudroom-io` on `smb://`, `sftp://`, `s3://`, `gs://`, `file://` USB shuttle):** Full `ops/` + `ckpt/` CRDT mirror (`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` + 256-shard `ckpt/` + `globals.ndjson.gz`) that accepts pushes when another remote is unreachable and reconciles via immutable op-files (relaying uncompacted peer `ops/` files verbatim with `CollisionPolicy::SkipIfSameHash`).
 - **`ReadOnlyMirror`:** Pull-only replica for field/mobile devices or backup verification.
-- **Per-Remote Watermarks:** `CatalogCheckoutManifest` extends `last_synced_watermarks` to `remote_watermarks: BTreeMap<RepoName, BTreeMap<ActorId, HlcTimestamp>>` (preserving backward compatibility with single-hub manifests). Each remote independently tracks **Ahead** (local events newer than that remote's watermark), **Behind** (remote events newer than local `actor_watermarks`), **Last Synced At**, and **Sync Health** (`Synced | Ahead | Behind | Diverged | Offline | AuthNeeded | Error`).
+- **Per-Remote Watermarks & Contiguous Sequences:** Each remote tracks per-actor contiguous sequence numbers (`seq`), ahead/behind lag, **Last Synced At**, and **Sync Health** (`Synced | Ahead | Behind | Diverged | Offline | AuthNeeded | Error`).
 
-### 4.2 Git-Model Sync Protocol & CRDT Convergence (Zero Split-Brain)
+### 4.2 Append-Only Op-File Sync Protocol & CRDT Convergence (Zero Split-Brain)
 
-Syncing with any reachable `RepoRemote` executes a deterministic, idempotent 4-step pipeline over `sync_with_events` (with a lightweight watermark-only `actor_watermarks` probe planned in `[P1]` so `Behind` badge polling avoids full `load_state()` reads):
+Syncing with any reachable `RepoRemote` executes a deterministic, idempotent 4-step pipeline over `mudroom-io` (`open_staged` + `list` + `remove`):
 
-1. **`fetch`:** Query the remote's `actor_watermarks` and pull only remote `CatalogEvent`s newer than local `actor_watermarks`.
-2. **Commutative CRDT `merge`:** Apply pulled events into local `CatalogState`. Because every `CatalogOp` is governed by `HlcTimestamp(wall_ms, logical, actor_id)` (LWW per field/tag/variant/location register, per-item LWW register with `None` tombstone for `CollectionCrdt`, and monotonic actor shards `events/<actor>.ndjson`), merges are **associative, commutative, and idempotent**:
+1. **`pull`:** Call `SourceEndpoint::list(if_none_match)`. On fresh clone (or if remote GC pruned older `ops/` files), download the newest complete `ckpt/<actor>/<ts_ms>/manifest.json` + `globals.ndjson.gz` + `shard_00..ff.ndjson.gz`, verify `blake3`, and state-merge into `library.sqlite`. Then fetch unseen `ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` with `seq > local_contiguous_seq[actor]`, verify `blake3`, decompress, and apply incrementally (`O(Δ)` UPSERTs) into `library.sqlite`.
+2. **Commutative CRDT `merge`:** Apply pulled events into `CatalogState` / `library.sqlite`. Because every `CatalogOp` is governed by `HlcTimestamp(wall_ms, logical, actor_id)` (LWW per field/tag/location register, per-item LWW register with `None` tombstone for `CollectionCrdt`, and causal `base_revs` multi-value registers for `EditRecipe`), merges are **associative, commutative, and idempotent**:
    - Syncing `Machine A <-> mirror-nas`, then `mirror-nas <-> origin`, then `Machine B <-> origin` produces the **bit-for-bit identical materialized `CatalogState`** regardless of sync order or temporary partitions.
    - **External catalog updates (e.g., Lightroom `.lrcat`):** When a user runs an import/update from `.lrcat` (or Capture One / darktable / digiKam / Photo Mechanic / Apple Photos via `specs/adapters.md`) on Machine A, the adapter emits deterministic HLC `CatalogEvent`s **only for newly added or changed fields** (skipping untouched fields so re-importing an unchanged `.lrcat` never bumps HLC timestamps or clobbers Machine B's concurrent edits on the same field). Those events replicate cleanly through `origin` and mirrors to Machine B without overwriting concurrent edits on unrelated photos or fields on Machine B.
-   - **`.xmp` file conflict handling:** If an `.xmp` sidecar on disk was mutated externally while offline (detected via `LocationBinding.sidecar_blake3`), the 3-way sidecar check surfaces `RegionState::ConflictReview` rather than silently clobbering either copy.
-3. **`push` (unless `ReadOnlyMirror`):** Push local events newer than the remote's `actor_watermarks` via `remote.append_events(&to_push)` (atomic SQL transaction on Postgres; atomic per-actor `events/<actor>.ndjson` staged commit + snapshot update on `TransportCatalogStore`).
-4. **Commit Watermarks & Rebuild Query Cache:** Advance `remote_watermarks[remote.name]` **only after confirmed remote commit**, then refresh `cache.sqlite` (`SqliteCatalogStore`) asynchronously. If a network drop occurs mid-push, `events/<actor>.ndjson` retains all unconfirmed events and the next retry is 100% idempotent (duplicate `(actor_id, wall_ms, logical)` with identical payload is a no-op; mismatched payload returns `CatalogError::Conflict`).
+   - **`.xmp` file conflict handling:** If an `.xmp` sidecar on disk was mutated externally while offline (detected via `sidecar_blake3`), the 3-way sidecar check surfaces `RegionState::ConflictReview` rather than silently clobbering either copy.
+3. **`push` (unless `ReadOnlyMirror`):** Compress unflushed local events into `ops/<actor_id>/<seq:012>-<blake3_32>.ndjson.gz`, scan `list()` for same-`(actor_id, seq)` hash mismatches (failing closed and minting a fresh `actor_id` + re-stamping unpushed ops on collision), upload via `DestEndpoint::open_staged` (`CollisionPolicy::Fail` / `SkipIfSameHash`), and advance local `seq` + prune flushed `catalog_events` after checkpointing.
+4. **Commit Watermarks & Incremental Index Update:** Each local mutation commits atomically to `library.sqlite` (`O(Δ)` touched-row UPSERT + `catalog_events` outbox) inside a single SQLite WAL transaction, and remote `pull`/`push` updates `library.sqlite` incrementally without `O(N)` full-table wipes. Periodic `gc` writes `ckpt/<actor>/<ts_ms>/` (`globals.ndjson.gz` + 256 asset shards + `manifest.json` written LAST with `covered_seq` and `covered_watermarks`) and removes superseded `ops/` files after a grace window via `SourceEndpoint::remove`.
 
 ### 4.3 Opportunistic Auto-Sync Coordinator
 

@@ -817,30 +817,13 @@ impl UiState {
                     .and_then(|s| s.hub_uri.as_deref())
                     .map(str::trim)
                     .unwrap_or("");
-                let prev_env = self
-                    .catalog
-                    .checkout_status
-                    .as_ref()
-                    .and_then(|s| s.pg_password_env.as_deref())
-                    .map(str::trim)
-                    .unwrap_or("");
                 let sync_hub_cur = self.catalog.sync_hub_uri.trim();
-                let env_cur = self.catalog.pg_password_env.trim();
                 if let Some(st) = &checkout_status {
                     if sync_hub_cur.is_empty() || sync_hub_cur == prev_hub {
                         self.catalog.sync_hub_uri = st.hub_uri.clone().unwrap_or_default();
                     }
-                    if env_cur.is_empty() || env_cur == prev_env {
-                        self.catalog.pg_password_env =
-                            st.pg_password_env.clone().unwrap_or_default();
-                    }
-                } else {
-                    if sync_hub_cur == prev_hub {
-                        self.catalog.sync_hub_uri.clear();
-                    }
-                    if env_cur == prev_env {
-                        self.catalog.pg_password_env.clear();
-                    }
+                } else if sync_hub_cur == prev_hub {
+                    self.catalog.sync_hub_uri.clear();
                 }
                 self.catalog.checkout_status = checkout_status;
                 self.catalog.facets = facets;

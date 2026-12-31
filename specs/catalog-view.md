@@ -2,7 +2,7 @@
 title: Mudroom Catalog View, Shared ContactSheetGrid, Tag Hierarchy CRUD/DnD, Instant Collections, & Publish
 status: review
 summary: Catalog View state, shared GPU-virtualized ContactSheetGrid, Tag Hierarchy Explorer CRUD and drag-and-drop matrix, instant search_dsl and Smart Collections, People/LinkSuggestion triage, and Publish from Catalog View.
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Mudroom `Catalog` View, Shared `ContactSheetGrid`, Tag Hierarchy CRUD/DnD, Instant Collections, & Publish
@@ -15,7 +15,7 @@ updated: 2026-12-30
   - `crates/mudroom-catalog/src/model.rs` (`TagPath`, `TagKey`, `TagKind`, `TagValue`, `TagProvenance`, `RejectReason`, `Collection`, `CollectionId`, `CollectionKind`, `CollectionRole`, `SmartPredicate`, `VariantRef`)
   - `crates/mudroom-catalog/src/crdt.rs` (`CatalogState`, `AssetCrdt`, `CollectionCrdt`, `TypedTagCrdt`, `CatalogOp`, `CatalogEvent`, `HlcTimestamp`)
   - `crates/mudroom-catalog/src/apple_photos.rs` (`ApplePhotosAdapter`, `ApplePhotosManifest`, `ApplePhotosManifestAlbum`, `ApplePhotosManifestAsset`)
-  - `crates/mudroom-catalog/src/store.rs` (`CatalogCheckout`, `SqliteCatalogStore`, `CatalogSearchQuery`) & `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`)
+  - `crates/mudroom-catalog/src/store.rs` (`SqliteCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, `CatalogSearchQuery`)
   - `crates/mudroom-ui-core/src/catalog.rs` (`CatalogUiState`, `CatalogAssetRow`, `CatalogFacets`, `CatalogFacetEntry`, `CatalogCheckoutUiStatus`)
   - `crates/mudroom-ui/src/catalog_panel.rs`, `crates/mudroom-ui/src/app.rs`, `crates/mudroom-ui/src/theme.rs`
   - `crates/mudroom-cli/src/catalog.rs` (`mud catalog`), `crates/mudroom-cli/src/io.rs` (`mud io`), & `crates/mudroom-cli/src/ui.rs` (`/api/catalog/*`)
@@ -246,7 +246,7 @@ The Catalog header embeds a single unified Search DSL bar backed at `0 ms` by `m
 - **Zero-latency validation & chips:** Every keystroke parses into `ParsedQuery` (`SmartPredicate` AST) in-memory (`wasm32`-clean). Syntax errors highlight the exact `TextSpan` with `SearchParseError::format_with_input` hint without clearing the last valid result set (LKG stability).
 - **Composable visual filter pills:** Clicking a Tag node, Location facet, Rating/Flag/Color toggle, or Collection renders removable filter chips synced bidirectionally with the DSL bar (e.g., `tag:Place|Japan|* rating:>=4 flag:pick -person:cluster:*`).
 - **Scoped autocomplete:** Typing `tag:`, `person:`, `exif.`, `cull.`, `ingest.`, `loc:`, `col:`, `captured:`, `near:`, `source:` (`@human` / `@auto` / `@rejected`) completes live against `CatalogState` facets and `TagSchemaProvider` keys ([`search-and-tags.md`](search-and-tags.md) §5).
-- **Exact Evaluator Parity:** Local/Postgres queries use SQL pushdown (`typed_tags`, `catalog_fts`, `tags`, `locations`); in-memory filtering and `CollectionKind::Smart` evaluation use `SmartPredicate::matches_in` so live search results and saved Smart Collections always match 100%.
+- **Exact Evaluator Parity:** Local Store queries use SQLite SQL pushdown (`typed_tags`, `catalog_fts`, `tags`, `locations`); in-memory filtering and `CollectionKind::Smart` evaluation use `SmartPredicate::matches_in` so live search results and saved Smart Collections always match 100%.
 
 ### 6.2 1-Click "Create Collection from Filter / Search" (`CollectionKind::Smart`)
 

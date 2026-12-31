@@ -23,15 +23,14 @@ use mudroom_catalog::{
     ActorId, Asset, CatalogCheckout, CatalogCheckoutStatus, CatalogFormat, CatalogPredicateQuery,
     CatalogSearchHit, CatalogState, CatalogStore, CheckoutMode, CollectionKind, ColorLabel,
     ConversionDirection, ConversionReport, EditDelta, ExportOptions, FidelityTier, Flag,
-    ImportOptions, LibraryStore, PostgresCatalogStore, PostgresHubConfig, Rating, SearchSort,
-    SmartPredicate, SqliteCatalogStore, TagPath, TransportCatalogStore, VariantId,
-    convert_catalog as run_convert_catalog, import_with_format, redact_uri_credentials,
-    sync_with_events,
+    ImportOptions, LibraryStore, Rating, SearchSort, SmartPredicate, SqliteCatalogStore, TagPath,
+    TransportCatalogStore, VariantId, convert_catalog as run_convert_catalog, import_with_format,
+    redact_uri_credentials, sync_with_events,
 };
 use mudroom_core::{
     AssetId, CloudConfig, CollisionPolicy, EndpointScheme, EndpointUri, EntryMeta, NasConfig,
     PathTransform, PlannedTransfer, RelPath, Result as MudroomResult, TransferError, TransferPlan,
-    TransferStatus, parse_query, validate_env_name,
+    TransferStatus, parse_query,
 };
 use mudroom_io::{
     BatchTransferRequest, CommitOutcome, DestEndpoint, FileEndpoint, HttpConfig, ListingResult,
@@ -455,14 +454,6 @@ impl TransportUiBackend for LocalBackend {
     }
 
     fn load_catalog(&mut self, req: CatalogOpenRequest) -> Result<u64, String> {
-        if let Some(env_name) = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| e.to_string())?;
-        }
         self.next_id += 1;
         let job_id = self.next_id;
         let tx = self.tx.clone();
@@ -491,14 +482,6 @@ impl TransportUiBackend for LocalBackend {
     }
 
     fn search_catalog(&mut self, req: CatalogSearchRequest) -> Result<u64, String> {
-        if let Some(env_name) = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| e.to_string())?;
-        }
         self.next_id += 1;
         let job_id = self.next_id;
         let tx = self.tx.clone();
@@ -550,14 +533,6 @@ impl TransportUiBackend for LocalBackend {
     }
 
     fn sync_catalog(&mut self, req: CatalogSyncRequest) -> Result<u64, String> {
-        if let Some(env_name) = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| e.to_string())?;
-        }
         self.next_id += 1;
         let job_id = self.next_id;
         let tx = self.tx.clone();
@@ -2010,17 +1985,13 @@ fn to_ui_checkout_mode(mode: CheckoutMode) -> CatalogCheckoutMode {
     }
 }
 
-fn checkout_status_to_ui(
-    st: &CatalogCheckoutStatus,
-    pg_password_env: Option<&str>,
-) -> CatalogCheckoutUiStatus {
+fn checkout_status_to_ui(st: &CatalogCheckoutStatus) -> CatalogCheckoutUiStatus {
     CatalogCheckoutUiStatus {
         catalog_id: st.catalog_id.clone(),
         source_kind: "checkout".to_owned(),
         mode: to_ui_checkout_mode(st.mode),
         actor_id: Some(st.actor_id.to_string()),
         hub_uri: st.hub_uri.as_deref().map(scrub_uri_query_secrets),
-        pg_password_env: pg_password_env.map(ToOwned::to_owned),
         pending_local_events: st.pending_local_events,
         total_events: st.total_events,
         assets: st.assets,
@@ -2329,41 +2300,18 @@ fn build_facets_from_state(state: &CatalogState) -> CatalogFacets {
     }
 }
 
-fn is_postgres_uri(uri: &str) -> bool {
-    let low = uri.trim().to_ascii_lowercase();
-    low.starts_with("postgres://") || low.starts_with("postgresql://")
-}
-
 fn open_remote_hub(
     uri: &str,
     catalog_id: &str,
-    pg_password_env: Option<&str>,
     cloud: &CloudConfig,
     nas: &NasConfig,
-    readonly: bool,
 ) -> Result<(Box<dyn CatalogStore>, String), String> {
-    let clean_pg_env = pg_password_env.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(env_name) = clean_pg_env {
-        validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-    }
     let redacted = scrub_uri_query_secrets(uri);
-    if is_postgres_uri(uri) {
-        let pg_cfg = PostgresHubConfig::parse(uri, catalog_id, clean_pg_env)
+    let ep = EndpointUri::parse(uri).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
+    let store =
+        TransportCatalogStore::open_with(&ep, catalog_id, &HttpConfig::default(), cloud, nas)
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let store = if readonly {
-            PostgresCatalogStore::connect_readonly(pg_cfg)
-        } else {
-            PostgresCatalogStore::connect(pg_cfg)
-        }
-        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        Ok((Box::new(store), redacted))
-    } else {
-        let ep = EndpointUri::parse(uri).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let store =
-            TransportCatalogStore::open_with(&ep, catalog_id, &HttpConfig::default(), cloud, nas)
-                .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        Ok((Box::new(store), redacted))
-    }
+    Ok((Box::new(store), redacted))
 }
 
 const MAX_DIAGNOSTICS_PER_CONVERSION: usize = 200;
@@ -2494,14 +2442,6 @@ impl CatalogEngineHandle {
         ),
         String,
     > {
-        if let Some(env_name) = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        }
         let raw_path = req.catalog_path.trim();
         let hub_opt = req
             .hub_uri
@@ -2514,16 +2454,6 @@ impl CatalogEngineHandle {
             if path.is_dir() && path.join(mudroom_catalog::CATALOG_MANIFEST_NAME).is_file() {
                 let checkout = CatalogCheckout::open(path, None)
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                if let Some(env_name) = checkout
-                    .manifest()
-                    .pg_password_env
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    validate_env_name(env_name)
-                        .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                }
                 let store = if req.rebuild_cache {
                     checkout.rebuild_cache()
                 } else {
@@ -2536,15 +2466,7 @@ impl CatalogEngineHandle {
                 let st = checkout
                     .status()
                     .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-                let ui_st = checkout_status_to_ui(
-                    &st,
-                    checkout
-                        .manifest()
-                        .pg_password_env
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
-                );
+                let ui_st = checkout_status_to_ui(&st);
                 (state, store, "sqlite_fts5".to_owned(), Some(ui_st))
             } else if is_mudroom_library_sqlite(path) {
                 let lib = LibraryStore::open_existing(path)
@@ -2592,14 +2514,7 @@ impl CatalogEngineHandle {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("mudroom");
-            let (remote, _) = open_remote_hub(
-                hub_uri,
-                hub_catalog_id,
-                req.pg_password_env.as_deref(),
-                &self.cloud,
-                &self.nas,
-                true,
-            )?;
+            let (remote, _) = open_remote_hub(hub_uri, hub_catalog_id, &self.cloud, &self.nas)?;
             let state = remote
                 .load_state()
                 .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
@@ -2608,12 +2523,7 @@ impl CatalogEngineHandle {
             store
                 .rebuild_from_state(&state)
                 .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-            let backend_name = if is_postgres_uri(hub_uri) {
-                "postgres (sqlite_fts5)"
-            } else {
-                "io (sqlite_fts5)"
-            };
-            (state, store, backend_name.to_owned(), None)
+            (state, store, "io (sqlite_fts5)".to_owned(), None)
         } else {
             return Err("specify a catalog path or hub URI".to_owned());
         };
@@ -2654,14 +2564,6 @@ impl CatalogEngineHandle {
     }
 
     pub fn facets(&self, req: &CatalogOpenRequest) -> Result<CatalogFacets, String> {
-        if let Some(env_name) = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        }
         let key = cache_key_for(
             &req.catalog_path,
             req.hub_uri.as_deref(),
@@ -2680,14 +2582,6 @@ impl CatalogEngineHandle {
     }
 
     pub fn search(&self, req: &CatalogSearchRequest) -> Result<CatalogSearchResponse, String> {
-        if let Some(env_name) = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        }
         let started = Instant::now();
         let raw_path = req.catalog_path.trim();
         let hub_opt = req
@@ -2754,7 +2648,6 @@ impl CatalogEngineHandle {
                     catalog_path: raw_path.to_owned(),
                     hub_uri: hub_opt.map(ToOwned::to_owned),
                     catalog_id: req.catalog_id.clone(),
-                    pg_password_env: req.pg_password_env.clone(),
                     ignore_locks: req.ignore_locks,
                     rebuild_cache: false,
                 })?
@@ -2918,30 +2811,12 @@ impl CatalogEngineHandle {
     }
 
     pub fn sync(&self, req: &CatalogSyncRequest) -> Result<CatalogSyncResponse, String> {
-        if let Some(env_name) = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        }
         let raw_path = req.catalog_path.trim();
         if raw_path.is_empty() {
             return Err("checkout directory path is required to sync".to_owned());
         }
         let mut checkout = CatalogCheckout::open(raw_path, None)
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let manifest_pg_env = checkout
-            .manifest()
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if let Some(env_name) = manifest_pg_env.as_deref() {
-            validate_env_name(env_name).map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        }
 
         let hub_uri = req
             .hub_uri
@@ -2951,20 +2826,6 @@ impl CatalogEngineHandle {
             .or(checkout.manifest().hub_uri.as_deref())
             .ok_or_else(|| "no hub URI configured in checkout manifest; pass hub_uri".to_owned())?
             .to_owned();
-        let pg_env = req
-            .pg_password_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| manifest_pg_env.clone());
-
-        if is_postgres_uri(&hub_uri) && hub_uri.contains("[REDACTED]") && pg_env.is_none() {
-            return Err(format!(
-                "manifest hub URI '{}' has redacted credentials; specify pg_password_env or full hub_uri",
-                scrub_uri_query_secrets(&hub_uri)
-            ));
-        }
 
         let cache = checkout
             .rebuild_cache()
@@ -2972,10 +2833,8 @@ impl CatalogEngineHandle {
         let (remote, redacted_hub) = open_remote_hub(
             &hub_uri,
             &checkout.manifest().catalog_id,
-            pg_env.as_deref(),
             &self.cloud,
             &self.nas,
-            false,
         )?;
         let detail = sync_with_events(&cache, remote.as_ref())
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
@@ -2993,7 +2852,7 @@ impl CatalogEngineHandle {
         let (state, _) = checkout
             .load_canonical_state()
             .map_err(|e| scrub_uri_query_secrets(&e.to_string()))?;
-        let ui_status = checkout_status_to_ui(&status_after, manifest_pg_env.as_deref());
+        let ui_status = checkout_status_to_ui(&status_after);
         let facets = build_facets_from_state(&state);
         let hits = hits_from_state(&state, 200);
         let rep = detail.report;

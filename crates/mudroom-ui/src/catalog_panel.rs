@@ -187,7 +187,7 @@ fn render_checkout_sync_bar(
 
         ui.add_space(4.0);
 
-        // Hub URI + pg_password_env + Sync button
+        // Hub URI + Sync button
         ui.horizontal_wrapped(|ui| {
             let hub_w = if compact {
                 ui.available_width().max(60.0)
@@ -198,19 +198,7 @@ fn render_checkout_sync_bar(
                 [hub_w, input_h],
                 egui::TextEdit::singleline(&mut state.catalog.sync_hub_uri)
                     .desired_width(hub_w)
-                    .hint_text("Hub URI (postgres://... or file:///... / s3://...)"),
-            );
-
-            let env_w = if compact {
-                ui.available_width().max(60.0)
-            } else {
-                160.0
-            };
-            ui.add_sized(
-                [env_w, input_h],
-                egui::TextEdit::singleline(&mut state.catalog.pg_password_env)
-                    .desired_width(env_w)
-                    .hint_text("--pg-password-env"),
+                    .hint_text("Hub URI (file:///... / s3://... / https://...)"),
             );
 
             if ui

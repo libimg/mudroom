@@ -2,7 +2,7 @@
 title: Unified 6-Target Web & Tauri UI Architecture (Native Rust Core + Unified TS/Web UI)
 status: review
 summary: Native Rust Core (mud + libimg, Display-P3/HDR) + Unified TypeScript/JS Web UI (web/, Tauri-ready across Web, PWA, macOS, Linux, iOS, Android) with full REST/SSE APIs and Chrome CDP gates.
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Unified 6-Target Web & Tauri UI Architecture (Native Rust Core + Unified TS/Web UI)
@@ -26,7 +26,7 @@ Multi-platform UIs rot in predictable ways when they split into per-OS UI codeba
 Mudroom solves all three structurally through the **Native Rust Core + Unified TypeScript/JS Web UI** split:
 
 1. **Native Rust Core (`mud` + `libimg`) owns 100% of heavy compute & persistence:**
-   - Image decoding/RAW/Metal-Vulkan-CUDA rendering (`libimg`), Display-P3 / Gain-Map HDR preview & `/api/edit/preview` generation, tile/preview caching (`ReadThroughMediaCache`), disk/NAS/cloud I/O (`mudroom-io`), Watchers, SQLite/Postgres `Library` + CRDT sync (`mudroom-catalog`), and the local `mud ui --web` REST + SSE server (`crates/mudroom-cli/src/ui.rs`, serving `share/mudroom/web/` -> `web/` before legacy `pwa/`).
+   - Image decoding/RAW/Metal-Vulkan-CUDA rendering (`libimg`), Display-P3 / Gain-Map HDR preview & `/api/edit/preview` generation, tile/preview caching (`ReadThroughMediaCache`), disk/NAS/cloud I/O (`mudroom-io`), Watchers, SQLite + `.ndjson.gz` CRDT Store (`mudroom-catalog`), and the local `mud ui --web` REST + SSE server (`crates/mudroom-cli/src/ui.rs`, serving `share/mudroom/web/` -> `web/` before legacy `pwa/`).
 2. **Unified TypeScript/JS Web UI (`web/`, zero-dependency ES2022 + `// @ts-check` JSDoc) owns 100% of views & interaction:**
    - One `< 100 KB` TypeScript-checked Web UI bundle (`web/`) renders all 6 views (`Onboarding`, `I/O`, `Catalog`, `Edit`, `People`, `Settings`), virtualized `ContactSheetGrid` (`<img>` with Display-P3/HDR URLs), and `<canvas>`/WebGL2-WebGPU `Loupe`/`Compare` viewport over `TransportBridge` (`/api/*`, `/api/media/*`, SSE `/api/events`, and Tauri IPC / `mud://` hooks on macOS/Linux/iOS/Android).
 3. **Full Chrome CDP + Real HTTP/SQLite E2E Coverage:**
@@ -36,7 +36,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 
 - **`crates/mudroom-ui-core` (`#![forbid(unsafe_code)]`):**
   - `lib.rs`: Enforces `#[cfg(not(target_arch = "wasm32"))]` strictly on `local_backend`; keeps `backend`, `catalog`, `doctor`, `layout`, `plan`, `media`, `remote_backend`, and `state` `wasm32-unknown-unknown`-clean.
-  - `local_backend.rs`: Executes `mudroom-io` transfers (`1 -> N` and `M -> N`), `LibraryStore`, `CatalogCheckout`, `SqliteCatalogStore`, `PostgresCatalogStore`, Display-P3 preview/edit rendering, and `scrub_uri_query_secrets`.
+  - `local_backend.rs`: Executes `mudroom-io` transfers (`1 -> N` and `M -> N`), `LibraryStore`, `CatalogCheckout`, `SqliteCatalogStore`, `TransportCatalogStore`, Display-P3 preview/edit rendering, and `scrub_uri_query_secrets`.
   - `layout.rs`: Defines `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`, `LayoutMode`, `LayoutClass`, `SafeAreaInsets`, `KeyboardInset`, `PlatformCapabilities`, `WebView` (`Onboarding`, `Io`, `Catalog`, `Edit`, `People`, `Settings`), and `UiMode::{Io, Catalog}` (preserving transitional compatibility).
 - **`crates/mudroom-cli/src/ui.rs` + `crates/mudroom-cli/src/ui_api.rs`:**
   - `resolve_pwa_dir` serves the built Web/PWA dist directory (and Wave 3B switches packaging to `web/`).
@@ -113,7 +113,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 
 ### 3.2 Security & Zero-Secret Rules
 
-- **Zero secrets in `/api/settings` (`/api/settings/config`) & `/api/*`:** Never accept, persist, or echo raw bearer tokens, S3 keys, Postgres passwords, or SFTP/SMB passwords — only `*_env` binding names (`validate_env_name`). Every response and SSE payload passes through `Redactor::scrub` + `scrub_uri_query_secrets`.
+- **Zero secrets in `/api/settings` (`/api/settings/config`) & `/api/*`:** Never accept, persist, or echo raw bearer tokens, S3 keys, cloud OAuth secrets, or SFTP/SMB passwords — only `*_env` binding names (`validate_env_name`). Every response and SSE payload passes through `Redactor::scrub` + `scrub_uri_query_secrets`.
 - **Same-origin & traversal jails:** Static asset serving canonicalizes paths inside `web_root` (`403` on traversal/symlink escapes); all `POST`/`PUT`/`PATCH`/`DELETE` `/api/*` requests enforce `Host`/`Origin`/`Sec-Fetch-Site` parity and `Content-Type: application/json`.
 - **Packaging & SW cache-busting:** Release archives and `install.sh` / `mud upgrade` ship `share/mudroom/web/` atomically alongside `bin/mud`; `web/sw.js` busts caches per build digest, bypasses `/api/*`, and sets `Cache-Control: no-cache` + `Service-Worker-Allowed: /`.
 

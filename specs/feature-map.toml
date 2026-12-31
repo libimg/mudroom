@@ -995,28 +995,13 @@ l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
 id = "catalog.store"
-title = "CatalogStore trait, disposable SQLite WAL+FTS5 query cache, and CatalogCheckout online/offline manager"
+title = "CatalogStore trait, SQLite WAL+FTS5 store, TransportCatalogStore mudroom-io hub, and idempotent HLC sync"
 surface = "sdk"
 category = "service"
 tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = ["crates/mudroom-catalog/src/store.rs"]
-owner_ref = "crates/mudroom-catalog"
-[feature.test_layers]
-l1_unit = ["crates/mudroom-catalog/tests/store_and_sync_tests.rs"]
-l2_ui = "na"
-l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
-
-[[feature]]
-id = "catalog.postgres_store"
-title = "Pure-Rust tokio-postgres + rustls catalog hub, mudroom-io catalog hub, and idempotent HLC sync"
-surface = "sdk"
-category = "service"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = ["crates/mudroom-catalog/src/postgres_store.rs"]
 owner_ref = "crates/mudroom-catalog"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-catalog/tests/store_and_sync_tests.rs"]

@@ -1,13 +1,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use mudroom_core::{AssetId, parse_timestamp_utc_ms};
-pub use mudroom_core::{is_postgres_uri, redact_uri_credentials};
+pub use mudroom_core::redact_uri_credentials;
+use mudroom_core::{
+    AssetId, CloudConfig, CollisionPolicy, EndpointUri, NasConfig, RelPath, TransferError,
+    parse_timestamp_utc_ms,
+};
+use mudroom_io::{
+    DestEndpoint, HttpConfig, ListingResult, SourceEndpoint, open_dest_with, open_source_with,
+};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, functions::FunctionFlags,
     params, types::Value,
@@ -18,8 +25,10 @@ pub use crate::model::tokenize_search_text;
 use crate::{
     crdt::{
         AssetCrdt, CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp,
-        CatalogState, CollectionCrdt, HlcTimestamp, LinkSuggestionCrdt, LwwRegister, PersonCrdt,
-        PublishKey, append_actor_event_ndjson, read_actor_shards, write_actor_shard,
+        CatalogState, CollectionCrdt, DEFAULT_MAX_NDJSON_BYTES, DEFAULT_MAX_SNAPSHOT_BYTES,
+        HlcTimestamp, LinkSuggestionCrdt, LwwRegister, PersonCrdt, PublishKey,
+        append_actor_event_ndjson, decode_events_ndjson, encode_events_ndjson, read_actor_shards,
+        write_actor_shard,
     },
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
@@ -350,7 +359,7 @@ impl CatalogPredicateQuery {
     }
 }
 
-/// Abstract canonical CRDT catalog store & query engine (SQLite cache, Postgres hub, or Transport hub).
+/// Abstract canonical CRDT catalog store & query engine (SQLite store/cache or Transport hub).
 pub trait CatalogStore: Send + Sync {
     /// Returns the logical catalog ID stored in this backend.
     fn catalog_id(&self) -> Result<String>;
@@ -2027,7 +2036,7 @@ fn asset_capture_ts_ms(asset: &Asset, rows: &[crate::model::ProjectedTypedTag]) 
 }
 
 /// Evaluates [`CatalogPredicateQuery`] directly against an in-memory [`CatalogState`]
-/// with identical filtering, sorting, and pagination to SQLite & Postgres.
+/// with identical filtering, sorting, and pagination to SQLite.
 pub fn search_catalog_state_with_predicate(
     state: &CatalogState,
     query: &CatalogPredicateQuery,
@@ -2126,7 +2135,7 @@ pub fn search_catalog_state_with_predicate(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckoutMode {
-    /// Connected to a remote hub (`postgres://` or `mudroom-io` endpoint).
+    /// Connected to a remote hub (`file://` SQLite or `mudroom-io` endpoint).
     Online,
     /// Disconnected field checkout queuing changes into `events/<actor>.ndjson`.
     Offline,
@@ -2154,9 +2163,6 @@ pub struct CatalogCheckoutManifest {
     /// Redacted hub URI (credentials are never persisted on disk).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_uri: Option<String>,
-    /// Optional environment variable name holding the Postgres hub password.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pg_password_env: Option<String>,
     /// Actor ID for this device/checkout.
     pub actor_id: ActorId,
     /// Highest HLC timestamp per actor confirmed synced with the hub.
@@ -2212,8 +2218,6 @@ pub struct CheckoutInitOptions {
     pub mode: CheckoutMode,
     /// Optional remote hub URI (redacted before persisting).
     pub hub_uri: Option<String>,
-    /// Optional environment variable name holding the Postgres hub password.
-    pub pg_password_env: Option<String>,
     /// True when initial state/events came directly from a hub (marks initial watermarks synced).
     pub seeded_from_hub: bool,
     /// Overwrite an existing checkout manifest and clear stale event shards.
@@ -2236,9 +2240,6 @@ impl CatalogCheckout {
                 "refusing to overwrite existing checkout '{}' (pass --force to replace)",
                 root.display()
             )));
-        }
-        if let Some(ref env_name) = opts.pg_password_env {
-            mudroom_core::validate_env_name(env_name.trim())?;
         }
         let events_dir = root.join(CATALOG_EVENTS_DIR);
         if opts.force && events_dir.is_dir() {
@@ -2273,7 +2274,6 @@ impl CatalogCheckout {
             catalog_id: state.catalog_id.clone(),
             mode: opts.mode,
             hub_uri: opts.hub_uri.as_deref().map(redact_uri_credentials),
-            pg_password_env: opts.pg_password_env.map(|s| s.trim().to_owned()),
             actor_id: opts.actor_id,
             last_synced_watermarks,
         };
@@ -2592,4 +2592,349 @@ impl CatalogCheckout {
             cache_present: self.cache_db_path.is_file(),
         })
     }
+}
+
+/// Remote `.mudroom/catalog/` hub backed by any `mudroom-io` endpoint (`file://`, `smb://`,
+/// `s3://`, `gs://`, `az://`, `sftp://`, `http(s)://`).
+#[derive(Clone)]
+pub struct TransportCatalogStore {
+    uri: EndpointUri,
+    catalog_id: String,
+    source: Arc<dyn SourceEndpoint>,
+    dest: Arc<dyn DestEndpoint>,
+}
+
+impl std::fmt::Debug for TransportCatalogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransportCatalogStore")
+            .field("uri", &redact_uri_credentials(self.uri.as_str()))
+            .field("catalog_id", &self.catalog_id)
+            .finish()
+    }
+}
+
+impl TransportCatalogStore {
+    /// Opens a transport-backed catalog hub at `uri` using default `HttpConfig`/`CloudConfig`/`NasConfig`.
+    pub fn open(uri: &EndpointUri, catalog_id: impl Into<String>) -> Result<Self> {
+        Self::open_with(
+            uri,
+            catalog_id,
+            &HttpConfig::default(),
+            &CloudConfig::default(),
+            &NasConfig::default(),
+        )
+    }
+
+    /// Opens a transport-backed catalog hub at `uri` with explicit transport configs.
+    pub fn open_with(
+        uri: &EndpointUri,
+        catalog_id: impl Into<String>,
+        http: &HttpConfig,
+        cloud: &CloudConfig,
+        nas: &NasConfig,
+    ) -> Result<Self> {
+        let catalog_id = catalog_id.into();
+        if catalog_id.trim().is_empty() || catalog_id.chars().any(char::is_control) {
+            return Err(CatalogError::invalid_field(
+                "catalog_id",
+                "must be non-empty without control characters",
+            ));
+        }
+        let source = open_source_with(uri, http, cloud, nas)?;
+        let dest = open_dest_with(uri, http, cloud, nas)?;
+        Ok(Self {
+            uri: uri.clone(),
+            catalog_id,
+            source,
+            dest,
+        })
+    }
+
+    /// Endpoint URI for this hub.
+    pub fn uri(&self) -> &EndpointUri {
+        &self.uri
+    }
+
+    fn list_entries_allow_empty(&self) -> Result<Vec<String>> {
+        match self.source.list(None) {
+            Ok(ListingResult::Entries { entries, .. }) => {
+                Ok(entries.into_iter().map(|e| e.key).collect())
+            }
+            Ok(ListingResult::NotModified) => Ok(Vec::new()),
+            Err(TransferError::NotFound(_)) => Ok(Vec::new()),
+            Err(e) => Err(CatalogError::from(e)),
+        }
+    }
+
+    fn read_limited_from_endpoint(
+        &self,
+        key: &RelPath,
+        kind: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        let mut opened = match self.source.open_stream(key) {
+            Ok(s) => s,
+            Err(TransferError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(CatalogError::from(e)),
+        };
+        let mut buf = Vec::new();
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        opened.reader.by_ref().take(limit).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(CatalogError::PayloadTooLarge {
+                kind: kind.to_owned(),
+                bytes: buf.len(),
+                max_bytes,
+            });
+        }
+        let s = String::from_utf8(buf)
+            .map_err(|e| CatalogError::Io(format!("invalid UTF-8 in {kind} '{key}': {e}")))?;
+        Ok(Some(s))
+    }
+
+    fn write_bytes_to_endpoint(&self, key: &RelPath, bytes: &[u8]) -> Result<()> {
+        let mut sink = self.dest.open_staged(key)?;
+        sink.write_chunk(bytes)
+            .map_err(|e| CatalogError::Io(format!("write staged '{key}': {e}")))?;
+        sink.finish()
+            .map_err(|e| CatalogError::Io(format!("finish staged '{key}': {e}")))?;
+        let hash = mudroom_core::AssetId(blake3::hash(bytes));
+        let _ = sink.commit(
+            key,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            hash,
+            CollisionPolicy::Overwrite,
+        )?;
+        Ok(())
+    }
+
+    fn read_all_events(&self) -> Result<Vec<CatalogEvent>> {
+        let mut keys = self.list_entries_allow_empty()?;
+        keys.sort();
+        let prefix = format!("{CATALOG_EVENTS_DIR}/");
+        let mut all = Vec::new();
+        for key_str in keys {
+            if !key_str.starts_with(&prefix) || !key_str.ends_with(".ndjson") {
+                continue;
+            }
+            let rel = RelPath::parse(&key_str)?;
+            if let Some(raw) =
+                self.read_limited_from_endpoint(&rel, "NDJSON", DEFAULT_MAX_NDJSON_BYTES)?
+            {
+                let mut evs = decode_events_ndjson(&raw)?;
+                all.append(&mut evs);
+            }
+        }
+        all.sort_by(|a, b| a.ts.cmp(&b.ts));
+        all.dedup_by(|a, b| a.ts == b.ts);
+        Ok(all)
+    }
+}
+
+impl CatalogStore for TransportCatalogStore {
+    fn catalog_id(&self) -> Result<String> {
+        let snap_key = RelPath::parse(CATALOG_SNAPSHOT_NAME)?;
+        if let Some(raw) = self.read_limited_from_endpoint(
+            &snap_key,
+            "canonical catalog",
+            DEFAULT_MAX_SNAPSHOT_BYTES,
+        )? {
+            let snap = CanonicalCatalogSnapshot::from_json(&raw)?;
+            return Ok(snap.state.catalog_id);
+        }
+        Ok(self.catalog_id.clone())
+    }
+
+    fn append_events(&self, events: &[CatalogEvent]) -> Result<usize> {
+        for ev in events {
+            ev.validate()?;
+        }
+        if events.is_empty() {
+            return Ok(0);
+        }
+
+        let mut by_actor: BTreeMap<ActorId, Vec<CatalogEvent>> = BTreeMap::new();
+        for ev in events {
+            by_actor
+                .entry(ev.ts.actor_id.clone())
+                .or_default()
+                .push(ev.clone());
+        }
+
+        let mut newly_added = 0usize;
+        for (actor, incoming) in by_actor {
+            let key = RelPath::parse(&format!("{CATALOG_EVENTS_DIR}/{actor}.ndjson"))?;
+            let mut existing =
+                match self.read_limited_from_endpoint(&key, "NDJSON", DEFAULT_MAX_NDJSON_BYTES)? {
+                    Some(raw) => decode_events_ndjson(&raw)?,
+                    None => Vec::new(),
+                };
+            let mut existing_by_ts: BTreeMap<HlcTimestamp, CatalogEvent> =
+                existing.iter().map(|e| (e.ts.clone(), e.clone())).collect();
+            for ev in incoming {
+                if let Some(prev) = existing_by_ts.get(&ev.ts) {
+                    if prev != &ev {
+                        return Err(CatalogError::Conflict(format!(
+                            "conflicting catalog event at HLC {:?}",
+                            ev.ts
+                        )));
+                    }
+                } else {
+                    newly_added += 1;
+                    existing_by_ts.insert(ev.ts.clone(), ev.clone());
+                    existing.push(ev);
+                }
+            }
+            existing.sort_by(|a, b| a.ts.cmp(&b.ts));
+            existing.dedup_by(|a, b| a.ts == b.ts);
+            let encoded = encode_events_ndjson(&existing)?;
+            self.write_bytes_to_endpoint(&key, encoded.as_bytes())?;
+        }
+
+        let mut state = self.load_state()?;
+        state.apply_events(events)?;
+        let snap = CanonicalCatalogSnapshot::new(state, None)?;
+        let snap_key = RelPath::parse(CATALOG_SNAPSHOT_NAME)?;
+        self.write_bytes_to_endpoint(&snap_key, snap.to_json_pretty()?.as_bytes())?;
+
+        Ok(newly_added)
+    }
+
+    fn pull_events_since(
+        &self,
+        since_by_actor: &BTreeMap<ActorId, HlcTimestamp>,
+    ) -> Result<Vec<CatalogEvent>> {
+        let all = self.read_all_events()?;
+        Ok(all
+            .into_iter()
+            .filter(|ev| is_event_newer_than(&ev.ts, since_by_actor))
+            .collect())
+    }
+
+    fn load_state(&self) -> Result<CatalogState> {
+        let snap_key = RelPath::parse(CATALOG_SNAPSHOT_NAME)?;
+        let mut state = if let Some(raw) = self.read_limited_from_endpoint(
+            &snap_key,
+            "canonical catalog",
+            DEFAULT_MAX_SNAPSHOT_BYTES,
+        )? {
+            CanonicalCatalogSnapshot::from_json(&raw)?.state
+        } else {
+            CatalogState::new(&self.catalog_id)?
+        };
+        let events = self.read_all_events()?;
+        state.apply_events(&events)?;
+        Ok(state)
+    }
+
+    fn search_with_query(&self, query: &CatalogSearchQuery) -> Result<Vec<CatalogSearchHit>> {
+        let state = self.load_state()?;
+        search_catalog_state(&state, query)
+    }
+
+    fn search_with_predicate(
+        &self,
+        query: &CatalogPredicateQuery,
+    ) -> Result<Vec<CatalogSearchHit>> {
+        let state = self.load_state()?;
+        search_catalog_state_with_predicate(&state, query)
+    }
+}
+
+/// Summary report emitted by bidirectional HLC/CRDT [`sync`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSyncReport {
+    /// Logical catalog ID.
+    pub catalog_id: String,
+    /// Number of new events pushed from local store to remote hub.
+    pub pushed_events: usize,
+    /// Number of new events pulled from remote hub to local store.
+    pub pulled_events: usize,
+    /// Active assets on local store after sync.
+    pub local_assets: usize,
+    /// Active assets on remote store after sync.
+    pub remote_assets: usize,
+    /// Active collections on local store after sync.
+    pub local_collections: usize,
+    /// Active collections on remote store after sync.
+    pub remote_collections: usize,
+    /// True when local and remote materialized states converged cleanly.
+    pub converged: bool,
+}
+
+/// Detailed result emitted by [`sync_with_events`], avoiding post-sync re-reads.
+#[derive(Debug, Clone)]
+pub struct CatalogSyncDetail {
+    /// Summary sync report.
+    pub report: CatalogSyncReport,
+    /// Events pushed from local store to remote hub.
+    pub pushed_events: Vec<CatalogEvent>,
+    /// Events pulled from remote hub to local store.
+    pub pulled_events: Vec<CatalogEvent>,
+    /// Remote actor watermarks observed before sync.
+    pub remote_watermarks: BTreeMap<ActorId, HlcTimestamp>,
+}
+
+/// Performs idempotent, bidirectional HLC/CRDT event synchronization between `local_store`
+/// and `remote_store` (`mudroom-io` hub or SQLite store).
+pub fn sync(
+    local_store: &dyn CatalogStore,
+    remote_store: &dyn CatalogStore,
+) -> Result<CatalogSyncReport> {
+    Ok(sync_with_events(local_store, remote_store)?.report)
+}
+
+/// Performs bidirectional HLC/CRDT event synchronization and returns the exact pushed/pulled
+/// event batches plus remote watermarks so callers can advance watermarks without a TOCTOU re-read.
+pub fn sync_with_events(
+    local_store: &dyn CatalogStore,
+    remote_store: &dyn CatalogStore,
+) -> Result<CatalogSyncDetail> {
+    let local_before = local_store.load_state()?;
+    let remote_before = remote_store.load_state()?;
+
+    let to_push = local_store.pull_events_since(&remote_before.actor_watermarks)?;
+    let to_pull = remote_store.pull_events_since(&local_before.actor_watermarks)?;
+
+    let pushed_events = if to_push.is_empty() {
+        0
+    } else {
+        remote_store.append_events(&to_push)?
+    };
+    let pulled_events = if to_pull.is_empty() {
+        0
+    } else {
+        local_store.append_events(&to_pull)?
+    };
+
+    let local_after = local_store.load_state()?;
+    let remote_after = remote_store.load_state()?;
+    let converged = local_after.active_assets() == remote_after.active_assets()
+        && local_after.active_collections() == remote_after.active_collections()
+        && local_after.aliases == remote_after.aliases
+        && local_after.link_suggestions == remote_after.link_suggestions;
+
+    let catalog_id = if !remote_after.catalog_id.is_empty() {
+        remote_after.catalog_id.clone()
+    } else {
+        local_after.catalog_id.clone()
+    };
+
+    Ok(CatalogSyncDetail {
+        report: CatalogSyncReport {
+            catalog_id,
+            pushed_events,
+            pulled_events,
+            local_assets: local_after.active_assets().len(),
+            remote_assets: remote_after.active_assets().len(),
+            local_collections: local_after.active_collections().len(),
+            remote_collections: remote_after.active_collections().len(),
+            converged,
+        },
+        pushed_events: to_push,
+        pulled_events: to_pull,
+        remote_watermarks: remote_before.actor_watermarks,
+    })
 }

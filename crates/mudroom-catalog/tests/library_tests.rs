@@ -6,9 +6,8 @@ use mudroom_catalog::library::{LocationIndexQuery, RebindLocationOptions, ScanLo
 use mudroom_catalog::{
     ActorId, CatalogError, CatalogEvent, CatalogOp, CollectionId, CollectionKind, CollectionRole,
     EditConflictPolicy, HlcClock, LibraryInitOptions, LibraryMergeOptions, LibraryMigrateOptions,
-    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, PostgresHubConfig,
-    ReconcileIngestOptions, SplitMode, Variant, VariantId, deterministic_conflict_variant_id,
-    open_remote_hub, postgres_schema_sql,
+    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, ReconcileIngestOptions,
+    SplitMode, Variant, VariantId, deterministic_conflict_variant_id, open_remote_hub,
 };
 use mudroom_core::{
     AssetId, EndpointUri, IndexedFileRecord, LocationId, LocationKind, LocationPresence,
@@ -27,7 +26,7 @@ fn ev(clock: &mut HlcClock, wall_ms: i64, op: CatalogOp) -> CatalogEvent {
 }
 
 #[test]
-fn library_path_precedence_and_postgres_ddl_parity() {
+fn library_path_precedence_and_defaults() {
     let cwd = std::path::Path::new("/work/shoot");
     let cfg_path = std::path::Path::new("/cfg/custom.sqlite");
 
@@ -84,18 +83,6 @@ fn library_path_precedence_and_postgres_ddl_parity() {
         p,
         std::path::PathBuf::from("/home/alice/.local/share/mudroom/library.sqlite")
     );
-
-    // Postgres DDL includes all unified Library I/O state tables.
-    let ddl = postgres_schema_sql();
-    for tbl in [
-        "CREATE TABLE IF NOT EXISTS library_meta",
-        "CREATE TABLE IF NOT EXISTS location_registry",
-        "CREATE TABLE IF NOT EXISTS location_index",
-        "CREATE TABLE IF NOT EXISTS watcher_specs",
-        "CREATE TABLE IF NOT EXISTS repo_remotes",
-    ] {
-        assert!(ddl.contains(tbl), "missing DDL table: {tbl}");
-    }
 }
 
 #[test]
@@ -169,9 +156,9 @@ fn library_io_state_tables_crud_and_secret_scrubbing() {
     let remote = RepoRemote {
         name: "origin".to_owned(),
         catalog_id: "mudroom".to_owned(),
-        kind: RepoBackendKind::PostgresHub,
-        redacted_uri: "postgres://user:PgPassSecret@db.internal/mudroom".to_owned(),
-        auth_env: Some("MUDROOM_PG_PASSWORD".to_owned()),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: "https://user:RemoteSecret@hub.internal/mudroom".to_owned(),
+        auth_env: Some("MUDROOM_HUB_TOKEN".to_owned()),
         role: RepoRole::PrimaryHub,
         auto_sync: true,
         priority: 10,
@@ -179,11 +166,11 @@ fn library_io_state_tables_crud_and_secret_scrubbing() {
     lib.upsert_repo_remote(&remote).unwrap();
     let remotes = lib.list_repo_remotes().unwrap();
     assert_eq!(remotes.len(), 1);
-    assert!(!remotes[0].remote.redacted_uri.contains("PgPassSecret"));
-    assert!(!remotes[0].remote.redacted_uri.contains("[REDACTED]"));
+    assert!(!remotes[0].remote.redacted_uri.contains("RemoteSecret"));
+    assert!(remotes[0].remote.redacted_uri.contains("[REDACTED]"));
     assert_eq!(
         remotes[0].remote.redacted_uri,
-        "postgres://user@db.internal/mudroom"
+        "https://user:[REDACTED]@hub.internal/mudroom"
     );
 
     let st = lib.status().unwrap();
@@ -1140,12 +1127,11 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
     }
 
     // 3. P1 #3: `open_remote_hub(..., readonly=true)` rejects missing SQLite & opens chmod 0444 SQLite;
-    //    RepoRemote strips Postgres password cleanly and PostgresHubConfig rejects `[REDACTED]`.
+    //    RepoRemote redacts credentials cleanly.
     let missing_sqlite = dir.path().join("does_not_exist.sqlite");
     let err_missing = open_remote_hub(
         &format!("file://{}", missing_sqlite.display()),
         "c",
-        None,
         &MudroomConfig::default(),
         true,
     );
@@ -1173,7 +1159,6 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
         let (ro_store, _) = open_remote_hub(
             &format!("file://{}", ro_path.display()),
             "ro-cat",
-            None,
             &MudroomConfig::default(),
             true,
         )
@@ -1184,40 +1169,21 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
         fs::set_permissions(&ro_path, perms_rw).unwrap();
     }
 
-    let mut pg_remote = RepoRemote {
-        name: "pg-origin".to_owned(),
+    let mut hub_remote = RepoRemote {
+        name: "hub-origin".to_owned(),
         catalog_id: "merge-reg".to_owned(),
-        kind: RepoBackendKind::PostgresHub,
-        redacted_uri: "postgres://alice:SecretPass99@db.internal:5432/mudroom?sslmode=require"
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: "https://alice:SecretPass99@hub.internal:8443/mudroom?token=QuerySecret"
             .to_owned(),
-        auth_env: Some("MUDROOM_PG_PW".to_owned()),
+        auth_env: Some("MUDROOM_HUB_TOKEN".to_owned()),
         role: RepoRole::PrimaryHub,
         auto_sync: true,
         priority: 10,
     };
-    pg_remote.validate().unwrap();
-    assert_eq!(
-        pg_remote.redacted_uri,
-        "postgres://alice@db.internal:5432/mudroom?sslmode=require"
-    );
-    assert!(!pg_remote.redacted_uri.contains("[REDACTED]"));
-    let bad_pg = PostgresHubConfig::parse(
-        "postgres://alice:[REDACTED]@db.internal:5432/mudroom",
-        "merge-reg",
-        None,
-    );
-    assert!(bad_pg.is_err());
-    let inline_no_env = m_base.upsert_repo_remote(&RepoRemote {
-        name: "bad-pg".to_owned(),
-        catalog_id: "merge-reg".to_owned(),
-        kind: RepoBackendKind::PostgresHub,
-        redacted_uri: "postgres://alice:InlinePw@db.internal/mudroom".to_owned(),
-        auth_env: None,
-        role: RepoRole::PrimaryHub,
-        auto_sync: false,
-        priority: 10,
-    });
-    assert!(inline_no_env.is_err());
+    hub_remote.validate().unwrap();
+    assert!(!hub_remote.redacted_uri.contains("SecretPass99"));
+    assert!(hub_remote.redacted_uri.contains("[REDACTED]"));
+    let _ = &m_base;
 
     // 4. P1 #5: 1->2 transfer attaches sidecar ONLY to destination with sidecar; P2 migrate same-path rejected.
     let src_s = dir.path().join("src_sc");
@@ -1788,4 +1754,74 @@ fn wave2c_r1_regressions_rebind_atomicity_and_scan_etag_tombstones() {
     .unwrap();
     let rebound_loc = lib.get_location(&loc_id).unwrap().unwrap();
     assert_eq!(rebound_loc.kind, LocationKind::RemovableMedia);
+}
+
+#[test]
+fn read_repo_remote_auth_envs_is_readonly_and_does_not_mutate_foreign_sqlite() {
+    let dir = TempDir::new().unwrap();
+    let lrcat_path = dir.path().join("shoot.lrcat");
+    {
+        let conn = rusqlite::Connection::open(&lrcat_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE AgLibraryFile (id INTEGER PRIMARY KEY); INSERT INTO AgLibraryFile (id) VALUES (42);",
+        )
+        .unwrap();
+    }
+    let before_bytes = fs::read(&lrcat_path).unwrap();
+    let err = LibraryStore::read_repo_remote_auth_envs(&lrcat_path).unwrap_err();
+    assert!(
+        err.to_string().contains("catalog_meta"),
+        "unexpected error on foreign lrcat: {err}"
+    );
+    assert_eq!(fs::read(&lrcat_path).unwrap(), before_bytes);
+    assert!(!dir.path().join("shoot.lrcat-wal").exists());
+    assert!(!dir.path().join("shoot.lrcat-shm").exists());
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            &lrcat_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(tables, vec!["AgLibraryFile".to_owned()]);
+    }
+
+    // Also verify a plain SqliteCatalogStore (no repo_remotes table) returns Ok(empty) read-only,
+    // and a real LibraryStore returns its configured auth_env without modifying the file.
+    let plain_path = dir.path().join("plain.sqlite");
+    {
+        let plain = mudroom_catalog::SqliteCatalogStore::open(&plain_path).unwrap();
+        drop(plain);
+    }
+    assert!(
+        LibraryStore::read_repo_remote_auth_envs(&plain_path)
+            .unwrap()
+            .is_empty()
+    );
+
+    let lib_path = dir.path().join("real_lib.sqlite");
+    {
+        let lib = LibraryStore::init(&lib_path, LibraryInitOptions::default()).unwrap();
+        lib.upsert_repo_remote(&RepoRemote {
+            name: "origin".to_owned(),
+            catalog_id: "default".to_owned(),
+            kind: RepoBackendKind::TransportBundle,
+            redacted_uri: "s3://bucket/mudroom".to_owned(),
+            auth_env: Some("MUDROOM_TEST_READONLY_AUTH_ENV".to_owned()),
+            role: RepoRole::ReadWriteMirror,
+            auto_sync: false,
+            priority: 10,
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        LibraryStore::read_repo_remote_auth_envs(&lib_path).unwrap(),
+        vec!["MUDROOM_TEST_READONLY_AUTH_ENV".to_owned()]
+    );
 }

@@ -474,7 +474,7 @@ fn resolve_target_library_path(state: &ServerState, explicit: Option<&str>) -> P
     {
         return p;
     }
-    if let Some((p, _)) = state
+    if let Some(p) = state
         .active_catalog_ctx
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -506,7 +506,7 @@ fn refresh_catalog_from_library(state: &ServerState, path: &Path, lib: &LibraryS
         backend.catalog_handle()
     };
     let _ = handle.refresh_from_library(path, lib);
-    record_active_catalog_ctx(state, &path.to_string_lossy(), None);
+    record_active_catalog_ctx(state, &path.to_string_lossy());
 }
 
 fn open_writable_catalog_target(
@@ -522,7 +522,7 @@ fn open_writable_catalog_target(
         .clone()
     {
         p
-    } else if let Some((p, _)) = state
+    } else if let Some(p) = state
         .active_catalog_ctx
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -568,7 +568,7 @@ fn refresh_catalog_target(
             );
         }
     }
-    record_active_catalog_ctx(state, &target_path.to_string_lossy(), None);
+    record_active_catalog_ctx(state, &target_path.to_string_lossy());
 }
 
 fn run_catalog_mutation<F, R>(
@@ -662,8 +662,7 @@ fn handle_capabilities(req: Request, state: &Arc<ServerState>) {
         .active_catalog_ctx
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .map(|(p, _)| p.clone())
+        .clone()
         .or_else(|| state.default_catalog.clone());
     let cfg_path = state
         .config_path
@@ -810,7 +809,7 @@ fn handle_library_init(mut req: Request, state: &Arc<ServerState>) {
                         backend.catalog_handle()
                     };
                     let open = handle.refresh_from_library(&target, &lib);
-                    record_active_catalog_ctx(state, &target.to_string_lossy(), None);
+                    record_active_catalog_ctx(state, &target.to_string_lossy());
                     broadcast_sse_event(
                         state,
                         BackendEvent::LibraryUpdated {
@@ -852,7 +851,7 @@ fn handle_library_open(mut req: Request, state: &Arc<ServerState>) {
                         backend.catalog_handle()
                     };
                     let open = handle.refresh_from_library(&target, &lib);
-                    record_active_catalog_ctx(state, &target.to_string_lossy(), None);
+                    record_active_catalog_ctx(state, &target.to_string_lossy());
                     broadcast_sse_event(
                         state,
                         BackendEvent::LibraryUpdated {

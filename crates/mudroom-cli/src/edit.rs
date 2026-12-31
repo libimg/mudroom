@@ -437,7 +437,7 @@ pub(crate) struct TriageArgs {
 pub(crate) enum CatalogTarget {
     Checkout(CatalogCheckout),
     Library(LibraryStore),
-    CanonicalFile(PathBuf, CanonicalCatalogSnapshot),
+    CanonicalFile(PathBuf, Box<CanonicalCatalogSnapshot>),
 }
 
 impl CatalogTarget {
@@ -460,7 +460,7 @@ impl CatalogTarget {
             let snap = CanonicalCatalogSnapshot::read_from_file(&path)
                 .with_context(|| format!("read canonical catalog {}", path.display()))?;
             let root = path.parent().map(Path::to_path_buf);
-            return Ok((Self::CanonicalFile(path, snap), root));
+            return Ok((Self::CanonicalFile(path, Box::new(snap)), root));
         }
         let lib = LibraryStore::open_existing(&path)
             .with_context(|| format!("open SQLite Library {}", path.display()))?;
@@ -532,7 +532,7 @@ impl CatalogTarget {
                 let updated =
                     CanonicalCatalogSnapshot::new(next_state.clone(), snap.exported_at.clone())?;
                 updated.write_to_file(path)?;
-                *snap = updated;
+                **snap = updated;
             }
         }
         Ok(())

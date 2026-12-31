@@ -1859,7 +1859,7 @@ pub enum ProjectedTagSource {
 }
 
 impl ProjectedTagSource {
-    /// Canonical SQLite/Postgres `source` string.
+    /// Canonical SQLite `source` string.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Canonical => "canonical",
@@ -1885,7 +1885,7 @@ impl ProjectedTagSource {
     }
 }
 
-/// Single materialized `typed_tags` projection row shared identically across `CatalogState`, SQLite, and Postgres.
+/// Single materialized `typed_tags` projection row shared identically across `CatalogState` and SQLite.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectedTypedTag {
     /// Normalized `(namespace, name)` key.
@@ -2348,7 +2348,7 @@ impl SmartPredicate {
     }
 
     /// Evaluates this predicate against a resolved [`Asset`] within a full [`CatalogState`],
-    /// resolving collection memberships and projected typed tags identically to SQLite/Postgres.
+    /// resolving collection memberships and projected typed tags identically to SQLite.
     pub fn matches_in(&self, asset: &Asset, state: &CatalogState) -> bool {
         let rows = project_asset_typed_tags(asset);
         let mut col_names = Vec::new();

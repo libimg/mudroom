@@ -11,16 +11,15 @@ use mudroom_catalog::{
     CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, ColorLabelPolicy,
     ConversionPolicy, ConversionReport, ExportOptions, FidelityTier, Flag, FolderCollectionPolicy,
     HlcClock, ImportOptions, IngestOptions, LinkSuggestionStatus, LocationRole, MatchOptions,
-    ParametricEditPolicy, PgParam, PickRejectPolicy, PreviewImportMode, ProjectedTagSource, Rating,
+    ParametricEditPolicy, PickRejectPolicy, PreviewImportMode, ProjectedTagSource, Rating,
     RejectReason, RelinkOptions, SearchSort, SidecarConflictPolicy, SidecarNaming, SmartPredicate,
     SqliteCatalogStore, TagKey, TagKind, TagPath, TagProvenance, TagValue,
-    TypedTagProvenanceAction, VirtualCopyPolicy, build_postgres_predicate_sql, convert_catalog,
-    explain_sqlite_predicate_sql, import_with_format, ingest_paths_into_state, open_remote_hub,
-    project_asset_typed_tags, promote_asset_in_state, relink_catalog_paths,
-    resolve_link_suggestion, sync_with_events,
+    TypedTagProvenanceAction, VirtualCopyPolicy, convert_catalog, explain_sqlite_predicate_sql,
+    import_with_format, ingest_paths_into_state, open_remote_hub, project_asset_typed_tags,
+    promote_asset_in_state, relink_catalog_paths, resolve_link_suggestion, sync_with_events,
 };
 use mudroom_core::{
-    AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, is_postgres_uri, parse_query,
+    AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, parse_query,
     parse_timestamp_utc_ms, redact_uri_credentials,
 };
 use serde::Serialize;
@@ -38,7 +37,7 @@ Examples:
   mud catalog inspect ./shoot.lrcat --ignore-locks
   mud catalog convert ./shoot.lrcat ./out --to capture-one --dry-run
   mud catalog search \"rating:>=4 flag:pick\" --catalog ./checkout
-  mud catalog checkout ./checkout --hub postgres://db/mudroom
+  mud catalog checkout ./checkout --hub s3://studio-archive/mudroom-hub
   mud catalog sync ./checkout";
 
 #[derive(Args)]
@@ -60,15 +59,15 @@ pub(crate) enum CatalogCmd {
     Merge(MergeArgs),
     /// Verify catalog invariants, schema, and sidecar conflict status read-only.
     Verify(VerifyArgs),
-    /// Search catalog metadata via disposable SQLite WAL+FTS5 cache or remote Postgres/Transport hub.
+    /// Search catalog metadata via disposable SQLite WAL+FTS5 cache or remote Transport hub.
     Search(SearchArgs),
     /// Inspect, set, confirm, reject, or remove typed tags and provenance on a checkout or canonical catalog.
     Tag(TagArgs),
     /// List, create, and manage static or smart catalog collections.
     Collection(CollectionArgs),
-    /// Create a local online or offline field checkout from a Postgres or Transport hub (or local seed).
+    /// Create a local online or offline field checkout from a Transport hub (or local seed).
     Checkout(CheckoutArgs),
-    /// Bidirectionally sync a local checkout with a Postgres or Transport hub using HLC/CRDT events.
+    /// Bidirectionally sync a local checkout with a Transport hub using HLC/CRDT events.
     Sync(SyncArgs),
     /// Incrementally ingest local media files or folders into a checkout or canonical catalog with 3-tier matching.
     Ingest(IngestArgs),
@@ -429,12 +428,9 @@ pub(crate) struct SearchArgs {
     /// Path to disposable SQLite WAL+FTS5 cache file.
     #[arg(long)]
     cache_db: Option<PathBuf>,
-    /// Remote hub URI (postgres://... or mudroom-io endpoint) to query directly or seed cache.
+    /// Remote hub URI (file:// / mudroom-io endpoint) to query directly or seed cache.
     #[arg(long)]
     hub: Option<String>,
-    /// Environment variable name holding the Postgres password (avoids secrets in URI/CLI args).
-    #[arg(long)]
-    pg_password_env: Option<String>,
     /// Force rebuild of the SQLite WAL+FTS5 cache before running the search.
     #[arg(long)]
     rebuild: bool,
@@ -649,7 +645,7 @@ pub(crate) struct TagKeyTargetArgs {
 pub(crate) struct CheckoutArgs {
     /// Local checkout directory path.
     dest: PathBuf,
-    /// Remote hub URI (postgres://... or file:// / smb:// / s3:// / sftp:// endpoint).
+    /// Remote hub URI (file:// / smb:// / s3:// / sftp:// endpoint).
     #[arg(long)]
     hub: Option<String>,
     /// Optional local catalog file or directory to seed an offline checkout when --hub is omitted.
@@ -667,9 +663,6 @@ pub(crate) struct CheckoutArgs {
     /// Overwrite an existing checkout directory.
     #[arg(long)]
     force: bool,
-    /// Environment variable name holding the Postgres password.
-    #[arg(long)]
-    pg_password_env: Option<String>,
     #[arg(long)]
     ignore_locks: bool,
     /// Which `.lrdata` preview caches to index when seeding from `--source` (`all`, `smart`, `standard`, `none`).
@@ -687,15 +680,12 @@ pub(crate) struct CheckoutArgs {
 pub(crate) struct SyncArgs {
     /// Local checkout directory containing manifest.json.
     path: PathBuf,
-    /// Remote hub URI override (postgres://... or mudroom-io endpoint).
+    /// Remote hub URI override (file:// / mudroom-io endpoint).
     #[arg(long)]
     hub: Option<String>,
     /// Explicit path for the disposable SQLite WAL+FTS5 cache file.
     #[arg(long)]
     cache_db: Option<PathBuf>,
-    /// Environment variable name holding the Postgres password.
-    #[arg(long)]
-    pg_password_env: Option<String>,
     #[command(flatten)]
     cfg: ConfigArgs,
 }
@@ -929,32 +919,14 @@ struct SyncCliReport {
 }
 
 pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
-    let (loaded_cfg, pg_env, manifest_env) = match &args.cmd {
-        CatalogCmd::Search(a) => (
-            load_cfg(&a.cfg).ok().map(|l| l.config),
-            a.pg_password_env.clone(),
-            None,
-        ),
-        CatalogCmd::Checkout(a) => (
-            load_cfg(&a.cfg).ok().map(|l| l.config),
-            a.pg_password_env.clone(),
-            None,
-        ),
-        CatalogCmd::Sync(a) => (
-            load_cfg(&a.cfg).ok().map(|l| l.config),
-            a.pg_password_env.clone(),
-            CatalogCheckout::open(&a.path, a.cache_db.clone())
-                .ok()
-                .and_then(|c| c.manifest().pg_password_env.clone()),
-        ),
-        CatalogCmd::Publish(a) => (Some(load_cfg(&a.cfg)?.config), None, None),
-        _ => (None, None, None),
+    let loaded_cfg = match &args.cmd {
+        CatalogCmd::Search(a) => load_cfg(&a.cfg).ok().map(|l| l.config),
+        CatalogCmd::Checkout(a) => load_cfg(&a.cfg).ok().map(|l| l.config),
+        CatalogCmd::Sync(a) => load_cfg(&a.cfg).ok().map(|l| l.config),
+        CatalogCmd::Publish(a) => Some(load_cfg(&a.cfg)?.config),
+        _ => None,
     };
-    let redactor = build_catalog_redactor(
-        loaded_cfg.as_ref(),
-        pg_env.as_deref(),
-        manifest_env.as_deref(),
-    );
+    let redactor = build_catalog_redactor(loaded_cfg.as_ref());
 
     let res = match args.cmd {
         CatalogCmd::Inspect(a) => cmd_inspect(a, json),
@@ -984,17 +956,9 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
 
 pub(crate) fn build_catalog_redactor_with_extra(
     cfg: Option<&MudroomConfig>,
-    pg_password_env: Option<&str>,
-    manifest_pg_env: Option<&str>,
     extra_envs: &[String],
 ) -> Redactor {
     let mut extra: Vec<&str> = Vec::new();
-    if let Some(s) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
-        extra.push(s);
-    }
-    if let Some(s) = manifest_pg_env.map(str::trim).filter(|s| !s.is_empty()) {
-        extra.push(s);
-    }
     for s in extra_envs {
         let t = s.trim();
         if !t.is_empty() {
@@ -1008,12 +972,8 @@ pub(crate) fn build_catalog_redactor_with_extra(
     Redactor::from_parts(cloud, nas, None, &extra, &|k| std::env::var(k).ok())
 }
 
-pub(crate) fn build_catalog_redactor(
-    cfg: Option<&MudroomConfig>,
-    pg_password_env: Option<&str>,
-    manifest_pg_env: Option<&str>,
-) -> Redactor {
-    build_catalog_redactor_with_extra(cfg, pg_password_env, manifest_pg_env, &[])
+pub(crate) fn build_catalog_redactor(cfg: Option<&MudroomConfig>) -> Redactor {
+    build_catalog_redactor_with_extra(cfg, &[])
 }
 
 fn default_catalog_id(path: &Path) -> String {
@@ -1478,20 +1438,6 @@ fn hit_best_paths(h: &mudroom_catalog::CatalogSearchHit) -> &[String] {
     }
 }
 
-fn format_pg_param(v: &PgParam) -> String {
-    match v {
-        PgParam::Text(s) => format!("{:?}", redact_uri_credentials(s)),
-        PgParam::I16(i) => i.to_string(),
-        PgParam::I64(i) => i.to_string(),
-        PgParam::F64(f) => f.to_string(),
-        PgParam::F32(f) => f.to_string(),
-        PgParam::TextArray(arr) => {
-            let clean: Vec<String> = arr.iter().map(|s| redact_uri_credentials(s)).collect();
-            format!("{clean:?}")
-        }
-    }
-}
-
 fn sqlite_explain(
     parsed_ast: Option<mudroom_core::QueryExpr>,
     query: &CatalogPredicateQuery,
@@ -1670,8 +1616,7 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
         } else if let Some(ref hub_uri) = a.hub {
             let cfg = load_cfg(&a.cfg)?.config;
             let cat_id = a.catalog_id.clone().unwrap_or_else(|| "mudroom".to_owned());
-            let (remote, _) =
-                open_remote_hub(hub_uri, &cat_id, a.pg_password_env.as_deref(), &cfg, true)?;
+            let (remote, _) = open_remote_hub(hub_uri, &cat_id, &cfg, true)?;
             let state = remote.load_state()?;
             let events = remote.pull_events_since(&Default::default())?;
             let store = SqliteCatalogStore::open(db_path)?;
@@ -1698,36 +1643,20 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
     } else if let Some(ref hub_uri) = a.hub {
         let cfg = load_cfg(&a.cfg)?.config;
         let cat_id = a.catalog_id.clone().unwrap_or_else(|| "mudroom".to_owned());
-        let (remote, _) =
-            open_remote_hub(hub_uri, &cat_id, a.pg_password_env.as_deref(), &cfg, true)?;
+        let (remote, _) = open_remote_hub(hub_uri, &cat_id, &cfg, true)?;
         let cid = remote.catalog_id()?;
         let hits = remote.search_with_predicate(&query)?;
-        let backend_name = if is_postgres_uri(hub_uri) {
-            "postgres"
-        } else {
-            "transport"
-        };
         let ex = if a.explain {
-            if is_postgres_uri(hub_uri) {
-                let (sql, params) = build_postgres_predicate_sql(&cid, &query)?;
-                Some(SearchExplain {
-                    parsed_ast,
-                    predicate: query.predicate.clone(),
-                    sql,
-                    params: params.iter().map(format_pg_param).collect(),
-                })
-            } else {
-                Some(SearchExplain {
-                    parsed_ast,
-                    predicate: query.predicate.clone(),
-                    sql: "<in-memory CatalogState predicate evaluation>".to_owned(),
-                    params: Vec::new(),
-                })
-            }
+            Some(SearchExplain {
+                parsed_ast,
+                predicate: query.predicate.clone(),
+                sql: "<in-memory CatalogState predicate evaluation>".to_owned(),
+                params: Vec::new(),
+            })
         } else {
             None
         };
-        (backend_name.to_owned(), cid, hits, ex)
+        ("transport".to_owned(), cid, hits, ex)
     } else {
         bail!("specify --catalog, --cache-db, or --hub to search");
     };
@@ -2195,8 +2124,7 @@ fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {
         if let Some(ref hub_uri) = a.hub {
             let cfg = load_cfg(&a.cfg)?.config;
             let cid = a.catalog_id.clone().unwrap_or_else(|| "mudroom".to_owned());
-            let (remote, redacted) =
-                open_remote_hub(hub_uri, &cid, a.pg_password_env.as_deref(), &cfg, false)?;
+            let (remote, redacted) = open_remote_hub(hub_uri, &cid, &cfg, false)?;
             let state = remote.load_state()?;
             let events = remote.pull_events_since(&Default::default())?;
             let eff_cid = if state.catalog_id.is_empty() {
@@ -2248,7 +2176,6 @@ fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {
             actor_id: actor,
             mode,
             hub_uri: redacted_hub,
-            pg_password_env: a.pg_password_env,
             seeded_from_hub,
             force: a.force,
         },
@@ -2299,29 +2226,12 @@ fn cmd_sync(a: SyncArgs, json: bool) -> Result<()> {
         .or(checkout.manifest().hub_uri.as_deref())
         .ok_or_else(|| anyhow!("no hub URI configured in checkout manifest; pass --hub <URI>"))?
         .to_owned();
-    let pg_env = a
-        .pg_password_env
-        .as_deref()
-        .or(checkout.manifest().pg_password_env.as_deref())
-        .map(str::to_owned);
-
-    if is_postgres_uri(&hub_uri) && hub_uri.contains("[REDACTED]") && pg_env.is_none() {
-        bail!(
-            "manifest hub URI '{}' has redacted credentials; pass --pg-password-env or --hub <URI> to authenticate",
-            redact_uri_credentials(&hub_uri)
-        );
-    }
 
     // Ensure disposable SQLite cache reflects any local events/<actor>.ndjson edits before syncing.
     let cache = checkout.rebuild_cache()?;
 
-    let (remote, redacted_hub) = open_remote_hub(
-        &hub_uri,
-        &checkout.manifest().catalog_id,
-        pg_env.as_deref(),
-        &cfg,
-        false,
-    )?;
+    let (remote, redacted_hub) =
+        open_remote_hub(&hub_uri, &checkout.manifest().catalog_id, &cfg, false)?;
     let detail = sync_with_events(&cache, remote.as_ref())?;
     checkout.record_synced(
         &detail.pushed_events,

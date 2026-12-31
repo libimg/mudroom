@@ -255,7 +255,7 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
             "search",
             "rating:>=1",
             "--hub",
-            "postgres://alice:TopSecretCli99@127.0.0.1:1/mudroom?sslmode=disable",
+            "https://alice:TopSecretCli99@127.0.0.1:1/mudroom",
             "--json",
         ])
         .output()
@@ -418,13 +418,13 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
     assert_eq!(md_v["dry_run"], true);
 
     // P1 #4: `mud library mirror sync` scrubs stored `repo_remotes[*].auth_env` secrets from errors.
-    let add_pg = Command::new(bin())
+    let add_bad = Command::new(bin())
         .args([
             "library",
             "mirror",
             "add",
-            "pg_bad",
-            "postgres://alice@127.0.0.1:1/mudroom?sslmode=disable",
+            "hub_bad",
+            "https://alice@127.0.0.1:1/mudroom",
             "--auth-env",
             "TEST_MUD_LIB_PW",
             "--library",
@@ -434,27 +434,27 @@ fn cli_library_zero_config_init_status_io_copy_bridge_split_merge_and_mirror() {
         .output()
         .unwrap();
     assert!(
-        add_pg.status.success(),
+        add_bad.status.success(),
         "{}",
-        String::from_utf8_lossy(&add_pg.stderr)
+        String::from_utf8_lossy(&add_bad.stderr)
     );
-    let sync_pg_err = Command::new(bin())
+    let sync_bad_err = Command::new(bin())
         .env("TEST_MUD_LIB_PW", "SuperSecretMirrorPw99")
         .args([
             "library",
             "mirror",
             "sync",
-            "pg_bad",
+            "hub_bad",
             "--library",
             lib_default.to_str().unwrap(),
             "--json",
         ])
         .output()
         .unwrap();
-    assert!(!sync_pg_err.status.success());
-    let pg_stderr = String::from_utf8_lossy(&sync_pg_err.stderr);
+    assert!(!sync_bad_err.status.success());
+    let bad_stderr = String::from_utf8_lossy(&sync_bad_err.stderr);
     assert!(
-        !pg_stderr.contains("SuperSecretMirrorPw99"),
-        "stored auth_env secret leaked: {pg_stderr}"
+        !bad_stderr.contains("SuperSecretMirrorPw99"),
+        "stored auth_env secret leaked: {bad_stderr}"
     );
 }

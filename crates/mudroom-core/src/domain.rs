@@ -1001,13 +1001,7 @@ impl TransferError {
     }
 }
 
-/// Returns `true` if `uri` uses the `postgres://` or `postgresql://` scheme.
-pub fn is_postgres_uri(uri: &str) -> bool {
-    let low = uri.trim().to_ascii_lowercase();
-    low.starts_with("postgres://") || low.starts_with("postgresql://")
-}
-
-/// Redacts embedded userinfo passwords and password query parameters from a Postgres or endpoint URI.
+/// Redacts embedded userinfo passwords and password query parameters from an endpoint URI.
 pub fn redact_uri_credentials(raw: &str) -> String {
     if !raw.chars().any(char::is_whitespace)
         && let Ok(mut parsed) = Url::parse(raw)
@@ -1388,7 +1382,6 @@ pub struct IndexedFileRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepoBackendKind {
-    PostgresHub,
     TransportBundle,
     SqliteReplica,
 }
@@ -1396,7 +1389,6 @@ pub enum RepoBackendKind {
 impl RepoBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::PostgresHub => "postgres_hub",
             Self::TransportBundle => "transport_bundle",
             Self::SqliteReplica => "sqlite_replica",
         }
@@ -1455,11 +1447,7 @@ impl RepoRemote {
                 "repo_remote.redacted_uri must not be empty".into(),
             ));
         }
-        if is_postgres_uri(raw) {
-            self.redacted_uri = strip_uri_credentials(raw);
-        } else {
-            self.redacted_uri = redact_uri_credentials(raw);
-        }
+        self.redacted_uri = redact_uri_credentials(raw);
         if let Some(ref env_name) = self.auth_env {
             let trimmed = env_name.trim();
             crate::schema::validate_env_name(trimmed)?;

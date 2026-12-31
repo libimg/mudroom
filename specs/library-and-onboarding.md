@@ -1,62 +1,60 @@
 ---
-title: Mudroom Library State, Terminology, Onboarding, & Lifecycle Operations
+title: Mudroom Store State, Terminology, Onboarding, & Lifecycle Operations
 status: review
-summary: Library vs. Catalog terminology, zero-config local SQLite Library onboarding, and first-class mirror, migrate, merge, and split lifecycle operations.
-updated: 2026-12-30
+summary: Store vs. Catalog terminology, zero-config local SQLite Store onboarding, append-only .ndjson.gz op-file sync, and mirror, migrate, merge, and split lifecycle operations.
+updated: 2026-12-31
 ---
 
-# Mudroom Library State, Terminology, Onboarding, & Lifecycle Operations
+# Mudroom Store State, Terminology, Onboarding, & Lifecycle Operations
 
-- **Status:** `review` — Canonical terminology (`Library` vs. `Catalog`), zero-config local SQLite onboarding, and first-class `mirror` / `migrate` / `merge` / `split` lifecycle specification ready for owner review.
-- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §3 CRDT truth + SQLite cache + `.xmp` interchange), [`io-view.md`](io-view.md) (`Locations`, offline path/file index, Git-model multi-repo CRDT sync, `ReadThroughMediaCache`, `Watchers`), [`catalog-view.md`](catalog-view.md) (`Catalog` View, Tag Hierarchy Explorer CRUD/DnD, Smart/Static Collections), [`edit.md`](edit.md) (`EditDelta`, `Variant`s, batch undo), [`search-and-tags.md`](search-and-tags.md) (typed `TagKey`/`TagValue`, `ProvenanceKind`, `SmartPredicate`), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem import/conversion), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Settings`, `PlatformFileBridge`, OS Keychain isolation).
+- **Status:** `review` — Canonical terminology (`Store` vs. `Catalog`), zero-config local SQLite Store (`library.sqlite` + `local.sqlite`) onboarding, append-only `.ndjson.gz` op-file + 256-shard `ckpt/` sync (`mud store`), synced `LocationDef`/`ReplicaState` multi-path ledger, causal atomic `EditRecipe`/`VariantRecipeMvr`, schema-opaque `WorkspaceDoc` views, and `mirror` / `migrate` / `merge` / `split` lifecycle specification.
+- **Companion specs:** [`architecture.md`](architecture.md) (§1.1 workflow-agnostic engines vs. bundled views, §3 CRDT truth + SQLite Store index + `.xmp` interchange), [`io-view.md`](io-view.md) (`Locations`, offline path/file index, distributed CRDT op-file sync, `ReadThroughMediaCache`, `Watchers`), [`catalog-view.md`](catalog-view.md) (`Catalog` View, Tag Hierarchy Explorer CRUD/DnD, Smart/Static Collections), [`edit.md`](edit.md) (`EditDelta`, `Variant`s, batch undo), [`search-and-tags.md`](search-and-tags.md) (typed `TagKey`/`TagValue`, `ProvenanceKind`, `SmartPredicate`), [`adapters.md`](adapters.md) (bidirectional 6-ecosystem import/conversion), [`ui-platforms.md`](ui-platforms.md) (`UiMode::Settings`, `PlatformFileBridge`, OS Keychain isolation).
 - **Grounded codebase surfaces:**
-  - `crates/mudroom-catalog/src/store.rs` (`CatalogCheckout`, `CatalogCheckoutManifest`, `CheckoutMode`, `SqliteCatalogStore`, `CATALOG_MANIFEST_NAME`, `CATALOG_SNAPSHOT_NAME`, `CATALOG_EVENTS_DIR`, `CATALOG_CACHE_DB_NAME`)
-  - `crates/mudroom-catalog/src/postgres_store.rs` (`PostgresCatalogStore`, `PostgresHubConfig`, `TransportCatalogStore`, `sync`, `sync_with_events`, `CatalogSyncReport`, `CatalogSyncDetail`)
+  - `crates/mudroom-catalog/src/store.rs` (`SqliteCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, `CatalogCheckoutManifest`, `CheckoutMode`, `sync`, `sync_with_events`, `CatalogSyncReport`, `CatalogSyncDetail`, `CATALOG_MANIFEST_NAME`, `CATALOG_SNAPSHOT_NAME`, `CATALOG_EVENTS_DIR`, `CATALOG_CACHE_DB_NAME`)
+  - `crates/mudroom-catalog/src/library.rs` (`LibraryStore`, `LibraryStatus`, `MigrateTarget`, `MirrorDirection`, `SplitMode`, `open_remote_hub`)
   - `crates/mudroom-catalog/src/crdt.rs` (`CatalogState`, `CanonicalCatalogSnapshot`, `CatalogEvent`, `CatalogOp`, `HlcTimestamp`, `HlcClock`, `encode_events_ndjson`, `decode_events_ndjson`, `read_actor_shards`, `write_actor_shard`)
   - `crates/mudroom-catalog/src/model.rs` (`Asset`, `LocationBinding`, `LocationKey`, `TagPath`, `TagKey`, `TagValue`, `Collection`, `CollectionKind`, `Variant`, `EditDelta`, `ActorId`)
-  - `crates/mudroom-cli/src/catalog.rs` (`mud catalog {init, inspect, convert, merge, verify, search, tag, checkout, sync}`), `crates/mudroom-cli/src/config.rs` (`ConfigSource`, XDG discovery), `crates/mudroom-cli/src/upgrade.rs` (`XDG_DATA_HOME` resolution)
+  - `crates/mudroom-cli/src/library.rs` (`mud library` — transitioning to `mud store`), `crates/mudroom-cli/src/catalog.rs` (`mud catalog {init, inspect, convert, merge, verify, search, tag, checkout, sync}`), `crates/mudroom-cli/src/config.rs` (`ConfigSource`, XDG discovery), `crates/mudroom-cli/src/upgrade.rs` (`XDG_DATA_HOME` resolution)
 
 ---
 
-## 1. Purpose & Clean Terminology: `Library` vs. `Catalog`
+## 1. Purpose & Clean Terminology: `Store` vs. `Catalog`
 
-A core design invariant across Mudroom is separating **storage topology (`I/O`)**, **taxonomy & grouping (`Catalog`)**, and **rendering (`Edit`)** while persisting all three together in one local-first **`Library`**.
+A core design invariant across Mudroom is separating **storage topology (`I/O`)**, **taxonomy & grouping (`Catalog`)**, and **rendering (`Edit`)** while persisting all three together in one local-first **`Store`** (`mud store`).
 
 ### 1.1 Canonical Definitions (and Contrast with Lightroom)
 
 | Term | Canonical Meaning in Mudroom | What It Owns |
 | :--- | :--- | :--- |
-| **`Library`** | **The complete unified persistent state** of a Mudroom workspace (local SQLite DB + optional `.mudroom/` CRDT checkout + remotes). | All three engine state layers:<br>1. **`I/O` state:** Registered `Location`s, offline path/file index (`location_index`), `LocationBinding`s across machines/NAS/cloud, `WatcherSpec` rules, `SeenStore` ingest journals, `WalUploadQueue` spool, `RepoRemote`s, and `ReadThroughMediaCache` metadata.<br>2. **`Catalog` state:** Hierarchical tags and collections that are many-to-many with photos (plus asset metadata/cull assertions and face regions).<br>3. **`Edit` state:** Non-destructive `Variant`s (master + virtual copies), parametric `EditDelta` recipes, `LookProfile` / `StyleProfile` references, crop/geometry specs, batch-undo logs, and lossless `.xmp` passthroughs. |
+| **`Store`** | **The complete unified persistent state** of a Mudroom workspace (`library.sqlite` rebuildable `O(Δ)` CRDT query index + `local.sqlite` machine-local I/O/cache state + immutable `.ndjson.gz` op-files & 256-shard `ckpt/` remotes). | All four layers:<br>1. **`I/O` state:** Synced `LocationDef`/`ReplicaState` multi-path ledger (`(asset_id, location_id, rel_path)`), plus machine-local `local.sqlite` mount aliases, offline path/file index (`location_index`), `WatcherSpec` rules, `SeenStore` ingest journals, `WalUploadQueue` spool, `RepoRemote`s, and `ReadThroughMediaCache` metadata.<br>2. **`Catalog` state:** Hierarchical tags and collections that are many-to-many with photos (plus asset metadata/cull assertions and face regions).<br>3. **`Edit` state:** Non-destructive `Variant`s (master + virtual copies), causal atomic `EditRecipe`/`VariantRecipeMvr` (`base_revs`), `LookProfile` / `StyleProfile` references, crop/geometry specs, batch-undo logs, and lossless `.xmp` passthroughs.<br>4. **Synced Views:** Schema-opaque, namespaced LWW `WorkspaceDoc` views (saved views, searches, presets, tabs; ephemeral UI scroll/zoom/selection stays local). |
 | **`Catalog`** | **Specifically the hierarchical tags and collections (and typed tag assertions) that are many-to-many with photos.** | `TagPath` hierarchies (`Place\|Japan\|Kyoto`), typed `TagKey`/`TagValue` assertions + `Human`/`Auto`/`Rejected` provenance, `Collection`s (`Static` albums, `Smart` predicates, `Container` sets), `FaceRegion`s, and asset descriptors (`title`, `description`, `cull\|*`). Does **not** own view definitions, staging lanes, watchers, or media transport queues. |
 
 **Why Mudroom separates what Lightroom conflates:**
-Adobe Lightroom Classic mashes **"Library"** and **"Catalog"** into one concept — its `.lrcat` database is called a "Catalog" while its UI calls the combined folder-tree + preview-cache + keyword + collection + import/export workspace the "Library module." Capture One similarly couples files, folders, and adjustments around a single Catalog-vs-Session split.
-
-Mudroom cleanly untangles those axes:
+Adobe Lightroom Classic mashes **"Library"** and **"Catalog"** into one concept — its `.lrcat` database is called a "Catalog" while its UI calls the combined folder-tree + preview-cache + keyword + collection + import/export workspace the "Library module." Capture One similarly couples files, folders, and adjustments around a single Catalog-vs-Session split. Calling Mudroom's unified store **`Store`** (`mud store`) avoids "Library vs. Catalog" ambiguity:
 - **`I/O`** owns *where bytes live, move, watch, and cache*.
 - **`Catalog`** owns *how photos are tagged and grouped* (strictly many-to-many hierarchical tags, typed KV assertions, and collections).
-- **`Edit`** owns *how photos are rendered non-destructively* (variants, recipes, geometry).
-- **`Library`** is the *unified persistent state* holding all three (`I/O` + `Catalog` + `Edit`) so users back up, sync, migrate, merge, or split **one** coherent workspace without hunting across separate databases.
+- **`Edit`** owns *how photos are rendered non-destructively* (variants, causal atomic recipes, geometry).
+- **`Store`** is the *unified persistent & synced state* holding all three (`I/O` + `Catalog` + `Edit` + `WorkspaceDoc` views) so users back up, sync, migrate, merge, or split **one** coherent workspace without hunting across separate databases.
 - **Views (`mudroom-ui`)** coordinate workflows across `I/O`, `Catalog`, and `Edit` (deciding which KV tags a view reads/writes and when to escalate from `< 1 ms` previews to `FullOriginal` RAWs).
 
 ### 1.2 Codebase & CLI Identifier Continuity
 
-Existing Rust crate, struct, and CLI names in `crates/mudroom-catalog` (`CatalogState`, `SqliteCatalogStore`, `PostgresCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, `mud catalog`) already persist `LocationBinding`s and `Variant`s alongside tags and collections. **Existing Rust crate and CLI symbol names remain intact for backward compatibility**; documentation, UI labels, and lifecycle commands follow the crisp mapping below:
+Existing Rust crate and transitional CLI names in `crates/mudroom-catalog` (`CatalogState`, `SqliteCatalogStore`, `TransportCatalogStore`, `LibraryStore`, `mud library`, `mud catalog`) persist `LocationBinding`s and `Variant`s alongside tags and collections. **Slice 1 removes `PostgresCatalogStore` and aligns specs on `Store` / `mud store`; Slices 2–4 roll out `mud store` CLI subcommands (`init`, `status`, `remote`, `clone`, `push`, `pull`, `sync`, `gc`, `merge`), `O(Δ)` SQLite + `local.sqlite` + `.ndjson.gz` op-files, synced `LocationDef`/`ReplicaState`, causal `EditRecipe`, `WorkspaceDoc`, and Web UI `Store` / `CompareView` updates:**
 
 | Layer / Surface | Existing Implemented Identifier | Canonical Terminology & Forward Surface |
 | :--- | :--- | :--- |
-| Rust workspace crates | `mudroom-io`, `mudroom-catalog`, `mudroom-ui` | Unchanged crate names (`mudroom-catalog` houses the CRDT/store/adapter engine used by the `Library` state). |
-| Default persistent store | `cache.sqlite` + `.mudroom/catalog/` (`CatalogCheckout`) | Single-file local **`Library`** DB (`$XDG_DATA_HOME/mudroom/library.sqlite`) holding `I/O` + `Catalog` + `Edit` state, backed by the same CRDT event log & snapshot format. |
-| UI workspace navigation | `I/O`, `Catalog`, `Search`, `People`, `Edit`, `Settings` | `Library` lifecycle (`Welcome`, `Switch/Create Library`, `Mirror/Migrate/Merge/Split`) surfaces in **`Settings -> Library`** and **`I/O -> Repos & Sync`**; **`Catalog`** stays focused on browsing, hierarchical tags, and collections. |
-| CLI commands | `mud catalog ...`, `mud io ...` | Preserve `mud catalog ...` and `mud io ...`; add `[planned]` `mud library {init, status, open, mirror, migrate, merge, split, doctor}` as the top-level Library lifecycle surface (delegating to shared `mudroom-catalog` / `mudroom-io` primitives). |
+| Rust workspace crates | `mudroom-io`, `mudroom-catalog`, `mudroom-ui` | Unchanged crate names (`mudroom-catalog` houses the CRDT/store/adapter engine used by the `Store` state). |
+| Default persistent store | `library.sqlite` (`LibraryStore`) + `CatalogCheckout` | Split into **`library.sqlite`** (rebuildable `O(Δ)` materialized CRDT index + FTS5) + **`local.sqlite`** (machine-local watchers/mount aliases/upload-queue/cache) + immutable **`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz`** & 256-shard **`ckpt/`** remotes. |
+| UI workspace navigation | `I/O`, `Catalog`, `Edit`, `People`, `Settings`, `Onboarding` | `Store` lifecycle (`Welcome`, `Switch/Create Store`, `Remote/Sync/GC/Merge`) surfaces in **`Settings -> Store`** and **`I/O -> Store & Sync`**, with calm **`CompareView`** for `EditRecipe` multi-value register conflicts; **`Catalog`** stays focused on browsing, hierarchical tags, and collections. |
+| CLI commands | `mud library ...`, `mud catalog ...`, `mud io ...` | Introduce first-class **`mud store {init, status, remote, clone, push, pull, sync, gc, merge}`** (retaining `mud catalog` / `mud io` primitives during transition). |
 
 ---
 
-## 2. Zero-Friction Day-1 Onboarding & Default Local SQLite `Library`
+## 2. Zero-Friction Day-1 Onboarding & Default Local SQLite `Store`
 
-### 2.1 Zero-Config Out-of-the-Box Local SQLite `Library`
+### 2.1 Zero-Config Out-of-the-Box Local SQLite `Store`
 
-First launch of `mud ui` or `mud` MUST work immediately with **zero Postgres server, zero background daemon, zero cloud sign-in, and zero required `.mudroom.toml` config**:
+First launch of `mud ui` or `mud` MUST work immediately with **zero database server, zero background daemon, zero cloud sign-in, and zero required `.mudroom.toml` config**:
 
 - **Default `Library` Path (Precedence & XDG Resolution):**
   1. Explicit `--library <PATH>` CLI flag or `MUDROOM_LIBRARY` environment variable (highest priority).
@@ -70,16 +68,16 @@ First launch of `mud ui` or `mud` MUST work immediately with **zero Postgres ser
   - **`Catalog` State:** `assets`, `tags`, `typed_tags`, `collections`, `collection_items`, `face_regions`, and `catalog_fts` (`FTS5`, `unicode61`).
   - **`Edit` State:** `variants` (master + virtual copies, `EditDelta`, `LookProfile` / `StyleProfile` refs, crop/geometry, foreign XMP passthrough) and `edit_batches` (atomic batch-undo records).
 - **Zero Lock-In & Cold Rebuildability:**
-  Because `library.sqlite` stores the canonical CRDT `catalog_events` log alongside materialized query tables, users can export or rebuild `.mudroom/catalog/` (`snapshot.mudroom.cat.json` + `events/*.ndjson`), write `.xmp` sidecars, or promote to Postgres at any point without losing history or regenerating `blake3` `AssetId`s.
+  Because the Store commits touched-row `O(Δ)` UPSERTs alongside unflushed `catalog_events` in one atomic SQLite WAL transaction and flushes immutable `ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` + 256-shard `ckpt/` (`shard_00..ff.ndjson.gz` + `globals.ndjson.gz`), users can rebuild `library.sqlite` cold from any remote/local op-file stream, write `.xmp` sidecars, or sync across any of the 11 `mudroom-io` backends at any point without losing history or regenerating `blake3` `AssetId`s.
 
 ### 2.2 Three First-Run Onboarding Paths (UI Welcome & CLI)
 
-When Mudroom opens a newly initialized, empty `library.sqlite`, it renders a clean **Onboarding Welcome Card** (accessible later via **`Settings -> Library`** or `mud library init`) offering three 1-click paths:
+When Mudroom opens a newly initialized, empty Store (`library.sqlite`), it renders a clean **Onboarding Welcome Card** (accessible later via **`Settings -> Store`** or `mud store init`) offering three 1-click paths:
 
 | Path | User Intent | Flow & Safety Guarantees |
 | :--- | :--- | :--- |
 | **1. Start Fresh (Local Folders & Watchers)** | Organize existing folders on disk or start ingesting straight from SD/CFexpress cards. | 1. Click **`Add Photo Folder / Drive`** (`PlatformFileBridge`) or **`Create Card / Hot-Folder Watcher`**.<br>2. Choose **Index in Place** (non-destructive: registers `Location`, scans `location_index`, computes `blake3`, extracts `< 1 ms` embedded previews, imports existing `.xmp` sidecars without copying/moving files) **or** **Ingest (`M -> N`)** (copies/moves into organized date/camera templates via `I/O -> Ingest`).<br>3. Opens directly into `Catalog` / `I/O` with zero external setup. |
-| **2. Connect / Clone a Remote Library Repo** | Join an existing studio `Postgres` hub or personal NAS/S3/GCS Library mirror from a new machine. | 1. Enter `postgres://...`, `smb://...`, `s3://...`, `gs://...`, or `sftp://...` repo URI (credentials via env var or OS Keychain — never written to SQLite or `.mudroom.toml`).<br>2. Mudroom assigns a fresh device `ActorId`, runs an initial `fetch` of CRDT snapshot + `events/*.ndjson`, registers the remote as `origin`, and populates `library.sqlite`.<br>3. All `Locations`, offline path trees, `Catalog` tags/collections, and `Edit` variants appear immediately; media fetches lazily through `ReadThroughMediaCache`. |
+| **2. Connect / Clone a Remote Store** | Join an existing shared NAS/S3/GCS/HTTP Store remote from a new machine. | 1. Enter `file://...`, `smb://...`, `s3://...`, `gs://...`, `https://...`, or `sftp://...` remote URI (credentials via env var or OS Keychain — never written to SQLite or `.mudroom.toml`).<br>2. Mudroom assigns a fresh device `ActorId`, runs `clone` / initial `pull` of the newest `ckpt/` + unseen `ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz`, registers the remote as `origin`, and populates `library.sqlite`.<br>3. All `LocationDef`/`ReplicaState` entries, `Catalog` tags/collections, `EditRecipe` variants, and `WorkspaceDoc` views appear immediately; media fetches lazily through `ReadThroughMediaCache`. |
 | **3. Import an Existing Library / Catalog** | Migrate from Lightroom Classic (`.lrcat`), Capture One (`.cocatalogdb` / `.cosessiondb`), Apple Photos (`.photoslibrary` / PhotoKit / manifest), darktable (`library.db`), digiKam (`digikam4.db`), Photo Mechanic, or `.xmp` trees (`adapters.md`). | 1. Pick the source catalog file/bundle (`--ignore-locks` read-only snapshot if source app is open).<br>2. View a **Dry-Run Preflight Report** (asset count, discovered `Location`s, hierarchical tags, collections, ratings/flags, and `FidelityTier::{Lossless, Approximate, Passthrough}` summary).<br>3. Import emits deterministic HLC CRDT events into `library.sqlite` **without modifying the source app's database or moving raw files**. |
 
 ### 2.3 Multiple Named Libraries vs. One Unified Library
@@ -94,29 +92,30 @@ All four lifecycle operations share two safety invariants:
 1. **Preflight `--dry-run` Parity:** Every destructive or multi-record lifecycle command (`migrate`, `merge`, `split`) supports `--dry-run` (and UI preview confirmation) emitting deterministic asset, location, tag, collection, and variant counts before mutating target state.
 2. **Non-Destructive Source Preservation:** Originals on disk and source Libraries are never deleted or overwritten in place unless explicitly requested after target verification (e.g., `--prune-source` on `split --mode archive-extract`).
 
-### 3.1 `mirror` — Git-Model Multi-Repo / Multi-Machine Sync
+### 3.1 `mirror` / `sync` — Multi-Remote / Multi-Machine Store Sync
 
-`mirror` synchronizes a local `Library` (`library.sqlite` or `.mudroom/catalog/`) with `1+` named `RepoRemote`s (`PostgresCatalogStore` hubs and `TransportCatalogStore` cloud/NAS/USB-shuttle bundles) using the Git-model CRDT protocol defined in [`io-view.md`](io-view.md) §4:
+Store sync (`mud store {push, pull, sync}` and transitional `mud library mirror`) synchronizes a local Store (`library.sqlite`) with `1+` named `RepoRemote`s (cloud/NAS/HTTP/USB-shuttle remotes on all 11 `mudroom-io` backends or local SQLite replicas) using the append-only op-file CRDT protocol defined in [`io-view.md`](io-view.md) §4:
 
 - **What Syncs Everywhere (Shared CRDT State):**
-  - **`I/O`:** Canonical `LocationBinding`s (`(AssetId, EndpointUri, RelPath, present, sidecar_blake3)`), so every machine sees where originals live across all drives/NAS/cloud buckets even when offline.
+  - **`I/O`:** Synced `LocationDef` (stable UUIDs + per-device mount aliases in `local.sqlite`) & `ReplicaState` multi-path ledger (`(asset_id, location_id, rel_path)`), so every machine sees where originals live across all drives/NAS/cloud buckets even when offline.
   - **`Catalog`:** Assets, ratings/flags/colors, hierarchical `TagPath`s, typed tags + `Human`/`Auto`/`Rejected` provenance, `Collection`s (`Static`, `Smart`, `Container`), and `FaceRegion`s.
-  - **`Edit`:** `Variant`s, `EditDelta` recipes, `LookProfile` / `StyleProfile` refs, crop/geometry specs, and `.xmp` passthroughs.
-- **What Stays Machine-Local (Never Pollutes Mirrors):**
-  - Transient un-ingested scratch directory scans (`location_index` entries lacking `AssetId`), local `ReadThroughMediaCache` pixel/proxy files, local `WalUploadQueue` spool state, local UI preferences (`Settings`), and machine-specific `WatcherSpec` mount bindings (unless explicitly exported as a shared template).
-- **Execution & Convergence (`sync_with_events`):**
-  1. **`fetch`:** Pull remote `CatalogEvent`s newer than local `actor_watermarks`.
-  2. **Commutative CRDT `merge`:** Apply via `HlcTimestamp(wall_ms, logical, actor_id)` LWW registers and per-item collection tombstones — strictly associative, commutative, and idempotent regardless of sync topology (`Laptop <-> NAS Mirror <-> Postgres Origin <-> Workstation`).
-  3. **`push` (unless `ReadOnlyMirror`):** Atomically append local events newer than `remote_watermarks[remote.name]`, advancing watermarks **only after confirmed remote commit**.
-  4. **Optional Media Cache Sync (`--with-media`):** Optionally pair metadata `mirror` with `ReadThroughMediaCache` smart-proxy prefetch or `WalUploadQueue` drain to central media `Location`s.
+  - **`Edit`:** `Variant`s, causal atomic `EditRecipe`/`VariantRecipeMvr` (`base_revs`), `LookProfile` / `StyleProfile` refs, crop/geometry specs, and `.xmp` passthroughs.
+  - **`WorkspaceDoc` Views:** Schema-opaque, namespaced LWW saved views/searches/presets/tabs.
+- **What Stays Machine-Local (`local.sqlite`, Never Pollutes Mirrors):**
+  - Local mount aliases for `LocationDef`s, transient un-ingested scratch directory scans (`location_index` entries lacking `AssetId`), local `ReadThroughMediaCache` pixel/proxy files, local `WalUploadQueue` spool state, local UI preferences (scroll, zoom, selection, open drawer, theme), and machine-specific `WatcherSpec` bindings.
+- **Execution & Convergence (`mud store sync` / `sync_with_events`):**
+  1. **`pull`:** Fetch newest `ckpt/` (if needed) + unseen `ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` from remote, verify `blake3`, and apply incrementally (`O(Δ)` UPSERTs) into `library.sqlite`.
+  2. **Commutative CRDT `merge`:** Apply via `HlcTimestamp(wall_ms, logical, actor_id)` LWW registers, per-item collection tombstones, and causal `base_revs` `VariantRecipeMvr` — strictly associative, commutative, and idempotent regardless of sync topology (`Laptop <-> USB/NAS Mirror <-> S3 Origin <-> Workstation`).
+  3. **`push` (unless `ReadOnlyMirror`):** Compress unflushed local events into `ops/<actor_id>/<seq:012>-<blake3_32>.ndjson.gz`, verify no duplicate-`(actor_id, seq)` hash mismatch on remote `list()`, upload atomically via `DestEndpoint::open_staged`, and advance local `seq` + prune checkpointed local `catalog_events`.
+  4. **Optional Media Cache Sync (`--with-media`):** Optionally pair metadata sync with `ReadThroughMediaCache` smart-proxy prefetch or `WalUploadQueue` drain to central media `Location`s.
 
 ### 3.2 `migrate` — Backend, Host, Path-Prefix, & Schema Migration
 
-`migrate` handles structural moves across storage backends, hosts, mount points, and schema revisions:
+`migrate` handles structural moves across SQLite files, checkout directories, hosts, mount points, and schema revisions:
 
 | Migration Kind | Direction / Scope | Mechanics & Safety Invariants |
 | :--- | :--- | :--- |
-| **Backend Promotion / Offboarding** | `SQLite <-> Postgres` (`library.sqlite` <-> `PostgresCatalogStore`), or `SQLite <-> .mudroom/catalog/` checkout | Replays the complete canonical `CatalogEvent` log + `CanonicalCatalogSnapshot` + `actor_watermarks` into the target backend (`Postgres` DDL or standalone `library.sqlite`), verifying asset/collection/variant count parity and optionally binding the Postgres DB as `origin` in `repo_remotes`. Enables zero-config day-1 SQLite users to promote cleanly to a shared studio Postgres hub (or pull a Postgres hub back to standalone SQLite) with zero `AssetId` drift. |
+| **Store Export / Replica Copy** | `SQLite <-> SQLite` or `SQLite <-> .mudroom/catalog/` checkout | Replays the complete canonical `CatalogEvent` log + `CanonicalCatalogSnapshot` + `actor_watermarks` into the target SQLite Store or checkout directory, verifying asset/collection/variant count parity with zero `AssetId` drift. |
 | **Host / Mount / Path-Prefix Rebinding** | `Location` `EndpointUri` & `RelPath` rewrites (e.g., `file:///Volumes/Archive` -> `file:///mnt/nas/archive`, or NAS -> `s3://archive`) | Rewrites `location_registry` / `location_index`, and emits `CatalogOp::UpsertLocation` / `RemoveLocation` CRDT events atomically without re-transferring bytes (`RemoveLocation` is for retiring/moving a mount globally; two machines concurrently mounting the same share at different local paths keep both bindings or use a local alias). Verifies sample/full `(byte_len, blake3)` matches on reachable targets before committing when `--verify` is enabled. |
 | **Host Hardware Move** | Machine A -> Machine B | Exports a portable bundle (`library.sqlite` + optional `locations` map, or syncs via `mirror`), assigns a fresh `ActorId` on Machine B (never reusing Machine A's `ActorId` so HLC clocks stay collision-free), and rebinds local drive paths. |
 | **Schema Upgrade** | `library_meta.schema_version` `N -> N+1` | Runs inside an atomic transaction after writing a timestamped pre-migration backup (`library.sqlite.bak.<ts>`). If any step fails, rolls back cleanly and supports cold rebuild from canonical `catalog_events`. |
@@ -177,8 +176,8 @@ All four lifecycle operations share two safety invariants:
 | **Init / Open / Status / Doctor** | `mud library {init, open, status}` (`--json`), `mud doctor` | `GET /api/library/status`, `POST /api/library/{init,open}` |
 | **Onboard Import** | `mud catalog inspect <src>`, `mud catalog convert <src> <dst> --dry-run` | `POST /api/library/import` (Lightroom/folder/catalog), `POST /api/catalog/{open,convert}` |
 | **`mirror`** | `mud library mirror {add, list, remove, sync, push, pull}` & `mud catalog {checkout, sync}` | `GET /api/io/repo/status`, `POST /api/io/repo/{sync,remotes}`, `DELETE /api/io/repo/remotes/:name`, `POST /api/catalog/sync` + SSE `/api/events` |
-| **`migrate`** | `mud library migrate --to <sqlite\|postgres\|checkout> [--rebind-prefix <from>=<to>] --dry-run` | `POST /api/library/migrate` (`dry_run` + apply) |
-| **`merge`** | `mud library merge <other...> --out <target> [--edit-conflict preserve-virtual-copy\|hlc-lww] --dry-run` | `POST /api/library/merge` (`dry_run` + apply) |
+| **`migrate`** | `mud library migrate --to <sqlite\|checkout\|in-place> [--rebind-prefix <from>=<to>] --dry-run` | `POST /api/library/migrate` (`dry_run` + apply) |
+| **`merge`** | `mud store merge <other...> --out <target>` / `mud library merge <other...> --out <target> [--edit-conflict preserve-virtual-copy\|hlc-lww] --dry-run` | `POST /api/library/merge` (`dry_run` + apply) |
 | **`split`** | `mud library split --query "<DSL>" --out <target> --mode <checkout-slice\|archive-extract> --dry-run` | `POST /api/library/split` (`dry_run` + apply) |
 
 All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=/api`), `Redactor` secret scrubbing (`redact_uri_credentials`), `RelPath` path jailing, and fail-closed offline guards for destructive/migration operations in PWA mode (`specs/ui-platforms.md` §3.4–3.5).
@@ -189,12 +188,13 @@ All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=
 
 ### Rollout Phases
 
-- **`[P0]` Default Local SQLite `Library` & Onboarding Welcome:**
-  - Resolve `$XDG_DATA_HOME/mudroom/library.sqlite` out of the box with zero Postgres/config prerequisites (`LibraryConfig` / `LibraryStore` facade unifying `I/O` tables + `SqliteCatalogStore` + `Edit` variants/batches in one SQLite `WAL + FTS5` file).
-  - Add the 3-path First-Run Welcome Card (`Start Fresh`, `Clone/Connect Remote Repo`, `Import Existing Catalog`) in `mudroom-ui` and `mud library {init, status}`.
-- **`[P1]` `mirror`, `migrate`, `merge` (with Virtual-Copy Conflict Preservation), & `split` (`CheckoutSlice` Roundtrip):**
-  - Implement `mud library mirror` (wrapping multi-remote `sync_with_events`), `mud library migrate` (`SQLite <-> Postgres`, checkout export/pack, prefix rebind + `--dry-run`), `mud library merge` (`EditConflictPolicy::PreserveAsVirtualCopy` + `LinkSuggestion` handoff), and `mud library split` (`CheckoutSlice` zero-clobber roundtrip + `ArchiveExtract`).
-  - Surface **`Settings -> Library`** lifecycle dialogs with mandatory dry-run preview tables.
+- **`[P0]` Default Local SQLite `Store` & Onboarding Welcome (Landed; `PostgresCatalogStore` removed in Slice 1):**
+  - Resolve `$XDG_DATA_HOME/mudroom/library.sqlite` out of the box with zero DB-server/config prerequisites (`LibraryStore` unifying `I/O` tables + `SqliteCatalogStore` + `Edit` variants/batches in SQLite `WAL + FTS5`).
+  - Surface the 3-path First-Run Welcome Card (`Start Fresh`, `Clone/Connect Remote Store`, `Import Existing Catalog`) in `mudroom-ui` and `mud library` / `mud store`.
+- **`[P1]` `mud store` Op-Files, `O(Δ)` SQLite + `local.sqlite`, Synced `LocationDef` + Causal `EditRecipe`, & `CompareView` (Slices 2–4):**
+  - Slice 2: `O(Δ)` incremental SQLite UPSERTs + `local.sqlite` separation + ~350–500 LOC `ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` + 256-shard `ckpt/` (`globals.ndjson.gz`) sync engine + first-class `mud store {init, status, remote, clone, push, pull, sync, gc, merge}` CLI.
+  - Slice 3: CRDT v2 synced `LocationDef`/`ReplicaState` multi-path ledger + atomic causal `EditRecipe`/`VariantRecipeMvr` (`base_revs`).
+  - Slice 4: Synced `WorkspaceDoc` views + calm `CompareView` (`Keep A / Keep B / Keep Both`) conflict UX + Web UI `Store` terminology cleanup.
 - **`[P2]` Portable Media Slice Export, Schema Auto-Migrator, & E2E Roundtrip Gates:**
   - Wire `--export-media <tier>` for travel `split` bundles (`ReadThroughMediaCache` seeding), automated backup-guarded schema migrations, and property/integration tests proving `split -> independent offline edits/culls -> merge` preserves 100% of parent and field changes without tombstoning unrelated assets.
 

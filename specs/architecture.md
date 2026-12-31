@@ -1,8 +1,8 @@
 ---
-title: Mudroom End-to-End Photo Pipeline & Catalog Architecture
+title: Mudroom End-to-End Photo Pipeline & Store Architecture
 status: landed
-summary: Four-stage photo workflow, libimg pure-image boundary, .xmp truth, and rebuildable SQLite/Postgres store.
-updated: 2026-12-30
+summary: Four-stage photo workflow, libimg pure-image boundary, .xmp truth, and unified SQLite + append-only .ndjson.gz Store.
+updated: 2026-12-31
 ---
 
 # Mudroom — End-to-End Photo Pipeline & Catalog Specification
@@ -322,22 +322,22 @@ lossy intermediate round-trips).
     byte sizes, `blake3`/SHA-256, color space) for static-site generators or
     gallery uploaders.
 
-## 3. Library & Catalog Architecture: CRDT Truth, SQLite Store, & `.xmp` Interchange
+## 3. Store & Catalog Architecture: CRDT Truth, SQLite Index, & `.xmp` Interchange
 
-*(Terminology note per [`library-and-onboarding.md`](library-and-onboarding.md): **`Library`** is the unified persistent state holding `I/O` locations/watchers + `Catalog` hierarchical many-to-many tags/collections + `Edit` variants/recipes in a zero-config local SQLite DB [`$XDG_DATA_HOME/mudroom/library.sqlite`]; **`Catalog`** refers strictly to the hierarchical tags & collections layer, while `mudroom-catalog` / `CatalogCheckout` retain their existing Rust identifier names.)*
+*(Terminology note per [`library-and-onboarding.md`](library-and-onboarding.md): **`Store`** (`mud store`) is the unified persistent state holding `I/O` locations/watchers + `Catalog` hierarchical many-to-many tags/collections + `Edit` variants/recipes + synced `WorkspaceDoc` views; **`Catalog`** refers strictly to the hierarchical tags & collections layer, while `mudroom-catalog` / `mud library` / `mud catalog` identifiers transition cleanly across implementation slices.)*
 
-- **Truth: CRDT + Snapshot (`CanonicalCatalogSnapshot` + `events/*.ndjson`):**
-  - Every rating, pick/reject flag, color label, hierarchical keyword, typed tag (`Keyword`, `Number`, `Timestamp`, `Geo`) with split `Auto`/`Human`/`Rejected` provenance, caption, copyright, GPS tag, crop, edit recipe, location binding, and static/smart collection lives in the HLC/CRDT state (`snapshot.mudroom.cat.json` + actor-sharded `events/<actor_id>.ndjson`).
-  - Concurrent offline/online edits across devices merge associatively, commutatively, and idempotently via HLC timestamps (`Human` and `Rejected` registers always beat `Auto` regardless of replay order).
+- **Truth: CRDT Op-Files + Checkpoints (`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz` + 256-Shard `ckpt/` + `globals.ndjson.gz`):**
+  - Every rating, pick/reject flag, color label, hierarchical keyword, typed tag (`Keyword`, `Number`, `Timestamp`, `Geo`) with split `Auto`/`Human`/`Rejected` provenance, caption, copyright, GPS tag, crop, causal atomic `EditRecipe`/`VariantRecipeMvr`, synced `LocationDef`/`ReplicaState`, `WorkspaceDoc` view, and static/smart collection lives in HLC/CRDT state serialized as immutable gzipped NDJSON op-files (`ops/<actor>/<seq:012>-<blake3_32>.ndjson.gz`) and periodic 256-shard checkpoints (`ckpt/<actor>/<ts_ms>/shard_00..ff.ndjson.gz` + `globals.ndjson.gz`) across all 11 `mudroom-io` backends.
+  - Concurrent offline/online edits across devices merge associatively, commutatively, and idempotently via HLC timestamps (`Human` and `Rejected` registers always beat `Auto` regardless of replay order), while concurrent edits to the same image variant's `EditRecipe` resolve calmly via causal `base_revs` multi-value registers (`CompareView`, zero modal sync blocks).
   - Raw camera originals are **never mutated in place**.
 - **Content-addressed identity (`blake3`):**
   - Every asset is keyed by the `blake3` digest of its original file bytes (with a fast `(size, mtime_ns, inode)` stat guard to skip re-hashing unchanged files).
   - Renamed, moved, or duplicated files across drives/NAS auto-relink cleanly without ever becoming permanently "missing".
   - `RAW + JPEG` pairs and burst/HDR stacks link by `(capture_time, stem, camera_serial)` while retaining distinct per-file `blake3` IDs.
-- **Disposable Cache: SQLite `WAL + FTS5` (and `PostgresCatalogStore` hub):**
-  - `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;` for concurrent readers (UI, CLI, cull prefetcher, agent) and a single batched writer.
+- **Local Store Index & Machine-Local State (`library.sqlite` + `local.sqlite`):**
+  - `library.sqlite` is the rebuildable `O(Δ)` incremental SQLite `WAL + FTS5` query index (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`) paired with `local.sqlite` for strictly machine-local I/O state (watchers, `WalUploadQueue`, `ReadThroughMediaCache`, un-ingested path index).
   - `catalog_fts` (`FTS5`, `unicode61`) indexes filenames, asset IDs, titles, captions, keywords, collections, locations, and camera/lens alongside covering `typed_tags` indexes for sub-millisecond inequality, range, boolean, and provenance queries.
-  - Deleting `cache.sqlite` loses zero canonical metadata: a cold rebuild from `snapshot.mudroom.cat.json` + `events/*.ndjson` reproduces the exact logical catalog and search state.
+  - Deleting `library.sqlite` loses zero canonical metadata: a cold rebuild from `ckpt/` + `ops/*.ndjson.gz` reproduces the exact logical Store and search state.
 - **`.xmp`: Interchange / Mirror:**
   - Standard `.xmp` sidecars (`xmp:`, `dc:`, `photoshop:`, `Iptc4xmpCore:`, `lr:`, `crs:`, `mudroom:`) serve as the portable interchange/mirror format across external apps (`Lightroom`, `Capture One`, `darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos`).
   - Sidecar writes are **atomic** (temp file + `fsync` + rename) and preserve all unknown/foreign XML namespaces, attributes, and RDF subtrees verbatim.
