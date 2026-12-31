@@ -255,9 +255,15 @@ function renderLocationsSubtab(ctx) {
               'data-testid': 'loc-probe-all-btn',
               onClick: async () => {
                 try {
-                  await bridge.probeLocations({ all: true });
+                  const locsToProbe = store.locations || [];
+                  if (!locsToProbe.length) {
+                    toast('No locations registered to probe', 'info');
+                    return;
+                  }
+                  await Promise.all(locsToProbe.map((/** @type {any} */ l) => bridge.probeLocations({ id: l.id })));
                   await refreshIo();
-                  toast('Probed all locations', 'ok');
+                  rerender();
+                  toast(`Probed ${locsToProbe.length} location${locsToProbe.length === 1 ? '' : 's'}`, 'ok');
                 } catch (err) {
                   toast(/** @type {Error} */ (err).message, 'err');
                 }
