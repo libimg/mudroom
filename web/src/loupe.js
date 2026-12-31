@@ -811,7 +811,7 @@ function formatConflictRev(rev) {
 
 /** @param {any} recipe @returns {string} */
 function formatConflictRecipeSummary(recipe) {
-  const d = recipe?.edit_delta || recipe?.delta || {};
+  const d = recipe?.edit_delta || {};
   const parts = [];
   if (typeof d.ev_delta === 'number' && Math.abs(d.ev_delta) > 1e-4) parts.push(`EV ${d.ev_delta >= 0 ? '+' : ''}${d.ev_delta.toFixed(2)}`);
   if (typeof d.wb_temp_k === 'number') parts.push(`WB ${Math.round(d.wb_temp_k)}K`);
@@ -870,9 +870,18 @@ export function renderConflictCompareView(opts) {
     }
   };
 
+  const countBatchSide = (/** @type {string | null | undefined} */ bid) =>
+    bid ? batchConflicts.filter((c) => c.winning_batch_id === bid || c.conflict_batch_id === bid).length : 0;
+  const winBatchCount = countBatchSide(conflict.winning_batch_id);
+  const confBatchCount = countBatchSide(conflict.conflict_batch_id);
+  const batchMaxCount = Math.max(winBatchCount, confBatchCount);
   const resolveBatchSide = (/** @type {'a' | 'b' | 'both'} */ side, /** @type {HTMLElement | null} */ btn) => {
     if (side === 'both') {
-      return resolveItems(batchConflicts.map((c) => ({ c, choice: 'keep_both' })), btn);
+      const bothTargets = batchConflicts.filter((c) =>
+        (winBatchCount >= 2 && (c.winning_batch_id === conflict.winning_batch_id || c.conflict_batch_id === conflict.winning_batch_id)) ||
+        (confBatchCount >= 2 && (c.winning_batch_id === conflict.conflict_batch_id || c.conflict_batch_id === conflict.conflict_batch_id))
+      );
+      return resolveItems(bothTargets.map((c) => ({ c, choice: 'keep_both' })), btn);
     }
     const chosenBatchId = side === 'a' ? conflict.winning_batch_id : conflict.conflict_batch_id;
     const mapped = batchConflicts
@@ -890,7 +899,7 @@ export function renderConflictCompareView(opts) {
   };
 
   const renderRecipeSrc = (/** @type {any} */ recipe) => {
-    const delta = recipe?.edit_delta || recipe?.delta;
+    const delta = recipe?.edit_delta;
     return delta
       ? bridge
           .editPreviewJson({
@@ -914,15 +923,15 @@ export function renderConflictCompareView(opts) {
       )
     : null;
 
-  const batchBar = batchConflicts.length > 1
+  const batchBar = batchMaxCount >= 2
     ? el(
         'div',
         { class: 'row', style: { gap: '6px' }, 'data-testid': 'conflict-batch-actions' },
-        el('span', { class: 'muted', style: { fontSize: '11.5px' } }, `Batch (${batchConflicts.length}):`),
-        conflict.winning_batch_id
+        el('span', { class: 'muted', style: { fontSize: '11.5px' } }, `Batch (${batchMaxCount}):`),
+        winBatchCount >= 2
           ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('a', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Apply A to batch')
           : null,
-        conflict.conflict_batch_id
+        confBatchCount >= 2
           ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('b', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Apply B to batch')
           : null,
         el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('both', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep all Both')

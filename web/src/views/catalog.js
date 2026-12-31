@@ -600,9 +600,13 @@ export function renderCatalogView(ctx) {
     ? Math.max(0, Math.min(store.activeConflictIdx || 0, pendingConflicts.length - 1))
     : 0;
   const activeConflict = pendingConflicts[resolvedConflictIdx] || null;
-  const conflictBatchId = activeConflict?.conflict_batch_id || activeConflict?.winning_batch_id || null;
-  const batchConflicts = conflictBatchId
-    ? pendingConflicts.filter((c) => c.conflict_batch_id === conflictBatchId || c.winning_batch_id === conflictBatchId)
+  const winBid = activeConflict?.winning_batch_id || null;
+  const confBid = activeConflict?.conflict_batch_id || null;
+  const batchConflicts = (winBid || confBid)
+    ? pendingConflicts.filter((c) =>
+        (winBid && (c.winning_batch_id === winBid || c.conflict_batch_id === winBid)) ||
+        (confBid && (c.winning_batch_id === confBid || c.conflict_batch_id === confBid))
+      )
     : [];
 
   let centerSurface;

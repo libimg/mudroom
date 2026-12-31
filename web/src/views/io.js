@@ -63,7 +63,7 @@ export function renderIoView(ctx) {
 
   let body;
   if (store.ioSubtab === 'locations') {
-    body = renderLocationsSubtab({ store, bridge, refreshIo, rerender });
+    body = renderLocationsSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
   } else if (store.ioSubtab === 'watchers') {
     body = renderWatchersSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
   } else if (store.ioSubtab === 'ingest') {
@@ -71,7 +71,7 @@ export function renderIoView(ctx) {
   } else if (store.ioSubtab === 'cull') {
     body = renderCullSubtab({ store, bridge, refreshCatalog, rerender, onOpenEdit });
   } else {
-    body = renderReposSubtab({ store, bridge, refreshIo, rerender });
+    body = renderReposSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
   }
 
   return el('div', { class: 'editorial-scroll', 'data-testid': 'view-io' },
@@ -85,7 +85,7 @@ let locRoleDraft = 'source_only';
 
 /** @param {any} ctx */
 function renderLocationsSubtab(ctx) {
-  const { store, bridge, refreshIo, rerender } = ctx;
+  const { store, bridge, refreshIo, refreshCatalog, rerender } = ctx;
   const locName = /** @type {HTMLInputElement} */ (
     el('input', {
       type: 'text',
@@ -474,7 +474,7 @@ function renderLocationsSubtab(ctx) {
     el(
       'div',
       { class: 'tonal-panel col' },
-      el('h3', { class: 'panel-title num' }, `Registered Locations (${(store.locations || []).length})`),
+      el('h3', { class: 'panel-title num' }, `Registered Locations (${locRows.length})`),
       el(
         'div',
         { class: 'table-wrap' },

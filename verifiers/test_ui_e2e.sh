@@ -859,6 +859,8 @@ def main():
             if cdp.eval_js("!document.querySelector('[data-testid=\"loc-policy-modal\"]') && document.body.innerText.includes('semi_trusted')"):
                 break
             time.sleep(0.08)
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"loc-policy-modal\"]'))"):
+            raise RuntimeError("loc-policy-modal stayed open after clicking Save Synced Policy")
         if not cdp.eval_js("document.body.innerText.includes('semi_trusted')"):
             raise RuntimeError("LocationDef semi_trusted policy did not persist to I/O -> Locations table")
         cdp.eval_js("document.querySelector('[data-testid^=\"policy-loc-\"]').click()")
@@ -875,6 +877,8 @@ def main():
             if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"loc-policy-modal\"]'))"):
                 break
             time.sleep(0.08)
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"loc-policy-modal\"]'))"):
+            raise RuntimeError("loc-policy-modal stayed open after clicking Bind Alias")
         cdp.snap("02_io_locations_desktop")
 
         # Watchers subtab -> add & run -> auto-handoff to Cull
@@ -1474,31 +1478,33 @@ def main():
         if step2 != "2 of 3":
             raise RuntimeError(f"Conflict stepping stuck (expected '2 of 3', got {step2!r})")
         cdp.snap("07b_conflict_compare_desktop")
-        cdp.click('[data-testid="conflict-prev-btn"]')
-        time.sleep(0.2)
 
-        # Resolve conflict 1 via Keep Both, then batch-resolve actor-b conflicts via batch button
+        # Resolve the non-batch head (2 of 3) via Keep Both, leaving the 2-asset actor-b batch intact
         cdp.click('[data-testid="conflict-keep-both-btn"]')
         deadline_kb = time.time() + 6.0
         while time.time() < deadline_kb:
             if cdp.eval_js("(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]')?.innerText || '').includes('(2)')"):
                 break
             time.sleep(0.1)
-        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"conflict-batch-keep-b-btn\"]'))"):
-            cdp.click('[data-testid="conflict-batch-keep-b-btn"]')
-        elif cdp.eval_js("Boolean(document.querySelector('[data-testid=\"conflict-batch-keep-a-btn\"]'))"):
-            cdp.click('[data-testid="conflict-batch-keep-a-btn"]')
-        else:
-            cdp.click('[data-testid="conflict-keep-b-btn"]')
+        if not cdp.eval_js("(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]')?.innerText || '').includes('(2)')"):
+            raise RuntimeError("Expected Conflicts (2) after Keep Both on non-batch conflict")
+
+        # Resolve BOTH remaining actor-b batch conflicts (across IMG_005 & IMG_003) with one batch click
+        batch_btn = cdp.eval_js("""(() => {
+            if (document.querySelector('[data-testid="conflict-batch-keep-b-btn"]')) return '[data-testid="conflict-batch-keep-b-btn"]';
+            if (document.querySelector('[data-testid="conflict-batch-keep-a-btn"]')) return '[data-testid="conflict-batch-keep-a-btn"]';
+            return '';
+        })()""")
+        if not batch_btn:
+            raise RuntimeError("Missing batch Apply A/B button for the 2-asset actor-b conflict batch")
+        cdp.click(batch_btn)
         deadline_res = time.time() + 8.0
         while time.time() < deadline_res:
             if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]'))"):
                 break
-            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"conflict-keep-a-btn\"]:not(:disabled)'))"):
-                cdp.click('[data-testid="conflict-keep-a-btn"]')
-            time.sleep(0.15)
+            time.sleep(0.1)
         if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]'))"):
-            raise RuntimeError("Conflicts tab remained after resolving all conflicts")
+            raise RuntimeError("Conflicts tab remained after single batch-resolve click")
         print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply, undo, export-preset & CompareView 3-head/batch conflict resolution verified")
 
         # 6. People View: toggle + Add Face Box, drag face box over overlay, confirm/split
