@@ -6,10 +6,6 @@ import { renderCompareView, renderConflictCompareView, renderContactSheetGrid, r
 
 /** @type {string | null} */
 let catalogBannerError = null;
-/** @type {string | null} */
-let activeConflictAssetId = null;
-/** @type {number} */
-let activeConflictIndex = 0;
 
 /**
  * Render the 3-pane Catalog Workspace:
@@ -394,7 +390,7 @@ export function renderCatalogView(ctx) {
             try {
               const name = viewNameIn.value.trim();
               if (!name) throw new Error('View name is required');
-              const slug = name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || `view-${Date.now()}`;
+              const slug = (name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/\.{2,}/g, '-').replace(/^-+|-+$/g, '').slice(0, 128)) || `view-${Date.now()}`;
               await bridge.upsertWorkspaceDoc('catalog', slug, {
                 schema_version: 1,
                 payload: {
@@ -416,6 +412,7 @@ export function renderCatalogView(ctx) {
     });
   };
 
+  const catalogSavedDocs = (store.workspaceDocs || []).filter((d) => d.namespace === 'catalog');
   const savedViewsCard = el(
     'div',
     { class: 'rail-section col', 'data-testid': 'saved-views-card' },
@@ -423,12 +420,12 @@ export function renderCatalogView(ctx) {
       'div',
       { class: 'rail-header' },
       el('span', { class: 'rail-title' }, 'Saved Views'),
-      el('button', { type: 'button', class: 'btn btn-xs btn-ghost', 'data-testid': 'saved-view-add-btn', title: 'Save current search & filters as a synced WorkspaceDoc', onClick: openSaveViewModal }, icon('plus', 12), el('span', null, 'Save'))
+      el('button', { type: 'button', class: 'btn btn-xs btn-ghost', 'data-testid': 'saved-view-add-btn', title: 'Save current search & filters as a synced view', onClick: openSaveViewModal }, icon('plus', 12), el('span', null, 'Save'))
     ),
     el(
       'div',
       { class: 'tree-list' },
-      ...(store.workspaceDocs || []).map((doc) => {
+      ...catalogSavedDocs.map((doc) => {
         const p = doc.payload || {};
         const label = p.name || doc.doc_id;
         return el(
@@ -455,14 +452,16 @@ export function renderCatalogView(ctx) {
             'aria-label': `Delete view ${label}`,
             onClick: async (/** @type {MouseEvent} */ ev) => {
               ev.stopPropagation();
-              await bridge.deleteWorkspaceDoc('catalog', doc.doc_id);
-              await refreshCatalog();
-              rerender();
+              try {
+                await bridge.deleteWorkspaceDoc('catalog', doc.doc_id);
+                await refreshCatalog();
+                rerender();
+              } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
             },
           }, icon('x', 11))
         );
       }),
-      !(store.workspaceDocs || []).length ? el('div', { class: 'muted', style: { fontSize: '12px' } }, 'Click + Save to sync a view.') : null
+      !catalogSavedDocs.length ? el('div', { class: 'muted', style: { fontSize: '12px' } }, 'Click + Save to sync a view.') : null
     )
   );
 
@@ -570,7 +569,7 @@ export function renderCatalogView(ctx) {
       el('span', { class: 'muted num', style: { fontSize: '12px' } }, `${plural(assets.length, 'photo')} \u00b7 ${selectedIds.length} selected`),
       SegmentedBar({
         role: 'tablist',
-        ariaLabel: 'Catalog view mode',
+        ariaLabel: 'Library view mode',
         value: store.catalogSurface,
         items: conflictTabItems,
         onSelect: async (id) => {
@@ -583,8 +582,8 @@ export function renderCatalogView(ctx) {
               // Keep existing links.
             }
           } else if (id === 'conflicts') {
-            activeConflictIndex = 0;
-            activeConflictAssetId = pendingConflicts[0]?.asset_id || null;
+            store.activeConflictAssetId = null;
+            store.activeConflictIdx = 0;
           }
           rerender();
         },
@@ -592,17 +591,15 @@ export function renderCatalogView(ctx) {
     )
   );
 
-  const clampedConflictIdx = pendingConflicts.length > 0
-    ? Math.max(0, Math.min(activeConflictIndex, pendingConflicts.length - 1))
+  if (store.activeConflictAssetId && pendingConflicts.length > 0) {
+    const matchIdx = pendingConflicts.findIndex((c) => c.asset_id === store.activeConflictAssetId);
+    if (matchIdx >= 0) store.activeConflictIdx = matchIdx;
+    store.activeConflictAssetId = null;
+  }
+  const resolvedConflictIdx = pendingConflicts.length > 0
+    ? Math.max(0, Math.min(store.activeConflictIdx || 0, pendingConflicts.length - 1))
     : 0;
-  const activeConflict = pendingConflicts.length > 0
-    ? (activeConflictAssetId
-        ? (pendingConflicts.find((c) => c.asset_id === activeConflictAssetId) || pendingConflicts[clampedConflictIdx])
-        : (pendingConflicts[clampedConflictIdx] || null))
-    : null;
-  const resolvedConflictIdx = activeConflict
-    ? Math.max(0, pendingConflicts.indexOf(activeConflict))
-    : 0;
+  const activeConflict = pendingConflicts[resolvedConflictIdx] || null;
   const conflictBatchId = activeConflict?.conflict_batch_id || activeConflict?.winning_batch_id || null;
   const batchConflicts = conflictBatchId
     ? pendingConflicts.filter((c) => c.conflict_batch_id === conflictBatchId || c.winning_batch_id === conflictBatchId)
@@ -617,9 +614,9 @@ export function renderCatalogView(ctx) {
       faceRegions: detail?.face_regions || [],
       onClose: () => { store.catalogSurface = 'grid'; rerender(); },
     });
-  } else if (store.catalogSurface === 'conflicts' || (store.catalogSurface === 'compare' && activeConflict && (activeConflictAssetId || (active?.variant_conflicts || []).length > 0))) {
+  } else if (store.catalogSurface === 'conflicts') {
     if (activeConflict) {
-      const targetAsset = assets.find((a) => a.asset_id === activeConflict.asset_id) || active;
+      const targetAsset = assets.find((a) => a.asset_id === activeConflict.asset_id) || null;
       centerSurface = renderConflictCompareView({
         conflict: activeConflict,
         asset: targetAsset,
@@ -629,18 +626,23 @@ export function renderCatalogView(ctx) {
         bridge,
         onStep: (delta) => {
           const nextIdx = Math.max(0, Math.min(pendingConflicts.length - 1, resolvedConflictIdx + delta));
-          activeConflictIndex = nextIdx;
-          activeConflictAssetId = pendingConflicts[nextIdx]?.asset_id || null;
+          store.activeConflictIdx = nextIdx;
+          store.activeConflictAssetId = null;
           rerender();
         },
         onResolved: async () => {
-          activeConflictAssetId = null;
-          activeConflictIndex = 0;
+          store.activeConflictAssetId = null;
           await refreshCatalog();
-          if (!(store.conflicts || []).length) store.catalogSurface = 'grid';
+          const remaining = (store.conflicts || []).length;
+          if (!remaining) {
+            store.activeConflictIdx = 0;
+            store.catalogSurface = 'grid';
+          } else if (store.activeConflictIdx >= remaining) {
+            store.activeConflictIdx = remaining - 1;
+          }
           rerender();
         },
-        onClose: () => { activeConflictAssetId = null; store.catalogSurface = 'grid'; rerender(); },
+        onClose: () => { store.activeConflictAssetId = null; store.catalogSurface = 'grid'; rerender(); },
       });
     } else {
       centerSurface = el('div', { class: 'empty-state muted' }, 'No pending edit conflicts.');
@@ -711,7 +713,7 @@ export function renderCatalogView(ctx) {
       )
     : null;
 
-  const conflictBanner = pendingConflicts.length > 0 && store.catalogSurface !== 'compare' && store.catalogSurface !== 'conflicts'
+  const conflictBanner = pendingConflicts.length > 0 && store.catalogSurface !== 'conflicts'
     ? el(
         'div',
         { class: 'inline-banner row-between', style: { borderColor: 'var(--warn)' }, 'data-testid': 'catalog-conflict-banner' },
@@ -721,8 +723,8 @@ export function renderCatalogView(ctx) {
           class: 'btn btn-xs',
           'data-testid': 'conflict-review-btn',
           onClick: () => {
-            activeConflictAssetId = pendingConflicts[0].asset_id;
-            activeConflictIndex = 0;
+            store.activeConflictAssetId = pendingConflicts[0].asset_id;
+            store.activeConflictIdx = 0;
             store.catalogSurface = 'conflicts';
             rerender();
           },
@@ -777,8 +779,10 @@ export function renderCatalogView(ctx) {
               el('div', { class: 'muted mono', style: { fontSize: '11px' } }, [active.camera_make, active.camera_model, active.lens].filter(Boolean).join(' · ') || 'No camera EXIF'),
               el('div', { class: 'row', style: { gap: '4px', marginTop: '4px' }, 'data-testid': 'inspector-replica-status' },
                 StatusBadge({
-                  text: active.has_known_original ? `Original Known (${active.distinct_non_dead_copies ?? 1})` : 'No Online Original',
-                  tone: active.has_known_original ? 'ok' : 'warn',
+                  text: active.has_known_original
+                    ? `Original Known (${active.distinct_non_dead_copies ?? 1}/${active.min_copies ?? 1})`
+                    : 'No Known Original',
+                  tone: active.has_known_original && (active.distinct_non_dead_copies ?? 1) >= (active.min_copies ?? 1) ? 'ok' : 'warn',
                 }),
                 StatusBadge({
                   text: active.is_reachable_here ? 'Reachable' : 'Remote / Offline',
@@ -792,8 +796,9 @@ export function renderCatalogView(ctx) {
                     style: { marginTop: '4px', alignSelf: 'flex-start' },
                     'data-testid': 'inspector-resolve-conflict-btn',
                     onClick: () => {
-                      activeConflictAssetId = active.asset_id;
-                      store.catalogSurface = 'compare';
+                      store.activeConflictAssetId = active.asset_id;
+                      store.activeConflictIdx = 0;
+                      store.catalogSurface = 'conflicts';
                       rerender();
                     },
                   }, `Resolve ${plural(active.variant_conflicts.length, 'Edit Conflict')}`)

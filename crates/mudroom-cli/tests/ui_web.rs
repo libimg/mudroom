@@ -3413,6 +3413,24 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
             .unwrap(),
     );
     assert_eq!(wd_put["events_emitted"].as_u64(), Some(1));
+    assert_eq!(wd_put["payload"]["name"], "Selects 4+");
+
+    // Passing both payload_json and payload must return 400.
+    let both_wd = agent
+        .put(&format!("{base_url}/api/workspace/docs/catalog/both-err"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "payload": { "name": "x" },
+                "payload_json": "{\"name\":\"y\"}"
+            })
+            .to_string(),
+        );
+    match both_wd {
+        Ok(r) => assert_eq!(r.status().as_u16(), 400),
+        Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 400),
+        Err(e) => panic!("unexpected error: {e}"),
+    }
 
     let wd_list = read_json_val(
         agent

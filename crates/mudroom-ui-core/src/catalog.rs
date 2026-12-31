@@ -151,6 +151,10 @@ pub struct CatalogVariantSummary {
     pub edit_summary: Option<String>,
 }
 
+const fn default_one_u32() -> u32 {
+    1
+}
+
 /// Summary of an unresolved concurrent edit conflict (`VariantRecipeMvr` head pair).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogVariantConflictSummary {
@@ -190,6 +194,8 @@ pub struct CatalogAssetRow {
     pub is_reachable_here: bool,
     #[serde(default)]
     pub distinct_non_dead_copies: usize,
+    #[serde(default = "default_one_u32")]
+    pub min_copies: u32,
     #[serde(default)]
     pub variants: Vec<CatalogVariantSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

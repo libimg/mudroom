@@ -144,6 +144,11 @@ export function renderEditView(ctx) {
     store.editDelta = { ...INITIAL_EDIT_DELTA };
     bakedCanvasDelta = zeroDelta();
     serverPreviewDelta = zeroDelta();
+    store.editVariant = 'master';
+  }
+  const activeVariants = active?.variants?.length ? active.variants : [{ variant_id: 'master', name: 'Master', is_master: true }];
+  if (!activeVariants.some((/** @type {any} */ v) => v.variant_id === store.editVariant)) {
+    store.editVariant = 'master';
   }
   if (active && probedAssetId !== active.asset_id) {
     probedAssetId = active.asset_id;

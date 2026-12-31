@@ -870,6 +870,44 @@ impl LibraryStore {
         self.next_clock_with_state(&state, &actor_id)
     }
 
+    fn next_clock_fast(&self, actor_id: &ActorId) -> Result<(HlcClock, i64)> {
+        let mut watermarks = BTreeMap::new();
+        {
+            let conn = self.catalog.shared_conn();
+            let guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stmt =
+                guard.prepare("SELECT actor_id, wall_ms, logical FROM actor_watermarks")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (raw_actor, wall_ms, logical) = row?;
+                if let Ok(aid) = ActorId::parse(&raw_actor) {
+                    watermarks.insert(
+                        aid.clone(),
+                        HlcTimestamp {
+                            wall_ms,
+                            logical: u32::try_from(logical).unwrap_or(0),
+                            actor_id: aid,
+                        },
+                    );
+                }
+            }
+        }
+        let floor = self.split_base_max_hlc()?;
+        Ok(next_clock_for_watermarks_with_floor(
+            &watermarks,
+            actor_id,
+            floor.as_ref(),
+        ))
+    }
+
     fn next_clock_with_state(
         &self,
         state: &CatalogState,
@@ -1927,9 +1965,8 @@ impl LibraryStore {
             doc.schema_version,
             &doc.payload_json,
         )?;
-        let state = self.load_state()?;
         let actor_id = self.actor_id()?;
-        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let (mut clock, now_ms) = self.next_clock_fast(&actor_id)?;
         let ev = make_event(
             &mut clock,
             now_ms,
@@ -1948,9 +1985,8 @@ impl LibraryStore {
     pub fn remove_workspace_doc(&self, namespace: &str, doc_id: &str) -> Result<CatalogEvent> {
         WorkspaceDocKey::new(namespace, doc_id)
             .map_err(|e| CatalogError::invalid_field("workspace_doc", e.to_string()))?;
-        let state = self.load_state()?;
         let actor_id = self.actor_id()?;
-        let (mut clock, now_ms) = self.next_clock_with_state(&state, &actor_id)?;
+        let (mut clock, now_ms) = self.next_clock_fast(&actor_id)?;
         let ev = make_event(
             &mut clock,
             now_ms,
@@ -4713,9 +4749,16 @@ fn next_clock_for_state_with_floor(
     actor_id: &ActorId,
     floor_hlc: Option<&HlcTimestamp>,
 ) -> (HlcClock, i64) {
+    next_clock_for_watermarks_with_floor(&state.actor_watermarks, actor_id, floor_hlc)
+}
+
+fn next_clock_for_watermarks_with_floor(
+    actor_watermarks: &BTreeMap<ActorId, HlcTimestamp>,
+    actor_id: &ActorId,
+    floor_hlc: Option<&HlcTimestamp>,
+) -> (HlcClock, i64) {
     let now_ms = now_unix_ms();
-    let max_wall = state
-        .actor_watermarks
+    let max_wall = actor_watermarks
         .values()
         .map(|w| w.wall_ms)
         .max()
@@ -4726,7 +4769,7 @@ fn next_clock_for_state_with_floor(
     if let Some(floor_ts) = floor_hlc {
         clock.receive(max_wall, floor_ts);
     }
-    if let Some(wm) = state.actor_watermarks.get(actor_id) {
+    if let Some(wm) = actor_watermarks.get(actor_id) {
         clock.receive(max_wall, wm);
     }
     (clock, max_wall)

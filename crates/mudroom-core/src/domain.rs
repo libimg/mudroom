@@ -2126,21 +2126,28 @@ pub fn validate_workspace_doc_secret_free(raw: &str) -> Result<()> {
             "workspace_doc payload must not contain private keys".into(),
         ));
     }
-    if lower.contains("authorization: bearer ")
-        || lower.contains("\"bearer ")
-        || lower.contains(" bearer ")
-    {
-        for idx_pair in lower.match_indices("bearer ") {
-            let after = &raw[idx_pair.0 + "bearer ".len()..];
-            let tok = after
-                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-                .next()
-                .unwrap_or("");
-            if !tok.is_empty() && !tok.eq_ignore_ascii_case("[REDACTED]") {
-                return Err(TransferError::InvalidConfig(
-                    "workspace_doc payload must not contain bearer tokens".into(),
-                ));
-            }
+    for (idx, _) in lower.match_indices("bearer ") {
+        let prefix = &lower[..idx];
+        let in_auth_ctx = prefix.trim_end().ends_with("authorization:")
+            || prefix.trim_end().ends_with("\"authorization\":")
+            || prefix.trim_end().ends_with("\"authorization\": \"")
+            || prefix.trim_end().ends_with("authorization: ");
+        let after = &raw[idx + "bearer ".len()..];
+        let tok = after
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
+            .next()
+            .unwrap_or("");
+        let looks_like_token = tok.len() >= 16
+            && tok.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
+            });
+        if !tok.is_empty()
+            && !tok.eq_ignore_ascii_case("[REDACTED]")
+            && (in_auth_ctx || looks_like_token)
+        {
+            return Err(TransferError::InvalidConfig(
+                "workspace_doc payload must not contain bearer tokens".into(),
+            ));
         }
     }
     for token in raw.split(|c: char| {
@@ -2163,6 +2170,8 @@ pub fn validate_workspace_doc_secret_free(raw: &str) -> Result<()> {
                         | "token"
                         | "access_token"
                         | "refresh_token"
+                        | "api_key"
+                        | "apikey"
                         | "sig"
                         | "signature"
                         | "sas"
@@ -2172,6 +2181,7 @@ pub fn validate_workspace_doc_secret_free(raw: &str) -> Result<()> {
                         | "x-amz-security-token"
                         | "x-amz-credential"
                         | "x-goog-signature"
+                        | "x-goog-credential"
                 ) && !v.is_empty()
                     && !v.eq_ignore_ascii_case("[REDACTED]")
                     && !v.eq_ignore_ascii_case("%5BREDACTED%5D")

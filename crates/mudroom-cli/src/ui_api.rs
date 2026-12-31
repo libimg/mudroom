@@ -275,28 +275,19 @@ pub(crate) fn dispatch_extended_api(
             handle_library_locations_delete(req, state, p, raw_url);
             None
         }
-        (Method::Get, "/api/workspace/docs") | (Method::Get, "/api/library/workspace-docs") => {
+        (Method::Get, "/api/workspace/docs") => {
             handle_workspace_docs_list(req, state, raw_url);
             None
         }
-        (Method::Get, p)
-            if p.starts_with("/api/workspace/docs/")
-                || p.starts_with("/api/library/workspace-docs/") =>
-        {
+        (Method::Get, p) if p.starts_with("/api/workspace/docs/") => {
             handle_workspace_doc_get(req, state, p, raw_url);
             None
         }
-        (Method::Put, p)
-            if p.starts_with("/api/workspace/docs/")
-                || p.starts_with("/api/library/workspace-docs/") =>
-        {
+        (Method::Put, p) if p.starts_with("/api/workspace/docs/") => {
             handle_workspace_doc_put(req, state, p);
             None
         }
-        (Method::Delete, p)
-            if p.starts_with("/api/workspace/docs/")
-                || p.starts_with("/api/library/workspace-docs/") =>
-        {
+        (Method::Delete, p) if p.starts_with("/api/workspace/docs/") => {
             handle_workspace_doc_delete(req, state, p, raw_url);
             None
         }
@@ -1931,10 +1922,7 @@ fn handle_library_locations_delete(
 }
 
 fn parse_workspace_doc_route(path: &str) -> std::result::Result<(String, String), ApiErr> {
-    let rest = path
-        .strip_prefix("/api/workspace/docs/")
-        .or_else(|| path.strip_prefix("/api/library/workspace-docs/"))
-        .unwrap_or("");
+    let rest = path.strip_prefix("/api/workspace/docs/").unwrap_or("");
     let Some((raw_ns, raw_id)) = rest.split_once('/') else {
         return Err(ApiErr::bad(
             "expected /api/workspace/docs/:namespace/:doc_id",
@@ -2032,25 +2020,42 @@ struct WorkspaceDocUpsertBody {
 }
 
 fn handle_workspace_doc_put(mut req: Request, state: &Arc<ServerState>, path: &str) {
-    let redactor = build_catalog_redactor(state, None, None);
+    let initial_redactor = build_catalog_redactor(state, None, None);
     let (ns, doc_id) = match parse_workspace_doc_route(path) {
         Ok(pair) => pair,
         Err(e) => {
-            let _ = req.respond(api_error_response(e, &redactor));
+            let _ = req.respond(api_error_response(e, &initial_redactor));
             return;
         }
     };
     let body = match read_json_body::<WorkspaceDocUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(b) => b,
         Err((code, e)) => {
-            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &e)));
+            let _ = req.respond(error_json(code, scrub_catalog_str(&initial_redactor, &e)));
             return;
         }
     };
-    let payload_json = match (body.payload_json, body.payload) {
-        (Some(raw), _) => raw,
+    let redactor = build_catalog_redactor(state, None, body.path.as_deref());
+    let (payload_json, payload_val) = match (body.payload_json, body.payload) {
+        (Some(_), Some(_)) => {
+            let _ = req.respond(error_json(
+                400,
+                "provide either payload_json or payload, not both".to_owned(),
+            ));
+            return;
+        }
+        (Some(raw), None) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => (raw, v),
+            Err(e) => {
+                let _ = req.respond(error_json(
+                    400,
+                    scrub_catalog_str(&redactor, &e.to_string()),
+                ));
+                return;
+            }
+        },
         (None, Some(val)) => match serde_json::to_string(&val) {
-            Ok(s) => s,
+            Ok(s) => (s, val),
             Err(e) => {
                 let _ = req.respond(error_json(
                     400,
@@ -2082,10 +2087,9 @@ fn handle_workspace_doc_put(mut req: Request, state: &Arc<ServerState>, path: &s
             namespace: ns.clone(),
             doc_id: doc_id.clone(),
             schema_version: body.schema_version,
-            payload_json,
+            payload_json: payload_json.clone(),
         }) {
             Ok(_) => {
-                refresh_catalog_from_library(state, &target, &lib);
                 broadcast_sse_event(
                     state,
                     BackendEvent::LibraryUpdated {
@@ -2099,6 +2103,8 @@ fn handle_workspace_doc_put(mut req: Request, state: &Arc<ServerState>, path: &s
                         "namespace": ns,
                         "doc_id": doc_id,
                         "schema_version": body.schema_version,
+                        "payload": payload_val,
+                        "payload_json": payload_json,
                         "events_emitted": 1,
                     }),
                 )
@@ -2127,7 +2133,6 @@ fn handle_workspace_doc_delete(req: Request, state: &Arc<ServerState>, path: &st
     let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => match lib.remove_workspace_doc(&ns, &doc_id) {
             Ok(_) => {
-                refresh_catalog_from_library(state, &target, &lib);
                 broadcast_sse_event(
                     state,
                     BackendEvent::LibraryUpdated {

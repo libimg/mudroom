@@ -1067,14 +1067,26 @@ fn is_secret_json_key(key: &str) -> bool {
     if k.ends_with("_env") || k.ends_with("_var") {
         return false;
     }
+    let norm = k.replace(['_', '-'], "");
     matches!(
-        k.as_str(),
-        "password" | "passwd" | "secret" | "api_key" | "apikey" | "private_key" | "token"
-    ) || k.ends_with("_token")
-        || k.ends_with("_secret")
-        || k.ends_with("_password")
-        || k.ends_with("_passwd")
-        || k.ends_with("_api_key")
+        norm.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "apikey"
+            | "privatekey"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "clientsecret"
+            | "secretaccesskey"
+            | "authorization"
+    ) || norm.ends_with("token")
+        || norm.ends_with("secret")
+        || norm.ends_with("password")
+        || norm.ends_with("passwd")
+        || norm.ends_with("apikey")
+        || norm.ends_with("privatekey")
 }
 
 fn validate_json_value_secret_free(val: &serde_json::Value) -> Result<()> {
@@ -1145,9 +1157,19 @@ pub struct WorkspaceDocCrdt {
 }
 
 impl WorkspaceDocCrdt {
+    fn prune_tombstoned_doc(&mut self) {
+        if let (Some(active), Some(doc)) = (&self.active, &self.doc)
+            && !active.value
+            && active.ts > doc.ts
+        {
+            self.doc = None;
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         merge_opt_reg(&mut self.active, &other.active);
         merge_opt_reg(&mut self.doc, &other.doc);
+        self.prune_tombstoned_doc();
     }
 
     fn apply_upsert(&mut self, schema_version: u32, payload_json: String, ts: &HlcTimestamp) {
@@ -1160,10 +1182,12 @@ impl WorkspaceDocCrdt {
             },
             ts.clone(),
         );
+        self.prune_tombstoned_doc();
     }
 
     fn apply_remove(&mut self, ts: &HlcTimestamp) {
         set_reg(&mut self.active, false, ts.clone());
+        self.prune_tombstoned_doc();
     }
 
     fn validate(&self, key: &WorkspaceDocKey) -> Result<()> {

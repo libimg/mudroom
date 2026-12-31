@@ -702,6 +702,7 @@ export function renderCompareView(opts) {
         class: 'compare-media',
       })
     );
+    cImg.draggable = false;
     const cFb = el('div', { class: 'muted', hidden: true }, 'Preview unavailable');
     cImg.addEventListener('error', () => {
       cImg.hidden = true;
@@ -799,8 +800,10 @@ function formatConflictRev(rev) {
   const ms = Number(rev?.wall_ms || 0);
   if (!ms) return actor;
   try {
-    const t = new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    return `${actor} · ${t}`;
+    const dt = new Date(ms);
+    const d = dt.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const t = dt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return `${actor} · ${d} ${t}`;
   } catch {
     return actor;
   }
@@ -808,7 +811,7 @@ function formatConflictRev(rev) {
 
 /** @param {any} recipe @returns {string} */
 function formatConflictRecipeSummary(recipe) {
-  const d = recipe?.delta || {};
+  const d = recipe?.edit_delta || recipe?.delta || {};
   const parts = [];
   if (typeof d.ev_delta === 'number' && Math.abs(d.ev_delta) > 1e-4) parts.push(`EV ${d.ev_delta >= 0 ? '+' : ''}${d.ev_delta.toFixed(2)}`);
   if (typeof d.wb_temp_k === 'number') parts.push(`WB ${Math.round(d.wb_temp_k)}K`);
@@ -840,37 +843,66 @@ export function renderConflictCompareView(opts) {
   const assetName = asset?.primary_filename || asset?.short_id || String(conflict.asset_id).slice(0, 12);
   const stubAsset = asset || { asset_id: conflict.asset_id, primary_filename: assetName };
 
-  const resolveList = async (/** @type {any[]} */ list, /** @type {'keep_a' | 'keep_b' | 'keep_both'} */ choice, /** @type {HTMLElement | null} */ btn) => {
-    const w = beginWorking(`Resolving ${list.length > 1 ? `${list.length} conflicts` : 'edit conflict'}...`, btn);
+  const resolveItems = async (/** @type {Array<{ c: any, choice: 'keep_a' | 'keep_b' | 'keep_both' }>} */ items, /** @type {HTMLElement | null} */ btn) => {
+    const bar = btn?.closest('[data-testid="conflict-resolution-bar"]');
+    const btns = bar ? Array.from(bar.querySelectorAll('button')) : [];
+    for (const b of btns) b.disabled = true;
+    const w = beginWorking(`Resolving ${items.length > 1 ? `${items.length} conflicts` : 'edit conflict'}...`, btn);
+    let done = 0;
     try {
-      for (const c of list) {
+      for (const { c, choice } of items) {
         await bridge.resolveConflict({
           asset_id: c.asset_id,
           variant_id: c.variant_id || 'master',
           conflict_rev: c.conflict_rev,
           choice,
         });
+        done++;
       }
       if (onResolved) await onResolved();
-      w.done(`Resolved ${list.length} (${choice.replace('_', ' ')})`, 'ok');
+      w.done(`Resolved ${done}`, 'ok');
     } catch (err) {
+      if (done > 0 && onResolved) await onResolved();
       w.fail(err);
       toast(/** @type {Error} */ (err).message, 'err');
+    } finally {
+      for (const b of btns) b.disabled = false;
     }
   };
 
-  const renderRecipeSrc = (/** @type {any} */ recipe) =>
-    recipe?.delta
+  const resolveBatchSide = (/** @type {'a' | 'b' | 'both'} */ side, /** @type {HTMLElement | null} */ btn) => {
+    if (side === 'both') {
+      return resolveItems(batchConflicts.map((c) => ({ c, choice: 'keep_both' })), btn);
+    }
+    const chosenBatchId = side === 'a' ? conflict.winning_batch_id : conflict.conflict_batch_id;
+    const mapped = batchConflicts
+      .map((c) => {
+        if (chosenBatchId && c.winning_batch_id === chosenBatchId && c.conflict_batch_id !== chosenBatchId) {
+          return { c, choice: /** @type {'keep_a'} */ ('keep_a') };
+        }
+        if (chosenBatchId && c.conflict_batch_id === chosenBatchId && c.winning_batch_id !== chosenBatchId) {
+          return { c, choice: /** @type {'keep_b'} */ ('keep_b') };
+        }
+        return c === conflict ? { c, choice: /** @type {'keep_a' | 'keep_b'} */ (side === 'a' ? 'keep_a' : 'keep_b') } : null;
+      })
+      .filter(Boolean);
+    return resolveItems(/** @type {any[]} */ (mapped), btn);
+  };
+
+  const renderRecipeSrc = (/** @type {any} */ recipe) => {
+    const delta = recipe?.edit_delta || recipe?.delta;
+    return delta
       ? bridge
           .editPreviewJson({
             asset_id: conflict.asset_id,
             variant_id: conflict.variant_id || 'master',
-            edit_delta: recipe.delta,
+            edit_delta: delta,
             max_edge_px: 720,
           })
           .then((res) => (res?.data_b64 && res?.content_type ? `data:${res.content_type};base64,${res.data_b64}` : null))
           .catch(() => null)
       : undefined;
+  };
 
   const stepControls = total > 1 && onStep
     ? el(
@@ -887,9 +919,13 @@ export function renderConflictCompareView(opts) {
         'div',
         { class: 'row', style: { gap: '6px' }, 'data-testid': 'conflict-batch-actions' },
         el('span', { class: 'muted', style: { fontSize: '11.5px' } }, `Batch (${batchConflicts.length}):`),
-        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList(batchConflicts, 'keep_a', /** @type {HTMLElement} */ (ev.currentTarget)) }, `Keep all A`),
-        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList(batchConflicts, 'keep_b', /** @type {HTMLElement} */ (ev.currentTarget)) }, `Keep all B`),
-        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList(batchConflicts, 'keep_both', /** @type {HTMLElement} */ (ev.currentTarget)) }, `Keep all Both`)
+        conflict.winning_batch_id
+          ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('a', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Apply A to batch')
+          : null,
+        conflict.conflict_batch_id
+          ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('b', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Apply B to batch')
+          : null,
+        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('both', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep all Both')
       )
     : null;
 
@@ -899,9 +935,9 @@ export function renderConflictCompareView(opts) {
     el(
       'div',
       { class: 'row', style: { gap: '6px' } },
-      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList([conflict], 'keep_a', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep A'),
-      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList([conflict], 'keep_b', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep B'),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'conflict-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveList([conflict], 'keep_both', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep Both')
+      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_a' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep A'),
+      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_b' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep B'),
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'conflict-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_both' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep Both')
     ),
     batchBar
   );

@@ -54,9 +54,9 @@ async function loadViewModule(id) {
 
 /** @type {{ id: import('./state.js').ViewId, label: string, icon: string, title: string }[]} */
 const VIEWS = [
-  { id: 'onboarding', label: 'Library', icon: 'library', title: 'Centralized Library, local cache, remotes & catalog import' },
+  { id: 'onboarding', label: 'Setup', icon: 'library', title: 'Library setup, local cache, remotes & import' },
   { id: 'io', label: 'I/O', icon: 'io', title: 'Locations, watchers, M->N ingest, culling & remote sync' },
-  { id: 'catalog', label: 'Catalog', icon: 'catalog', title: 'Tag hierarchy & contact sheet for organizing photos' },
+  { id: 'catalog', label: 'Library', icon: 'catalog', title: 'Library browser, tags, collections & compare' },
   { id: 'edit', label: 'Edit', icon: 'edit', title: 'Non-destructive Display-P3 darkroom edits' },
   { id: 'people', label: 'People', icon: 'people', title: 'Face regions, clusters & named people' },
   { id: 'settings', label: 'Settings', icon: 'settings', title: 'Config, library lifecycle & shortcuts' },
@@ -163,7 +163,7 @@ async function refreshCatalog() {
       bridge.listCollections().catch(() => ({ collections: [] })),
       bridge.listLinks().catch(() => ({ suggestions: [] })),
       bridge.listConflicts().catch(() => ({ conflicts: [] })),
-      bridge.listWorkspaceDocs('catalog').catch(() => ({ docs: [] })),
+      bridge.listWorkspaceDocs().catch(() => ({ docs: [] })),
     ]);
     if (searchRes) {
       store.assets = searchRes.hits || [];
@@ -317,6 +317,8 @@ function renderApp() {
   };
   const openConflictCompare = (/** @type {string} */ assetId) => {
     if (assetId) store.setSingleSelection(assetId);
+    store.activeConflictAssetId = assetId || null;
+    store.activeConflictIdx = 0;
     store.catalogSurface = 'conflicts';
     navigateTo('catalog');
   };
@@ -386,7 +388,7 @@ function bindGlobalEvents() {
       store.latestTransfer = data.Finished.snapshot;
       renderApp();
     } else if (data.IoStateUpdated) {
-      refreshIo().then(() => renderApp());
+      Promise.all([refreshIo(), refreshCatalog()]).then(() => renderApp());
     } else if (data.CatalogMutated || data.EditApplied || data.PeopleUpdated || data.LibraryUpdated) {
       refreshCatalog().then(() => renderApp());
     }

@@ -129,7 +129,7 @@ function renderLocationsSubtab(ctx) {
       },
       ...[
         ['source_only', 'Source Only (Card / Ingest)'],
-        ['working_store', 'Working Store'],
+        ['working_store', 'Working Library'],
         ['archive', 'Primary Archive'],
         ['mirror', 'Backup Mirror'],
       ].map(([val, lbl]) => el('option', { value: val, selected: val === locRoleDraft }, lbl))
@@ -160,10 +160,11 @@ function renderLocationsSubtab(ctx) {
   );
 
   const defsById = new Map((store.locationDefs || []).map((/** @type {any} */ d) => [d.location_id, d]));
+  const locById = new Map((store.locations || []).map((/** @type {any} */ l) => [l.id, l]));
 
   /** @param {any} loc @param {any} [def] */
   const openLocationPolicyModal = (loc, def) => {
-    const id = def?.location_id || loc.id;
+    const id = def?.location_id || loc?.id;
     const aliasIn = /** @type {HTMLInputElement} */ (
       el('input', { type: 'text', value: loc?.redacted_uri || def?.canonical_uri || '', placeholder: 'file:///Volumes/MountedDrive', 'data-testid': 'loc-alias-uri-input' })
     );
@@ -171,7 +172,24 @@ function renderLocationsSubtab(ctx) {
       el(
         'select',
         { 'data-testid': 'loc-def-trust-select' },
-        ...(['trusted', 'ephemeral', 'dead'].map((t) => el('option', { value: t, selected: (def?.trust || 'trusted') === t }, t)))
+        ...([
+          ['trusted', 'Trusted'],
+          ['semi_trusted', 'Semi-trusted'],
+          ['untrusted', 'Untrusted'],
+          ['dead', 'Dead'],
+        ].map(([v, lbl]) => el('option', { value: v, selected: (def?.trust || 'trusted') === v }, lbl)))
+      )
+    );
+    const curWantedMode = def?.wanted?.mode || 'full';
+    const wantedSel = /** @type {HTMLSelectElement} */ (
+      el(
+        'select',
+        { 'data-testid': 'loc-def-wanted-select' },
+        ...([
+          ['full', 'Full (auto-sync originals)'],
+          ['partial', 'Partial (matching query)'],
+          ['manual', 'Manual (on-demand)'],
+        ].map(([v, lbl]) => el('option', { value: v, selected: curWantedMode === v }, lbl)))
       )
     );
     const retiredChk = /** @type {HTMLInputElement} */ (
@@ -185,7 +203,10 @@ function renderLocationsSubtab(ctx) {
         { class: 'col' },
         el('div', { class: 'muted mono', style: { fontSize: '11px' } }, id),
         el('label', { class: 'field' }, 'Local Mount Alias (0 CRDT events)', aliasIn),
-        el('label', { class: 'field' }, 'Synced Trust Tier', trustSel),
+        el('div', { class: 'grid-2' },
+          el('label', { class: 'field' }, 'Synced Trust Tier', trustSel),
+          el('label', { class: 'field' }, 'Synced Wanted Mode', wantedSel)
+        ),
         el('label', { class: 'check' }, retiredChk, 'Retired (excluded from new transfers)'),
         el(
           'div',
@@ -197,7 +218,7 @@ function renderLocationsSubtab(ctx) {
             onClick: async () => {
               try {
                 await bridge.setLocationAlias({ location_id: id, uri: aliasIn.value.trim() });
-                await refreshIo();
+                await Promise.all([refreshIo(), refreshCatalog()]);
                 closeModal();
                 rerender();
                 toast('Local mount alias saved', 'ok');
@@ -210,20 +231,24 @@ function renderLocationsSubtab(ctx) {
             'data-testid': 'loc-def-save-btn',
             onClick: async () => {
               try {
+                const nextWanted = wantedSel.value === 'partial' && def?.wanted?.mode === 'partial'
+                  ? def.wanted
+                  : (wantedSel.value === 'partial' ? { mode: 'partial', query: '*' } : { mode: wantedSel.value });
                 const nextDef = {
                   location_id: id,
                   label: def?.label || loc?.name || id,
                   kind: def?.kind || loc?.kind || 'local_disk',
                   volume_identity: def?.volume_identity || loc?.volume_identity || undefined,
                   canonical_uri: def?.canonical_uri || loc?.redacted_uri || undefined,
+                  owner_actor: def?.owner_actor ?? undefined,
                   role: def?.role || loc?.role || 'working_store',
                   trust: trustSel.value,
-                  wanted: def?.wanted || { mode: 'all' },
+                  wanted: nextWanted,
                   min_copies: def?.min_copies ?? 1,
                   retired: retiredChk.checked,
                 };
                 await bridge.upsertLocationDef({ def: nextDef });
-                await refreshIo();
+                await Promise.all([refreshIo(), refreshCatalog()]);
                 closeModal();
                 rerender();
                 toast('Synced LocationDef updated', 'ok');
@@ -235,81 +260,104 @@ function renderLocationsSubtab(ctx) {
     });
   };
 
-  const locRows = (store.locations || []).map((/** @type {any} */ loc) => {
-    const reach = formatReachability(loc.reachability);
-    const def = defsById.get(loc.id);
-    const trustLabel = def ? (def.retired ? `${def.trust} · retired` : def.trust) : null;
-    return el(
-      'tr',
-      { 'data-testid': `location-row-${loc.id}` },
-      el('td', null, el('strong', null, loc.name || loc.id), el('div', { class: 'muted mono' }, loc.id)),
-      el('td', { class: 'mono truncate' }, loc.redacted_uri || ''),
-      el('td', null, `${loc.kind} / ${loc.role}`, trustLabel ? el('div', { class: 'muted mono', style: { fontSize: '11px' } }, trustLabel) : null),
-      el(
-        'td',
-        null,
-        StatusBadge({ text: reach, tone: reach === 'online' ? 'ok' : 'warn' }),
-        el('div', { class: 'muted num', style: { fontSize: '11px' } }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
-      ),
-      el(
-        'td',
-        null,
+  const remoteOnlyDefs = (store.locationDefs || []).filter((/** @type {any} */ d) => !locById.has(d.location_id));
+  const locRows = [
+    ...(store.locations || []).map((/** @type {any} */ loc) => {
+      const reach = formatReachability(loc.reachability);
+      const def = defsById.get(loc.id);
+      const trustLabel = def ? (def.retired ? `${def.trust} · retired` : def.trust) : null;
+      return el(
+        'tr',
+        { 'data-testid': `location-row-${loc.id}` },
+        el('td', null, el('strong', null, loc.name || loc.id), el('div', { class: 'muted mono' }, loc.id)),
+        el('td', { class: 'mono truncate' }, loc.redacted_uri || ''),
+        el('td', null, `${loc.kind} / ${loc.role}`, trustLabel ? el('div', { class: 'muted mono', style: { fontSize: '11px' } }, trustLabel) : null),
         el(
-          'div',
-          { class: 'row' },
+          'td',
+          null,
+          StatusBadge({ text: reach, tone: reach === 'online' ? 'ok' : 'warn' }),
+          el('div', { class: 'muted num', style: { fontSize: '11px' } }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
+        ),
+        el(
+          'td',
+          null,
           el(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm',
-              'data-testid': `scan-loc-${loc.id}`,
-              onClick: async (/** @type {MouseEvent} */ ev) => {
-                const w = beginWorking(`Scanning ${loc.name}...`, /** @type {HTMLElement} */ (ev.currentTarget));
-                try {
-                  await bridge.scanLocation({ id: loc.id });
-                  await refreshIo();
-                  rerender();
-                  w.done(`Scanned ${loc.name}`, 'ok');
-                } catch (err) {
-                  w.fail(err);
-                }
+            'div',
+            { class: 'row' },
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                'data-testid': `scan-loc-${loc.id}`,
+                onClick: async (/** @type {MouseEvent} */ ev) => {
+                  const w = beginWorking(`Scanning ${loc.name}...`, /** @type {HTMLElement} */ (ev.currentTarget));
+                  try {
+                    await bridge.scanLocation({ id: loc.id });
+                    await refreshIo();
+                    rerender();
+                    w.done(`Scanned ${loc.name}`, 'ok');
+                  } catch (err) {
+                    w.fail(err);
+                  }
+                },
               },
-            },
-            'Scan'
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm',
-              'data-testid': `policy-loc-${loc.id}`,
-              onClick: () => openLocationPolicyModal(loc, def),
-            },
-            'Policy'
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm btn-danger',
-              'data-testid': `del-loc-${loc.id}`,
-              onClick: async () => {
-                try {
-                  await bridge.deleteLocation(loc.id);
-                  await refreshIo();
-                  rerender();
-                  toast(`Removed ${loc.name}`, 'ok');
-                } catch (err) {
-                  toast(/** @type {Error} */ (err).message, 'err');
-                }
+              'Scan'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                'data-testid': `policy-loc-${loc.id}`,
+                onClick: () => openLocationPolicyModal(loc, def),
               },
-            },
-            'Delete'
+              'Policy'
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm btn-danger',
+                'data-testid': `del-loc-${loc.id}`,
+                onClick: async () => {
+                  try {
+                    await bridge.deleteLocation(loc.id);
+                    await refreshIo();
+                    rerender();
+                    toast(`Removed ${loc.name}`, 'ok');
+                  } catch (err) {
+                    toast(/** @type {Error} */ (err).message, 'err');
+                  }
+                },
+              },
+              'Delete'
+            )
           )
         )
+      );
+    }),
+    ...remoteOnlyDefs.map((/** @type {any} */ def) =>
+      el(
+        'tr',
+        { 'data-testid': `location-def-row-${def.location_id}` },
+        el('td', null, el('strong', null, def.label || def.location_id), el('div', { class: 'muted mono' }, def.location_id)),
+        el('td', { class: 'mono truncate' }, def.canonical_uri || 'Unbound on this device'),
+        el('td', null, `${def.kind} / ${def.role}`, el('div', { class: 'muted mono', style: { fontSize: '11px' } }, def.retired ? `${def.trust} · retired` : def.trust)),
+        el('td', null, StatusBadge({ text: 'Synced Remote', tone: 'muted' })),
+        el(
+          'td',
+          null,
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            'data-testid': `policy-loc-${def.location_id}`,
+            onClick: () => openLocationPolicyModal(null, def),
+          }, 'Alias / Policy')
+        )
       )
-    );
-  });
+    ),
+  ];
 
   const indexRows = (store.indexEntries || []).slice(0, 80).map((/** @type {any} */ entry) =>
     el(
@@ -945,14 +993,14 @@ function renderCullSubtab(ctx) {
 
 /** @param {any} ctx */
 function renderReposSubtab(ctx) {
-  const { store, bridge, refreshIo, rerender } = ctx;
+  const { store, bridge, refreshIo, refreshCatalog, rerender } = ctx;
   const cache = store.cacheInfo?.cache || store.cacheInfo?.status;
 
   const runRepoOp = async (/** @type {string} */ label, /** @type {string} */ doneLabel, /** @type {string | undefined} */ remote, /** @type {'sync' | 'push' | 'pull'} */ direction, /** @type {HTMLElement | null} */ btn) => {
     const work = beginWorking(`${label}...`, btn);
     try {
       await bridge.syncRepos(remote ? { remote, direction } : { direction });
-      await refreshIo();
+      await Promise.all([refreshIo(), refreshCatalog ? refreshCatalog() : Promise.resolve()]);
       rerender();
       work.done(remote ? `${doneLabel} ${remote}` : 'Synced all remotes', 'ok');
     } catch (err) {

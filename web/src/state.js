@@ -99,6 +99,9 @@ export class AppStore {
     /** @type {Record<string, any>} */
     this.assetDetails = {};
     this.catalogSurface = /** @type {'grid' | 'loupe' | 'compare' | 'links' | 'conflicts'} */ ('grid');
+    /** @type {string | null} */
+    this.activeConflictAssetId = null;
+    this.activeConflictIdx = 0;
 
     // Edit
     this.editDelta = /** @type {any} */ ({ ...INITIAL_EDIT_DELTA });

@@ -96,7 +96,7 @@ export function renderOnboardingView(ctx) {
   const statusCard = InstrumentPanel(
     {
       title: 'Centralized Library',
-      subtitle: 'Unified I/O, Catalog, Edit & WorkspaceDoc state. This device holds a fast local SQLite checkout.',
+      subtitle: 'Unified I/O, Tags, Collections, Edits & Saved Views. This device holds a fast local SQLite checkout.',
       testId: 'library-status-card',
       right: StatusBadge({ text: store.libraryInitialized ? 'Initialized' : 'Not Initialized', tone: store.libraryInitialized ? 'ok' : 'warn' }),
     },
@@ -118,7 +118,7 @@ export function renderOnboardingView(ctx) {
   const freshCard = InstrumentPanel(
     { title: 'Local Checkout' },
     FieldRow('Library Path', pathInput),
-    FieldRow('Catalog ID (optional)', catalogIdInput),
+    FieldRow('Library ID (optional)', catalogIdInput),
     el(
       'div',
       { class: 'row', style: { marginTop: 'auto', paddingTop: '6px' } },

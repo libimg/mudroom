@@ -715,6 +715,13 @@ def main():
             raise RuntimeError(f"Initial app bundle payload {init_kb:.1f} KB exceeds 100 KB budget: {sw_and_perf.get('breakdown')}")
         print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.1f} KB (< 100 KB)")
 
+        nav_labels = cdp.eval_js("""(() => ({
+            setup: document.querySelector('[data-testid="nav-onboarding"]')?.innerText?.trim() || '',
+            library: document.querySelector('[data-testid="nav-catalog"]')?.innerText?.trim() || '',
+        }))()""")
+        if nav_labels.get("setup") != "Setup" or nav_labels.get("library") != "Library":
+            raise RuntimeError(f"Top-bar Library/Setup labels mismatch: {nav_labels}")
+
         # 2. Onboarding: init library if needed and import fixture folder
         lib_path = str(tmp_root / ".mudroom" / "library.sqlite")
         cdp.click('[data-testid="nav-onboarding"]')
@@ -770,6 +777,36 @@ def main():
             if "6 assets" not in (cdp.eval_js("document.getElementById('library-pill')?.textContent || ''") or ""):
                 raise RuntimeError("Library pill did not reflect imported .lrcat assets")
             print(f"  ✓ Onboarding Lightroom (.lrcat + .lrdata) import: {lr_txt}")
+        conflict_hub = tmp_root / "conflict_hub"
+        conflict_hub.mkdir(parents=True, exist_ok=True)
+        cdp.fill('[data-testid="onboard-mirror-name"]', "origin")
+        cdp.fill('[data-testid="onboard-mirror-uri"]', f"file://{conflict_hub}")
+        cdp.eval_js("""(() => {
+            const k = document.querySelector('[data-testid="onboard-mirror-kind"]');
+            if (k) { k.value = 'transport_bundle'; k.dispatchEvent(new Event('change', { bubbles: true })); }
+        })()""")
+        cdp.click('[data-testid="onboard-connect-mirror-btn"]')
+        deadline_mir = time.time() + 6.0
+        while time.time() < deadline_mir:
+            if cdp.eval_js("document.body.innerText.includes('Remote mirror connected')"):
+                break
+            time.sleep(0.1)
+        cdp.click('[data-testid="nav-io"]')
+        cdp.wait_for('[data-testid="io-subtab-repos"]')
+        cdp.click('[data-testid="io-subtab-repos"]')
+        cdp.wait_for('[data-testid="repos-sync-all-btn"]')
+        cdp.click('[data-testid="repos-sync-all-btn"]')
+        deadline_push = time.time() + 10.0
+        while time.time() < deadline_push:
+            if (conflict_hub / "ckpt").exists() or (conflict_hub / "ops").exists():
+                break
+            time.sleep(0.1)
+        if not ((conflict_hub / "ckpt").exists() or (conflict_hub / "ops").exists()):
+            raise RuntimeError(f"Initial mirror push to {conflict_hub} failed")
+        cdp.click('[data-testid="io-subtab-locations"]')
+        cdp.wait_for('[data-testid="loc-name-input"]')
+        cdp.click('[data-testid="nav-onboarding"]')
+        cdp.wait_for('[data-testid="library-status-card"]')
         cdp.snap("01_onboarding_desktop")
 
         # 3. I/O View across all 5 subtabs
@@ -806,6 +843,38 @@ def main():
         cdp.wait_for('[data-testid^="scan-loc-"]', timeout=8.0)
         cdp.eval_js("document.querySelector('[data-testid^=\"scan-loc-\"]').click()")
         time.sleep(0.5)
+        # Exercise LocationDef policy + local mount alias modal
+        cdp.wait_for('[data-testid^="policy-loc-"]', timeout=6.0)
+        cdp.eval_js("document.querySelector('[data-testid^=\"policy-loc-\"]').click()")
+        cdp.wait_for('[data-testid="loc-policy-modal"]', timeout=6.0)
+        cdp.eval_js("""(() => {
+            const t = document.querySelector('[data-testid="loc-def-trust-select"]');
+            const w = document.querySelector('[data-testid="loc-def-wanted-select"]');
+            if (t) { t.value = 'semi_trusted'; t.dispatchEvent(new Event('change', { bubbles: true })); }
+            if (w) { w.value = 'partial'; w.dispatchEvent(new Event('change', { bubbles: true })); }
+        })()""")
+        cdp.click('[data-testid="loc-def-save-btn"]')
+        deadline_pol = time.time() + 6.0
+        while time.time() < deadline_pol:
+            if cdp.eval_js("!document.querySelector('[data-testid=\"loc-policy-modal\"]') && document.body.innerText.includes('semi_trusted')"):
+                break
+            time.sleep(0.08)
+        if not cdp.eval_js("document.body.innerText.includes('semi_trusted')"):
+            raise RuntimeError("LocationDef semi_trusted policy did not persist to I/O -> Locations table")
+        cdp.eval_js("document.querySelector('[data-testid^=\"policy-loc-\"]').click()")
+        cdp.wait_for('[data-testid="loc-policy-modal"]', timeout=6.0)
+        pol_reopen = cdp.eval_js("""(() => ({
+            trust: document.querySelector('[data-testid="loc-def-trust-select"]')?.value || '',
+            wanted: document.querySelector('[data-testid="loc-def-wanted-select"]')?.value || '',
+        }))()""")
+        if pol_reopen != {"trust": "semi_trusted", "wanted": "partial"}:
+            raise RuntimeError(f"LocationDef trust/wanted did not round-trip on reopen: {pol_reopen}")
+        cdp.click('[data-testid="loc-alias-save-btn"]')
+        deadline_al = time.time() + 6.0
+        while time.time() < deadline_al:
+            if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"loc-policy-modal\"]'))"):
+                break
+            time.sleep(0.08)
         cdp.snap("02_io_locations_desktop")
 
         # Watchers subtab -> add & run -> auto-handoff to Cull
@@ -963,13 +1032,14 @@ def main():
         cdp.click('[data-testid="saved-view-save-btn"]')
         deadline_wd = time.time() + 6.0
         while time.time() < deadline_wd:
-            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"saved-view-row-selectsfourplus\"]'))"):
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"saved-view-row-selectsfourplus\"]')) && !document.querySelector('[data-testid=\"saved-view-save-btn\"]')"):
                 break
             time.sleep(0.08)
         if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"saved-view-row-selectsfourplus\"]'))"):
             raise RuntimeError("Saved View (WorkspaceDoc) 'SelectsFourPlus' did not render")
-        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"inspector-replica-status\"]'))"):
-            raise RuntimeError("Inspector replica status badges missing")
+        rep_txt = cdp.eval_js("document.querySelector('[data-testid=\"inspector-replica-status\"]')?.innerText || ''")
+        if "Original Known (" not in rep_txt or ("Reachable" not in rep_txt and "Remote / Offline" not in rep_txt):
+            raise RuntimeError(f"Inspector multi-path replica status badges invalid: {rep_txt!r}")
 
         cdp.click('[data-testid="smart-collection-1click-btn"]')
         cdp.wait_for('[data-testid="collection-name-input"]')
@@ -1316,7 +1386,120 @@ def main():
         })()""")
         if not film_chk or film_chk.get("total", 0) == 0 or film_chk.get("broken"):
             raise RuntimeError(f"Broken or missing thumbnails in Edit filmstrip: {film_chk}")
-        print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply & undo verified")
+
+        # Verify Edit export-preset WorkspaceDoc survives page reload
+        cdp.call("Page.reload")
+        cdp.wait_for("#app-main", timeout=10.0)
+        time.sleep(0.8)
+        cdp.click('[data-testid="nav-edit"]')
+        cdp.wait_for('[data-testid="edit-export-btn"]')
+        cdp.click('[data-testid="edit-export-btn"]')
+        cdp.wait_for('[data-testid="edit-export-format-select"]')
+        saved_fmt = cdp.eval_js("document.querySelector('[data-testid=\"edit-export-format-select\"]')?.value || ''")
+        if saved_fmt != "tiff":
+            raise RuntimeError(f"Edit export-preset WorkspaceDoc did not persist across reload: got {saved_fmt!r}, expected 'tiff'")
+        cdp.eval_js("document.querySelector('[data-testid=\"edit-export-modal\"]')?.closest('.modal-backdrop')?.click()")
+        time.sleep(0.2)
+
+        # Apply an edit on IMG_003.png from server as well so two assets have batch conflicts
+        cdp.eval_js("""(() => {
+            const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] .filmstrip-item'));
+            const item = imgs.find(el => (el.querySelector('img')?.alt || '').includes('IMG_003')) || imgs[1];
+            item?.click();
+        })()""")
+        time.sleep(0.25)
+        cdp.fill('[data-testid="edit-slider-ev_delta"]', "0.55")
+        cdp.click('[data-testid="edit-apply-batch-btn"]')
+        time.sleep(0.35)
+
+        # Spawn 2 concurrent clones pushing conflicting EditRecipes (creates 3-head conflict on IMG_005 + batch conflict on IMG_003)
+        rep_b = tmp_root / "rep_b.sqlite"
+        rep_c = tmp_root / "rep_c.sqlite"
+        subprocess.run([MUD_BIN, "lib", "clone", f"file://{conflict_hub}", str(rep_b), "--actor", "actor-b"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "lib", "clone", f"file://{conflict_hub}", str(rep_c), "--actor", "actor-c"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "edit", "apply", "--catalog", str(rep_b), "--query", "IMG_005 OR IMG_003", "--ev", "1.45", "--contrast", "40", "-y"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "lib", "--library", str(rep_b), "push", "origin"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "edit", "apply", "--catalog", str(rep_c), "--query", "IMG_005", "--ev", "-1.1", "--wb-temp", "3600", "-y"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run([MUD_BIN, "lib", "--library", str(rep_c), "push", "origin"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # Sync via I/O -> Repos & Sync (must complete silently with zero modals)
+        cdp.click('[data-testid="nav-io"]')
+        cdp.wait_for('[data-testid="io-subtab-repos"]')
+        cdp.click('[data-testid="io-subtab-repos"]')
+        cdp.wait_for('[data-testid="repos-sync-all-btn"]')
+        cdp.click('[data-testid="repos-sync-all-btn"]')
+        deadline_sync = time.time() + 10.0
+        while time.time() < deadline_sync:
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"repos-sync-all-btn\"]:not(:disabled)')) && document.body.innerText.includes('Synced all remotes')"):
+                break
+            time.sleep(0.1)
+        time.sleep(0.2)
+        if cdp.eval_js("Boolean(document.querySelector('.modal-card'))"):
+            raise RuntimeError("Sync raised a blocking modal instead of surfacing conflicts calmly")
+
+        # Jump from Edit -> History -> Compare A / B on IMG_005
+        cdp.click('[data-testid="nav-edit"]')
+        cdp.wait_for('[data-testid="edit-filmstrip"]')
+        cdp.eval_js("""(() => {
+            const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] .filmstrip-item'));
+            const item = imgs.find(el => (el.querySelector('img')?.alt || '').includes('IMG_005')) || imgs[0];
+            item?.click();
+        })()""")
+        cdp.wait_for('[data-testid="edit-variant-select"]', timeout=6.0)
+        var_opts = cdp.eval_js("Array.from(document.querySelector('[data-testid=\"edit-variant-select\"]')?.options || []).map(o => o.textContent)")
+        if not var_opts or not any("alternate" in o for o in var_opts):
+            raise RuntimeError(f"Edit variant selector missing alternate count on conflicted asset: {var_opts}")
+        cdp.click('[data-testid="edit-tool-history"]')
+        cdp.wait_for('[data-testid="edit-conflict-compare-btn"]')
+        cdp.click('[data-testid="edit-conflict-compare-btn"]')
+        cdp.wait_for('[data-testid="conflict-compare-view"]', timeout=8.0)
+
+        # Wait for both POST /api/edit/preview data URLs and verify they are distinct
+        deadline_prev = time.time() + 8.0
+        srcs = []
+        while time.time() < deadline_prev:
+            srcs = cdp.eval_js("Array.from(document.querySelectorAll('[data-testid=\"conflict-compare-view\"] img.compare-media')).map(i => i.src)")
+            if len(srcs) == 2 and srcs[0].startswith("data:image/") and srcs[1].startswith("data:image/") and srcs[0] != srcs[1]:
+                break
+            time.sleep(0.1)
+        if len(srcs) != 2 or not srcs[0].startswith("data:image/") or not srcs[1].startswith("data:image/") or srcs[0] == srcs[1]:
+            raise RuntimeError(f"Conflict CompareView did not render distinct left/right preview images: {srcs}")
+
+        step1 = cdp.eval_js("document.querySelector('[data-testid=\"conflict-step-label\"]')?.textContent || ''")
+        if step1 != "1 of 3":
+            raise RuntimeError(f"Expected 3-head+batch conflict step '1 of 3', got {step1!r}")
+        cdp.click('[data-testid="conflict-next-btn"]')
+        time.sleep(0.25)
+        step2 = cdp.eval_js("document.querySelector('[data-testid=\"conflict-step-label\"]')?.textContent || ''")
+        if step2 != "2 of 3":
+            raise RuntimeError(f"Conflict stepping stuck (expected '2 of 3', got {step2!r})")
+        cdp.snap("07b_conflict_compare_desktop")
+        cdp.click('[data-testid="conflict-prev-btn"]')
+        time.sleep(0.2)
+
+        # Resolve conflict 1 via Keep Both, then batch-resolve actor-b conflicts via batch button
+        cdp.click('[data-testid="conflict-keep-both-btn"]')
+        deadline_kb = time.time() + 6.0
+        while time.time() < deadline_kb:
+            if cdp.eval_js("(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]')?.innerText || '').includes('(2)')"):
+                break
+            time.sleep(0.1)
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"conflict-batch-keep-b-btn\"]'))"):
+            cdp.click('[data-testid="conflict-batch-keep-b-btn"]')
+        elif cdp.eval_js("Boolean(document.querySelector('[data-testid=\"conflict-batch-keep-a-btn\"]'))"):
+            cdp.click('[data-testid="conflict-batch-keep-a-btn"]')
+        else:
+            cdp.click('[data-testid="conflict-keep-b-btn"]')
+        deadline_res = time.time() + 8.0
+        while time.time() < deadline_res:
+            if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]'))"):
+                break
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"conflict-keep-a-btn\"]:not(:disabled)'))"):
+                cdp.click('[data-testid="conflict-keep-a-btn"]')
+            time.sleep(0.15)
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]'))"):
+            raise RuntimeError("Conflicts tab remained after resolving all conflicts")
+        print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply, undo, export-preset & CompareView 3-head/batch conflict resolution verified")
 
         # 6. People View: toggle + Add Face Box, drag face box over overlay, confirm/split
         cdp.click('[data-testid="nav-people"]')

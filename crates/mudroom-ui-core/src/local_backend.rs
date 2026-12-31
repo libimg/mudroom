@@ -2121,11 +2121,14 @@ fn asset_to_row(
         };
         let matching_replica = asset.replicas.iter().find(|r| {
             r.rel_path == loc.rel_path
-                && defs
+                && (local_aliases
                     .get(&r.location_id)
-                    .and_then(|d| d.canonical_uri.as_deref())
-                    .and_then(|u| EndpointUri::parse(u).ok())
-                    .is_some_and(|ep| ep == loc.endpoint_uri)
+                    .is_some_and(|ep| *ep == loc.endpoint_uri)
+                    || defs
+                        .get(&r.location_id)
+                        .and_then(|d| d.canonical_uri.as_deref())
+                        .and_then(|u| EndpointUri::parse(u).ok())
+                        .is_some_and(|ep| ep == loc.endpoint_uri))
         });
         let lid = matching_replica
             .map(|r| r.location_id.clone())
@@ -2189,6 +2192,15 @@ fn asset_to_row(
     let has_known_original = asset.has_known_original_with_defs(defs);
     let is_reachable_here = asset.is_reachable_here(defs, local_reach, local_aliases);
     let distinct_non_dead_copies = asset.distinct_non_dead_copy_locations(defs);
+    let min_copies = asset
+        .replicas
+        .iter()
+        .filter(|r| r.state.presence.is_available())
+        .filter_map(|r| defs.get(&r.location_id))
+        .filter(|d| !d.retired && d.trust != mudroom_core::LocationTrust::Dead)
+        .map(|d| d.min_copies)
+        .max()
+        .unwrap_or(1);
 
     CatalogAssetRow {
         asset_id: asset.id.to_hex(),
@@ -2215,6 +2227,7 @@ fn asset_to_row(
         has_known_original,
         is_reachable_here,
         distinct_non_dead_copies,
+        min_copies,
         variants,
         variant_conflicts,
         camera_make: asset.metadata.camera_make.clone(),
@@ -2285,6 +2298,7 @@ fn hit_to_row(
         has_known_original: false,
         is_reachable_here: false,
         distinct_non_dead_copies: 0,
+        min_copies: 1,
         variants: vec![CatalogVariantSummary {
             variant_id: "master".to_owned(),
             name: Some("Master".to_owned()),

@@ -3422,6 +3422,48 @@ fn workspace_doc_crdt_sync_compaction_and_validation() {
             })
             .is_err()
     );
+    assert!(
+        lib_a
+            .upsert_workspace_doc(WorkspaceDoc {
+                namespace: "catalog".to_owned(),
+                doc_id: "auth-bearer".to_owned(),
+                schema_version: 1,
+                payload_json: r#"{"authorization":"Bearer ghp_1234567890abcdef"}"#.to_owned(),
+            })
+            .is_err()
+    );
+    assert!(
+        lib_a
+            .upsert_workspace_doc(WorkspaceDoc {
+                namespace: "catalog".to_owned(),
+                doc_id: "api-key-url".to_owned(),
+                schema_version: 1,
+                payload_json: r#"{"url":"https://example.com/?api_key=abc123"}"#.to_owned(),
+            })
+            .is_err()
+    );
+    assert!(
+        lib_a
+            .upsert_workspace_doc(WorkspaceDoc {
+                namespace: "catalog".to_owned(),
+                doc_id: "access-tok".to_owned(),
+                schema_version: 1,
+                payload_json: r#"{"accessToken":"secret_val"}"#.to_owned(),
+            })
+            .is_err()
+    );
+    // Prose containing "bearer" (e.g. "Ring bearer photos") must NOT false-positive.
+    lib_a
+        .upsert_workspace_doc(WorkspaceDoc {
+            namespace: "catalog".to_owned(),
+            doc_id: "ring-bearer".to_owned(),
+            schema_version: 1,
+            payload_json: r#"{"name":"Ring bearer photos","query":"tag:wedding"}"#.to_owned(),
+        })
+        .unwrap();
+    lib_a
+        .remove_workspace_doc("catalog", "ring-bearer")
+        .unwrap();
 
     // Replica A upserts two workspace docs; Replica B deletes one after syncing and updates another.
     lib_a
@@ -3473,4 +3515,32 @@ fn workspace_doc_crdt_sync_compaction_and_validation() {
     assert_eq!(doc.schema_version, 2);
     assert!(doc.payload_json.contains("Selects 5"));
     assert_eq!(lib_a.list_workspace_docs(None).unwrap().len(), 1);
+
+    // Tombstone clears stale payload from CRDT state while preserving tombstone metadata.
+    let st_a = lib_a.load_state().unwrap();
+    let tomb_crdt = st_a
+        .workspace_docs
+        .get(&mudroom_core::WorkspaceDocKey::new("catalog", "temp-view").unwrap())
+        .expect("tombstone entry retained");
+    assert!(tomb_crdt.doc.is_none(), "tombstone must drop stale payload");
+
+    // Schema-v5 SQLite opens safely via open_readonly AND migrates cleanly to v6.
+    let v5_path = dir.path().join("v5_legacy.sqlite");
+    {
+        let _tmp_store = SqliteCatalogStore::open(&v5_path).unwrap();
+    }
+    {
+        let raw_conn = rusqlite::Connection::open(&v5_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "DROP TABLE workspace_docs; \
+                 UPDATE catalog_meta SET value = '5' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+    }
+    let ro_v5 = SqliteCatalogStore::open_readonly(&v5_path).unwrap();
+    assert!(ro_v5.load_state().unwrap().workspace_docs.is_empty());
+    drop(ro_v5);
+    let rw_v6 = SqliteCatalogStore::open(&v5_path).unwrap();
+    assert!(rw_v6.load_state().unwrap().workspace_docs.is_empty());
 }

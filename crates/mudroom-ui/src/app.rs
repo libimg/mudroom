@@ -1463,6 +1463,7 @@ mod tests {
             has_known_original: true,
             is_reachable_here: true,
             distinct_non_dead_copies: 2,
+            min_copies: 1,
             variants: vec![CatalogVariantSummary {
                 variant_id: "master".to_owned(),
                 name: Some("Master".to_owned()),
@@ -1629,6 +1630,7 @@ mod tests {
                 has_known_original: false,
                 is_reachable_here: false,
                 distinct_non_dead_copies: 0,
+                min_copies: 1,
                 variants: Vec::new(),
                 variant_conflicts: Vec::new(),
                 camera_make: None,
