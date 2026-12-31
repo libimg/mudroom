@@ -633,7 +633,7 @@ def main():
         time.sleep(0.4)
         cdp.snap("03_io_watchers_desktop")
         cdp.eval_js("document.querySelector('[data-testid^=\"watcher-run-\"]')?.click()")
-        time.sleep(0.6)
+        cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
 
         # Ingest subtab -> Plan + Start
         cdp.click('[data-testid="io-subtab-ingest"]')
