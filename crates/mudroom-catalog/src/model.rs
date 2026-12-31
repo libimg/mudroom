@@ -996,10 +996,13 @@ pub struct AssetMetadata {
     /// Explicit `Rejected` tombstones suppressing future `Auto` emissions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rejected_tags: BTreeMap<TagKey, TagProvenance>,
+    /// Detected or human-annotated face/subject regions in oriented normalized coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_regions: Vec<FaceRegion>,
 }
 
 impl AssetMetadata {
-    /// Validates nested coordinates, typed tags, and rejected tombstones.
+    /// Validates nested coordinates, typed tags, rejected tombstones, and face regions.
     pub fn validate(&self) -> Result<()> {
         if let Some(gps) = &self.gps {
             gps.validate()?;
@@ -1021,6 +1024,9 @@ impl AssetMetadata {
                     "entry must have Rejected provenance",
                 ));
             }
+        }
+        for region in &self.face_regions {
+            region.validate()?;
         }
         Ok(())
     }
@@ -2025,6 +2031,90 @@ pub fn project_asset_typed_tags(asset: &Asset) -> Vec<ProjectedTypedTag> {
                     value: tag.as_str().to_owned(),
                 },
                 ProjectedTagSource::Human,
+                None,
+            );
+        }
+    }
+
+    if !asset.metadata.face_regions.is_empty() {
+        let mut unnamed_count = 0usize;
+        let mut face_count = 0usize;
+        let mut seen_human_person = BTreeSet::new();
+        for region in &asset.metadata.face_regions {
+            if matches!(region.provenance, TagProvenance::Rejected { .. }) {
+                continue;
+            }
+            if matches!(region.kind, RegionKind::Face) {
+                face_count += 1;
+            }
+            let src = match region.provenance {
+                TagProvenance::Human { .. } => ProjectedTagSource::Human,
+                TagProvenance::Auto { .. } => ProjectedTagSource::Auto,
+                TagProvenance::Rejected { .. } => ProjectedTagSource::Rejected,
+            };
+            let conf = region.provenance.confidence();
+            match &region.subject {
+                RegionSubject::Named(pid) => {
+                    let label = region.display_name.as_deref().unwrap_or(pid.as_str());
+                    if let Ok(k) = TagKey::new("person", label) {
+                        if src == ProjectedTagSource::Human {
+                            seen_human_person.insert(k.clone());
+                        }
+                        let should_insert =
+                            !(src == ProjectedTagSource::Auto && seen_human_person.contains(&k));
+                        if should_insert {
+                            put(
+                                k,
+                                TagValue::Keyword {
+                                    value: label.to_owned(),
+                                },
+                                src,
+                                conf,
+                            );
+                        }
+                    }
+                }
+                RegionSubject::Cluster(cid) => {
+                    unnamed_count += 1;
+                    if let Ok(k) = TagKey::new("person", &format!("cluster:{cid}")) {
+                        put(
+                            k,
+                            TagValue::Keyword {
+                                value: format!("cluster:{cid}"),
+                            },
+                            src,
+                            conf,
+                        );
+                    }
+                }
+                RegionSubject::Unassigned => {
+                    unnamed_count += 1;
+                }
+            }
+        }
+        if unnamed_count > 0
+            && let Ok(k) = TagKey::new("pass", "unnamed_faces")
+        {
+            put(
+                k,
+                TagValue::Number {
+                    value: unnamed_count as f64,
+                    unit: None,
+                },
+                ProjectedTagSource::Canonical,
+                None,
+            );
+        }
+        if face_count > 0
+            && let Ok(k) = TagKey::new("pass", "face_count")
+        {
+            put(
+                k,
+                TagValue::Number {
+                    value: face_count as f64,
+                    unit: None,
+                },
+                ProjectedTagSource::Canonical,
                 None,
             );
         }
@@ -3190,4 +3280,561 @@ pub struct Collection {
     /// Sort order among sibling collections.
     #[serde(default)]
     pub sort_order: i64,
+}
+
+/// Identifier grouping a multi-asset CRDT edit batch (`"b_..."`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BatchId(String);
+
+impl BatchId {
+    /// Validates a batch identifier (`1..=128` ASCII `[A-Za-z0-9._:-]`).
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(CatalogError::invalid_field(
+                "batch_id",
+                "must be 1..=128 bytes",
+            ));
+        }
+        if !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        {
+            return Err(CatalogError::invalid_field(
+                "batch_id",
+                "must contain only ASCII [A-Za-z0-9._:-]",
+            ));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Deterministically derives a unique batch ID from an HLC-ordered wall time and command tag.
+    pub fn generate(actor_id: &ActorId, wall_ms: i64, logical: u32, nonce: &str) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"mudroom-batch-id-v1:");
+        h.update(actor_id.as_str().as_bytes());
+        h.update(&wall_ms.to_le_bytes());
+        h.update(&logical.to_le_bytes());
+        h.update(nonce.as_bytes());
+        let hex = h.finalize().to_hex();
+        Self(format!("b_{wall_ms}_{}", &hex.as_str()[..12]))
+    }
+
+    /// Returns the batch identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+validated_str_newtype!(BatchId, BatchId::parse);
+
+/// Pre-batch state of a single `(asset_id, variant_id)` captured for atomic `undo-batch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchPriorVariant {
+    /// Target asset ID.
+    pub asset_id: AssetId,
+    /// Target variant ID.
+    pub variant_id: VariantId,
+    /// Exact pre-batch variant state (`None` if the variant did not exist before the batch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Variant>,
+}
+
+impl BatchPriorVariant {
+    /// Validates nested variant state if present.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(v) = &self.prior {
+            v.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Audit metadata and prior-state snapshot for a CRDT edit batch (`CatalogOp::RecordBatchMeta`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchMeta {
+    /// Unique batch ID.
+    pub batch_id: BatchId,
+    /// Acting device/user.
+    pub actor_id: ActorId,
+    /// Creation timestamp (UTC unix ms).
+    pub created_wall_ms: i64,
+    /// Command invocation summary.
+    pub command: String,
+    /// Optional Search DSL query string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Target variant selector if uniform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_variant: Option<String>,
+    /// Set when this batch is an undo compensating an earlier batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_batch_id: Option<BatchId>,
+    /// Number of targets mutated by this batch.
+    pub target_count: usize,
+    /// Pre-batch per-variant state for O(batch_size) conflict-aware `undo-batch`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_variants: Vec<BatchPriorVariant>,
+}
+
+impl BatchMeta {
+    /// Validates batch metadata fields and nested prior states.
+    pub fn validate(&self) -> Result<()> {
+        check_clean_text("batch_meta.command", &self.command, 2048)?;
+        if let Some(q) = &self.query {
+            check_clean_text("batch_meta.query", q, 2048)?;
+        }
+        if let Some(tv) = &self.target_variant {
+            check_clean_text("batch_meta.target_variant", tv, 128)?;
+        }
+        for pv in &self.prior_variants {
+            pv.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Stable identifier for a named person entity (`"p_..."`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PersonId(String);
+
+impl PersonId {
+    /// Validates a person identifier (`1..=128` bytes, no slashes or control chars).
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        check_clean_text("person_id", trimmed, 128)?;
+        if trimmed.contains(['/', '\\']) {
+            return Err(CatalogError::invalid_field(
+                "person_id",
+                "must not contain slashes",
+            ));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Deterministically generates a [`PersonId`] from a seed string.
+    pub fn from_seed(seed: &str) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"mudroom-person-id-v1:");
+        h.update(seed.as_bytes());
+        let hex = h.finalize().to_hex();
+        Self(format!("p_{}", &hex.as_str()[..16]))
+    }
+
+    /// Returns the person identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+validated_str_newtype!(PersonId, PersonId::parse);
+
+/// Stable identifier for an unnamed automatic face cluster (`"c_..."`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ClusterId(String);
+
+impl ClusterId {
+    /// Validates a cluster identifier (`1..=128` bytes, no slashes or control chars).
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        check_clean_text("cluster_id", trimmed, 128)?;
+        if trimmed.contains(['/', '\\']) {
+            return Err(CatalogError::invalid_field(
+                "cluster_id",
+                "must not contain slashes",
+            ));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the cluster identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+validated_str_newtype!(ClusterId, ClusterId::parse);
+
+/// Stable identifier for a face/subject region on an asset (`"r_..."`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RegionId(String);
+
+impl RegionId {
+    /// Validates a region identifier (`1..=128` bytes, no slashes or control chars).
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        check_clean_text("region_id", trimmed, 128)?;
+        if trimmed.contains(['/', '\\']) {
+            return Err(CatalogError::invalid_field(
+                "region_id",
+                "must not contain slashes",
+            ));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the region identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+validated_str_newtype!(RegionId, RegionId::parse);
+
+/// Normalized `[x, y, w, h]` region bounding box in oriented display space (`[0.0, 1.0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RegionRect {
+    /// Normalized left edge in `[0.0, 1.0)`.
+    pub x: f32,
+    /// Normalized top edge in `[0.0, 1.0)`.
+    pub y: f32,
+    /// Normalized width in `(0.0, 1.0]`.
+    pub w: f32,
+    /// Normalized height in `(0.0, 1.0]`.
+    pub h: f32,
+}
+
+impl RegionRect {
+    /// Tolerance for floating-point edge clamping (`1e-5` per `specs/people-search.md` §2.1).
+    pub const EDGE_EPS: f32 = 1e-5;
+
+    /// Constructs and validates a normalized [`RegionRect`].
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Result<Self> {
+        let rect = Self { x, y, w, h };
+        rect.validate()?;
+        Ok(rect)
+    }
+
+    /// Validates finiteness and `[0.0, 1.0]` normalized bounds.
+    pub fn validate(&self) -> Result<()> {
+        if !self.x.is_finite() || !self.y.is_finite() || !self.w.is_finite() || !self.h.is_finite()
+        {
+            return Err(CatalogError::invalid_field(
+                "region_rect",
+                "coordinates must be finite",
+            ));
+        }
+        if self.x < 0.0 || self.x >= 1.0 || self.y < 0.0 || self.y >= 1.0 {
+            return Err(CatalogError::invalid_field(
+                "region_rect",
+                format!("origin ({}, {}) must be in [0.0, 1.0)", self.x, self.y),
+            ));
+        }
+        if self.w <= 0.0 || self.h <= 0.0 {
+            return Err(CatalogError::invalid_field(
+                "region_rect",
+                format!("dimensions ({}, {}) must be > 0", self.w, self.h),
+            ));
+        }
+        if self.x + self.w > 1.0 + Self::EDGE_EPS || self.y + self.h > 1.0 + Self::EDGE_EPS {
+            return Err(CatalogError::invalid_field(
+                "region_rect",
+                format!(
+                    "extent ({}, {}) exceeds 1.0",
+                    self.x + self.w,
+                    self.y + self.h
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes intersection-over-union (`IoU`) against `other` in `[0.0, 1.0]`.
+    pub fn iou(&self, other: &Self) -> f32 {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = (self.x + self.w).min(other.x + other.w);
+        let y2 = (self.y + self.h).min(other.y + other.h);
+        let iw = (x2 - x1).max(0.0);
+        let ih = (y2 - y1).max(0.0);
+        let inter = iw * ih;
+        if inter <= 0.0 {
+            return 0.0;
+        }
+        let area_a = (self.w * self.h).max(0.0);
+        let area_b = (other.w * other.h).max(0.0);
+        let union = area_a + area_b - inter;
+        if union <= 0.0 {
+            0.0
+        } else {
+            (inter / union).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Converts top-left `[x, y, w, h]` to MWG center-based `(stArea:x, stArea:y, stArea:w, stArea:h)`.
+    pub fn to_mwg_area(&self) -> (f32, f32, f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5, self.w, self.h)
+    }
+
+    /// Converts MWG center-based `(stArea:x, stArea:y, stArea:w, stArea:h)` to top-left [`RegionRect`].
+    pub fn from_mwg_area(cx: f32, cy: f32, w: f32, h: f32) -> Result<Self> {
+        if !cx.is_finite() || !cy.is_finite() || !w.is_finite() || !h.is_finite() {
+            return Err(CatalogError::invalid_field(
+                "mwg_rs:Area",
+                "area coordinates must be finite",
+            ));
+        }
+        let x = (cx - w * 0.5).clamp(0.0, 1.0 - f32::EPSILON);
+        let y = (cy - h * 0.5).clamp(0.0, 1.0 - f32::EPSILON);
+        let cw = w.min(1.0 - x);
+        let ch = h.min(1.0 - y);
+        Self::new(x, y, cw, ch)
+    }
+}
+
+/// MWG region type (`Face`, `Pet`, `Focus`, `BarCode`, or `Custom`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionKind {
+    /// Human face region (`mwg-rs:Type = "Face"`).
+    #[default]
+    Face,
+    /// Pet face/body region (`mwg-rs:Type = "Pet"`).
+    Pet,
+    /// Camera autofocus point region (`mwg-rs:Type = "Focus"`).
+    Focus,
+    /// Barcode region (`mwg-rs:Type = "BarCode"`).
+    BarCode,
+    /// Other custom region type string.
+    Custom(String),
+}
+
+impl RegionKind {
+    /// Returns the canonical MWG `mwg-rs:Type` string.
+    pub fn as_mwg_str(&self) -> &str {
+        match self {
+            Self::Face => "Face",
+            Self::Pet => "Pet",
+            Self::Focus => "Focus",
+            Self::BarCode => "BarCode",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    /// Parses an `mwg-rs:Type` string into [`RegionKind`].
+    pub fn from_mwg_str(raw: &str) -> Self {
+        match raw.trim() {
+            "Face" | "face" | "" => Self::Face,
+            "Pet" | "pet" => Self::Pet,
+            "Focus" | "focus" => Self::Focus,
+            "BarCode" | "barcode" => Self::BarCode,
+            other => Self::Custom(other.to_owned()),
+        }
+    }
+}
+
+/// Subject identity bound to a [`FaceRegion`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum RegionSubject {
+    /// Assigned to a canonical named person entity.
+    Named(PersonId),
+    /// Assigned to an unnamed automatic cluster.
+    Cluster(ClusterId),
+    /// Region box with no assigned person or cluster yet.
+    #[default]
+    Unassigned,
+}
+
+/// Detected or human-drawn face/subject region on an asset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaceRegion {
+    /// Stable region identifier.
+    pub id: RegionId,
+    /// Normalized `[x, y, w, h]` rectangle in oriented display space.
+    pub rect: RegionRect,
+    /// Region kind (`Face` default).
+    #[serde(default)]
+    pub kind: RegionKind,
+    /// Assigned person or cluster subject.
+    #[serde(default)]
+    pub subject: RegionSubject,
+    /// Optional human-readable display name cached at export/import time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Explicit provenance (`Human`, `Auto`, or `Rejected`).
+    pub provenance: TagProvenance,
+    /// Optional 5-point eyes/nose/mouth normalized landmarks `[x0, y0, ..., x4, y4]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_landmarks: Option<[f32; 10]>,
+}
+
+impl FaceRegion {
+    /// Validates region rectangle, subject text, provenance, and optional landmarks.
+    pub fn validate(&self) -> Result<()> {
+        self.rect.validate()?;
+        self.provenance.validate()?;
+        if let Some(name) = &self.display_name {
+            check_clean_text("face_region.display_name", name, 256)?;
+        }
+        if let RegionKind::Custom(ref s) = self.kind {
+            check_clean_text("face_region.kind", s, 128)?;
+        }
+        if let Some(lm) = self.detector_landmarks
+            && lm.iter().any(|v| !v.is_finite())
+        {
+            return Err(CatalogError::invalid_field(
+                "face_region.detector_landmarks",
+                "landmarks must be finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Canonical person entity resolved from `CatalogState::people`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonRecord {
+    /// Stable person identifier.
+    pub id: PersonId,
+    /// Display name (e.g. `"Alice Chen"`).
+    pub display_name: String,
+    /// Optional representative face region `(asset_id, region_id)` for avatar thumbnail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_region: Option<(AssetId, RegionId)>,
+    /// Whether this person is hidden from default People grids.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Redirect target when merged into another [`PersonId`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<PersonId>,
+}
+
+impl PersonRecord {
+    /// Validates person display name.
+    pub fn validate(&self) -> Result<()> {
+        check_clean_text("person.display_name", &self.display_name, 256)?;
+        Ok(())
+    }
+}
+
+/// Self-contained region split payload for `CatalogOp::SplitFacesToPerson`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionSplit {
+    /// Asset containing the face region.
+    pub asset_id: AssetId,
+    /// Region being split out.
+    pub region_id: RegionId,
+    /// Prior person ID recorded at split time so replay suppresses `WrongPerson` deterministically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_person_id: Option<PersonId>,
+}
+
+/// Publication status recorded in [`PublishRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishStatus {
+    /// Successfully exported/uploaded and matching `publish_fingerprint`.
+    Published,
+    /// Explicitly retracted from the target.
+    Retracted,
+    /// Last publish attempt failed.
+    Failed,
+}
+
+/// Source fidelity tier used during publication (`FullOriginal` vs `SmartProxy2048`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishSourceTier {
+    /// Rendered from an available Smart Preview / proxy when original was offline.
+    SmartProxy2048,
+    /// Rendered from full original bytes.
+    FullOriginal,
+}
+
+/// Raw, non-secret publish provenance record stored per `(target_id, scope_id, asset_id, variant_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishRecord {
+    /// Target identifier (non-secret slug/URI).
+    pub target_id: String,
+    /// Optional scope isolation key (collection ID, tag filter, or query).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    /// Published asset ID.
+    pub asset_id: AssetId,
+    /// Published variant ID.
+    pub variant_id: VariantId,
+    /// Deterministic BLAKE3 fingerprint of `(asset_id, variant_id, edit_recipe, metadata, render_preset, target_config)`.
+    pub publish_fingerprint: [u8; 32],
+    /// Source tier rendered.
+    pub source_tier: PublishSourceTier,
+    /// Optional remote item/object identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_item_id: Option<String>,
+    /// Optional canonical permalink URL (never ephemeral signed/token URLs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    /// Publish timestamp in UTC unix ms.
+    pub published_at_ms: i64,
+    /// Current publish status.
+    pub status: PublishStatus,
+}
+
+impl PublishRecord {
+    /// Validates non-secret record fields.
+    pub fn validate(&self) -> Result<()> {
+        check_clean_text("publish_record.target_id", &self.target_id, 256)?;
+        if let Some(sc) = &self.scope_id {
+            check_clean_text("publish_record.scope_id", sc, 256)?;
+        }
+        if let Some(rid) = &self.remote_item_id {
+            check_clean_text("publish_record.remote_item_id", rid, 512)?;
+        }
+        if let Some(url) = &self.remote_url {
+            check_clean_text("publish_record.remote_url", url, 2048)?;
+        }
+        Ok(())
+    }
+
+    /// Canonical typed-tag key (`published|<target_id>`) mirrored for query/provenance inspection.
+    pub fn kv_tag_key(
+        target_id: &str,
+        scope_id: Option<&str>,
+        variant_id: &VariantId,
+    ) -> Result<TagKey> {
+        let suffix = match scope_id {
+            Some(sc) => format!("{target_id}:{sc}:{variant_id}"),
+            None => format!("{target_id}:{variant_id}"),
+        };
+        TagKey::new("published", &suffix)
+    }
+}
+
+/// Strategy for handling tag name collisions during rename or reparent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagCollisionPolicy {
+    /// Fail with [`CatalogError::Conflict`] if target path already exists.
+    Reject,
+    /// Merge source subtree assets into the colliding target path.
+    Merge,
+    /// Rename moved leaf segment to `new_leaf` to avoid collision.
+    Rename(String),
+}
+
+/// Strategy for deleting a tag node that may have descendants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteTagMode {
+    /// Delete only the target tag and promote direct/nested children up one level.
+    ReparentChildren,
+    /// Delete the target tag and its entire descendant subtree (`target|*`).
+    DeleteSubtree,
+}
+
+/// Node in a hierarchical tag tree with deduplicated subtree asset rollup counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagTreeNode {
+    /// Full hierarchical tag path (`"Place|Japan"`).
+    pub path: TagPath,
+    /// Leaf segment (`"Japan"`).
+    pub label: String,
+    /// Number of active assets carrying this exact tag.
+    pub direct_count: usize,
+    /// Deduplicated count of active assets carrying this tag or any descendant `path|*`.
+    pub subtree_count: usize,
+    /// Number of `Auto`-provenance typed tag assertions under this subtree.
+    pub auto_pending_count: usize,
+    /// Direct child nodes sorted lexicographically by path.
+    pub children: Vec<TagTreeNode>,
 }

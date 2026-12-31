@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
-        ActorId, Asset, AssetAlias, AssetKey, AssetMetadata, Collection, CollectionId,
-        CollectionKind, CollectionRole, ColorLabel, EditDelta, Flag, GpsCoords, IptcCore,
-        LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey, Orientation, PairKey,
-        Rating, RejectReason, SmartPredicate, TagKey, TagPath, TagProvenance, TagValue,
-        TypedTagEntry, Variant, VariantId, VariantRef,
+        ActorId, Asset, AssetAlias, AssetKey, AssetMetadata, BatchId, BatchMeta, ClusterId,
+        Collection, CollectionId, CollectionKind, CollectionRole, ColorLabel, DeleteTagMode,
+        EditDelta, FaceRegion, Flag, GpsCoords, IptcCore, LinkSuggestion, LinkSuggestionStatus,
+        LocationBinding, LocationKey, Orientation, PairKey, PersonId, PersonRecord, PublishRecord,
+        PublishSourceTier, PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit,
+        RegionSubject, RejectReason, SmartPredicate, TagCollisionPolicy, TagKey, TagPath,
+        TagProvenance, TagTreeNode, TagValue, TypedTagEntry, Variant, VariantId, VariantRef,
     },
 };
 
@@ -208,6 +210,21 @@ fn set_reg<T: PartialEq + Serialize>(dst: &mut Option<LwwRegister<T>>, value: T,
     match dst {
         Some(cur) => cur.merge(inc),
         None => *dst = Some(inc),
+    }
+}
+
+fn set_map_reg<K: Ord, V: PartialEq + Serialize>(
+    map: &mut BTreeMap<K, LwwRegister<V>>,
+    key: K,
+    value: V,
+    ts: HlcTimestamp,
+) {
+    let inc = LwwRegister::new(value, ts);
+    match map.get_mut(&key) {
+        Some(cur) => cur.merge(inc),
+        None => {
+            map.insert(key, inc);
+        }
     }
 }
 
@@ -912,6 +929,9 @@ pub struct AssetCrdt {
     /// Non-destructive edit variants keyed by [`VariantId`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub variants: BTreeMap<VariantId, VariantCrdt>,
+    /// Face/subject regions keyed by [`RegionId`] with split `auto_reg` / `human_reg` registers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub face_regions: BTreeMap<RegionId, FaceRegionCrdt>,
 }
 
 impl IptcCoreCrdt {
@@ -928,6 +948,361 @@ impl IptcCoreCrdt {
     }
 }
 
+/// Auto-detected face/region proposal stored in [`FaceRegionCrdt::auto_reg`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoRegionProposal {
+    /// Normalized region rectangle.
+    pub rect: RegionRect,
+    /// Region kind.
+    #[serde(default)]
+    pub kind: RegionKind,
+    /// Proposed subject (`Cluster` or `Named`).
+    pub subject: RegionSubject,
+    /// Optional cached display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Model identifier.
+    pub model: String,
+    /// Model version string.
+    pub model_version: String,
+    /// Confidence in `0.0..=1.0`.
+    pub confidence: f32,
+    /// Optional 5-point landmarks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_landmarks: Option<[f32; 10]>,
+}
+
+impl AutoRegionProposal {
+    fn validate(&self) -> Result<()> {
+        self.rect.validate()?;
+        TagProvenance::Auto {
+            model: self.model.clone(),
+            model_version: self.model_version.clone(),
+            confidence: self.confidence,
+        }
+        .validate()?;
+        if let Some(lm) = self.detector_landmarks
+            && lm.iter().any(|v| !v.is_finite())
+        {
+            return Err(CatalogError::invalid_field(
+                "face_region.detector_landmarks",
+                "landmarks must be finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Human-curated face region state or region-wide tombstone stored in [`FaceRegionCrdt::human_reg`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HumanRegionState {
+    /// Explicitly assigned or confirmed by a human actor.
+    Assigned {
+        /// Normalized region rectangle.
+        rect: RegionRect,
+        /// Region kind.
+        #[serde(default)]
+        kind: RegionKind,
+        /// Subject assignment.
+        subject: RegionSubject,
+        /// Optional cached display name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        /// Acting user/device.
+        actor_id: ActorId,
+        /// Optional landmarks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detector_landmarks: Option<[f32; 10]>,
+    },
+    /// Region-wide tombstone (`NotAFace` or `IgnoredCluster`).
+    Rejected {
+        /// Normalized region rectangle (retained for read-time IoU geometric shadowing).
+        rect: RegionRect,
+        /// Region kind.
+        #[serde(default)]
+        kind: RegionKind,
+        /// Acting user/device.
+        actor_id: ActorId,
+        /// Rejection reason.
+        reason: RejectReason,
+    },
+}
+
+impl HumanRegionState {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Assigned {
+                rect,
+                detector_landmarks,
+                ..
+            } => {
+                rect.validate()?;
+                if let Some(lm) = detector_landmarks
+                    && lm.iter().any(|v| !v.is_finite())
+                {
+                    return Err(CatalogError::invalid_field(
+                        "face_region.detector_landmarks",
+                        "landmarks must be finite",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Rejected { rect, reason, .. } => {
+                rect.validate()?;
+                reason.validate()
+            }
+        }
+    }
+}
+
+/// Per-person approval/rejection register on a single face region (`WrongPerson` suppression).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum PersonDecision {
+    /// Human confirmed this person in this region.
+    Approved,
+    /// Human rejected this person (`WrongPerson`) in this region.
+    Rejected {
+        /// Acting user/device.
+        actor_id: ActorId,
+        /// Rejection reason.
+        reason: RejectReason,
+    },
+}
+
+impl PersonDecision {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Approved => Ok(()),
+            Self::Rejected { reason, .. } => reason.validate(),
+        }
+    }
+}
+
+/// Commutative CRDT container for a single [`FaceRegion`] (`Human | Rejected > Auto`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FaceRegionCrdt {
+    /// Background detector/clustering register (`Auto` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_reg: Option<LwwRegister<AutoRegionProposal>>,
+    /// Human assignment or region-wide tombstone register (`Human` / `NotAFace` / `IgnoredCluster`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub human_reg: Option<LwwRegister<HumanRegionState>>,
+    /// Per-person suppression/approval registers (`WrongPerson(person_id)`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub person_decisions: BTreeMap<PersonId, LwwRegister<PersonDecision>>,
+}
+
+impl FaceRegionCrdt {
+    /// Merges `other` register-wise into `self` (associative, commutative, idempotent).
+    pub fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.auto_reg, &other.auto_reg);
+        merge_opt_reg(&mut self.human_reg, &other.human_reg);
+        for (pid, reg) in &other.person_decisions {
+            match self.person_decisions.get_mut(pid) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.person_decisions.insert(pid.clone(), reg.clone());
+                }
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(a) = &self.auto_reg {
+            a.value.validate()?;
+        }
+        if let Some(h) = &self.human_reg {
+            h.value.validate()?;
+        }
+        for dec in self.person_decisions.values() {
+            dec.value.validate()?;
+        }
+        Ok(())
+    }
+
+    fn resolve_with_shadow(&self, id: &RegionId) -> (Option<FaceRegion>, Option<RegionRect>, bool) {
+        if let Some(h_reg) = &self.human_reg {
+            match &h_reg.value {
+                HumanRegionState::Rejected { rect, .. } => {
+                    return (None, Some(*rect), true);
+                }
+                HumanRegionState::Assigned {
+                    rect,
+                    kind,
+                    subject,
+                    display_name,
+                    actor_id,
+                    detector_landmarks,
+                } => {
+                    let suppressed = match subject {
+                        RegionSubject::Named(pid) => {
+                            self.person_decisions.get(pid).is_some_and(|dec| {
+                                matches!(dec.value, PersonDecision::Rejected { .. })
+                                    && dec.ts > h_reg.ts
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !suppressed {
+                        return (
+                            Some(FaceRegion {
+                                id: id.clone(),
+                                rect: *rect,
+                                kind: kind.clone(),
+                                subject: subject.clone(),
+                                display_name: display_name.clone(),
+                                provenance: TagProvenance::Human {
+                                    actor_id: actor_id.clone(),
+                                },
+                                detector_landmarks: *detector_landmarks,
+                            }),
+                            Some(*rect),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(a_reg) = &self.auto_reg {
+            let a = &a_reg.value;
+            let suppressed_subject = match &a.subject {
+                RegionSubject::Named(pid) => self
+                    .person_decisions
+                    .get(pid)
+                    .is_some_and(|dec| matches!(dec.value, PersonDecision::Rejected { .. })),
+                _ => false,
+            };
+            let subject = if suppressed_subject {
+                RegionSubject::Unassigned
+            } else {
+                a.subject.clone()
+            };
+            let display_name = if suppressed_subject {
+                None
+            } else {
+                a.display_name.clone()
+            };
+            return (
+                Some(FaceRegion {
+                    id: id.clone(),
+                    rect: a.rect,
+                    kind: a.kind.clone(),
+                    subject,
+                    display_name,
+                    provenance: TagProvenance::Auto {
+                        model: a.model.clone(),
+                        model_version: a.model_version.clone(),
+                        confidence: a.confidence,
+                    },
+                    detector_landmarks: a.detector_landmarks,
+                }),
+                None,
+                false,
+            );
+        }
+
+        (None, None, false)
+    }
+}
+
+/// Per-field CRDT state for a canonical [`PersonRecord`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonCrdt {
+    /// Existence register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<LwwRegister<bool>>,
+    /// Display name register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<LwwRegister<String>>,
+    /// Cover face avatar region register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_region: Option<LwwRegister<Option<(AssetId, RegionId)>>>,
+    /// Hidden flag register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<LwwRegister<bool>>,
+    /// Merge redirect (`alias_of`) register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<LwwRegister<Option<PersonId>>>,
+}
+
+impl PersonCrdt {
+    /// Merges `other` register-wise into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        merge_opt_reg(&mut self.active, &other.active);
+        merge_opt_reg(&mut self.display_name, &other.display_name);
+        merge_opt_reg(&mut self.cover_region, &other.cover_region);
+        merge_opt_reg(&mut self.hidden, &other.hidden);
+        merge_opt_reg(&mut self.alias_of, &other.alias_of);
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(dn) = &self.display_name
+            && (dn.value.trim().is_empty()
+                || dn.value.len() > 256
+                || dn.value.chars().any(char::is_control))
+        {
+            return Err(CatalogError::invalid_field(
+                "person.display_name",
+                "must be 1..=256 bytes without control characters",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self, id: PersonId) -> Option<PersonRecord> {
+        if !self.active.as_ref().is_some_and(|r| r.value) {
+            return None;
+        }
+        let display_name = self
+            .display_name
+            .as_ref()
+            .map_or_else(|| id.to_string(), |r| r.value.clone());
+        Some(PersonRecord {
+            id,
+            display_name,
+            cover_region: self.cover_region.as_ref().and_then(|r| r.value.clone()),
+            hidden: self.hidden.as_ref().is_some_and(|r| r.value),
+            alias_of: self.alias_of.as_ref().and_then(|r| r.value.clone()),
+        })
+    }
+}
+
+/// Composite key identifying a [`PublishRecord`] in `CatalogState::publish_records`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PublishKey {
+    /// Target identifier.
+    pub target_id: String,
+    /// Optional scope isolation identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    /// Target asset ID.
+    pub asset_id: AssetId,
+    /// Target variant ID.
+    pub variant_id: VariantId,
+}
+
+impl Ord for PublishKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.target_id
+            .cmp(&other.target_id)
+            .then_with(|| self.scope_id.cmp(&other.scope_id))
+            .then_with(|| self.asset_id.0.as_bytes().cmp(other.asset_id.0.as_bytes()))
+            .then_with(|| self.variant_id.cmp(&other.variant_id))
+    }
+}
+
+impl PartialOrd for PublishKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Asset CRDT fields continued:
 impl AssetCrdt {
     fn is_active(&self) -> bool {
         self.active.as_ref().is_some_and(|r| r.value)
@@ -986,6 +1361,14 @@ impl AssetCrdt {
                 }
             }
         }
+        for (rid, fc) in &other.face_regions {
+            match self.face_regions.get_mut(rid) {
+                Some(cur) => cur.merge(fc),
+                None => {
+                    self.face_regions.insert(rid.clone(), fc.clone());
+                }
+            }
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -1005,6 +1388,9 @@ impl AssetCrdt {
         }
         for tc in self.typed_tags.values() {
             tc.validate()?;
+        }
+        for fc in self.face_regions.values() {
+            fc.validate()?;
         }
         Ok(())
     }
@@ -1051,6 +1437,28 @@ impl AssetCrdt {
             .iter()
             .filter_map(|(vid, vc)| vc.resolve(vid.clone()).map(|v| (vid.clone(), v)))
             .collect();
+        let mut human_shadow_rects: Vec<RegionRect> = Vec::new();
+        let mut resolved_regions: Vec<(FaceRegion, bool)> = Vec::new();
+        for (rid, fc) in &self.face_regions {
+            let (region_opt, shadow_opt, is_human) = fc.resolve_with_shadow(rid);
+            if let Some(sr) = shadow_opt {
+                human_shadow_rects.push(sr);
+            }
+            if let Some(reg) = region_opt {
+                resolved_regions.push((reg, is_human));
+            }
+        }
+        let face_regions: Vec<FaceRegion> = resolved_regions
+            .into_iter()
+            .filter(|(reg, is_human)| {
+                if *is_human {
+                    true
+                } else {
+                    !human_shadow_rects.iter().any(|hr| reg.rect.iou(hr) >= 0.50)
+                }
+            })
+            .map(|(reg, _)| reg)
+            .collect();
         Some(Asset {
             id,
             byte_len: self.byte_len.as_ref().and_then(|r| r.value),
@@ -1079,6 +1487,7 @@ impl AssetCrdt {
                 tags,
                 typed_tags,
                 rejected_tags,
+                face_regions,
             },
             locations,
             variants,
@@ -1470,6 +1879,103 @@ pub enum CatalogOp {
         /// Resolution status (`Confirmed` or `Rejected`).
         status: LinkSuggestionStatus,
     },
+    /// Records audit metadata and pre-batch variant snapshots for an atomic `batch_id`.
+    RecordBatchMeta {
+        /// Batch metadata and prior states.
+        meta: BatchMeta,
+    },
+    /// Upserts a face/subject region (`Auto` proposal or `Human` annotation) on an asset.
+    UpsertFaceRegion {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Face region payload.
+        region: FaceRegion,
+    },
+    /// Assigns a face region to a canonical person (`Human` precedence).
+    AssignRegionPerson {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Target region ID.
+        region_id: RegionId,
+        /// Assigned person ID.
+        person_id: PersonId,
+    },
+    /// Rejects a face region (`NotAFace` / `IgnoredCluster`) or suppresses a specific person (`WrongPerson`).
+    RejectRegion {
+        /// Target asset ID.
+        asset_id: AssetId,
+        /// Target region ID.
+        region_id: RegionId,
+        /// Rejection reason.
+        reason: RejectReason,
+    },
+    /// Creates or updates fields on a [`PersonRecord`] via independent `LwwRegister`s.
+    UpsertPerson {
+        /// Person ID.
+        person_id: PersonId,
+        /// Optional display name update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        /// Optional cover region update (`Some(None)` clears).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cover_region: Option<Option<(AssetId, RegionId)>>,
+        /// Optional hidden toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hidden: Option<bool>,
+    },
+    /// Binds an unnamed face cluster to a person and promotes listed regions atomically.
+    NameCluster {
+        /// Cluster ID.
+        cluster_id: ClusterId,
+        /// Target person ID.
+        person_id: PersonId,
+        /// Person display name.
+        display_name: String,
+        /// Region references promoted to `Human` `Named(person_id)`.
+        region_refs: Vec<(AssetId, RegionId)>,
+    },
+    /// Redirects `source_id` to `target_id` (`alias_of`) with cycle-breaking resolution.
+    MergePersons {
+        /// Retired/source person ID.
+        source_id: PersonId,
+        /// Canonical target person ID.
+        target_id: PersonId,
+    },
+    /// Splits outlier face regions out to a new person, recording `WrongPerson` on `from_person_id`.
+    SplitFacesToPerson {
+        /// Regions to split out.
+        splits: Vec<RegionSplit>,
+        /// Newly created person ID.
+        new_person_id: PersonId,
+        /// Display name for `new_person_id`.
+        display_name: String,
+    },
+    /// Hides or unhides an unnamed cluster (`IgnoredCluster`).
+    DismissCluster {
+        /// Cluster ID.
+        cluster_id: ClusterId,
+        /// Whether the cluster is hidden.
+        hidden: bool,
+    },
+    /// Records non-secret publish provenance (`PublishRecord` + `published|<target>` KV tag).
+    RecordPublish {
+        /// Publish record payload.
+        record: PublishRecord,
+    },
+    /// Marks a previously published `(target_id, scope_id, asset_id, variant_id)` as retracted.
+    RetractPublish {
+        /// Target identifier.
+        target_id: String,
+        /// Optional scope isolation identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_id: Option<String>,
+        /// Published asset ID.
+        asset_id: AssetId,
+        /// Published variant ID.
+        variant_id: VariantId,
+        /// Retract timestamp in UTC unix ms.
+        retracted_at_ms: i64,
+    },
 }
 
 impl CatalogOp {
@@ -1565,6 +2071,47 @@ impl CatalogOp {
                 }
                 Ok(())
             }
+            Self::RecordBatchMeta { meta } => meta.validate(),
+            Self::UpsertFaceRegion { region, .. } => region.validate(),
+            Self::RejectRegion { reason, .. } => reason.validate(),
+            Self::UpsertPerson {
+                display_name: Some(dn),
+                ..
+            } => {
+                if dn.trim().is_empty() || dn.len() > 256 || dn.chars().any(char::is_control) {
+                    return Err(CatalogError::invalid_field(
+                        "person.display_name",
+                        "must be 1..=256 bytes without control characters",
+                    ));
+                }
+                Ok(())
+            }
+            Self::NameCluster { display_name, .. }
+            | Self::SplitFacesToPerson { display_name, .. } => {
+                if display_name.trim().is_empty()
+                    || display_name.len() > 256
+                    || display_name.chars().any(char::is_control)
+                {
+                    return Err(CatalogError::invalid_field(
+                        "person.display_name",
+                        "must be 1..=256 bytes without control characters",
+                    ));
+                }
+                Ok(())
+            }
+            Self::RecordPublish { record } => record.validate(),
+            Self::RetractPublish { target_id, .. } => {
+                if target_id.trim().is_empty()
+                    || target_id.len() > 256
+                    || target_id.chars().any(char::is_control)
+                {
+                    return Err(CatalogError::invalid_field(
+                        "publish_record.target_id",
+                        "must be 1..=256 bytes without control characters",
+                    ));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1575,6 +2122,9 @@ impl CatalogOp {
 pub struct CatalogEvent {
     /// HLC timestamp of the mutation.
     pub ts: HlcTimestamp,
+    /// Optional bulk-edit batch grouping identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<BatchId>,
     /// Mutation payload.
     #[serde(flatten)]
     pub op: CatalogOp,
@@ -1584,7 +2134,21 @@ impl CatalogEvent {
     /// Constructs and validates a [`CatalogEvent`].
     pub fn new(ts: HlcTimestamp, op: CatalogOp) -> Result<Self> {
         op.validate()?;
-        Ok(Self { ts, op })
+        Ok(Self {
+            ts,
+            batch_id: None,
+            op,
+        })
+    }
+
+    /// Constructs and validates a [`CatalogEvent`] tagged with `batch_id`.
+    pub fn with_batch(ts: HlcTimestamp, batch_id: BatchId, op: CatalogOp) -> Result<Self> {
+        op.validate()?;
+        Ok(Self {
+            ts,
+            batch_id: Some(batch_id),
+            op,
+        })
     }
 
     /// Validates event payload invariants.
@@ -1610,6 +2174,25 @@ pub struct CatalogState {
     /// Hierarchical collections keyed by [`CollectionId`].
     #[serde(default)]
     pub collections: BTreeMap<CollectionId, CollectionCrdt>,
+    /// Canonical people entities keyed by [`PersonId`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub people: BTreeMap<PersonId, PersonCrdt>,
+    /// Cluster-to-person bindings (`ClusterId -> Option<PersonId>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cluster_bindings: BTreeMap<ClusterId, LwwRegister<Option<PersonId>>>,
+    /// Hidden cluster tombstones (`IgnoredCluster`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cluster_hidden: BTreeMap<ClusterId, LwwRegister<bool>>,
+    /// Recorded bulk edit batch metadata keyed by [`BatchId`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub batches: BTreeMap<BatchId, LwwRegister<BatchMeta>>,
+    /// Non-secret publish provenance records keyed by `(target_id, scope_id, asset_id, variant_id)`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_map_entries"
+    )]
+    pub publish_records: BTreeMap<PublishKey, LwwRegister<PublishRecord>>,
     /// Highest observed [`HlcTimestamp`] per actor.
     #[serde(default)]
     pub actor_watermarks: BTreeMap<ActorId, HlcTimestamp>,
@@ -1631,6 +2214,11 @@ impl CatalogState {
             aliases: BTreeMap::new(),
             link_suggestions: BTreeMap::new(),
             collections: BTreeMap::new(),
+            people: BTreeMap::new(),
+            cluster_bindings: BTreeMap::new(),
+            cluster_hidden: BTreeMap::new(),
+            batches: BTreeMap::new(),
+            publish_records: BTreeMap::new(),
             actor_watermarks: BTreeMap::new(),
         })
     }
@@ -1674,6 +2262,15 @@ impl CatalogState {
         }
         for c in self.collections.values() {
             c.validate()?;
+        }
+        for p in self.people.values() {
+            p.validate()?;
+        }
+        for b in self.batches.values() {
+            b.value.validate()?;
+        }
+        for pr in self.publish_records.values() {
+            pr.value.validate()?;
         }
         for (actor, ts) in &self.actor_watermarks {
             if actor != &ts.actor_id {
@@ -2133,6 +2730,469 @@ impl CatalogState {
                     .or_default();
                 set_reg(&mut entry.resolution, *status, ts);
             }
+            CatalogOp::RecordBatchMeta { meta } => {
+                let bid = meta.batch_id.clone();
+                let mut normalized = meta.clone();
+                for pv in &mut normalized.prior_variants {
+                    pv.asset_id = self.resolve_alias_id(pv.asset_id);
+                }
+                let inc = LwwRegister::new(normalized, ts);
+                match self.batches.get_mut(&bid) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        self.batches.insert(bid, inc);
+                    }
+                }
+            }
+            CatalogOp::UpsertFaceRegion { asset_id, region } => {
+                let target_id = self.resolve_alias_id(*asset_id);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
+                let fc = a.face_regions.entry(region.id.clone()).or_default();
+                match &region.provenance {
+                    TagProvenance::Auto {
+                        model,
+                        model_version,
+                        confidence,
+                    } => {
+                        set_reg(&mut a.active, true, ts.clone());
+                        let prop = AutoRegionProposal {
+                            rect: region.rect,
+                            kind: region.kind.clone(),
+                            subject: region.subject.clone(),
+                            display_name: region.display_name.clone(),
+                            model: model.clone(),
+                            model_version: model_version.clone(),
+                            confidence: *confidence,
+                            detector_landmarks: region.detector_landmarks,
+                        };
+                        set_reg(&mut fc.auto_reg, prop, ts);
+                    }
+                    TagProvenance::Human { actor_id } => {
+                        set_reg(&mut a.active, true, ts.clone());
+                        let st = HumanRegionState::Assigned {
+                            rect: region.rect,
+                            kind: region.kind.clone(),
+                            subject: region.subject.clone(),
+                            display_name: region.display_name.clone(),
+                            actor_id: actor_id.clone(),
+                            detector_landmarks: region.detector_landmarks,
+                        };
+                        set_reg(&mut fc.human_reg, st, ts.clone());
+                        if let RegionSubject::Named(ref pid) = region.subject {
+                            set_map_reg(
+                                &mut fc.person_decisions,
+                                pid.clone(),
+                                PersonDecision::Approved,
+                                ts,
+                            );
+                        }
+                    }
+                    TagProvenance::Rejected { actor_id, reason } => {
+                        let r = reason.clone().unwrap_or(RejectReason::NotAFace);
+                        match r {
+                            RejectReason::WrongPerson(ref p_str) => {
+                                if let Ok(pid) = PersonId::parse(p_str) {
+                                    let dec = PersonDecision::Rejected {
+                                        actor_id: actor_id.clone(),
+                                        reason: r,
+                                    };
+                                    set_map_reg(&mut fc.person_decisions, pid, dec, ts);
+                                }
+                            }
+                            other => {
+                                let st = HumanRegionState::Rejected {
+                                    rect: region.rect,
+                                    kind: region.kind.clone(),
+                                    actor_id: actor_id.clone(),
+                                    reason: other,
+                                };
+                                set_reg(&mut fc.human_reg, st, ts);
+                            }
+                        }
+                    }
+                }
+            }
+            CatalogOp::AssignRegionPerson {
+                asset_id,
+                region_id,
+                person_id,
+            } => {
+                let target_id = self.resolve_alias_id(*asset_id);
+                let canon_pid = self.resolve_person_id(person_id);
+                let display_name = self.get_person(&canon_pid).map(|p| p.display_name);
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
+                set_reg(&mut a.active, true, ts.clone());
+                let fc = a.face_regions.entry(region_id.clone()).or_default();
+                let (rect, kind, landmarks) = if let Some(ref hr) = fc.human_reg {
+                    match &hr.value {
+                        HumanRegionState::Assigned {
+                            rect,
+                            kind,
+                            detector_landmarks,
+                            ..
+                        } => (*rect, kind.clone(), *detector_landmarks),
+                        HumanRegionState::Rejected { rect, kind, .. } => {
+                            (*rect, kind.clone(), None)
+                        }
+                    }
+                } else if let Some(ref ar) = fc.auto_reg {
+                    (
+                        ar.value.rect,
+                        ar.value.kind.clone(),
+                        ar.value.detector_landmarks,
+                    )
+                } else {
+                    (
+                        RegionRect {
+                            x: 0.0,
+                            y: 0.0,
+                            w: 1.0,
+                            h: 1.0,
+                        },
+                        RegionKind::Face,
+                        None,
+                    )
+                };
+                let st = HumanRegionState::Assigned {
+                    rect,
+                    kind,
+                    subject: RegionSubject::Named(canon_pid.clone()),
+                    display_name,
+                    actor_id: ts.actor_id.clone(),
+                    detector_landmarks: landmarks,
+                };
+                set_reg(&mut fc.human_reg, st, ts.clone());
+                set_map_reg(
+                    &mut fc.person_decisions,
+                    canon_pid,
+                    PersonDecision::Approved,
+                    ts,
+                );
+            }
+            CatalogOp::RejectRegion {
+                asset_id,
+                region_id,
+                reason,
+            } => {
+                let target_id = self.resolve_alias_id(*asset_id);
+                let canon_wrong_pid = if let RejectReason::WrongPerson(p_str) = reason {
+                    PersonId::parse(p_str)
+                        .ok()
+                        .map(|pid| self.resolve_person_id(&pid))
+                } else {
+                    None
+                };
+                let a = self.assets.entry(AssetKey(target_id)).or_default();
+                let fc = a.face_regions.entry(region_id.clone()).or_default();
+                match reason {
+                    RejectReason::WrongPerson(_) => {
+                        if let Some(canon_pid) = canon_wrong_pid {
+                            let dec = PersonDecision::Rejected {
+                                actor_id: ts.actor_id.clone(),
+                                reason: reason.clone(),
+                            };
+                            set_map_reg(&mut fc.person_decisions, canon_pid, dec, ts);
+                        }
+                    }
+                    _ => {
+                        let (rect, kind) = if let Some(ref hr) = fc.human_reg {
+                            match &hr.value {
+                                HumanRegionState::Assigned { rect, kind, .. }
+                                | HumanRegionState::Rejected { rect, kind, .. } => {
+                                    (*rect, kind.clone())
+                                }
+                            }
+                        } else if let Some(ref ar) = fc.auto_reg {
+                            (ar.value.rect, ar.value.kind.clone())
+                        } else {
+                            (
+                                RegionRect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    w: 1.0,
+                                    h: 1.0,
+                                },
+                                RegionKind::Face,
+                            )
+                        };
+                        let st = HumanRegionState::Rejected {
+                            rect,
+                            kind,
+                            actor_id: ts.actor_id.clone(),
+                            reason: reason.clone(),
+                        };
+                        set_reg(&mut fc.human_reg, st, ts);
+                    }
+                }
+            }
+            CatalogOp::UpsertPerson {
+                person_id,
+                display_name,
+                cover_region,
+                hidden,
+            } => {
+                let norm_cr = cover_region.as_ref().map(|cr| {
+                    cr.as_ref()
+                        .map(|(aid, rid)| (self.resolve_alias_id(*aid), rid.clone()))
+                });
+                let p = self.people.entry(person_id.clone()).or_default();
+                set_reg(&mut p.active, true, ts.clone());
+                if let Some(dn) = display_name {
+                    set_reg(&mut p.display_name, dn.clone(), ts.clone());
+                }
+                if let Some(nc) = norm_cr {
+                    set_reg(&mut p.cover_region, nc, ts.clone());
+                }
+                if let Some(h) = hidden {
+                    set_reg(&mut p.hidden, *h, ts);
+                }
+            }
+            CatalogOp::NameCluster {
+                cluster_id,
+                person_id,
+                display_name,
+                region_refs,
+            } => {
+                let canon_pid = self.resolve_person_id(person_id);
+                let p = self.people.entry(canon_pid.clone()).or_default();
+                set_reg(&mut p.active, true, ts.clone());
+                set_reg(&mut p.display_name, display_name.clone(), ts.clone());
+                set_map_reg(
+                    &mut self.cluster_bindings,
+                    cluster_id.clone(),
+                    Some(canon_pid.clone()),
+                    ts.clone(),
+                );
+                for (aid, rid) in region_refs {
+                    let target_id = self.resolve_alias_id(*aid);
+                    let a = self.assets.entry(AssetKey(target_id)).or_default();
+                    set_reg(&mut a.active, true, ts.clone());
+                    let fc = a.face_regions.entry(rid.clone()).or_default();
+                    let (rect, kind, landmarks) = if let Some(ref hr) = fc.human_reg {
+                        match &hr.value {
+                            HumanRegionState::Assigned {
+                                rect,
+                                kind,
+                                detector_landmarks,
+                                ..
+                            } => (*rect, kind.clone(), *detector_landmarks),
+                            HumanRegionState::Rejected { rect, kind, .. } => {
+                                (*rect, kind.clone(), None)
+                            }
+                        }
+                    } else if let Some(ref ar) = fc.auto_reg {
+                        (
+                            ar.value.rect,
+                            ar.value.kind.clone(),
+                            ar.value.detector_landmarks,
+                        )
+                    } else {
+                        (
+                            RegionRect {
+                                x: 0.0,
+                                y: 0.0,
+                                w: 1.0,
+                                h: 1.0,
+                            },
+                            RegionKind::Face,
+                            None,
+                        )
+                    };
+                    let st = HumanRegionState::Assigned {
+                        rect,
+                        kind,
+                        subject: RegionSubject::Named(canon_pid.clone()),
+                        display_name: Some(display_name.clone()),
+                        actor_id: ts.actor_id.clone(),
+                        detector_landmarks: landmarks,
+                    };
+                    set_reg(&mut fc.human_reg, st, ts.clone());
+                    set_map_reg(
+                        &mut fc.person_decisions,
+                        canon_pid.clone(),
+                        PersonDecision::Approved,
+                        ts.clone(),
+                    );
+                }
+            }
+            CatalogOp::MergePersons {
+                source_id,
+                target_id,
+            } => {
+                if source_id != target_id {
+                    let src = self.people.entry(source_id.clone()).or_default();
+                    set_reg(&mut src.alias_of, Some(target_id.clone()), ts.clone());
+                    let dst = self.people.entry(target_id.clone()).or_default();
+                    set_reg(&mut dst.active, true, ts);
+                }
+            }
+            CatalogOp::SplitFacesToPerson {
+                splits,
+                new_person_id,
+                display_name,
+            } => {
+                let p = self.people.entry(new_person_id.clone()).or_default();
+                set_reg(&mut p.active, true, ts.clone());
+                set_reg(&mut p.display_name, display_name.clone(), ts.clone());
+                for split in splits {
+                    let target_id = self.resolve_alias_id(split.asset_id);
+                    let a = self.assets.entry(AssetKey(target_id)).or_default();
+                    set_reg(&mut a.active, true, ts.clone());
+                    let fc = a.face_regions.entry(split.region_id.clone()).or_default();
+                    let (rect, kind, landmarks) = if let Some(ref hr) = fc.human_reg {
+                        match &hr.value {
+                            HumanRegionState::Assigned {
+                                rect,
+                                kind,
+                                detector_landmarks,
+                                ..
+                            } => (*rect, kind.clone(), *detector_landmarks),
+                            HumanRegionState::Rejected { rect, kind, .. } => {
+                                (*rect, kind.clone(), None)
+                            }
+                        }
+                    } else if let Some(ref ar) = fc.auto_reg {
+                        (
+                            ar.value.rect,
+                            ar.value.kind.clone(),
+                            ar.value.detector_landmarks,
+                        )
+                    } else {
+                        (
+                            RegionRect {
+                                x: 0.0,
+                                y: 0.0,
+                                w: 1.0,
+                                h: 1.0,
+                            },
+                            RegionKind::Face,
+                            None,
+                        )
+                    };
+                    if let Some(ref old_pid) = split.from_person_id {
+                        let dec = PersonDecision::Rejected {
+                            actor_id: ts.actor_id.clone(),
+                            reason: RejectReason::WrongPerson(old_pid.as_str().to_owned()),
+                        };
+                        set_map_reg(&mut fc.person_decisions, old_pid.clone(), dec, ts.clone());
+                    }
+                    let st = HumanRegionState::Assigned {
+                        rect,
+                        kind,
+                        subject: RegionSubject::Named(new_person_id.clone()),
+                        display_name: Some(display_name.clone()),
+                        actor_id: ts.actor_id.clone(),
+                        detector_landmarks: landmarks,
+                    };
+                    set_reg(&mut fc.human_reg, st, ts.clone());
+                    set_map_reg(
+                        &mut fc.person_decisions,
+                        new_person_id.clone(),
+                        PersonDecision::Approved,
+                        ts.clone(),
+                    );
+                }
+            }
+            CatalogOp::DismissCluster { cluster_id, hidden } => {
+                set_map_reg(&mut self.cluster_hidden, cluster_id.clone(), *hidden, ts);
+            }
+            CatalogOp::RecordPublish { record } => {
+                let mut rec = record.clone();
+                rec.asset_id = self.resolve_alias_id(rec.asset_id);
+                let key = PublishKey {
+                    target_id: rec.target_id.clone(),
+                    scope_id: rec.scope_id.clone(),
+                    asset_id: rec.asset_id,
+                    variant_id: rec.variant_id.clone(),
+                };
+                let inc = LwwRegister::new(rec.clone(), ts.clone());
+                match self.publish_records.get_mut(&key) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        self.publish_records.insert(key, inc);
+                    }
+                }
+                if let Ok(tk) = PublishRecord::kv_tag_key(
+                    &rec.target_id,
+                    rec.scope_id.as_deref(),
+                    &rec.variant_id,
+                ) {
+                    let a = self.assets.entry(AssetKey(rec.asset_id)).or_default();
+                    set_reg(&mut a.active, true, ts.clone());
+                    let tc = a.typed_tags.entry(tk).or_default();
+                    let status_val = match rec.status {
+                        PublishStatus::Published => "published",
+                        PublishStatus::Retracted => "retracted",
+                        PublishStatus::Failed => "failed",
+                    };
+                    set_reg(
+                        &mut tc.human_reg,
+                        HumanTagState::Active {
+                            value: TagValue::Keyword {
+                                value: status_val.to_owned(),
+                            },
+                            actor_id: ts.actor_id.clone(),
+                        },
+                        ts,
+                    );
+                }
+            }
+            CatalogOp::RetractPublish {
+                target_id,
+                scope_id,
+                asset_id,
+                variant_id,
+                retracted_at_ms,
+            } => {
+                let target_asset = self.resolve_alias_id(*asset_id);
+                let key = PublishKey {
+                    target_id: target_id.clone(),
+                    scope_id: scope_id.clone(),
+                    asset_id: target_asset,
+                    variant_id: variant_id.clone(),
+                };
+                let mut rec = self
+                    .publish_records
+                    .get(&key)
+                    .map(|r| r.value.clone())
+                    .unwrap_or(PublishRecord {
+                        target_id: target_id.clone(),
+                        scope_id: scope_id.clone(),
+                        asset_id: target_asset,
+                        variant_id: variant_id.clone(),
+                        publish_fingerprint: [0u8; 32],
+                        source_tier: PublishSourceTier::FullOriginal,
+                        remote_item_id: None,
+                        remote_url: None,
+                        published_at_ms: *retracted_at_ms,
+                        status: PublishStatus::Retracted,
+                    });
+                rec.status = PublishStatus::Retracted;
+                rec.published_at_ms = *retracted_at_ms;
+                let inc = LwwRegister::new(rec, ts.clone());
+                match self.publish_records.get_mut(&key) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        self.publish_records.insert(key, inc);
+                    }
+                }
+                if let Ok(tk) =
+                    PublishRecord::kv_tag_key(target_id, scope_id.as_deref(), variant_id)
+                    && let Some(a) = self.assets.get_mut(&AssetKey(target_asset))
+                {
+                    let tc = a.typed_tags.entry(tk).or_default();
+                    set_reg(
+                        &mut tc.human_reg,
+                        HumanTagState::Active {
+                            value: TagValue::Keyword {
+                                value: "retracted".to_owned(),
+                            },
+                            actor_id: ts.actor_id.clone(),
+                        },
+                        ts,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -2214,6 +3274,29 @@ impl CatalogState {
                 prop.value.target_asset_id = to_id;
             }
         }
+
+        // Rewrite publish records pointing at `from_id` to `to_id`.
+        let pub_keys: Vec<PublishKey> = self
+            .publish_records
+            .keys()
+            .filter(|k| k.asset_id == from_id)
+            .cloned()
+            .collect();
+        for old_pk in pub_keys {
+            if let Some(mut reg) = self.publish_records.remove(&old_pk) {
+                reg.value.asset_id = to_id;
+                let new_pk = PublishKey {
+                    asset_id: to_id,
+                    ..old_pk
+                };
+                match self.publish_records.get_mut(&new_pk) {
+                    Some(cur) => cur.merge(reg),
+                    None => {
+                        self.publish_records.insert(new_pk, reg);
+                    }
+                }
+            }
+        }
     }
 
     fn normalize_aliases_after_merge(&mut self) {
@@ -2290,6 +3373,46 @@ impl CatalogState {
                 }
             }
         }
+        for (pid, other_person) in &other.people {
+            match self.people.get_mut(pid) {
+                Some(cur) => cur.merge(other_person),
+                None => {
+                    self.people.insert(pid.clone(), other_person.clone());
+                }
+            }
+        }
+        for (cid, reg) in &other.cluster_bindings {
+            match self.cluster_bindings.get_mut(cid) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.cluster_bindings.insert(cid.clone(), reg.clone());
+                }
+            }
+        }
+        for (cid, reg) in &other.cluster_hidden {
+            match self.cluster_hidden.get_mut(cid) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.cluster_hidden.insert(cid.clone(), reg.clone());
+                }
+            }
+        }
+        for (bid, reg) in &other.batches {
+            match self.batches.get_mut(bid) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.batches.insert(bid.clone(), reg.clone());
+                }
+            }
+        }
+        for (pk, reg) in &other.publish_records {
+            match self.publish_records.get_mut(pk) {
+                Some(cur) => cur.merge(reg.clone()),
+                None => {
+                    self.publish_records.insert(pk.clone(), reg.clone());
+                }
+            }
+        }
         for (actor, ts) in &other.actor_watermarks {
             self.record_watermark(ts);
             let _ = actor;
@@ -2304,10 +3427,141 @@ impl CatalogState {
         out
     }
 
+    /// Resolves any `MergePersons` redirect chain (`source_id -> ... -> canonical_id`),
+    /// breaking concurrent cycles deterministically by lowest canonical [`PersonId`].
+    pub fn resolve_person_id(&self, id: &PersonId) -> PersonId {
+        let mut cur = id.clone();
+        let mut visited: Vec<PersonId> = Vec::new();
+        let max_steps = self.people.len().saturating_add(1).max(16);
+        for _ in 0..max_steps {
+            let Some(p) = self.people.get(&cur) else {
+                break;
+            };
+            let Some(next) = p.alias_of.as_ref().and_then(|r| r.value.clone()) else {
+                break;
+            };
+            if let Some(pos) = visited.iter().position(|seen| seen == &cur) {
+                return visited[pos..].iter().min().cloned().unwrap_or(cur);
+            }
+            visited.push(cur);
+            cur = next;
+        }
+        cur
+    }
+
+    /// Resolves a single active [`PersonRecord`] by ID (following `alias_of` redirects).
+    pub fn get_person(&self, id: &PersonId) -> Option<PersonRecord> {
+        let canon = self.resolve_person_id(id);
+        let mut rec = self.people.get(&canon)?.resolve(canon.clone())?;
+        rec.alias_of = None;
+        Some(rec)
+    }
+
+    /// Resolves all active (non-aliased) [`PersonRecord`]s ordered by `(display_name, id)`.
+    pub fn active_people(&self) -> Vec<PersonRecord> {
+        let mut out: Vec<PersonRecord> = self
+            .people
+            .iter()
+            .filter_map(|(pid, pc)| {
+                if self.resolve_person_id(pid) != *pid {
+                    return None;
+                }
+                pc.resolve(pid.clone())
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Returns whether `cluster_id` has been explicitly dismissed/hidden.
+    pub fn is_cluster_hidden(&self, cluster_id: &ClusterId) -> bool {
+        self.cluster_hidden.get(cluster_id).is_some_and(|r| r.value)
+    }
+
+    /// Looks up recorded batch metadata by [`BatchId`].
+    pub fn get_batch(&self, batch_id: &BatchId) -> Option<&BatchMeta> {
+        self.batches.get(batch_id).map(|r| &r.value)
+    }
+
+    /// Lists all recorded [`BatchMeta`] entries ordered newest-first.
+    pub fn list_batches(&self) -> Vec<&BatchMeta> {
+        let mut list: Vec<&BatchMeta> = self.batches.values().map(|r| &r.value).collect();
+        list.sort_by(|a, b| {
+            b.created_wall_ms
+                .cmp(&a.created_wall_ms)
+                .then_with(|| b.batch_id.cmp(&a.batch_id))
+        });
+        list
+    }
+
+    /// Returns a specific [`PublishRecord`] if recorded.
+    pub fn get_publish_record(
+        &self,
+        target_id: &str,
+        scope_id: Option<&str>,
+        asset_id: AssetId,
+        variant_id: &VariantId,
+    ) -> Option<&PublishRecord> {
+        let canon = self.resolve_alias_id(asset_id);
+        let key = PublishKey {
+            target_id: target_id.to_owned(),
+            scope_id: scope_id.map(ToOwned::to_owned),
+            asset_id: canon,
+            variant_id: variant_id.clone(),
+        };
+        self.publish_records.get(&key).map(|r| &r.value)
+    }
+
+    /// Lists all [`PublishRecord`] entries matching `(target_id, scope_id)`.
+    pub fn publish_records_for_target(
+        &self,
+        target_id: &str,
+        scope_id: Option<&str>,
+    ) -> Vec<&PublishRecord> {
+        self.publish_records
+            .iter()
+            .filter(|(k, _)| k.target_id == target_id && k.scope_id.as_deref() == scope_id)
+            .map(|(_, r)| &r.value)
+            .collect()
+    }
+
+    fn enrich_resolved_asset(&self, mut asset: Asset) -> Asset {
+        for reg in &mut asset.metadata.face_regions {
+            match &reg.subject {
+                RegionSubject::Named(pid) => {
+                    let canon = self.resolve_person_id(pid);
+                    if let Some(p) = self.get_person(&canon) {
+                        reg.display_name = Some(p.display_name);
+                    }
+                    reg.subject = RegionSubject::Named(canon);
+                }
+                RegionSubject::Cluster(cid) => {
+                    if let Some(binding) = self.cluster_bindings.get(cid)
+                        && let Some(ref pid) = binding.value
+                    {
+                        let canon = self.resolve_person_id(pid);
+                        if let Some(p) = self.get_person(&canon) {
+                            reg.display_name = Some(p.display_name);
+                        }
+                        reg.subject = RegionSubject::Named(canon);
+                    }
+                }
+                RegionSubject::Unassigned => {}
+            }
+        }
+        asset
+    }
+
     /// Resolves a single active [`Asset`] by [`AssetId`], following any promotion aliases.
     pub fn get_asset(&self, id: AssetId) -> Option<Asset> {
         let canon = self.resolve_alias_id(id);
-        self.assets.get(&AssetKey(canon))?.resolve(canon)
+        let asset = self.assets.get(&AssetKey(canon))?.resolve(canon)?;
+        Some(self.enrich_resolved_asset(asset))
     }
 
     /// Resolves all Tier 3 [`LinkSuggestion`]s ordered deterministically by ID.
@@ -2329,7 +3583,10 @@ impl CatalogState {
     pub fn active_assets(&self) -> Vec<Asset> {
         self.assets
             .iter()
-            .filter_map(|(k, a)| a.resolve(k.as_asset_id()))
+            .filter_map(|(k, a)| {
+                a.resolve(k.as_asset_id())
+                    .map(|asset| self.enrich_resolved_asset(asset))
+            })
             .collect()
     }
 
@@ -2582,6 +3839,53 @@ impl CatalogState {
                     },
                 )?);
             }
+            for region in &asset.metadata.face_regions {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertFaceRegion {
+                        asset_id: asset.id,
+                        region: region.clone(),
+                    },
+                )?);
+            }
+        }
+        for person in self.active_people() {
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertPerson {
+                    person_id: person.id,
+                    display_name: Some(person.display_name),
+                    cover_region: Some(person.cover_region),
+                    hidden: Some(person.hidden),
+                },
+            )?);
+        }
+        for (cid, reg) in &self.cluster_hidden {
+            if reg.value {
+                events.push(CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::DismissCluster {
+                        cluster_id: cid.clone(),
+                        hidden: true,
+                    },
+                )?);
+            }
+        }
+        for reg in self.batches.values() {
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::RecordBatchMeta {
+                    meta: reg.value.clone(),
+                },
+            )?);
+        }
+        for reg in self.publish_records.values() {
+            events.push(CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::RecordPublish {
+                    record: reg.value.clone(),
+                },
+            )?);
         }
         for col in self.active_collections() {
             let smart_query = match &col.kind {
@@ -2644,6 +3948,618 @@ impl CatalogState {
             }
         }
         Ok(events)
+    }
+
+    /// Builds a hierarchical tree of all active keyword tags (`A|B|C`) with deduplicated
+    /// subtree asset rollup counts and pending `Auto`-provenance assertion counts.
+    pub fn tag_tree_rollups(&self) -> Vec<TagTreeNode> {
+        let mut direct_assets: BTreeMap<TagPath, BTreeSet<AssetKey>> = BTreeMap::new();
+        let mut subtree_assets: BTreeMap<TagPath, BTreeSet<AssetKey>> = BTreeMap::new();
+        let mut auto_pending: BTreeMap<TagPath, usize> = BTreeMap::new();
+        let mut all_paths: BTreeSet<TagPath> = BTreeSet::new();
+
+        for asset in self.active_assets() {
+            let mut asset_tags: BTreeSet<TagPath> = asset.metadata.tags.clone();
+            for entry in asset.metadata.typed_tags.values() {
+                if entry.key.namespace() == "kw"
+                    && let Ok(tp) = TagPath::parse(entry.key.name())
+                {
+                    if matches!(entry.provenance, TagProvenance::Auto { .. }) {
+                        *auto_pending.entry(tp.clone()).or_insert(0) += 1;
+                    }
+                    asset_tags.insert(tp);
+                }
+            }
+            for tp in &asset_tags {
+                direct_assets
+                    .entry(tp.clone())
+                    .or_default()
+                    .insert(AssetKey(asset.id));
+                for anc in tp.ancestors() {
+                    all_paths.insert(anc.clone());
+                    subtree_assets
+                        .entry(anc)
+                        .or_default()
+                        .insert(AssetKey(asset.id));
+                }
+                all_paths.insert(tp.clone());
+                subtree_assets
+                    .entry(tp.clone())
+                    .or_default()
+                    .insert(AssetKey(asset.id));
+            }
+        }
+
+        fn build_children(
+            parent: Option<&TagPath>,
+            all_paths: &BTreeSet<TagPath>,
+            direct_assets: &BTreeMap<TagPath, BTreeSet<AssetKey>>,
+            subtree_assets: &BTreeMap<TagPath, BTreeSet<AssetKey>>,
+            auto_pending: &BTreeMap<TagPath, usize>,
+        ) -> Vec<TagTreeNode> {
+            let mut nodes = Vec::new();
+            for path in all_paths {
+                let p = path.parent();
+                if p.as_ref() != parent {
+                    continue;
+                }
+                let children = build_children(
+                    Some(path),
+                    all_paths,
+                    direct_assets,
+                    subtree_assets,
+                    auto_pending,
+                );
+                let auto_subtree: usize = auto_pending
+                    .iter()
+                    .filter(|(k, _)| k.is_in_subtree(path))
+                    .map(|(_, c)| *c)
+                    .sum();
+                nodes.push(TagTreeNode {
+                    path: path.clone(),
+                    label: path.leaf().to_owned(),
+                    direct_count: direct_assets.get(path).map_or(0, BTreeSet::len),
+                    subtree_count: subtree_assets.get(path).map_or(0, BTreeSet::len),
+                    auto_pending_count: auto_subtree,
+                    children,
+                });
+            }
+            nodes
+        }
+
+        build_children(
+            None,
+            &all_paths,
+            &direct_assets,
+            &subtree_assets,
+            &auto_pending,
+        )
+    }
+
+    fn has_tag_in_subtree(&self, root: &TagPath) -> bool {
+        self.active_assets().into_iter().any(|a| {
+            a.metadata.tags.iter().any(|t| t.is_in_subtree(root))
+                || a.metadata.typed_tags.keys().any(|k| {
+                    k.namespace() == "kw"
+                        && TagPath::parse(k.name()).is_ok_and(|tp| tp.is_in_subtree(root))
+                })
+        })
+    }
+
+    /// Renames `source` leaf segment to `new_leaf`, updating all descendants (`source|*`) and
+    /// matching `Smart` collection predicates under a single atomic [`BatchId`].
+    pub fn rename_tag(
+        &mut self,
+        clock: &mut HlcClock,
+        now_ms: i64,
+        source: &TagPath,
+        new_leaf: &str,
+        on_collision: TagCollisionPolicy,
+    ) -> Result<Vec<CatalogEvent>> {
+        let trimmed = new_leaf.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('|')
+            || trimmed.len() > 256
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(CatalogError::invalid_field(
+                "tag.leaf",
+                "tag segment must be non-empty without '|' or control characters",
+            ));
+        }
+        let target_raw = match source.parent() {
+            Some(p) => TagPath::parse(&format!("{p}|{trimmed}"))?,
+            None => TagPath::parse(trimmed)?,
+        };
+        if &target_raw == source {
+            return Ok(Vec::new());
+        }
+        self.rewrite_tag_subtree(clock, now_ms, source, &target_raw, on_collision, "rename")
+    }
+
+    /// Re-parents `source` (+ all descendants `source|*`) under `new_parent` (`None` = root),
+    /// strictly rejecting cycles (`CycleDetected`) and updating Smart Collection predicates.
+    pub fn reparent_tag(
+        &mut self,
+        clock: &mut HlcClock,
+        now_ms: i64,
+        source: &TagPath,
+        new_parent: Option<&TagPath>,
+        on_collision: TagCollisionPolicy,
+    ) -> Result<Vec<CatalogEvent>> {
+        if let Some(np) = new_parent
+            && (np == source || np.is_in_subtree(source))
+        {
+            return Err(CatalogError::CycleDetected {
+                source_tag: source.to_string(),
+                target_tag: np.to_string(),
+            });
+        }
+        if source.parent().as_ref() == new_parent {
+            return Ok(Vec::new());
+        }
+        let leaf = source.leaf();
+        let target_raw = match new_parent {
+            Some(np) => TagPath::parse(&format!("{np}|{leaf}"))?,
+            None => TagPath::parse(leaf)?,
+        };
+        self.rewrite_tag_subtree(clock, now_ms, source, &target_raw, on_collision, "reparent")
+    }
+
+    /// Merges `source` (and optionally its subtree) into `target`, deduplicating assets and
+    /// preserving `Human > Auto > Rejected` precedence.
+    pub fn merge_tags(
+        &mut self,
+        clock: &mut HlcClock,
+        now_ms: i64,
+        source: &TagPath,
+        target: &TagPath,
+        include_subtree: bool,
+    ) -> Result<Vec<CatalogEvent>> {
+        if source == target {
+            return Ok(Vec::new());
+        }
+        if include_subtree && target.is_in_subtree(source) {
+            return Err(CatalogError::CycleDetected {
+                source_tag: source.to_string(),
+                target_tag: target.to_string(),
+            });
+        }
+        if include_subtree {
+            return self.rewrite_tag_subtree(
+                clock,
+                now_ms,
+                source,
+                target,
+                TagCollisionPolicy::Merge,
+                "merge",
+            );
+        }
+        let batch_id = BatchId::generate(&clock.last().actor_id, now_ms, 0, "merge_tag");
+        let mut events = Vec::new();
+        let assets = self.active_assets();
+        for asset in &assets {
+            if asset.metadata.tags.contains(source) {
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::RemoveTag {
+                        asset_id: asset.id,
+                        tag: source.clone(),
+                    },
+                )?);
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::AddTag {
+                        asset_id: asset.id,
+                        tag: target.clone(),
+                    },
+                )?);
+            }
+            if let Ok(src_key) = TagKey::new("kw", source.as_str())
+                && let Some(entry) = asset.metadata.typed_tags.get(&src_key)
+                && let Ok(dst_key) = TagKey::new("kw", target.as_str())
+            {
+                let dst_has_human = asset
+                    .metadata
+                    .typed_tags
+                    .get(&dst_key)
+                    .is_some_and(|e| matches!(e.provenance, TagProvenance::Human { .. }));
+                let dst_rejected = asset.metadata.rejected_tags.contains_key(&dst_key);
+                let src_is_auto = matches!(entry.provenance, TagProvenance::Auto { .. });
+                if !(src_is_auto && (dst_has_human || dst_rejected)) {
+                    events.push(CatalogEvent::with_batch(
+                        clock.tick(now_ms),
+                        batch_id.clone(),
+                        CatalogOp::SetTypedTag {
+                            asset_id: asset.id,
+                            key: dst_key,
+                            value: Some(TagValue::Keyword {
+                                value: target.as_str().to_owned(),
+                            }),
+                            provenance: entry.provenance.clone(),
+                        },
+                    )?);
+                }
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::EditTypedTagProvenance {
+                        asset_id: asset.id,
+                        key: src_key,
+                        action: TypedTagProvenanceAction::Remove,
+                    },
+                )?);
+            }
+        }
+        self.append_smart_collection_tag_updates(
+            clock,
+            now_ms,
+            &batch_id,
+            (source, target, false),
+            &mut events,
+        )?;
+        self.apply_events(&events)?;
+        Ok(events)
+    }
+
+    /// Deletes a tag node using [`DeleteTagMode::ReparentChildren`] or [`DeleteTagMode::DeleteSubtree`].
+    ///
+    /// Emits `RejectReason::DismissedAutoTag` tombstones for any `Auto`-provenance assertions removed.
+    pub fn delete_tag(
+        &mut self,
+        clock: &mut HlcClock,
+        now_ms: i64,
+        target: &TagPath,
+        mode: DeleteTagMode,
+    ) -> Result<Vec<CatalogEvent>> {
+        let batch_id = BatchId::generate(&clock.last().actor_id, now_ms, 0, "delete_tag");
+        let actor_id = clock.last().actor_id.clone();
+        let mut events = Vec::new();
+        let assets = self.active_assets();
+
+        let reparent_path = |old: &TagPath| -> Result<Option<TagPath>> {
+            if old == target {
+                return Ok(None);
+            }
+            let Some(suffix) = old
+                .as_str()
+                .strip_prefix(target.as_str())
+                .and_then(|s| s.strip_prefix('|'))
+            else {
+                return Ok(None);
+            };
+            let new_p = match target.parent() {
+                Some(p) => TagPath::parse(&format!("{p}|{suffix}"))?,
+                None => TagPath::parse(suffix)?,
+            };
+            Ok(Some(new_p))
+        };
+
+        for asset in &assets {
+            for tag in &asset.metadata.tags {
+                if !tag.is_in_subtree(target) {
+                    continue;
+                }
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::RemoveTag {
+                        asset_id: asset.id,
+                        tag: tag.clone(),
+                    },
+                )?);
+                if mode == DeleteTagMode::ReparentChildren
+                    && let Some(promoted) = reparent_path(tag)?
+                {
+                    events.push(CatalogEvent::with_batch(
+                        clock.tick(now_ms),
+                        batch_id.clone(),
+                        CatalogOp::AddTag {
+                            asset_id: asset.id,
+                            tag: promoted,
+                        },
+                    )?);
+                }
+            }
+            for (key, entry) in &asset.metadata.typed_tags {
+                if key.namespace() != "kw" {
+                    continue;
+                }
+                let Ok(tp) = TagPath::parse(key.name()) else {
+                    continue;
+                };
+                if !tp.is_in_subtree(target) {
+                    continue;
+                }
+                let action = match entry.provenance {
+                    TagProvenance::Auto { .. } => TypedTagProvenanceAction::Reject {
+                        actor_id: actor_id.clone(),
+                        reason: Some(RejectReason::DismissedAutoTag),
+                    },
+                    _ => TypedTagProvenanceAction::Remove,
+                };
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::EditTypedTagProvenance {
+                        asset_id: asset.id,
+                        key: key.clone(),
+                        action,
+                    },
+                )?);
+                if mode == DeleteTagMode::ReparentChildren
+                    && let Some(promoted) = reparent_path(&tp)?
+                    && let Ok(dst_key) = TagKey::new("kw", promoted.as_str())
+                {
+                    events.push(CatalogEvent::with_batch(
+                        clock.tick(now_ms),
+                        batch_id.clone(),
+                        CatalogOp::SetTypedTag {
+                            asset_id: asset.id,
+                            key: dst_key,
+                            value: Some(TagValue::Keyword {
+                                value: promoted.as_str().to_owned(),
+                            }),
+                            provenance: entry.provenance.clone(),
+                        },
+                    )?);
+                }
+            }
+        }
+
+        self.apply_events(&events)?;
+        Ok(events)
+    }
+
+    fn rewrite_tag_subtree(
+        &mut self,
+        clock: &mut HlcClock,
+        now_ms: i64,
+        source: &TagPath,
+        target_raw: &TagPath,
+        on_collision: TagCollisionPolicy,
+        op_name: &str,
+    ) -> Result<Vec<CatalogEvent>> {
+        let resolved_target = if self.has_tag_in_subtree(target_raw) {
+            match on_collision {
+                TagCollisionPolicy::Reject => {
+                    return Err(CatalogError::Conflict(format!(
+                        "target tag path '{target_raw}' already exists"
+                    )));
+                }
+                TagCollisionPolicy::Merge => target_raw.clone(),
+                TagCollisionPolicy::Rename(ref alt_leaf) => {
+                    let trimmed = alt_leaf.trim();
+                    if trimmed.is_empty()
+                        || trimmed.contains('|')
+                        || trimmed.len() > 256
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(CatalogError::invalid_field(
+                            "tag.leaf",
+                            "rename leaf must be non-empty without '|' or control characters",
+                        ));
+                    }
+                    let alt = match target_raw.parent() {
+                        Some(p) => TagPath::parse(&format!("{p}|{trimmed}"))?,
+                        None => TagPath::parse(trimmed)?,
+                    };
+                    if self.has_tag_in_subtree(&alt) {
+                        return Err(CatalogError::Conflict(format!(
+                            "renamed tag path '{alt}' already exists"
+                        )));
+                    }
+                    alt
+                }
+            }
+        } else {
+            target_raw.clone()
+        };
+
+        let rewrite_path = |old: &TagPath| -> Result<TagPath> {
+            if old == source {
+                return Ok(resolved_target.clone());
+            }
+            let suffix = old
+                .as_str()
+                .strip_prefix(source.as_str())
+                .and_then(|s| s.strip_prefix('|'))
+                .ok_or_else(|| {
+                    CatalogError::invalid_field("tag", format!("'{old}' not under '{source}'"))
+                })?;
+            TagPath::parse(&format!("{resolved_target}|{suffix}"))
+        };
+
+        let batch_id = BatchId::generate(&clock.last().actor_id, now_ms, 0, op_name);
+        let mut events = Vec::new();
+        let assets = self.active_assets();
+        for asset in &assets {
+            for tag in &asset.metadata.tags {
+                if !tag.is_in_subtree(source) {
+                    continue;
+                }
+                let new_tag = rewrite_path(tag)?;
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::RemoveTag {
+                        asset_id: asset.id,
+                        tag: tag.clone(),
+                    },
+                )?);
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::AddTag {
+                        asset_id: asset.id,
+                        tag: new_tag,
+                    },
+                )?);
+            }
+            for (key, entry) in &asset.metadata.typed_tags {
+                if key.namespace() != "kw" {
+                    continue;
+                }
+                let Ok(tp) = TagPath::parse(key.name()) else {
+                    continue;
+                };
+                if !tp.is_in_subtree(source) {
+                    continue;
+                }
+                let new_tp = rewrite_path(&tp)?;
+                let dst_key = TagKey::new("kw", new_tp.as_str())?;
+                let dst_has_human = asset
+                    .metadata
+                    .typed_tags
+                    .get(&dst_key)
+                    .is_some_and(|e| matches!(e.provenance, TagProvenance::Human { .. }));
+                let dst_rejected = asset.metadata.rejected_tags.contains_key(&dst_key);
+                let src_is_auto = matches!(entry.provenance, TagProvenance::Auto { .. });
+                if !(src_is_auto && (dst_has_human || dst_rejected)) {
+                    events.push(CatalogEvent::with_batch(
+                        clock.tick(now_ms),
+                        batch_id.clone(),
+                        CatalogOp::SetTypedTag {
+                            asset_id: asset.id,
+                            key: dst_key,
+                            value: Some(TagValue::Keyword {
+                                value: new_tp.as_str().to_owned(),
+                            }),
+                            provenance: entry.provenance.clone(),
+                        },
+                    )?);
+                }
+                events.push(CatalogEvent::with_batch(
+                    clock.tick(now_ms),
+                    batch_id.clone(),
+                    CatalogOp::EditTypedTagProvenance {
+                        asset_id: asset.id,
+                        key: key.clone(),
+                        action: TypedTagProvenanceAction::Remove,
+                    },
+                )?);
+            }
+        }
+        self.append_smart_collection_tag_updates(
+            clock,
+            now_ms,
+            &batch_id,
+            (source, &resolved_target, true),
+            &mut events,
+        )?;
+        self.apply_events(&events)?;
+        Ok(events)
+    }
+
+    fn append_smart_collection_tag_updates(
+        &self,
+        clock: &mut HlcClock,
+        now_ms: i64,
+        batch_id: &BatchId,
+        (source, target, include_subtree): (&TagPath, &TagPath, bool),
+        events: &mut Vec<CatalogEvent>,
+    ) -> Result<()> {
+        for col in self.active_collections() {
+            if let CollectionKind::Smart { ref query } = col.kind {
+                let (updated, changed) =
+                    rewrite_predicate_tag(query, source, target, include_subtree)?;
+                if changed {
+                    events.push(CatalogEvent::with_batch(
+                        clock.tick(now_ms),
+                        batch_id.clone(),
+                        CatalogOp::UpsertCollection {
+                            id: col.id.clone(),
+                            name: col.name.clone(),
+                            parent_id: col.parent_id.clone(),
+                            role: col.role,
+                            sort_order: col.sort_order,
+                            smart_query: Some(updated),
+                        },
+                    )?);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn rewrite_predicate_tag(
+    pred: &SmartPredicate,
+    source: &TagPath,
+    target: &TagPath,
+    include_subtree: bool,
+) -> Result<(SmartPredicate, bool)> {
+    let rewrite_tp = |tp: &TagPath| -> Result<Option<TagPath>> {
+        if tp == source {
+            return Ok(Some(target.clone()));
+        }
+        if include_subtree
+            && let Some(suffix) = tp
+                .as_str()
+                .strip_prefix(source.as_str())
+                .and_then(|s| s.strip_prefix('|'))
+        {
+            return Ok(Some(TagPath::parse(&format!("{target}|{suffix}"))?));
+        }
+        Ok(None)
+    };
+    match pred {
+        SmartPredicate::And(list) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(list.len());
+            for p in list {
+                let (np, c) = rewrite_predicate_tag(p, source, target, include_subtree)?;
+                changed |= c;
+                out.push(np);
+            }
+            Ok((SmartPredicate::And(out), changed))
+        }
+        SmartPredicate::Or(list) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(list.len());
+            for p in list {
+                let (np, c) = rewrite_predicate_tag(p, source, target, include_subtree)?;
+                changed |= c;
+                out.push(np);
+            }
+            Ok((SmartPredicate::Or(out), changed))
+        }
+        SmartPredicate::Not(inner) => {
+            let (np, c) = rewrite_predicate_tag(inner, source, target, include_subtree)?;
+            Ok((SmartPredicate::Not(Box::new(np)), c))
+        }
+        SmartPredicate::HasTag(tp) => match rewrite_tp(tp)? {
+            Some(ntp) => Ok((SmartPredicate::HasTag(ntp), true)),
+            None => Ok((pred.clone(), false)),
+        },
+        SmartPredicate::TagSubtree(tp) => match rewrite_tp(tp)? {
+            Some(ntp) => Ok((SmartPredicate::TagSubtree(ntp), true)),
+            None => Ok((pred.clone(), false)),
+        },
+        SmartPredicate::KeywordMatch {
+            key,
+            mode,
+            value,
+            provenance,
+        } if key.namespace() == "kw" => {
+            if let Ok(tp) = TagPath::parse(value)
+                && let Some(ntp) = rewrite_tp(&tp)?
+            {
+                return Ok((
+                    SmartPredicate::KeywordMatch {
+                        key: key.clone(),
+                        mode: *mode,
+                        value: ntp.as_str().to_owned(),
+                        provenance: *provenance,
+                    },
+                    true,
+                ));
+            }
+            Ok((pred.clone(), false))
+        }
+        _ => Ok((pred.clone(), false)),
     }
 }
 

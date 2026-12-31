@@ -1516,6 +1516,7 @@ fn crdt_seeded_multi_actor_property_and_ndjson_traversal_rejection() {
     let before = expected.clone();
     let bad_ev = CatalogEvent {
         ts: HlcTimestamp::new(9_999, 0, actor("bad")),
+        batch_id: None,
         op: CatalogOp::AddCollectionItem {
             collection_id: cols[0].clone(),
             item: VariantRef::master(assets[0]),

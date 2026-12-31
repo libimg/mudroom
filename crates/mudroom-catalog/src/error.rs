@@ -69,6 +69,15 @@ pub enum CatalogError {
     /// Referenced asset, collection, or artifact was not found.
     #[error("catalog item not found: {0}")]
     NotFound(String),
+
+    /// Moving/reparenting a tag or collection would introduce a cycle.
+    #[error("cycle detected: cannot move '{source_tag}' under '{target_tag}'")]
+    CycleDetected {
+        /// Source tag or node being moved.
+        source_tag: String,
+        /// Target parent that lies at or below `source_tag`.
+        target_tag: String,
+    },
 }
 
 impl CatalogError {

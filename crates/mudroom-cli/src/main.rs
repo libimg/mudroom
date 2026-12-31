@@ -3,6 +3,7 @@
 mod catalog;
 mod config;
 mod doctor;
+mod edit;
 mod io;
 mod library;
 mod style;
@@ -65,6 +66,9 @@ enum Cmd {
     /// Inspect, initialize, convert, merge, verify, search, checkout, and sync photo catalogs across Lightroom, Capture One, darktable, digiKam, Photo Mechanic, Apple Photos, XMP, and Canonical.
     #[command(display_order = 20)]
     Catalog(catalog::CatalogArgs),
+    /// Non-destructive bulk editing (apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage).
+    #[command(display_order = 25)]
+    Edit(Box<edit::EditArgs>),
     /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
     #[command(display_order = 30)]
     Ui(ui::UiArgs),
@@ -375,6 +379,7 @@ fn main() -> ExitCode {
         Cmd::Io(a) => io::cmd_io(*a, json),
         Cmd::Library(a) => library::cmd_library(a, json),
         Cmd::Catalog(a) => catalog::cmd_catalog(a, json),
+        Cmd::Edit(a) => edit::cmd_edit(*a, json),
         Cmd::Ui(a) => ui::cmd_ui(a, json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, json),
         Cmd::Upgrade(a) => upgrade::cmd_upgrade(a, json),

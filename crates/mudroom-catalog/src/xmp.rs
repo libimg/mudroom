@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
-        Asset, AssetMetadata, ColorLabel, EditDelta, Flag, Orientation, Rating, TagKey, TagPath,
+        ActorId, Asset, AssetMetadata, ColorLabel, EditDelta, FaceRegion, Flag, Orientation,
+        PersonId, Rating, RegionId, RegionKind, RegionRect, RegionSubject, TagKey, TagPath,
         TagProvenance, TypedTagEntry, Variant,
     },
 };
@@ -32,6 +33,12 @@ pub const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
 pub const NS_EXIF: &str = "http://ns.adobe.com/exif/1.0/";
 /// TIFF namespace (`tiff:Orientation`).
 pub const NS_TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
+/// MWG Regions XMP namespace (`mwg-rs:Regions`).
+pub const NS_MWG_RS: &str = "http://www.metadataworkinggroup.com/schemas/regions/";
+/// Adobe XMP Area structured value namespace (`stArea:`).
+pub const NS_STAREA: &str = "http://ns.adobe.com/xmp/sType/Area#";
+/// Adobe XMP Dimensions structured value namespace (`stDim:`).
+pub const NS_STDIM: &str = "http://ns.adobe.com/xmp/sType/Dimensions#";
 /// Mudroom canonical XMP extension namespace.
 pub const NS_MUDROOM: &str = "https://libimg.github.io/mudroom/ns/1.0/";
 /// Built-in XML namespace (`xml:lang`).
@@ -265,6 +272,8 @@ pub struct XmpSidecar {
     pub edit_delta: Option<EditDelta>,
     /// Optional virtual-copy variants (`mudroom:Variant`).
     pub variants: Vec<Variant>,
+    /// Optional oriented pixel dimensions (`mwg-rs:AppliedToDimensions`).
+    pub mwg_dimensions: Option<(u32, u32)>,
     /// Leading `<?xpacket ...?>` PI data.
     pub xpacket_begin: Option<String>,
     /// Trailing `<?xpacket ...?>` PI data.
@@ -291,6 +300,7 @@ impl Default for XmpSidecar {
             look_profile_id: None,
             edit_delta: None,
             variants: Vec::new(),
+            mwg_dimensions: None,
             xpacket_begin: Some(DEFAULT_XPACKET_BEGIN.to_owned()),
             xpacket_end: Some(DEFAULT_XPACKET_END.to_owned()),
             xmptk: Some("Mudroom XMP 1.0".to_owned()),
@@ -576,6 +586,13 @@ impl XmpSidecar {
             validate_xml_chars("foreign_attr", &attr.value)?;
         }
 
+        let exportable_regions: Vec<&FaceRegion> = self
+            .metadata
+            .face_regions
+            .iter()
+            .filter(|r| is_exportable_mwg_region(r))
+            .collect();
+
         let mut ns_map = self.namespaces.clone();
         let p_x = allocate_managed_prefix("x", NS_X, &mut ns_map);
         let p_rdf = allocate_managed_prefix("rdf", NS_RDF, &mut ns_map);
@@ -585,6 +602,15 @@ impl XmpSidecar {
         let p_exif = allocate_managed_prefix("exif", NS_EXIF, &mut ns_map);
         let p_tiff = allocate_managed_prefix("tiff", NS_TIFF, &mut ns_map);
         let p_mr = allocate_managed_prefix("mudroom", NS_MUDROOM, &mut ns_map);
+        let mwg_prefixes = if !exportable_regions.is_empty() {
+            Some((
+                allocate_managed_prefix("mwg-rs", NS_MWG_RS, &mut ns_map),
+                allocate_managed_prefix("stArea", NS_STAREA, &mut ns_map),
+                allocate_managed_prefix("stDim", NS_STDIM, &mut ns_map),
+            ))
+        } else {
+            None
+        };
 
         let mut out = String::with_capacity(1024);
         if let Some(begin) = &self.xpacket_begin {
@@ -780,6 +806,14 @@ impl XmpSidecar {
             children_buf.push_str(&p_mr);
             children_buf.push_str(":RejectedTag>\n");
         }
+        if let Some((ref p_mwg, ref p_st_area, ref p_st_dim)) = mwg_prefixes {
+            write_mwg_regions(
+                &mut children_buf,
+                (&p_rdf, p_mwg, p_st_area, p_st_dim, &p_mr),
+                self.mwg_dimensions,
+                &exportable_regions,
+            )?;
+        }
         for child in &self.foreign_children {
             children_buf.push_str("   ");
             children_buf.push_str(child);
@@ -924,7 +958,12 @@ fn parse_description(
             NodeType::Element => {
                 let ns = child.tag_name().namespace();
                 let local = child.tag_name().name();
-                if is_managed_field(ns, local) {
+                if ns == Some(NS_MWG_RS) && local == "Regions" {
+                    let parsed = parse_mwg_regions(child, sidecar)?;
+                    if !parsed {
+                        foreign_children.push(xml[child.range()].to_owned());
+                    }
+                } else if is_managed_field(ns, local) {
                     apply_managed_element(
                         ns,
                         local,
@@ -1416,4 +1455,201 @@ pub fn escape_xml_attr(s: &str) -> String {
         }
     }
     out
+}
+
+fn is_exportable_mwg_region(region: &FaceRegion) -> bool {
+    if matches!(region.provenance, TagProvenance::Rejected { .. }) {
+        return false;
+    }
+    match &region.subject {
+        RegionSubject::Cluster(_) => false,
+        RegionSubject::Named(_) => matches!(region.provenance, TagProvenance::Human { .. }),
+        RegionSubject::Unassigned => {
+            !matches!(region.kind, RegionKind::Face)
+                || matches!(region.provenance, TagProvenance::Human { .. })
+        }
+    }
+}
+
+fn write_mwg_regions(
+    buf: &mut String,
+    (p_rdf, p_mwg, p_area, p_dim, p_mr): (&str, &str, &str, &str, &str),
+    dims: Option<(u32, u32)>,
+    regions: &[&FaceRegion],
+) -> Result<()> {
+    buf.push_str(&format!(
+        "   <{p_mwg}:Regions {p_rdf}:parseType=\"Resource\">\n"
+    ));
+    if let Some((w, h)) = dims {
+        buf.push_str(&format!(
+            "    <{p_mwg}:AppliedToDimensions {p_dim}:w=\"{w}\" {p_dim}:h=\"{h}\" {p_dim}:unit=\"pixel\"/>\n"
+        ));
+    }
+    buf.push_str(&format!("    <{p_mwg}:RegionList>\n     <{p_rdf}:Bag>\n"));
+    for reg in regions {
+        let (cx, cy, rw, rh) = reg.rect.to_mwg_area();
+        let rtype = reg.kind.as_mwg_str();
+        validate_xml_chars("mwg-rs:Type", rtype)?;
+        let name_opt = reg.display_name.as_deref().or_else(|| match &reg.subject {
+            RegionSubject::Named(pid) => Some(pid.as_str()),
+            _ => None,
+        });
+        buf.push_str(&format!(
+            "      <{p_rdf}:li {p_rdf}:parseType=\"Resource\">\n"
+        ));
+        buf.push_str(&format!(
+            "       <{p_mwg}:Area {p_area}:x=\"{cx:.6}\" {p_area}:y=\"{cy:.6}\" {p_area}:w=\"{rw:.6}\" {p_area}:h=\"{rh:.6}\" {p_area}:unit=\"normalized\"/>\n"
+        ));
+        buf.push_str(&format!(
+            "       <{p_mwg}:Type>{}</{p_mwg}:Type>\n",
+            escape_xml_text(rtype)
+        ));
+        if let Some(name) = name_opt {
+            validate_xml_chars("mwg-rs:Name", name)?;
+            buf.push_str(&format!(
+                "       <{p_mwg}:Name>{}</{p_mwg}:Name>\n",
+                escape_xml_text(name)
+            ));
+        }
+        buf.push_str(&format!(
+            "       <{p_mr}:RegionId>{}</{p_mr}:RegionId>\n",
+            escape_xml_text(reg.id.as_str())
+        ));
+        if let RegionSubject::Named(ref pid) = reg.subject {
+            buf.push_str(&format!(
+                "       <{p_mr}:PersonId>{}</{p_mr}:PersonId>\n",
+                escape_xml_text(pid.as_str())
+            ));
+        }
+        let prov_json = serde_json::to_string(&reg.provenance)?;
+        validate_xml_chars("mudroom:Provenance", &prov_json)?;
+        buf.push_str(&format!(
+            "       <{p_mr}:Provenance>{}</{p_mr}:Provenance>\n",
+            escape_xml_text(&prov_json)
+        ));
+        buf.push_str(&format!("      </{p_rdf}:li>\n"));
+    }
+    buf.push_str(&format!(
+        "     </{p_rdf}:Bag>\n    </{p_mwg}:RegionList>\n   </{p_mwg}:Regions>\n"
+    ));
+    Ok(())
+}
+
+fn mwg_attr_or_child<'a>(node: Node<'a, '_>, ns: &str, local: &str) -> Option<String> {
+    if let Some(v) = node.attribute((ns, local)) {
+        return Some(v.to_owned());
+    }
+    if let Some(v) = node.attribute(local) {
+        return Some(v.to_owned());
+    }
+    node.children()
+        .find(|n| {
+            n.is_element()
+                && (n.has_tag_name((ns, local))
+                    || (n.tag_name().namespace().is_none() && n.tag_name().name() == local))
+        })
+        .map(collect_element_text)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_mwg_regions(regions_el: Node<'_, '_>, sidecar: &mut XmpSidecar) -> Result<bool> {
+    let dims_el = regions_el.children().find(|n| {
+        n.is_element()
+            && (n.has_tag_name((NS_MWG_RS, "AppliedToDimensions"))
+                || n.tag_name().name() == "AppliedToDimensions")
+    });
+    if let Some(d_el) = dims_el
+        && let (Some(ws), Some(hs)) = (
+            mwg_attr_or_child(d_el, NS_STDIM, "w"),
+            mwg_attr_or_child(d_el, NS_STDIM, "h"),
+        )
+        && let (Ok(w), Ok(h)) = (ws.trim().parse::<u32>(), hs.trim().parse::<u32>())
+        && w > 0
+        && h > 0
+    {
+        sidecar.mwg_dimensions = Some((w, h));
+    }
+
+    let Some(list_el) = regions_el.children().find(|n| {
+        n.is_element()
+            && (n.has_tag_name((NS_MWG_RS, "RegionList")) || n.tag_name().name() == "RegionList")
+    }) else {
+        return Ok(false);
+    };
+
+    let bag_el = list_el
+        .children()
+        .find(|n| n.is_element() && (is_rdf_element(*n, "Bag") || is_rdf_element(*n, "Seq")))
+        .unwrap_or(list_el);
+
+    let lis: Vec<Node<'_, '_>> = bag_el
+        .children()
+        .filter(|n| n.is_element() && is_rdf_element(*n, "li"))
+        .collect();
+    if lis.is_empty() {
+        return Ok(false);
+    }
+
+    let mut out_regions = Vec::new();
+    for (idx, li) in lis.into_iter().enumerate() {
+        let area_el = li.children().find(|n| {
+            n.is_element() && (n.has_tag_name((NS_MWG_RS, "Area")) || n.tag_name().name() == "Area")
+        });
+        let Some(a_el) = area_el else {
+            continue;
+        };
+        let cx: f32 = mwg_attr_or_child(a_el, NS_STAREA, "x")
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:x".into()))?;
+        let cy: f32 = mwg_attr_or_child(a_el, NS_STAREA, "y")
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:y".into()))?;
+        let rw: f32 = mwg_attr_or_child(a_el, NS_STAREA, "w")
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:w".into()))?;
+        let rh: f32 = mwg_attr_or_child(a_el, NS_STAREA, "h")
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:h".into()))?;
+        let rect = RegionRect::from_mwg_area(cx, cy, rw, rh)?;
+
+        let rtype_raw = mwg_attr_or_child(li, NS_MWG_RS, "Type").unwrap_or_else(|| "Face".into());
+        let kind = RegionKind::from_mwg_str(&rtype_raw);
+        let name_opt = mwg_attr_or_child(li, NS_MWG_RS, "Name")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let region_id = match mwg_attr_or_child(li, NS_MUDROOM, "RegionId") {
+            Some(rid) => RegionId::parse(&rid)?,
+            None => RegionId::parse(&format!("r_xmp_{idx}"))?,
+        };
+        let person_id = match mwg_attr_or_child(li, NS_MUDROOM, "PersonId") {
+            Some(pid) => Some(PersonId::parse(&pid)?),
+            None => name_opt.as_deref().map(PersonId::from_seed),
+        };
+        let subject = match person_id {
+            Some(pid) => RegionSubject::Named(pid),
+            None => RegionSubject::Unassigned,
+        };
+        let provenance = match mwg_attr_or_child(li, NS_MUDROOM, "Provenance") {
+            Some(p_json) => serde_json::from_str(&p_json).map_err(|e| {
+                CatalogError::invalid_field("mudroom:Provenance", format!("bad JSON: {e}"))
+            })?,
+            None => TagProvenance::Human {
+                actor_id: ActorId::parse("xmp_import")?,
+            },
+        };
+        let reg = FaceRegion {
+            id: region_id,
+            rect,
+            kind,
+            subject,
+            display_name: name_opt,
+            provenance,
+            detector_landmarks: None,
+        };
+        reg.validate()?;
+        out_regions.push(reg);
+    }
+
+    sidecar.metadata.face_regions = out_regions;
+    Ok(true)
 }

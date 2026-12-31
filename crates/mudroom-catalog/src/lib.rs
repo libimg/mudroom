@@ -9,13 +9,16 @@ mod common;
 pub mod crdt;
 pub mod darktable;
 pub mod digikam;
+pub mod edit;
 pub mod error;
 pub mod library;
 pub mod lightroom;
 pub mod matching;
 pub mod model;
+pub mod people;
 pub mod photo_mechanic;
 pub mod postgres_store;
+pub mod publish;
 pub mod store;
 pub mod xmp;
 
@@ -47,6 +50,19 @@ pub use digikam::{
     DigiKamAdapter, NS_DIGIKAM, NS_MWG_RS, digikam_code_from_color, digikam_code_from_flag,
     digikam_color_from_code, digikam_pick_from_code,
 };
+pub use edit::{
+    AutoOp, BATCH_EDIT_REPORT_SCHEMA, BATCH_PROGRESS_SCHEMA, BatchEditFailure, BatchEditReport,
+    BatchExecOptions, BatchProgressEvent, ColorPatch, ConflictPolicy, DecodedLinearFrame,
+    DetailPatch, EDIT_PLAN_SCHEMA, EditClusterSummary, EditPatch, EditPlan, EditPlanItem,
+    EditPlanSummary, EditSelector, ExportImageFormat, GeometryPatch, LutRef, MatchLookOptions,
+    PatchValue, ResolvedPatchOutcome, ScalarOp, StyleProfileRef, UndoBatchReport,
+    apply_mudroom_edit_to_frame, auto_level_from_frame, auto_wb_from_frame, cluster_targets,
+    commit_edit_plan, decode_bytes_to_linear, decode_path_to_linear, encode_linear_frame,
+    extract_look_profile_from_path, fit_style_from_file_pairs, hash_blake3_hex,
+    libimg_solve_to_mudroom, mudroom_delta_to_libimg, parse_cube_lut_str, parse_style_profile_str,
+    plan_edit_patch, plan_match_look, render_contact_sheet_png, resolve_edit_patch,
+    resolve_local_asset_path, select_edit_targets, serialize_style_profile_toml, undo_batch,
+};
 pub use error::{CatalogError, Result};
 pub use library::{
     EditConflictPolicy, LibraryIngestObserver, LibraryInitOptions, LibraryMergeOptions,
@@ -65,13 +81,20 @@ pub use matching::{
     score_candidate,
 };
 pub use model::{
-    ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, AssetMetadata, Collection, CollectionId,
-    CollectionKind, CollectionRole, ColorLabel, CropRect, CurvePoint, EditDelta, Flag, GpsCoords,
-    IptcCore, KeywordMatchMode, LinkActionKind, LinkSuggestion, LinkSuggestionStatus,
-    LocationBinding, LocationKey, LocationRole, NumberOp, Orientation, PairKey, PairKind,
-    ProjectedTagSource, ProjectedTypedTag, ProvenanceKind, Rating, RejectReason, SmartPredicate,
-    TagKey, TagKind, TagPath, TagProvenance, TagValue, TypedTagEntry, Variant, VariantId,
-    VariantRef, project_asset_typed_tags,
+    ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, AssetMetadata, BatchId, BatchMeta,
+    ClusterId, Collection, CollectionId, CollectionKind, CollectionRole, ColorLabel, CropRect,
+    CurvePoint, DeleteTagMode, EditDelta, FaceRegion, Flag, GpsCoords, IptcCore, KeywordMatchMode,
+    LinkActionKind, LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey,
+    LocationRole, NumberOp, Orientation, PairKey, PairKind, PersonId, PersonRecord,
+    ProjectedTagSource, ProjectedTypedTag, ProvenanceKind, PublishRecord, PublishSourceTier,
+    PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit, RegionSubject,
+    RejectReason, SmartPredicate, TagCollisionPolicy, TagKey, TagKind, TagPath, TagProvenance,
+    TagTreeNode, TagValue, TypedTagEntry, Variant, VariantId, VariantRef, project_asset_typed_tags,
+};
+pub use people::{
+    PeopleClusterSummary, PeopleOverview, PersonSummary, assign_region_person, dismiss_cluster,
+    merge_persons, name_cluster, reject_region, split_faces_to_person,
+    summarize_people_and_clusters, sync_asset_regions_to_xmp, upsert_face_region,
 };
 pub use photo_mechanic::{
     NS_PHOTOMECHANIC, PhotoMechanicAdapter, photo_mechanic_color_from_urgency,
@@ -81,6 +104,14 @@ pub use postgres_store::{
     CatalogSyncDetail, CatalogSyncReport, POSTGRES_SCHEMA_STATEMENTS, PgParam,
     PostgresCatalogStore, PostgresHubConfig, PostgresTlsMode, TransportCatalogStore,
     build_postgres_predicate_sql, postgres_schema_sql, sync, sync_with_events,
+};
+pub use publish::{
+    ApplePhotosBundlePublisher, LocalDirectoryPublisher, PUBLISH_PLAN_SCHEMA,
+    PUBLISH_REPORT_SCHEMA, PublishDestination, PublishDiffKind, PublishPlan, PublishPlanItem,
+    PublishPlanSummary, PublishRenderPreset, PublishReport, PublishTargetConfig,
+    PublishUploadReceipt, RenderedPublishAsset, compute_publish_fingerprint, execute_publish_plan,
+    get_publish_record, list_publish_records, open_builtin_publish_destination, plan_publish,
+    render_publish_item,
 };
 pub use store::{
     CATALOG_CACHE_DB_NAME, CATALOG_EVENTS_DIR, CATALOG_MANIFEST_NAME, CATALOG_SNAPSHOT_NAME,

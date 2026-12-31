@@ -26,9 +26,12 @@ crossbeam-channel = "0.5"
 futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
 hmac = "0.13"
-libimg-codec = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f", default-features = false, features = ["jpeg", "png", "tiff"] }
+libimg-codec = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f", default-features = false, features = ["jpeg", "jpeg_encode", "png", "tiff"] }
 libimg-core = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
 libimg-io = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
+libimg-ops = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
+libimg-raw = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
+libimg-store = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
 mudroom-catalog = { version = "0.1.0", path = "crates/mudroom-catalog" }
 mudroom-core = { version = "0.1.0", path = "crates/mudroom-core" }
 mudroom-io = { version = "0.1.0", path = "crates/mudroom-io" }
@@ -41,6 +44,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = "0.3"
 notify = "8.2"
 percent-encoding = "2.3"
+rayon = "1.10"
 regex = "1.13"
 roxmltree = "0.20"
 rusqlite = { version = "0.41", features = ["bundled", "functions"] }

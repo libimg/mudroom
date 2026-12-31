@@ -3,7 +3,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use mudroom_catalog::{
     ActorId, CanonicalCatalogSnapshot, CaptureOnePickMapping, CatalogCheckout, CatalogEvent,
@@ -76,6 +76,10 @@ pub(crate) enum CatalogCmd {
     Link(LinkArgs),
     /// Manually promote an offline surrogate or preview asset ID to a canonical blake3 asset ID.
     Promote(PromoteArgs),
+    /// List, confirm, reject, name, merge, split, or sync face/person regions and clusters.
+    People(PeopleArgs),
+    /// Incrementally render and publish an arbitrary selection, collection, or query to a target URI.
+    Publish(PublishArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -930,6 +934,8 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
         CatalogCmd::Relink(a) => cmd_relink(a, json),
         CatalogCmd::Link(a) => cmd_link(a, json),
         CatalogCmd::Promote(a) => cmd_promote(a, json),
+        CatalogCmd::People(a) => cmd_people(a, json),
+        CatalogCmd::Publish(a) => cmd_publish(a, json),
     };
     res.map_err(|e| {
         anyhow!(
@@ -2559,6 +2565,566 @@ fn cmd_promote(a: PromoteArgs, json: bool) -> Result<()> {
             "promoted {} -> {}",
             from_id.short_hex_8(),
             to_id.short_hex_8()
+        );
+    })
+}
+
+#[derive(Args)]
+pub(crate) struct PeopleArgs {
+    #[command(subcommand)]
+    pub cmd: PeopleCmd,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PeopleCmd {
+    /// List named people and unnamed face clusters.
+    List {
+        /// Target catalog checkout dir, SQLite Library (.db), or .mudroom.cat.json.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
+    /// Add or update a face region on an asset.
+    AddRegion {
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        region_id: String,
+        /// Normalized box 'x,y,w,h' in 0.0..=1.0.
+        #[arg(long)]
+        rect: String,
+        #[arg(long)]
+        person_id: Option<String>,
+        #[arg(long)]
+        cluster_id: Option<String>,
+        #[arg(long)]
+        display_name: Option<String>,
+    },
+    /// Confirm/assign a person on an existing face region.
+    Confirm {
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        region_id: String,
+        #[arg(long)]
+        person_id: String,
+    },
+    /// Reject a face region (`not-a-face`, `wrong-person:<id>`, `dismissed-auto`).
+    Reject {
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        region_id: String,
+        #[arg(long, default_value = "not-a-face")]
+        reason: String,
+    },
+    /// Assign a display name and PersonId to an unnamed face cluster.
+    NameCluster {
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        cluster_id: String,
+        #[arg(long)]
+        person_id: String,
+        #[arg(long)]
+        display_name: String,
+    },
+    /// Merge source_person into target_person.
+    Merge {
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+    },
+    /// Sync asset mwg-rs:Regions into an .xmp sidecar file.
+    SyncXmp {
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        xmp_path: PathBuf,
+    },
+}
+
+fn cmd_people(args: PeopleArgs, json: bool) -> Result<()> {
+    match args.cmd {
+        PeopleCmd::List { catalog } => {
+            let (cat, _) = crate::edit::CatalogTarget::open(catalog.as_deref())?;
+            let (state, _) = cat.load_state_and_events()?;
+            let overview = mudroom_catalog::summarize_people_and_clusters(&state);
+            emit(json, &overview, || {
+                println!(
+                    "people={} clusters={}",
+                    overview.people.len(),
+                    overview.clusters.len()
+                );
+                for p in &overview.people {
+                    println!(
+                        "  {} ({}) faces={}",
+                        p.person.display_name, p.person.id, p.region_count
+                    );
+                }
+                for c in &overview.clusters {
+                    println!(
+                        "  cluster {} regions={} hidden={}",
+                        c.cluster_id, c.region_count, c.hidden
+                    );
+                }
+            })
+        }
+        PeopleCmd::AddRegion {
+            catalog,
+            asset,
+            region_id,
+            rect,
+            person_id,
+            cluster_id,
+            display_name,
+        } => {
+            let parts: Vec<f32> = rect
+                .split(',')
+                .map(|s| s.trim().parse::<f32>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .with_context(|| format!("parse --rect '{rect}' (expected 'x,y,w,h')"))?;
+            if parts.len() != 4 {
+                bail!("--rect must have 4 floats 'x,y,w,h'");
+            }
+            let (mut cat, _) = crate::edit::CatalogTarget::open(catalog.as_deref())?;
+            let (mut state, _) = cat.load_state_and_events()?;
+            let asset_id = resolve_asset_by_prefix(&state, &asset)?;
+            let rid = mudroom_catalog::RegionId::parse(&region_id)?;
+            let subject = if let Some(pid) = person_id {
+                mudroom_catalog::RegionSubject::Named(mudroom_catalog::PersonId::parse(&pid)?)
+            } else if let Some(cid) = cluster_id {
+                mudroom_catalog::RegionSubject::Cluster(mudroom_catalog::ClusterId::parse(&cid)?)
+            } else {
+                mudroom_catalog::RegionSubject::Unassigned
+            };
+            let now_ms = crate::edit::now_utc_ms();
+            let mut clock = cat.new_clock(&state, now_ms)?;
+            let actor = clock.last().actor_id.clone();
+            let region = mudroom_catalog::FaceRegion {
+                id: rid,
+                rect: mudroom_catalog::RegionRect {
+                    x: parts[0],
+                    y: parts[1],
+                    w: parts[2],
+                    h: parts[3],
+                },
+                kind: mudroom_catalog::RegionKind::Face,
+                subject,
+                display_name,
+                provenance: TagProvenance::Human { actor_id: actor },
+                detector_landmarks: None,
+            };
+            let ev = mudroom_catalog::upsert_face_region(
+                &mut state,
+                &mut clock,
+                now_ms,
+                asset_id,
+                region.clone(),
+            )?;
+            cat.commit_events(&[ev], &state)?;
+            emit(json, &region, || {
+                println!(
+                    "upserted region {} on {}",
+                    region.id,
+                    asset_id.short_hex_8()
+                );
+            })
+        }
+        PeopleCmd::Confirm {
+            catalog,
+            asset,
+            region_id,
+            person_id,
+        } => {
+            let (mut cat, _) = crate::edit::CatalogTarget::open(catalog.as_deref())?;
+            let (mut state, _) = cat.load_state_and_events()?;
+            let asset_id = resolve_asset_by_prefix(&state, &asset)?;
+            let rid = mudroom_catalog::RegionId::parse(&region_id)?;
+            let pid = mudroom_catalog::PersonId::parse(&person_id)?;
+            let now_ms = crate::edit::now_utc_ms();
+            let mut clock = cat.new_clock(&state, now_ms)?;
+            let ev = mudroom_catalog::assign_region_person(
+                &mut state,
+                &mut clock,
+                now_ms,
+                asset_id,
+                rid.clone(),
+                pid.clone(),
+            )?;
+            cat.commit_events(&[ev], &state)?;
+            emit(
+                json,
+                &serde_json::json!({"asset_id": asset_id, "region_id": rid, "person_id": pid}),
+                || println!("confirmed region {} -> {}", rid, pid),
+            )
+        }
+        PeopleCmd::Reject {
+            catalog,
+            asset,
+            region_id,
+            reason,
+        } => {
+            let rej = if let Some(pid) = reason.strip_prefix("wrong-person:") {
+                RejectReason::WrongPerson(pid.to_owned())
+            } else if reason == "dismissed-auto" {
+                RejectReason::DismissedAutoTag
+            } else {
+                RejectReason::NotAFace
+            };
+            let (mut cat, _) = crate::edit::CatalogTarget::open(catalog.as_deref())?;
+            let (mut state, _) = cat.load_state_and_events()?;
+            let asset_id = resolve_asset_by_prefix(&state, &asset)?;
+            let rid = mudroom_catalog::RegionId::parse(&region_id)?;
+            let now_ms = crate::edit::now_utc_ms();
+            let mut clock = cat.new_clock(&state, now_ms)?;
+            let ev = mudroom_catalog::reject_region(
+                &mut state,
+                &mut clock,
+                now_ms,
+                asset_id,
+                rid.clone(),
+                rej,
+            )?;
+            cat.commit_events(&[ev], &state)?;
+            emit(
+                json,
+                &serde_json::json!({"asset_id": asset_id, "region_id": rid, "rejected": true}),
+                || println!("rejected region {} on {}", rid, asset_id.short_hex_8()),
+            )
+        }
+        PeopleCmd::NameCluster {
+            catalog,
+            cluster_id,
+            person_id,
+            display_name,
+        } => {
+            let (mut cat, _) = crate::edit::CatalogTarget::open(catalog.as_deref())?;
+            let (mut state, _) = cat.load_state_and_events()?;
+            let cid = mudroom_catalog::ClusterId::parse(&cluster_id)?;
+            let pid = mudroom_catalog::PersonId::parse(&person_id)?;
+            let now_ms = crate::edit::now_utc_ms();
+            let mut clock = cat.new_clock(&state, now_ms)?;
+            let ev = mudroom_catalog::name_cluster(
+                &mut state,
+                &mut clock,
+                now_ms,
+                cid.clone(),
+                display_name.clone(),
+                Some(pid.clone()),
+            )?;
+            cat.commit_events(&[ev], &state)?;
+            emit(
+                json,
+                &serde_json::json!({"cluster_id": cid, "person_id": pid, "display_name": display_name}),
+                || println!("named cluster {} -> {} ({})", cid, display_name, pid),
+            )
+        }
+        PeopleCmd::Merge {
+            catalog,
+            source,
+            target,
+        } => {
+            let (mut cat, _) = crate::edit::CatalogTarget::open(catalog.as_deref())?;
+            let (mut state, _) = cat.load_state_and_events()?;
+            let src = mudroom_catalog::PersonId::parse(&source)?;
+            let dst = mudroom_catalog::PersonId::parse(&target)?;
+            let now_ms = crate::edit::now_utc_ms();
+            let mut clock = cat.new_clock(&state, now_ms)?;
+            let ev = mudroom_catalog::merge_persons(
+                &mut state,
+                &mut clock,
+                now_ms,
+                src.clone(),
+                dst.clone(),
+            )?;
+            cat.commit_events(&[ev], &state)?;
+            emit(
+                json,
+                &serde_json::json!({"merged": src, "into": dst}),
+                || println!("merged {} -> {}", src, dst),
+            )
+        }
+        PeopleCmd::SyncXmp {
+            catalog,
+            asset,
+            xmp_path,
+        } => {
+            let (cat, _) = crate::edit::CatalogTarget::open(catalog.as_deref())?;
+            let (state, _) = cat.load_state_and_events()?;
+            let asset_id = resolve_asset_by_prefix(&state, &asset)?;
+            let sidecar = mudroom_catalog::sync_asset_regions_to_xmp(&state, asset_id, None)
+                .ok_or_else(|| anyhow!("asset '{asset}' not found"))?;
+            sidecar.write_file(&xmp_path)?;
+            emit(
+                json,
+                &serde_json::json!({
+                    "asset_id": asset_id,
+                    "xmp_path": xmp_path,
+                    "regions": sidecar.metadata.face_regions.len(),
+                }),
+                || {
+                    println!(
+                        "synced {} region(s) to {}",
+                        sidecar.metadata.face_regions.len(),
+                        xmp_path.display()
+                    );
+                },
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum PublishFormatArg {
+    #[default]
+    Jpeg,
+    Png,
+    Tiff,
+}
+
+#[derive(Args)]
+pub(crate) struct PublishArgs {
+    /// Destination URI (`file:///...`, `applephotos://...`, `s3://...`, `gdrive://...`, `sftp://...`, etc.).
+    pub destination: String,
+    /// Target catalog checkout dir, SQLite Library (.db), or .mudroom.cat.json.
+    #[arg(long)]
+    pub catalog: Option<PathBuf>,
+    /// Unified Search DSL query selecting assets to publish.
+    #[arg(long)]
+    pub query: Option<String>,
+    /// Collection ID or name selecting assets to publish.
+    #[arg(long)]
+    pub collection: Option<String>,
+    /// Comma-separated explicit asset IDs to publish.
+    #[arg(long, value_delimiter = ',')]
+    pub assets: Vec<String>,
+    /// Target variant ID (or '*' for all variants).
+    #[arg(long, default_value = "master")]
+    pub variant: String,
+    /// Logical target identifier recorded in PublishRecord provenance (defaults to destination URI).
+    #[arg(long)]
+    pub target_id: Option<String>,
+    /// Optional scope isolation ID (e.g. album or query key).
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// Output raster format.
+    #[arg(long, value_enum, default_value = "jpeg")]
+    pub format: PublishFormatArg,
+    /// JPEG quality (1..=100).
+    #[arg(long, default_value_t = 92)]
+    pub quality: u8,
+    /// Optional long-edge resize cap in pixels.
+    #[arg(long)]
+    pub max_edge: Option<u32>,
+    /// Write companion .xmp sidecar beside rendered media.
+    #[arg(long)]
+    pub write_sidecar_xmp: bool,
+    /// Allow falling back to cached SmartProxy2048 when originals are offline.
+    #[arg(long)]
+    pub allow_proxy_fallback: bool,
+    /// Retract previously published items in `scope` that are no longer selected.
+    #[arg(long)]
+    pub retract_removed: bool,
+    /// Force re-rendering/uploading even when publish_fingerprint matches.
+    #[arg(long)]
+    pub force: bool,
+    /// Preview 3-way publish diff (`New`/`Modified`/`Unchanged`/`OfflineBlocked`/`Removed`) without uploading.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// List stored PublishRecords for `(target_id, scope)` instead of publishing.
+    #[arg(long)]
+    pub records: bool,
+    /// Additional local search roots for locating originals/proxies.
+    #[arg(long = "search-root")]
+    pub search_roots: Vec<PathBuf>,
+    /// Optional output directory for Apple Photos portable bundles.
+    #[arg(long)]
+    pub bundle_dir: Option<PathBuf>,
+}
+
+struct MudroomIoPublishDest {
+    dest: std::sync::Arc<dyn mudroom_io::DestEndpoint>,
+}
+
+impl mudroom_catalog::PublishDestination for MudroomIoPublishDest {
+    fn publish_item(
+        &mut self,
+        rendered: &mudroom_catalog::RenderedPublishAsset,
+        _prior: Option<&mudroom_catalog::PublishRecord>,
+    ) -> mudroom_catalog::Result<mudroom_catalog::PublishUploadReceipt> {
+        let rel = mudroom_core::RelPath::parse(&rendered.rel_filename)
+            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
+        let mut sink = self
+            .dest
+            .open_staged(&rel)
+            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
+        sink.write_chunk(&rendered.image_bytes)
+            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
+        sink.finish()
+            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
+        let expected = u64::try_from(rendered.image_bytes.len()).unwrap_or(u64::MAX);
+        let outcome = sink
+            .commit(
+                &rel,
+                expected,
+                rendered.asset_id,
+                mudroom_core::CollisionPolicy::Overwrite,
+            )
+            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
+        let committed_rel = match outcome {
+            mudroom_io::CommitOutcome::Committed(r, _)
+            | mudroom_io::CommitOutcome::SkippedSameHash(r) => r,
+        };
+        if let Some(ref xmp) = rendered.sidecar_xmp {
+            let stem = rel
+                .as_str()
+                .rsplit_once('.')
+                .map_or(rel.as_str(), |(s, _)| s);
+            let xmp_name = format!("{stem}.xmp");
+            if let Ok(xmp_rel) = mudroom_core::RelPath::parse(&xmp_name)
+                && let Ok(mut xsink) = self.dest.open_staged(&xmp_rel)
+                && xsink.write_chunk(xmp.as_bytes()).is_ok()
+                && xsink.finish().is_ok()
+            {
+                let x_len = u64::try_from(xmp.len()).unwrap_or(u64::MAX);
+                let _ = xsink.commit(
+                    &xmp_rel,
+                    x_len,
+                    rendered.asset_id,
+                    mudroom_core::CollisionPolicy::Overwrite,
+                );
+            }
+        }
+        Ok(mudroom_catalog::PublishUploadReceipt {
+            remote_item_id: Some(committed_rel.as_str().to_owned()),
+            remote_url: Some(format!("{}/{}", self.dest.uri(), committed_rel)),
+        })
+    }
+}
+
+fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
+    let (mut cat, root) = crate::edit::CatalogTarget::open(a.catalog.as_deref())?;
+    let (mut state, _) = cat.load_state_and_events()?;
+    let target_id = a.target_id.clone().unwrap_or_else(|| a.destination.clone());
+
+    if a.records {
+        let recs = mudroom_catalog::list_publish_records(&state, &target_id, a.scope.as_deref());
+        return emit(json, &recs, || {
+            println!("publish_records={} target={}", recs.len(), target_id);
+            for r in &recs {
+                println!(
+                    "  {}:{} {:?} {:?}",
+                    r.asset_id.short_hex_8(),
+                    r.variant_id,
+                    r.status,
+                    r.remote_url
+                );
+            }
+        });
+    }
+
+    let selector = if let Some(ref q) = a.query {
+        mudroom_catalog::EditSelector::Query(q.clone())
+    } else if let Some(ref col) = a.collection {
+        mudroom_catalog::EditSelector::Collection(col.clone())
+    } else if !a.assets.is_empty() {
+        let mut ids = Vec::with_capacity(a.assets.len());
+        for raw in &a.assets {
+            ids.push(AssetId::from_hex(raw.trim())?);
+        }
+        mudroom_catalog::EditSelector::Assets(ids)
+    } else {
+        mudroom_catalog::EditSelector::All
+    };
+
+    let format = match a.format {
+        PublishFormatArg::Jpeg => mudroom_catalog::ExportImageFormat::Jpeg { quality: a.quality },
+        PublishFormatArg::Png => mudroom_catalog::ExportImageFormat::Png,
+        PublishFormatArg::Tiff => mudroom_catalog::ExportImageFormat::Tiff,
+    };
+    let preset = mudroom_catalog::PublishRenderPreset {
+        format,
+        max_edge_px: a.max_edge,
+        metadata_policy: libimg_core::MetadataPolicy::KeepAll,
+        embed_xmp: true,
+        write_sidecar_xmp: a.write_sidecar_xmp,
+    };
+    let target_cfg = mudroom_catalog::PublishTargetConfig {
+        target_id,
+        destination_uri: a.destination.clone(),
+        scope_id: a.scope.clone(),
+        allow_proxy_fallback: a.allow_proxy_fallback,
+        retract_removed: a.retract_removed,
+        force: a.force,
+    };
+    let mut roots = a.search_roots.clone();
+    if let Some(r) = root {
+        roots.push(r);
+    }
+
+    let plan =
+        mudroom_catalog::plan_publish(&state, &selector, &a.variant, target_cfg, preset, &roots)?;
+
+    if a.dry_run {
+        return emit(json, &plan, || {
+            println!(
+                "dry-run publish: new={} modified={} unchanged={} offline_blocked={} removed={}",
+                plan.summary.new_count,
+                plan.summary.modified_count,
+                plan.summary.unchanged_count,
+                plan.summary.offline_blocked_count,
+                plan.summary.removed_count
+            );
+        });
+    }
+
+    let mut dest_box: Box<dyn mudroom_catalog::PublishDestination> = if a
+        .destination
+        .starts_with("file://")
+        || a.destination.starts_with("applephotos://")
+    {
+        mudroom_catalog::open_builtin_publish_destination(&a.destination, a.bundle_dir.as_deref())?
+    } else {
+        let cfg = load_cfg(&ConfigArgs::default())
+            .map(|l| l.config)
+            .unwrap_or_default();
+        let uri = EndpointUri::parse(&a.destination)?;
+        let dest = mudroom_io::open_dest_with(
+            &uri,
+            &mudroom_io::HttpConfig::default(),
+            &cfg.cloud,
+            &cfg.nas,
+        )?;
+        Box::new(MudroomIoPublishDest { dest })
+    };
+
+    let now_ms = crate::edit::now_utc_ms();
+    let mut clock = cat.new_clock(&state, now_ms)?;
+    let (events, report) = mudroom_catalog::execute_publish_plan(
+        &mut state,
+        &mut clock,
+        now_ms,
+        &plan,
+        dest_box.as_mut(),
+        &libimg_core::ResourceBudget::default(),
+    )?;
+    cat.commit_events(&events, &state)?;
+
+    emit(json, &report, || {
+        println!(
+            "published={} unchanged={} offline={} retracted={}",
+            report.published, report.skipped_unchanged, report.skipped_offline, report.retracted
         );
     })
 }

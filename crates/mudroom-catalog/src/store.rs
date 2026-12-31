@@ -18,14 +18,16 @@ pub use crate::model::tokenize_search_text;
 use crate::{
     crdt::{
         AssetCrdt, CANONICAL_SCHEMA_VERSION, CanonicalCatalogSnapshot, CatalogEvent, CatalogOp,
-        CatalogState, CollectionCrdt, HlcTimestamp, LinkSuggestionCrdt, LwwRegister,
-        append_actor_event_ndjson, read_actor_shards, write_actor_shard,
+        CatalogState, CollectionCrdt, HlcTimestamp, LinkSuggestionCrdt, LwwRegister, PersonCrdt,
+        PublishKey, append_actor_event_ndjson, read_actor_shards, write_actor_shard,
     },
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
-        ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, CollectionId, CollectionKind,
-        ColorLabel, Flag, KeywordMatchMode, NumberOp, ProvenanceKind, Rating, SmartPredicate,
-        TagPath, TagValue, build_asset_search_haystack, haversine_meters, project_asset_typed_tags,
+        ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, BatchId, BatchMeta, ClusterId,
+        CollectionId, CollectionKind, ColorLabel, DeleteTagMode, Flag, KeywordMatchMode, NumberOp,
+        PersonId, ProvenanceKind, PublishRecord, Rating, SmartPredicate, TagCollisionPolicy,
+        TagPath, TagTreeNode, TagValue, build_asset_search_haystack, haversine_meters,
+        project_asset_typed_tags,
     },
 };
 
@@ -720,6 +722,55 @@ pub(crate) fn op_kind_name(op: &CatalogOp) -> &'static str {
         CatalogOp::PromoteAsset { .. } => "promote_asset",
         CatalogOp::ProposeLinkSuggestion { .. } => "propose_link_suggestion",
         CatalogOp::ResolveLinkSuggestion { .. } => "resolve_link_suggestion",
+        CatalogOp::RecordBatchMeta { .. } => "record_batch_meta",
+        CatalogOp::UpsertFaceRegion { .. } => "upsert_face_region",
+        CatalogOp::AssignRegionPerson { .. } => "assign_region_person",
+        CatalogOp::RejectRegion { .. } => "reject_region",
+        CatalogOp::UpsertPerson { .. } => "upsert_person",
+        CatalogOp::NameCluster { .. } => "name_cluster",
+        CatalogOp::MergePersons { .. } => "merge_persons",
+        CatalogOp::SplitFacesToPerson { .. } => "split_faces_to_person",
+        CatalogOp::DismissCluster { .. } => "dismiss_cluster",
+        CatalogOp::RecordPublish { .. } => "record_publish",
+        CatalogOp::RetractPublish { .. } => "retract_publish",
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct CatalogStateExt {
+    #[serde(default)]
+    pub people: BTreeMap<PersonId, PersonCrdt>,
+    #[serde(default)]
+    pub cluster_bindings: BTreeMap<ClusterId, LwwRegister<Option<PersonId>>>,
+    #[serde(default)]
+    pub cluster_hidden: BTreeMap<ClusterId, LwwRegister<bool>>,
+    #[serde(default)]
+    pub batches: BTreeMap<BatchId, LwwRegister<BatchMeta>>,
+    #[serde(default)]
+    pub publish_records: Vec<(PublishKey, LwwRegister<PublishRecord>)>,
+}
+
+impl CatalogStateExt {
+    pub(crate) fn from_state(state: &CatalogState) -> Self {
+        Self {
+            people: state.people.clone(),
+            cluster_bindings: state.cluster_bindings.clone(),
+            cluster_hidden: state.cluster_hidden.clone(),
+            batches: state.batches.clone(),
+            publish_records: state
+                .publish_records
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn apply_to(self, state: &mut CatalogState) {
+        state.people = self.people;
+        state.cluster_bindings = self.cluster_bindings;
+        state.cluster_hidden = self.cluster_hidden;
+        state.batches = self.batches;
+        state.publish_records = self.publish_records.into_iter().collect();
     }
 }
 
@@ -844,6 +895,18 @@ fn load_state_tx(conn: &Connection) -> Result<CatalogState> {
         }
     }
 
+    let ext_json: Option<String> = conn
+        .query_row(
+            "SELECT value FROM catalog_meta WHERE key = 'state_ext_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = ext_json {
+        let ext: CatalogStateExt = serde_json::from_str(&raw)?;
+        ext.apply_to(&mut state);
+    }
+
     Ok(state)
 }
 
@@ -851,6 +914,12 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('catalog_id', ?1)",
         [state.catalog_id.as_str()],
+    )?;
+    let ext = CatalogStateExt::from_state(state);
+    let ext_json = serde_json::to_string(&ext)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('state_ext_v1', ?1)",
+        [ext_json.as_str()],
     )?;
 
     conn.execute("DELETE FROM catalog_fts", [])?;
@@ -2333,6 +2402,90 @@ impl CatalogCheckout {
         events.sort_by(|a, b| a.ts.cmp(&b.ts));
         state.apply_events(&events)?;
         Ok((state, events))
+    }
+
+    /// Reads all HLC-sorted events from `events/*.ndjson`.
+    pub fn load_all_events(&self) -> Result<Vec<CatalogEvent>> {
+        let mut events = read_actor_shards(&self.events_dir())?;
+        events.sort_by(|a, b| a.ts.cmp(&b.ts));
+        Ok(events)
+    }
+
+    /// Computes deduplicated hierarchical tag-tree rollup counts for this checkout.
+    pub fn tag_tree_rollups(&self) -> Result<Vec<TagTreeNode>> {
+        let (state, _) = self.load_canonical_state()?;
+        Ok(state.tag_tree_rollups())
+    }
+
+    /// Atomically renames a tag (and its subtree + matching Smart Collections) and persists events.
+    pub fn rename_tag(
+        &self,
+        now_ms: i64,
+        source: &TagPath,
+        new_leaf: &str,
+        on_collision: TagCollisionPolicy,
+    ) -> Result<Vec<CatalogEvent>> {
+        let (mut state, _) = self.load_canonical_state()?;
+        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
+        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
+            clock.receive(now_ms, wm);
+        }
+        let events = state.rename_tag(&mut clock, now_ms, source, new_leaf, on_collision)?;
+        self.record_local_events(&events)?;
+        Ok(events)
+    }
+
+    /// Atomically reparents a tag subtree under `new_parent` (rejecting cycles) and persists events.
+    pub fn reparent_tag(
+        &self,
+        now_ms: i64,
+        source: &TagPath,
+        new_parent: Option<&TagPath>,
+        on_collision: TagCollisionPolicy,
+    ) -> Result<Vec<CatalogEvent>> {
+        let (mut state, _) = self.load_canonical_state()?;
+        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
+        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
+            clock.receive(now_ms, wm);
+        }
+        let events = state.reparent_tag(&mut clock, now_ms, source, new_parent, on_collision)?;
+        self.record_local_events(&events)?;
+        Ok(events)
+    }
+
+    /// Atomically merges `source` into `target` and persists events.
+    pub fn merge_tags(
+        &self,
+        now_ms: i64,
+        source: &TagPath,
+        target: &TagPath,
+        include_subtree: bool,
+    ) -> Result<Vec<CatalogEvent>> {
+        let (mut state, _) = self.load_canonical_state()?;
+        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
+        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
+            clock.receive(now_ms, wm);
+        }
+        let events = state.merge_tags(&mut clock, now_ms, source, target, include_subtree)?;
+        self.record_local_events(&events)?;
+        Ok(events)
+    }
+
+    /// Atomically deletes a tag node (`ReparentChildren` or `DeleteSubtree`) and persists events.
+    pub fn delete_tag(
+        &self,
+        now_ms: i64,
+        target: &TagPath,
+        mode: DeleteTagMode,
+    ) -> Result<Vec<CatalogEvent>> {
+        let (mut state, _) = self.load_canonical_state()?;
+        let mut clock = crate::crdt::HlcClock::new(self.manifest.actor_id.clone(), now_ms);
+        if let Some(wm) = state.actor_watermarks.get(&self.manifest.actor_id) {
+            clock.receive(now_ms, wm);
+        }
+        let events = state.delete_tag(&mut clock, now_ms, target, mode)?;
+        self.record_local_events(&events)?;
+        Ok(events)
     }
 
     /// Opens the local SQLite `WAL + FTS5` cache, transparently rebuilding it if deleted or stale.

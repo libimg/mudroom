@@ -41,9 +41,9 @@ use crate::{
     },
     store::{
         CATALOG_EVENTS_DIR, CATALOG_SNAPSHOT_NAME, CatalogPredicateQuery, CatalogSearchHit,
-        CatalogSearchQuery, CatalogStore, SearchSort, is_event_newer_than, op_kind_name,
-        redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate,
-        tokenize_search_text,
+        CatalogSearchQuery, CatalogStateExt, CatalogStore, SearchSort, is_event_newer_than,
+        op_kind_name, redact_uri_credentials, search_catalog_state,
+        search_catalog_state_with_predicate, tokenize_search_text,
     },
 };
 
@@ -889,6 +889,21 @@ async fn load_state_pg_tx(
         state.apply_events(&events)?;
     }
 
+    if let Some(ext_row) = tx
+        .query_opt(
+            "SELECT value FROM library_meta WHERE catalog_id = $1 AND key = 'state_ext_v1'",
+            &[&catalog_id],
+        )
+        .await
+        .map_err(|e| map_pg("query Postgres library_meta state_ext_v1", e))?
+    {
+        let raw: String = ext_row
+            .try_get(0)
+            .map_err(|e| map_pg("read state_ext_v1", e))?;
+        let ext: CatalogStateExt = serde_json::from_str(&raw)?;
+        ext.apply_to(&mut state);
+    }
+
     state.validate()?;
     Ok(state)
 }
@@ -1216,6 +1231,16 @@ async fn write_state_pg_tx(
             .map_err(|e| map_pg("insert Postgres tombstoned asset", e))?;
         }
     }
+
+    let ext = CatalogStateExt::from_state(state);
+    let ext_json = serde_json::to_string(&ext)?;
+    tx.execute(
+        "INSERT INTO library_meta (catalog_id, key, value) VALUES ($1, 'state_ext_v1', $2)
+         ON CONFLICT (catalog_id, key) DO UPDATE SET value = EXCLUDED.value",
+        &[&cid, &ext_json],
+    )
+    .await
+    .map_err(|e| map_pg("upsert Postgres state_ext_v1", e))?;
 
     Ok(())
 }

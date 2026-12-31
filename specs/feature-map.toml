@@ -399,12 +399,17 @@ category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["crates/mudroom-cli", "crates/mudroom-cli/Cargo.toml", "crates/mudroom-cli/src/main.rs"]
+paths = [
+  "crates/mudroom-cli",
+  "crates/mudroom-cli/Cargo.toml",
+  "crates/mudroom-cli/src/main.rs",
+  "crates/mudroom-cli/src/edit.rs",
+]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/tests/doctor_config.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/cli.rs", "crates/mudroom-cli/tests/box_onedrive_cli.rs", "crates/mudroom-cli/tests/edit_cli.rs", "crates/mudroom-cli/tests/style_and_upgrade.rs"]
 
 [[feature]]
 id = "cli.top_level"
@@ -805,10 +810,18 @@ paths = [
   "crates/mudroom-catalog/Cargo.toml",
   "crates/mudroom-catalog/src/lib.rs",
   "crates/mudroom-catalog/src/error.rs",
+  "crates/mudroom-catalog/src/edit.rs",
+  "crates/mudroom-catalog/src/people.rs",
+  "crates/mudroom-catalog/src/publish.rs",
 ]
 owner_ref = "crates/mudroom-catalog"
 [feature.test_layers]
-l1_unit = ["crates/mudroom-catalog/tests/catalog_tests.rs"]
+l1_unit = [
+  "crates/mudroom-catalog/tests/catalog_tests.rs",
+  "crates/mudroom-catalog/tests/edit_tests.rs",
+  "crates/mudroom-catalog/tests/people_tests.rs",
+  "crates/mudroom-catalog/tests/publish_tests.rs",
+]
 l2_ui = "na"
 l3_e2e = [".github/workflows/ci.yml"]
 
@@ -1171,21 +1184,23 @@ title = "Publish from Catalog View (arbitrary groups -> Filesystem/NAS, gdrive/C
 surface = "web"
 category = "workflow"
 tier = "core_keep"
-status = "planned"
+status = "partial"
 priority = 1
 paths = [
   "specs/catalog-view.md",
   "crates/mudroom-ui-core/src/catalog.rs",
   "crates/mudroom-ui/src/catalog_panel.rs",
   "crates/mudroom-catalog/src/apple_photos.rs",
+  "crates/mudroom-catalog/src/publish.rs",
+  "crates/mudroom-cli/src/catalog.rs",
   "crates/mudroom-core/src/schema.rs",
 ]
 owner_ref = "crates/mudroom-ui"
 notes = "Specified in specs/catalog-view.md §8; drives mudroom-io WAL + mudroom-edit/libimg render + raw PublishRecord incremental provenance."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/publish_tests.rs"]
 l2_ui = "missing"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 # --- Planned Wave 1C / 1D & Wave 2A-2D features ---
 
@@ -1450,19 +1465,20 @@ title = "People search RegionRect, FaceRegion, PersonRecord, mwg-rs:Regions XMP,
 surface = "sdk"
 category = "service"
 tier = "core_keep"
-status = "planned"
+status = "partial"
 priority = 2
 paths = [
   "specs/people-search.md",
   "crates/mudroom-catalog/src/model.rs",
   "crates/mudroom-catalog/src/xmp.rs",
+  "crates/mudroom-catalog/src/people.rs",
 ]
 owner_ref = "crates/mudroom-catalog"
 notes = "Specified in specs/people-search.md."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/people_tests.rs"]
 l2_ui = "missing"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 [[feature]]
 id = "edit.batch_engine"
@@ -1470,19 +1486,20 @@ title = "EditPatch algebra, CRDT batch_id/undo-batch, libimg-{raw,ops,store,wgpu
 surface = "sdk"
 category = "service"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 1
 paths = [
   "specs/edit.md",
   "crates/mudroom-catalog/src/model.rs",
   "crates/mudroom-catalog/src/crdt.rs",
+  "crates/mudroom-catalog/src/edit.rs",
 ]
 owner_ref = "crates/mudroom-catalog"
 notes = "Specified in specs/edit.md §2-4."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/edit_tests.rs"]
 l2_ui = "na"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 [[feature]]
 id = "cli.edit"
@@ -1490,18 +1507,19 @@ title = "mud edit {apply, match-look, apply-style, auto-level, crop, variants, u
 surface = "cli"
 category = "cli"
 tier = "core_keep"
-status = "planned"
+status = "implemented"
 priority = 1
 paths = [
   "specs/edit.md",
   "crates/mudroom-cli/src/main.rs",
+  "crates/mudroom-cli/src/edit.rs",
 ]
 owner_ref = "crates/mudroom-cli"
 notes = "Specified in specs/edit.md §5."
 [feature.test_layers]
-l1_unit = "missing"
+l1_unit = ["crates/mudroom-catalog/tests/edit_tests.rs"]
 l2_ui = "na"
-l3_e2e = "missing"
+l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 [[feature]]
 id = "ui.edit_panel"
