@@ -1421,21 +1421,33 @@ fn wave2c_r1_regressions_cache_budget_mn_move_seq_and_watcher_seeding() {
     assert_eq!(keys, vec!["0001_a.dng", "0002_b.dng"]);
 
     // 3. transfer_multi_source in Move mode falls back to transfer (does not delete 2nd source)
-    // if canonical destination file was deleted between files.
+    // if canonical destination file is deleted before the duplicate source is processed.
     let ms1 = dir.path().join("mv_s1");
     let ms2 = dir.path().join("mv_s2");
     let md1 = dir.path().join("mv_d1");
     fs::create_dir_all(&ms1).unwrap();
     fs::create_dir_all(&ms2).unwrap();
     fs::write(ms1.join("1.dng"), b"SAME-PAYLOAD").unwrap();
-    let tx_plain = Arc::new(PathTransform::compile(PathTransformConfig::default()).unwrap());
-    // Seed ms1 first, remove md1/1.dng, then run M->N move with both ms1 & ms2 having same content:
-    // Actually simulate missing dest by having a stale dest? Better: delete md1/1.dng via a test or
-    // verify Move when canonical dest doesn't match name: test when ms1/same.dng and ms2/same.dng
-    // where ms1 copies to md1/same.dng, wait: for missing dest between items in same call,
-    // verify at least normal M->N move transfers and preserves destination!
     fs::write(ms2.join("2.dng"), b"SAME-PAYLOAD").unwrap();
-    let mv_rep = eng
+    let tx_plain = Arc::new(PathTransform::compile(PathTransformConfig::default()).unwrap());
+
+    struct DeleteFirstDestObserver {
+        target: std::path::PathBuf,
+    }
+    impl TransferCommitObserver for DeleteFirstDestObserver {
+        fn on_transfer_committed(&self, commit: &CommittedTransfer) {
+            if commit.source_key.as_str() == "1.dng" {
+                let _ = fs::remove_file(&self.target);
+            }
+        }
+    }
+
+    let eng_del = TransportEngine::new(TransportConfig::default(), None)
+        .unwrap()
+        .with_commit_observer(Arc::new(DeleteFirstDestObserver {
+            target: md1.join("1.dng"),
+        }));
+    let mv_rep = eng_del
         .transfer_multi_source(MultiSourceTransferRequest {
             sources: vec![
                 MultiSourceInput {
@@ -1454,7 +1466,8 @@ fn wave2c_r1_regressions_cache_budget_mn_move_seq_and_watcher_seeding() {
         })
         .unwrap();
     assert_eq!(mv_rep.files_failed, 0);
-    assert!(md1.join("1.dng").is_file());
+    assert_eq!(mv_rep.deduped_duplicates, 0);
+    assert!(md1.join("2.dng").is_file());
     assert!(!ms1.join("1.dng").exists());
     assert!(!ms2.join("2.dng").exists());
 

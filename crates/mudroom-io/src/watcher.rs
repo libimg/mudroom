@@ -920,18 +920,14 @@ impl Watcher {
                                                 watcher_id: Some(spec_c.id.clone()),
                                             };
                                             send_cancellable(&qtx, cand.clone(), &stop_c);
-                                            send_cancellable(
-                                                &rtx,
-                                                WatcherIngestResult {
-                                                    watcher_id: spec_c.id.clone(),
-                                                    run_state: WatcherRunState::AwaitingFilter,
-                                                    queued_for_filter: vec![cand],
-                                                    transfer_report: None,
-                                                    seen_skipped: 0,
-                                                    errors: Vec::new(),
-                                                },
-                                                &stop_c,
-                                            );
+                                            let _ = rtx.try_send(WatcherIngestResult {
+                                                watcher_id: spec_c.id.clone(),
+                                                run_state: WatcherRunState::AwaitingFilter,
+                                                queued_for_filter: vec![cand],
+                                                transfer_report: None,
+                                                seen_skipped: 0,
+                                                errors: Vec::new(),
+                                            });
                                         }
                                         IngestFilterMode::Immediate => {
                                             let res = eng_c.transfer_multi_source(

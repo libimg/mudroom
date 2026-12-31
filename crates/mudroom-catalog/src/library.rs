@@ -1163,12 +1163,12 @@ impl LibraryStore {
 
                 let scanned_entries = upserts.len().saturating_sub(missing_marked);
                 self.upsert_location(&loc)?;
+                self.upsert_indexed_files(&upserts)?;
                 if let Some(ref next_etag) = etag {
                     self.set_meta(&listing_etag_key, next_etag)?;
                 } else {
                     self.delete_meta(&listing_etag_key)?;
                 }
-                self.upsert_indexed_files(&upserts)?;
                 let refreshed = self.get_location(id)?.unwrap_or(loc);
                 Ok(ScanLocationReport {
                     location_id: id.clone(),
@@ -1217,9 +1217,15 @@ impl LibraryStore {
             args.push(pres.as_str().to_owned().into());
         }
         if let Some(ref pfx) = prefix_norm {
-            clauses.push("(rel_path = ? OR rel_path LIKE ? ESCAPE '\\')".to_owned());
+            let pfx_slash = format!("{pfx}/");
+            clauses.push("(rel_path = ? OR substr(rel_path, 1, ?) = ?)".to_owned());
             args.push(pfx.clone().into());
-            args.push(format!("{}/%", escape_like(pfx)).into());
+            args.push(
+                i64::try_from(pfx_slash.chars().count())
+                    .unwrap_or(i64::MAX)
+                    .into(),
+            );
+            args.push(pfx_slash.into());
         }
         if let Some(ref q) = search_norm {
             clauses.push(
@@ -1378,7 +1384,7 @@ impl LibraryStore {
                 let mut new_binding = binding.clone();
                 new_binding.endpoint_uri = cur_ep;
                 new_binding.rel_path = cur_rel;
-                if opts.verify {
+                if opts.verify && new_binding.endpoint_uri.scheme() == EndpointScheme::File {
                     new_binding.present = true;
                 }
 

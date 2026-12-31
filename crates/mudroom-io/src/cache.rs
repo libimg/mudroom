@@ -50,40 +50,6 @@ CREATE TABLE IF NOT EXISTS wal_upload_queue (
 CREATE INDEX IF NOT EXISTS idx_wal_upload_status
     ON wal_upload_queue (status, created_at_ms ASC);";
 
-fn ensure_cache_schema_on(conn: &Connection) -> Result<()> {
-    conn.execute_batch(CACHE_SCHEMA).map_err(cerr)?;
-    let has_seq: bool = {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(read_through_cache)")
-            .map_err(cerr)?;
-        let cols = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(cerr)?;
-        let mut found = false;
-        for c in cols {
-            if c.map_err(cerr)? == "access_seq" {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-    if !has_seq {
-        conn.execute(
-            "ALTER TABLE read_through_cache ADD COLUMN access_seq INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(cerr)?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_cache_lru \
-             ON read_through_cache (pinned, access_seq ASC, last_accessed_ms ASC, cached_at_ms ASC)",
-            [],
-        )
-        .map_err(cerr)?;
-    }
-    Ok(())
-}
-
 fn cerr(e: impl std::fmt::Display) -> TransferError {
     TransferError::Journal(e.to_string())
 }
@@ -178,7 +144,7 @@ impl ReadThroughMediaCache {
         fs::create_dir_all(&root).map_err(|e| io_err("create cache root", e))?;
         {
             let guard = lock(&conn);
-            ensure_cache_schema_on(&guard)?;
+            guard.execute_batch(CACHE_SCHEMA).map_err(cerr)?;
         }
         Ok(Self {
             cache_root: root,
@@ -277,14 +243,14 @@ impl ReadThroughMediaCache {
         let Some((path_str, byte_len)) = row else {
             return Ok(None);
         };
-        let path = PathBuf::from(&path_str);
-        if !path.starts_with(&self.cache_root) || !path.is_file() {
-            if !path.is_file() {
-                let _ = guard.execute(
-                    "DELETE FROM read_through_cache WHERE asset_id = ?1 AND tier = ?2",
-                    params![asset_id.to_hex(), tier.as_str()],
-                );
-            }
+        let Some(path) = self.checked_slot_unlink_path(asset_id, tier, &path_str) else {
+            return Ok(None);
+        };
+        if !path.is_file() {
+            let _ = guard.execute(
+                "DELETE FROM read_through_cache WHERE asset_id = ?1 AND tier = ?2",
+                params![asset_id.to_hex(), tier.as_str()],
+            );
             return Ok(None);
         }
         let ts = now_ms();
@@ -844,7 +810,7 @@ impl WalUploadQueue {
     }
 
     pub fn init_schema_on(c: &Connection) -> Result<()> {
-        ensure_cache_schema_on(c)
+        c.execute_batch(CACHE_SCHEMA).map_err(cerr)
     }
 
     pub fn enqueue(&self, req: EnqueueWalUpload) -> Result<WalUploadRecord> {

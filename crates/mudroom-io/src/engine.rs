@@ -425,7 +425,8 @@ impl TransportEngine {
         let mut items = Vec::new();
         let mut skipped = Vec::new();
         let mut total_known_bytes = 0u64;
-        let mut seen_hashes: HashMap<AssetId, (EndpointUri, String)> = HashMap::new();
+        let mut seen_hashes: HashMap<AssetId, (EndpointUri, String, Vec<PlannedDest>)> =
+            HashMap::new();
         let mut seq = tx.config().seq_start;
         let mut taken = std::collections::BTreeSet::new();
 
@@ -454,25 +455,36 @@ impl TransportEngine {
                     continue;
                 };
                 seq = seq.saturating_add(1);
-                let p = res.path;
-                let dk = match (taken.contains(&p), tx.config().collision) {
-                    (true, CollisionPolicy::AutoSuffix) => {
-                        mudroom_core::next_suffix(&p, |c| taken.contains(c))?
-                    }
-                    (true, CollisionPolicy::Fail) => {
-                        return Err(TransferError::Collision(p.into()));
-                    }
-                    _ => p,
-                };
-                taken.insert(dk.clone());
-                let planned_dests: Vec<PlannedDest> = dests
-                    .iter()
-                    .map(|ep| PlannedDest {
-                        endpoint: ep.clone(),
-                        dest_key: dk.clone(),
-                        hash_pending: res.hash_pending,
-                    })
-                    .collect();
+
+                let dup_hit = e.blake3.and_then(|h| seen_hashes.get(&h).cloned());
+                let (planned_dests, dedup_from) =
+                    if let Some((canon_uri, canon_key, canon_dests)) = dup_hit {
+                        (canon_dests, Some((canon_uri, canon_key)))
+                    } else {
+                        let p = res.path;
+                        let dk = match (taken.contains(&p), tx.config().collision) {
+                            (true, CollisionPolicy::AutoSuffix) => {
+                                mudroom_core::next_suffix(&p, |c| taken.contains(c))?
+                            }
+                            (true, CollisionPolicy::Fail) => {
+                                return Err(TransferError::Collision(p.into()));
+                            }
+                            _ => p,
+                        };
+                        taken.insert(dk.clone());
+                        let pd: Vec<PlannedDest> = dests
+                            .iter()
+                            .map(|ep| PlannedDest {
+                                endpoint: ep.clone(),
+                                dest_key: dk.clone(),
+                                hash_pending: res.hash_pending,
+                            })
+                            .collect();
+                        if let Some(h) = e.blake3 {
+                            seen_hashes.insert(h, (src_uri.clone(), e.key.clone(), pd.clone()));
+                        }
+                        (pd, None)
+                    };
 
                 if resume
                     && !dests.is_empty()
@@ -491,16 +503,6 @@ impl TransportEngine {
                         continue;
                     }
                 }
-                let dedup_from = if let Some(h) = e.blake3 {
-                    if let Some(prev) = seen_hashes.get(&h) {
-                        Some(prev.clone())
-                    } else {
-                        seen_hashes.insert(h, (src_uri.clone(), e.key.clone()));
-                        None
-                    }
-                } else {
-                    None
-                };
                 if dedup_from.is_none() {
                     total_known_bytes = total_known_bytes.saturating_add(e.size_bytes.unwrap_or(0));
                 }

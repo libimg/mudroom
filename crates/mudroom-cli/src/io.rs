@@ -1939,7 +1939,7 @@ mod tests {
             io: IoArgs,
         }
 
-        // Cross-origin --source-bearer-token-env must fail.
+        // Cross-origin --source-bearer-token-env must fail with the origin-isolation guard.
         let cli_http = TestIoCli::try_parse_from([
             "io",
             "plan",
@@ -1953,9 +1953,13 @@ mod tests {
             "TOK_A",
         ])
         .unwrap();
-        assert!(cmd_io(cli_http.io, false).is_err());
+        let err_http = cmd_io(cli_http.io, false).unwrap_err().to_string();
+        assert!(
+            err_http.contains("refusing --source-bearer-token-env"),
+            "unexpected err: {err_http}"
+        );
 
-        // Cross-origin --source-sftp-password-env must fail.
+        // Cross-origin --source-sftp-password-env must fail with the origin-isolation guard.
         let cli_sftp = TestIoCli::try_parse_from([
             "io",
             "plan",
@@ -1969,7 +1973,46 @@ mod tests {
             "PW_A",
         ])
         .unwrap();
-        assert!(cmd_io(cli_sftp.io, false).is_err());
+        let err_sftp = cmd_io(cli_sftp.io, false).unwrap_err().to_string();
+        assert!(
+            err_sftp.contains("refusing --source-sftp-password-env"),
+            "unexpected err: {err_sftp}"
+        );
+
+        // Cross-origin --source-smb-password-env must fail with the origin-isolation guard.
+        let cli_smb = TestIoCli::try_parse_from([
+            "io",
+            "plan",
+            "--from",
+            "smb://nas1.local/share",
+            "--from",
+            "smb://nas2.local/share",
+            "--to",
+            "/tmp/out",
+            "--source-smb-password-env",
+            "PW_SMB",
+        ])
+        .unwrap();
+        let err_smb = cmd_io(cli_smb.io, false).unwrap_err().to_string();
+        assert!(
+            err_smb.contains("refusing --source-smb-password-env"),
+            "unexpected err: {err_smb}"
+        );
+
+        // `check_cross_origin_endpoints` rejects config-level SFTP password env across origins.
+        let mut sftp_cfg = MudroomConfig::default();
+        sftp_cfg.nas.sftp.password_env = Some("SFTP_PW".to_owned());
+        let err_cfg = check_cross_origin_endpoints(
+            &sftp_cfg,
+            &[EndpointUri::parse("sftp://nas1.local/a").unwrap()],
+            &[EndpointUri::parse("sftp://nas2.local/b").unwrap()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_cfg.contains("refusing --sftp-password-env"),
+            "unexpected err: {err_cfg}"
+        );
 
         // `locations add` preserves existing indexed counts & last_online_ms.
         let dir = TempDir::new().unwrap();
