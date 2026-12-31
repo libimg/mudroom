@@ -2422,6 +2422,10 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
     other_store.append_events(&other_evs).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_mud"))
+        .env(
+            "OTHER_LIB_REPO_AUTH_ENV",
+            "OTHER_LIB_CUSTOM_REPO_SECRET_987",
+        )
         .args([
             "ui",
             "--web",
@@ -3093,4 +3097,163 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
     assert_eq!(good_put["saved"], true);
     let updated_route = read_json_val(agent.get(&format!("{base_url}/api/config")).call().unwrap());
     assert_eq!(updated_route["max_iops_input"], "456");
+
+    // 9. R2 regressions: non-ASCII/case/normalization-safe URI secret checks, .lrlibrary dir import,
+    // and repo/sync redaction + locking on non-active library path.
+    let non_ascii_dir = tmp.path().join("café-photos");
+    fs::create_dir_all(&non_ascii_dir).unwrap();
+    let reg_non_ascii = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/register"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "name": "Cafe",
+                    "uri": format!("file://{}", non_ascii_dir.display()),
+                    "scan": false,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert!(reg_non_ascii["location"]["id"].is_string());
+
+    for valid_uri in [
+        "https://NAS.local/photos",
+        "https://example.com",
+        "file://localhost/tmp/photos",
+        "s3://bucket/prefix",
+    ] {
+        let mut cfg_ok = settings_get["config"].clone();
+        cfg_ok["library"]["repo_remotes"] = serde_json::json!([{
+            "name": "norm-ok",
+            "catalog_id": "c1",
+            "kind": "postgres_hub",
+            "redacted_uri": valid_uri,
+            "auth_env": "MUDROOM_PG_PW",
+            "role": "read_write_mirror",
+            "auto_sync": false,
+            "priority": 100
+        }]);
+        let mut ok_put = agent
+            .put(&format!("{base_url}/api/settings"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "config": cfg_ok,
+                    "config_path": cfg_path.display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let st = ok_put.status().as_u16();
+        let body_txt = ok_put.body_mut().read_to_string().unwrap();
+        assert_eq!(st, 200, "valid URI rejected: {valid_uri}: {body_txt}");
+    }
+
+    for secret_uri in [
+        "https://example.com/path?sig=abc",
+        "https://example.com/path?sig=abc[REDACTED]",
+        " postgres://u:pw@db/mud ",
+    ] {
+        let mut cfg_bad = settings_get["config"].clone();
+        cfg_bad["library"]["repo_remotes"] = serde_json::json!([{
+            "name": "secret-bad",
+            "catalog_id": "c1",
+            "kind": "postgres_hub",
+            "redacted_uri": secret_uri,
+            "auth_env": "MUDROOM_PG_PW",
+            "role": "read_write_mirror",
+            "auto_sync": false,
+            "priority": 100
+        }]);
+        let bad_put = agent
+            .put(&format!("{base_url}/api/settings"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "config": cfg_bad,
+                    "config_path": cfg_path.display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_put.status().as_u16(),
+            400,
+            "secret URI allowed: {secret_uri}"
+        );
+    }
+
+    // .lrlibrary directory without explicit format must route to catalog import (not folder_scan)
+    let lrlibrary_dir = tmp.path().join("Sample.lrlibrary");
+    fs::create_dir_all(&lrlibrary_dir).unwrap();
+    fs::write(lrlibrary_dir.join("cat.txt"), "not-a-valid-lrlibrary").unwrap();
+    let lr_resp = agent
+        .post(&format!("{base_url}/api/library/import"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "source_path": lrlibrary_dir.display().to_string(),
+                "dry_run": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    // Should attempt LrCloud import rather than returning 200 folder_scan!
+    let lr_status = lr_resp.status().as_u16();
+    let lr_body = lr_resp.into_body().read_to_string().unwrap();
+    assert!(
+        lr_status == 400 || !lr_body.contains("\"folder_scan\""),
+        "expected .lrlibrary bundle to route through catalog import, got {lr_status}: {lr_body}"
+    );
+
+    // repo/sync on a non-active library path redacts that library's custom auth_env secret
+    let custom_repo_secret = "OTHER_LIB_CUSTOM_REPO_SECRET_987";
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/io/repo/remotes"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "path": lib_other.display().to_string(),
+                    "name": "other-origin",
+                    "kind": "postgres_hub",
+                    "uri": "postgres://user@db.example/mud",
+                    "auth_env": "OTHER_LIB_REPO_AUTH_ENV",
+                    "role": "read_write_mirror",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    // Test sync against non-active lib_other when the mirror fails mentioning custom auth_env
+    let mut sync_other_resp = agent
+        .post(&format!("{base_url}/api/io/repo/sync"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "path": lib_other.display().to_string(),
+                "remote_name": format!("missing-{custom_repo_secret}"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(sync_other_resp.status().as_u16(), 400);
+    let sync_other_err = sync_other_resp.body_mut().read_to_string().unwrap();
+    assert!(
+        !sync_other_err.contains(custom_repo_secret),
+        "leaked custom auth_env secret: {sync_other_err}"
+    );
+    assert!(sync_other_err.contains("[REDACTED]"));
+    let sync_other_status = read_json_val(
+        agent
+            .get(&format!(
+                "{base_url}/api/io/repo/status?path={}",
+                lib_other.display()
+            ))
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(sync_other_status["remotes"].as_array().unwrap().len(), 1);
 }

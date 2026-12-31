@@ -24,7 +24,6 @@ const TEMPLATE_PRESETS: &[(&str, &str)] = &[
 ];
 
 const DEST_QUICK_CHIPS: &[(&str, &str)] = &[
-    ("Local", "file:///photos/raw"),
     ("SMB NAS", "smb://nas.local/photos"),
     ("SFTP NAS", "sftp://backup@nas.local/raw"),
     ("S3 / R2", "s3://mudroom-archive/2026"),
@@ -440,8 +439,7 @@ impl MudroomApp {
                     .add_sized([130.0, min_h], egui::Button::new("+ Add Destination"))
                     .clicked()
                 {
-                    self.state
-                        .add_destination("file:///photos/backup".to_owned());
+                    self.state.add_destination(String::new());
                     self.active_dest_idx = self.state.route.dest_inputs.len().saturating_sub(1);
                     self.state.refresh_doctor(&*self.backend);
                 }

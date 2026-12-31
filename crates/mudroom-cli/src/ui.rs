@@ -560,15 +560,75 @@ pub(crate) fn record_active_catalog_ctx(
 }
 
 pub(crate) fn validate_no_inline_uri_secrets(raw: &str) -> std::result::Result<(), String> {
-    if mudroom_core::uri_has_inline_password(raw)
-        || mudroom_ui_core::local_backend::scrub_uri_query_secrets(raw) != raw
-    {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let inline_pw = mudroom_core::uri_has_inline_password(trimmed)
+        && !url::Url::parse(trimmed).ok().is_some_and(|u| {
+            u.password() == Some("[REDACTED]") || u.password() == Some("%5BREDACTED%5D")
+        });
+    if inline_pw || query_part_has_non_redacted_secret(trimmed) {
         return Err(
             "URI must not contain inline passwords or secret query parameters; use *_env bindings instead"
                 .to_owned(),
         );
     }
     Ok(())
+}
+
+fn query_part_has_non_redacted_secret(trimmed: &str) -> bool {
+    let query_part = trimmed
+        .split('#')
+        .next()
+        .and_then(|before_frag| before_frag.split_once('?').map(|(_, q)| q));
+    let keys = [
+        "password",
+        "pass",
+        "sig",
+        "signature",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "access_token",
+        "token",
+        "sas",
+        "secret",
+        "client_secret",
+    ];
+    if let Some(q) = query_part
+        && q.split(['&', ';']).any(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k_low = k.trim().to_ascii_lowercase();
+            keys.iter().any(|s| *s == k_low)
+                && !v.eq_ignore_ascii_case("[REDACTED]")
+                && !v.eq_ignore_ascii_case("%5BREDACTED%5D")
+        })
+    {
+        return true;
+    }
+    let scrubbed = mudroom_ui_core::local_backend::scrub_uri_query_secrets(trimmed);
+    if trimmed.contains("[REDACTED]") || trimmed.contains("%5BREDACTED%5D") {
+        let candidate = trimmed
+            .replace(":[REDACTED]@", "@")
+            .replace(":%5BREDACTED%5D@", "@")
+            .replace("=[REDACTED]", "=")
+            .replace("=%5BREDACTED%5D", "=");
+        let candidate_norm = url::Url::parse(&candidate)
+            .ok()
+            .filter(|u| !candidate.chars().any(char::is_whitespace) && !u.cannot_be_a_base())
+            .map(|u| u.to_string())
+            .unwrap_or(candidate);
+        let rescrubbed = mudroom_ui_core::local_backend::scrub_uri_query_secrets(&candidate_norm);
+        return rescrubbed != candidate_norm;
+    }
+    if let Ok(u) = url::Url::parse(trimmed)
+        && !trimmed.chars().any(char::is_whitespace)
+        && !u.cannot_be_a_base()
+    {
+        return scrubbed != u.to_string();
+    }
+    scrubbed != trimmed
 }
 
 pub(crate) fn decode_url_segment(raw: &str) -> String {

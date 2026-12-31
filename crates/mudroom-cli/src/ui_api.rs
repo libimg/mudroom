@@ -1274,11 +1274,26 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
             match open_active_library(state, body.path.as_deref()) {
                 Ok((target, lib)) => {
                     let src_path = Path::new(src_raw);
-                    if body.format.is_none() && src_path.is_dir() {
+                    let is_plain_folder = body.format.is_none()
+                        && src_path.is_dir()
+                        && matches!(
+                            CatalogFormat::infer_from_path(src_path),
+                            Ok(CatalogFormat::Xmp) | Err(_)
+                        );
+                    if is_plain_folder {
                         let canon_dir =
                             fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
-                        let uri_str = format!("file://{}", canon_dir.display());
-                        match EndpointUri::parse(&uri_str) {
+                        let uri_res = url::Url::from_file_path(&canon_dir)
+                            .map_err(|()| {
+                                format!(
+                                    "cannot convert directory to file URI: {}",
+                                    canon_dir.display()
+                                )
+                            })
+                            .and_then(|u| {
+                                EndpointUri::parse(u.as_str()).map_err(|e| e.to_string())
+                            });
+                        match uri_res {
                             Ok(uri) => {
                                 let cfg = active_config(state);
                                 if body.dry_run {
@@ -1956,21 +1971,27 @@ fn handle_link_suggestions_list(req: Request, state: &Arc<ServerState>, raw_url:
                 let mut suggestions = cat_state.link_suggestions();
                 for s in &mut suggestions {
                     s.rationale = scrub_catalog_str(&redactor, &s.rationale);
-                    let scrubbed_ep =
-                        scrub_catalog_str(&redactor, s.incoming_location.endpoint_uri.as_str());
-                    if scrubbed_ep != s.incoming_location.endpoint_uri.as_str()
-                        && let Ok(parsed) = EndpointUri::parse(&scrubbed_ep)
-                    {
-                        s.incoming_location.endpoint_uri = parsed;
+                }
+                let mut val = serde_json::json!({
+                    "catalog_id": cat_state.catalog_id,
+                    "suggestions": suggestions,
+                });
+                if let Some(arr) = val.get_mut("suggestions").and_then(|v| v.as_array_mut()) {
+                    for item in arr {
+                        if let Some(loc) = item
+                            .get_mut("incoming_location")
+                            .and_then(|v| v.as_object_mut())
+                            && let Some(ep) = loc.get("endpoint_uri").and_then(|v| v.as_str())
+                        {
+                            let clean_ep = scrub_catalog_str(&redactor, ep);
+                            loc.insert(
+                                "endpoint_uri".to_owned(),
+                                serde_json::Value::String(clean_ep),
+                            );
+                        }
                     }
                 }
-                json_response(
-                    200,
-                    &serde_json::json!({
-                        "catalog_id": cat_state.catalog_id,
-                        "suggestions": suggestions,
-                    }),
-                )
+                json_response(200, &val)
             }
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
@@ -2096,112 +2117,126 @@ const fn default_poll_ms() -> u64 {
 fn handle_watchers_upsert(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<WatcherUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => match open_active_library(state, body.path.as_deref()) {
-            Ok((target, lib)) => {
-                let wid = match body.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(raw) => match WatcherId::parse(raw) {
-                        Ok(w) => w,
-                        Err(e) => {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match open_active_library(state, body.path.as_deref()) {
+                Ok((target, lib)) => {
+                    let wid = match body.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => match WatcherId::parse(raw) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                let _ = req.respond(error_json(
+                                    400,
+                                    scrub_catalog_str(&redactor, &e.to_string()),
+                                ));
+                                return;
+                            }
+                        },
+                        None => {
+                            let slug: String = body
+                                .name
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() {
+                                        c.to_ascii_lowercase()
+                                    } else {
+                                        '-'
+                                    }
+                                })
+                                .collect();
+                            let h = mudroom_io::hash_bytes(
+                                format!("{}:{}", body.name, now_utc_ms()).as_bytes(),
+                            );
+                            let id_str = format!(
+                                "w-{}-{}",
+                                slug.trim_matches('-').chars().take(16).collect::<String>(),
+                                h.short_hex_8()
+                            );
+                            match WatcherId::parse(&id_str) {
+                                Ok(w) => w,
+                                Err(e) => {
+                                    let _ = req.respond(error_json(
+                                        400,
+                                        scrub_catalog_str(&redactor, &e.to_string()),
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    let mut transform = PathTransformConfig::default();
+                    if let Some(tpl) = body
+                        .template
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        transform.template = tpl.to_owned();
+                    }
+                    let filter_mode = match body
+                        .filter_mode
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                    {
+                        None | Some("") | Some("queue_human_filter") | Some("cull_before_copy") => {
+                            IngestFilterMode::QueueHumanFilter
+                        }
+                        Some("immediate") => IngestFilterMode::Immediate,
+                        Some(other) => {
                             let _ = req.respond(error_json(
                                 400,
-                                scrub_catalog_str(&redactor, &e.to_string()),
+                                scrub_catalog_str(
+                                    &redactor,
+                                    &format!("invalid filter_mode '{other}'"),
+                                ),
                             ));
                             return;
                         }
-                    },
-                    None => {
-                        let slug: String = body
-                            .name
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() {
-                                    c.to_ascii_lowercase()
-                                } else {
-                                    '-'
-                                }
-                            })
-                            .collect();
-                        let h = mudroom_io::hash_bytes(
-                            format!("{}:{}", body.name, now_utc_ms()).as_bytes(),
-                        );
-                        let id_str = format!(
-                            "w-{}-{}",
-                            slug.trim_matches('-').chars().take(16).collect::<String>(),
-                            h.short_hex_8()
-                        );
-                        match WatcherId::parse(&id_str) {
-                            Ok(w) => w,
-                            Err(e) => {
-                                let _ = req.respond(error_json(400, e.to_string()));
-                                return;
-                            }
+                    };
+                    let spec = WatcherSpec {
+                        id: wid,
+                        name: body.name,
+                        enabled: body.enabled,
+                        sources: body.sources,
+                        trigger_mode: body.trigger_mode,
+                        filter_mode,
+                        quiescence_ms: body.quiescence_ms,
+                        poll_interval_ms: body.poll_interval_ms,
+                        emit_initial: body.emit_initial,
+                        mode: body.mode,
+                        dest_location_ids: body.dest_location_ids,
+                        path_transform: transform,
+                        stamp_ingest_tags: body.stamp_ingest_tags,
+                        resource_preset: body.resource_preset,
+                    };
+                    match lib.upsert_watcher_spec(&spec) {
+                        Ok(()) => {
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::IoStateUpdated {
+                                    scope: format!("watcher:{}", spec.id),
+                                },
+                                &redactor,
+                            );
+                            json_response(
+                                200,
+                                &serde_json::json!({
+                                    "library_path": target.display().to_string(),
+                                    "watcher": spec,
+                                }),
+                            )
                         }
+                        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                     }
-                };
-                let mut transform = PathTransformConfig::default();
-                if let Some(tpl) = body
-                    .template
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    transform.template = tpl.to_owned();
                 }
-                let filter_mode = match body
-                    .filter_mode
-                    .as_deref()
-                    .map(str::trim)
-                    .map(str::to_ascii_lowercase)
-                    .as_deref()
-                {
-                    None | Some("") | Some("queue_human_filter") | Some("cull_before_copy") => {
-                        IngestFilterMode::QueueHumanFilter
-                    }
-                    Some("immediate") => IngestFilterMode::Immediate,
-                    Some(other) => {
-                        let _ =
-                            req.respond(error_json(400, format!("invalid filter_mode '{other}'")));
-                        return;
-                    }
-                };
-                let spec = WatcherSpec {
-                    id: wid,
-                    name: body.name,
-                    enabled: body.enabled,
-                    sources: body.sources,
-                    trigger_mode: body.trigger_mode,
-                    filter_mode,
-                    quiescence_ms: body.quiescence_ms,
-                    poll_interval_ms: body.poll_interval_ms,
-                    emit_initial: body.emit_initial,
-                    mode: body.mode,
-                    dest_location_ids: body.dest_location_ids,
-                    path_transform: transform,
-                    stamp_ingest_tags: body.stamp_ingest_tags,
-                    resource_preset: body.resource_preset,
-                };
-                match lib.upsert_watcher_spec(&spec) {
-                    Ok(()) => {
-                        broadcast_sse_event(
-                            state,
-                            BackendEvent::IoStateUpdated {
-                                scope: format!("watcher:{}", spec.id),
-                            },
-                            &redactor,
-                        );
-                        json_response(
-                            200,
-                            &serde_json::json!({
-                                "library_path": target.display().to_string(),
-                                "watcher": spec,
-                            }),
-                        )
-                    }
-                    Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-                }
+                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
             }
-            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-        },
+        }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     };
     let _ = req.respond(resp);
@@ -3129,64 +3164,77 @@ fn default_sync_dir() -> String {
 }
 
 fn handle_repo_sync(mut req: Request, state: &Arc<ServerState>) {
-    let redactor = build_catalog_redactor(state, None, None);
+    let base_redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<RepoSyncBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => match open_active_library(state, body.path.as_deref()) {
-            Ok((target, lib)) => {
-                let dir = match body.direction.trim().to_ascii_lowercase().as_str() {
-                    "push" => MirrorDirection::Push,
-                    "pull" => MirrorDirection::Pull,
-                    "sync" | "" => MirrorDirection::Sync,
-                    other => {
-                        let _ =
-                            req.respond(error_json(400, format!("invalid direction '{other}'")));
-                        return;
-                    }
-                };
-                let cfg = active_config(state);
-                let remote_target = if body.all {
-                    None
-                } else {
-                    body.remote_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                };
-                match lib.mirror(remote_target, dir, &cfg) {
-                    Ok(mut reports) => {
-                        for r in &mut reports {
-                            r.redacted_uri = scrub_catalog_str(&redactor, &r.redacted_uri);
-                        }
-                        refresh_catalog_from_library(state, &target, &lib);
-                        broadcast_sse_event(
-                            state,
-                            BackendEvent::IoStateUpdated {
-                                scope: "repo".to_owned(),
-                            },
-                            &redactor,
-                        );
-                        if let Ok(cid) = lib.catalog_id() {
-                            let pulled: usize = reports.iter().map(|r| r.pulled_events).sum();
-                            if pulled > 0 {
-                                broadcast_sse_event(
-                                    state,
-                                    BackendEvent::CatalogMutated {
-                                        catalog_id: cid,
-                                        batch_id: None,
-                                        events_emitted: pulled,
-                                    },
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut redactor = build_catalog_redactor(state, None, body.path.as_deref());
+            match open_active_library(state, body.path.as_deref()) {
+                Ok((target, lib)) => {
+                    redactor = build_catalog_redactor(state, None, target.to_str());
+                    let dir = match body.direction.trim().to_ascii_lowercase().as_str() {
+                        "push" => MirrorDirection::Push,
+                        "pull" => MirrorDirection::Pull,
+                        "sync" | "" => MirrorDirection::Sync,
+                        other => {
+                            let _ = req.respond(error_json(
+                                400,
+                                scrub_catalog_str(
                                     &redactor,
-                                );
-                            }
+                                    &format!("invalid direction '{other}'"),
+                                ),
+                            ));
+                            return;
                         }
-                        json_response(200, &serde_json::json!({ "reports": reports }))
+                    };
+                    let cfg = active_config(state);
+                    let remote_target = if body.all {
+                        None
+                    } else {
+                        body.remote_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    };
+                    match lib.mirror(remote_target, dir, &cfg) {
+                        Ok(mut reports) => {
+                            for r in &mut reports {
+                                r.redacted_uri = scrub_catalog_str(&redactor, &r.redacted_uri);
+                            }
+                            refresh_catalog_from_library(state, &target, &lib);
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::IoStateUpdated {
+                                    scope: "repo".to_owned(),
+                                },
+                                &redactor,
+                            );
+                            if let Ok(cid) = lib.catalog_id() {
+                                let pulled: usize = reports.iter().map(|r| r.pulled_events).sum();
+                                if pulled > 0 {
+                                    broadcast_sse_event(
+                                        state,
+                                        BackendEvent::CatalogMutated {
+                                            catalog_id: cid,
+                                            batch_id: None,
+                                            events_emitted: pulled,
+                                        },
+                                        &redactor,
+                                    );
+                                }
+                            }
+                            json_response(200, &serde_json::json!({ "reports": reports }))
+                        }
+                        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                     }
-                    Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                 }
+                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
             }
-            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-        },
-        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
     };
     let _ = req.respond(resp);
 }
@@ -3215,9 +3263,11 @@ const fn default_remote_priority() -> u16 {
 }
 
 fn handle_repo_remote_upsert(mut req: Request, state: &Arc<ServerState>) {
-    let redactor = build_catalog_redactor(state, None, None);
+    let base_redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<RepoRemoteUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
+            let mut redactor =
+                build_catalog_redactor(state, body.auth_env.as_deref(), body.path.as_deref());
             if let Err(msg) = validate_no_inline_uri_secrets(body.uri.trim()) {
                 let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
                 return;
@@ -3227,7 +3277,9 @@ fn handle_repo_remote_upsert(mut req: Request, state: &Arc<ServerState>) {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             match open_active_library(state, body.path.as_deref()) {
-                Ok((_, lib)) => {
+                Ok((target, lib)) => {
+                    redactor =
+                        build_catalog_redactor(state, body.auth_env.as_deref(), target.to_str());
                     let cid = match body.catalog_id {
                         Some(c) if !c.trim().is_empty() => Ok(c.trim().to_owned()),
                         _ => lib.catalog_id().map_err(|e| e.to_string()),
@@ -3268,7 +3320,7 @@ fn handle_repo_remote_upsert(mut req: Request, state: &Arc<ServerState>) {
                 Err(e) => api_error_response(e, &redactor),
             }
         }
-        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
     };
     let _ = req.respond(resp);
 }
@@ -5199,7 +5251,7 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                     {
                         xmp = updated_xmp;
                     }
-                    let local_file = asset
+                    let (local_file, rel) = asset
                         .locations
                         .iter()
                         .find_map(|b| {
@@ -5209,6 +5261,7 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                                     .ok()
                                     .map(|base| PathBuf::from(base).join(b.rel_path.as_str()))
                                     .filter(|p| p.exists())
+                                    .map(|p| (p, b.rel_path.clone()))
                             } else {
                                 None
                             }
@@ -5218,12 +5271,6 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                                 "sync_xmp=true requires a readable local file location for this asset",
                             )
                         })?;
-                    let rel = asset
-                        .locations
-                        .iter()
-                        .find(|b| b.endpoint_uri.scheme() == mudroom_core::EndpointScheme::File)
-                        .map(|b| b.rel_path.clone())
-                        .ok_or_else(|| ApiErr::bad("no local file rel_path"))?;
                     let xmp_rel = sidecar_rel_path(&rel, SidecarNaming::FileWithExt)
                         .map_err(ApiErr::from_catalog)?;
                     let xmp_path = local_file.parent().unwrap_or_else(|| Path::new(".")).join(
