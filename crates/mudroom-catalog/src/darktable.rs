@@ -20,7 +20,8 @@ use crate::{
         find_foreign_child_xml, hash_file_blake3, make_event, mark_asset_surrogate,
         non_empty_parent, normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id,
         open_sqlite_readonly, probe_xmp_paired_media, remove_foreign_children, sanitize_rel_path,
-        sqlite_table_columns, sqlite_table_exists, upsert_foreign_attr, write_sqlite_copy_verified,
+        sqlite_table_columns, sqlite_table_exists, unix_secs_to_iso8601, upsert_foreign_attr,
+        write_sqlite_copy_verified,
     },
     crdt::{CatalogOp, CatalogState, HlcClock},
     error::{CatalogError, Result, read_limited_string, write_atomic},
@@ -1365,49 +1366,72 @@ fn load_dt_images(conn: &Connection) -> Result<Vec<DtImageRow>> {
     let cols = sqlite_table_columns(conn, "images");
     let has_rating = cols.contains("rating");
     let has_version_name = cols.contains("version_name");
-    let sel_rating = if has_rating { "rating" } else { "NULL" };
-    let sel_vname = if has_version_name {
-        "version_name"
+    let has_makers = cols.contains("maker_id") && sqlite_table_exists(conn, "makers");
+    let has_models = cols.contains("model_id") && sqlite_table_exists(conn, "models");
+    let lens_table = if cols.contains("lens_id") && sqlite_table_exists(conn, "lens") {
+        Some("lens")
+    } else if cols.contains("lens_id") && sqlite_table_exists(conn, "lenses") {
+        Some("lenses")
     } else {
-        "NULL"
-    };
-    let sel_dt = if cols.contains("datetime_taken") {
-        "datetime_taken"
-    } else {
-        "NULL"
+        None
     };
     let sel_maker = if cols.contains("maker") {
-        "maker"
+        "i.maker"
+    } else if has_makers {
+        "mk.name"
     } else {
         "NULL"
     };
     let sel_model = if cols.contains("model") {
-        "model"
+        "i.model"
+    } else if has_models {
+        "md.name"
     } else {
         "NULL"
     };
     let sel_lens = if cols.contains("lens") {
-        "lens"
+        "i.lens"
+    } else if lens_table.is_some() {
+        "ln.name"
     } else {
         "NULL"
     };
+    let join_makers = if !cols.contains("maker") && has_makers {
+        "LEFT JOIN makers mk ON mk.id = i.maker_id"
+    } else {
+        ""
+    };
+    let join_models = if !cols.contains("model") && has_models {
+        "LEFT JOIN models md ON md.id = i.model_id"
+    } else {
+        ""
+    };
+    let join_lenses = match lens_table {
+        Some(tbl) if !cols.contains("lens") => format!("LEFT JOIN {tbl} ln ON ln.id = i.lens_id"),
+        _ => String::new(),
+    };
     let sel_ori = if cols.contains("orientation") {
-        "orientation"
+        "i.orientation"
     } else {
         "NULL"
     };
     let sel_lon = if cols.contains("longitude") {
-        "longitude"
+        "i.longitude"
     } else {
         "NULL"
     };
     let sel_lat = if cols.contains("latitude") {
-        "latitude"
+        "i.latitude"
     } else {
         "NULL"
     };
     let sql = format!(
-        "SELECT id, film_id, filename, version, flags, {sel_rating}, {sel_dt}, {sel_maker}, {sel_model}, {sel_lens}, {sel_ori}, {sel_lon}, {sel_lat}, {sel_vname} FROM images ORDER BY id ASC"
+        "SELECT i.id, i.film_id, i.filename, i.version, i.flags, {}, {}, {sel_maker}, {sel_model}, {sel_lens}, {sel_ori}, {sel_lon}, {sel_lat}, {}
+         FROM images i {join_makers} {join_models} {join_lenses}
+         ORDER BY i.id ASC",
+        if has_rating { "i.rating" } else { "NULL" },
+        if cols.contains("datetime_taken") { "i.datetime_taken" } else { "NULL" },
+        if has_version_name { "i.version_name" } else { "NULL" },
     );
     let mut stmt = conn
         .prepare(&sql)
@@ -1424,7 +1448,24 @@ fn load_dt_images(conn: &Connection) -> Result<Vec<DtImageRow>> {
                 datetime_taken: match row.get_ref(6)? {
                     rusqlite::types::ValueRef::Null => None,
                     rusqlite::types::ValueRef::Text(b) => String::from_utf8(b.to_vec()).ok(),
-                    rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
+                    rusqlite::types::ValueRef::Integer(i) => {
+                        // Upstream darktable (`src/common/datetime.c`, `DT_DATETIME_ORIGIN = 0001-01-01 00:00:00.000`)
+                        // stores `datetime_taken` as microseconds (`GTimeSpan`) since `0001-01-01T00:00:00Z` (`0` = unset).
+                        const DT_DATETIME_UNIX_OFFSET_SECS: i64 = 62_135_596_800;
+                        if i <= 0 {
+                            None
+                        } else if i >= 10_000_000_000_000_000 {
+                            Some(unix_secs_to_iso8601(
+                                i.div_euclid(1_000_000) - DT_DATETIME_UNIX_OFFSET_SECS,
+                            ))
+                        } else if i > 100_000_000_000 {
+                            Some(unix_secs_to_iso8601(i / 1_000_000))
+                        } else if i > 100_000_000 {
+                            Some(unix_secs_to_iso8601(i))
+                        } else {
+                            Some(i.to_string())
+                        }
+                    }
                     rusqlite::types::ValueRef::Real(f) => Some(f.to_string()),
                     rusqlite::types::ValueRef::Blob(_) => None,
                 },

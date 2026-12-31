@@ -1606,18 +1606,29 @@ fn parse_mwg_regions(regions_el: Node<'_, '_>, sidecar: &mut XmpSidecar) -> Resu
         let Some(a_el) = area_el else {
             continue;
         };
-        let cx: f32 = mwg_attr_or_child(a_el, NS_STAREA, "x")
+        let mut cx: f32 = mwg_attr_or_child(a_el, NS_STAREA, "x")
             .and_then(|s| s.trim().parse().ok())
             .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:x".into()))?;
-        let cy: f32 = mwg_attr_or_child(a_el, NS_STAREA, "y")
+        let mut cy: f32 = mwg_attr_or_child(a_el, NS_STAREA, "y")
             .and_then(|s| s.trim().parse().ok())
             .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:y".into()))?;
-        let rw: f32 = mwg_attr_or_child(a_el, NS_STAREA, "w")
+        let mut rw: f32 = mwg_attr_or_child(a_el, NS_STAREA, "w")
             .and_then(|s| s.trim().parse().ok())
             .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:w".into()))?;
-        let rh: f32 = mwg_attr_or_child(a_el, NS_STAREA, "h")
+        let mut rh: f32 = mwg_attr_or_child(a_el, NS_STAREA, "h")
             .and_then(|s| s.trim().parse().ok())
             .ok_or_else(|| CatalogError::InvalidXmp("mwg-rs:Area missing stArea:h".into()))?;
+        if let Some(unit) = mwg_attr_or_child(a_el, NS_STAREA, "unit")
+            && unit.trim().eq_ignore_ascii_case("pixel")
+            && let Some((dim_w, dim_h)) = sidecar.mwg_dimensions
+            && dim_w > 0
+            && dim_h > 0
+        {
+            cx /= dim_w as f32;
+            rw /= dim_w as f32;
+            cy /= dim_h as f32;
+            rh /= dim_h as f32;
+        }
         let rect = RegionRect::from_mwg_area(cx, cy, rw, rh)?;
 
         let rtype_raw =

@@ -1598,3 +1598,159 @@ fn regression_r1_xml_safety_db_copy_clear_edits_and_apple_edge_cases() {
             .is_some()
     );
 }
+
+#[test]
+fn adapter_schema_parity_apple_faces_c1_coredata_and_darktable_joins() {
+    use mudroom_catalog::CaptureOneAdapter;
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Apple Photos: ZEXTENDEDATTRIBUTES + -180.0 GPS fallback + ZTRASHEDSTATE=1 exclusion + ZDETECTEDFACE + ZPERSON (named vs unnamed cluster)
+    let ap_pkg = tmp.path().join("Parity.photoslibrary");
+    fs::create_dir_all(ap_pkg.join("database")).unwrap();
+    fs::create_dir_all(ap_pkg.join("originals/0")).unwrap();
+    fs::write(ap_pkg.join("originals/0/IMG_10.JPG"), b"AP_KEEP").unwrap();
+    fs::write(ap_pkg.join("originals/0/IMG_99.JPG"), b"AP_TRASH").unwrap();
+    {
+        let conn = Connection::open(ap_pkg.join("database/Photos.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZUUID TEXT, ZFILENAME TEXT, ZDIRECTORY TEXT, ZFAVORITE INTEGER, ZHIDDEN INTEGER, ZTRASHEDSTATE INTEGER, ZDATECREATED REAL, ZLATITUDE REAL, ZLONGITUDE REAL);
+             CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY, ZASSET INTEGER, ZORIGINALFILENAME TEXT, ZTITLE TEXT);
+             CREATE TABLE ZEXTENDEDATTRIBUTES (Z_PK INTEGER PRIMARY KEY, ZASSET INTEGER, ZCAMERAMAKE TEXT, ZCAMERAMODEL TEXT, ZLENSMODEL TEXT, ZLATITUDE REAL, ZLONGITUDE REAL);
+             CREATE TABLE ZPERSON (Z_PK INTEGER PRIMARY KEY, ZDISPLAYNAME TEXT, ZFULLNAME TEXT, ZPERSONUUID TEXT);
+             CREATE TABLE ZDETECTEDFACE (Z_PK INTEGER PRIMARY KEY, ZASSETFORFACE INTEGER, ZPERSONFORFACE INTEGER, ZCENTERX REAL, ZCENTERY REAL, ZSIZE REAL, ZSOURCEWIDTH REAL, ZSOURCEHEIGHT REAL);
+             INSERT INTO ZASSET VALUES (1, 'ap-keep', 'IMG_10.JPG', '0', 1, 0, 0, 788918400.0, -180.0, -180.0);
+             INSERT INTO ZASSET VALUES (2, 'ap-trash', 'IMG_99.JPG', '0', 0, 0, 1, 788918400.0, NULL, NULL);
+             INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES (1, 1, 'IMG_10.JPG', 'Bridge');
+             INSERT INTO ZEXTENDEDATTRIBUTES VALUES (1, 1, 'Apple', 'iPhone 16 Pro', 'Main Camera 24mm f/1.78', 37.77, -122.41);
+             INSERT INTO ZPERSON VALUES (10, 'Bob', 'Bob Example', 'person-uuid-bob');
+             INSERT INTO ZPERSON VALUES (11, '', '', 'person-uuid-unnamed');
+             INSERT INTO ZDETECTEDFACE VALUES (100, 1, 10, 0.5, 0.75, 0.2, 4000.0, 3000.0);
+             INSERT INTO ZDETECTEDFACE VALUES (101, 1, 11, 0.3, 0.25, 0.1, 4000.0, 3000.0);",
+        )
+        .unwrap();
+    }
+    let ap_out = ApplePhotosAdapter
+        .import(
+            &ImportSource::Path(ap_pkg),
+            &ImportOptions::new(actor("ap-par"), "ap-par"),
+        )
+        .unwrap();
+    assert_eq!(ap_out.state.active_assets().len(), 1);
+    let ap_a = &ap_out.state.active_assets()[0];
+    assert_eq!(ap_a.metadata.camera_make.as_deref(), Some("Apple"));
+    assert_eq!(ap_a.metadata.camera_model.as_deref(), Some("iPhone 16 Pro"));
+    assert_eq!(
+        ap_a.metadata.lens.as_deref(),
+        Some("Main Camera 24mm f/1.78")
+    );
+    let gps = ap_a
+        .metadata
+        .gps
+        .expect("expected -180.0 sentinel fallback to ZEXTENDEDATTRIBUTES");
+    assert!((gps.latitude - 37.77).abs() < 1e-4 && (gps.longitude + 122.41).abs() < 1e-4);
+    assert_eq!(ap_a.metadata.face_regions.len(), 2);
+    let named_face = ap_a
+        .metadata
+        .face_regions
+        .iter()
+        .find(|f| f.display_name.as_deref() == Some("Bob"))
+        .unwrap();
+    // Non-square 4000x3000: ZSIZE=0.2 normalized to min(4000,3000)=3000 -> h=0.2, w=0.15; Vision Y=0.75 flips to cy=0.25 -> top=0.15
+    assert!((named_face.rect.y - 0.15).abs() < 1e-4);
+    assert!((named_face.rect.w - 0.15).abs() < 1e-4);
+    let unnamed_cluster_face = ap_a
+        .metadata
+        .face_regions
+        .iter()
+        .find(|f| f.id.as_str() == "ap_face_101")
+        .unwrap();
+    assert!(matches!(
+        unnamed_cluster_face.subject,
+        mudroom_catalog::RegionSubject::Cluster(_)
+    ));
+
+    // 2. Capture One: CoreData float ZCAPTUREDATE + integer ZCOLLECTION.ZKIND
+    let c1_dir = tmp.path().join("c1_parity");
+    fs::create_dir_all(&c1_dir).unwrap();
+    let c1_db = c1_dir.join("Par.cocatalogdb");
+    fs::write(c1_dir.join("C1_01.RAF"), b"C1_RAF").unwrap();
+    {
+        let conn = Connection::open(&c1_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ZPATHLOCATION (Z_PK INTEGER PRIMARY KEY, ZMACROOT TEXT, ZWINROOT TEXT, ZRELATIVEPATH TEXT, ZVOLUMEPATH TEXT);
+             CREATE TABLE ZIMAGE (Z_PK INTEGER PRIMARY KEY, ZIMAGEFILENAME TEXT, ZIMAGELOCATION INTEGER, ZUID TEXT, ZCAPTUREDATE REAL);
+             CREATE TABLE ZVARIANT (Z_PK INTEGER PRIMARY KEY, ZIMAGE INTEGER, ZISPRIMARY INTEGER, ZRATING INTEGER, ZCOLORLABEL INTEGER);
+             CREATE TABLE ZCOLLECTION (Z_PK INTEGER PRIMARY KEY, ZNAME TEXT, ZPARENT INTEGER, ZKIND INTEGER, ZSORTORDER INTEGER);
+             INSERT INTO ZPATHLOCATION VALUES (1, '', '', '', '');
+             INSERT INTO ZIMAGE VALUES (1, 'C1_01.RAF', 1, 'c1-u1', 788918400.0);
+             INSERT INTO ZVARIANT VALUES (1, 1, 1, 4, 3);
+             INSERT INTO ZCOLLECTION VALUES (1, 'Projects', NULL, 1, 0);
+             INSERT INTO ZCOLLECTION VALUES (2, 'Favs', 1, 4, 1);",
+        )
+        .unwrap();
+    }
+    let c1_out = CaptureOneAdapter
+        .import(
+            &ImportSource::Path(c1_db),
+            &ImportOptions::new(actor("c1-par"), "c1-par"),
+        )
+        .unwrap();
+    assert_eq!(
+        c1_out.state.active_assets()[0]
+            .metadata
+            .capture_time
+            .as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    let cols = c1_out.state.active_collections();
+    assert!(
+        cols.iter()
+            .any(|c| c.name == "Projects" && c.role == CollectionRole::Project)
+    );
+    assert!(
+        cols.iter()
+            .any(|c| c.name == "Favs" && c.role == CollectionRole::Set)
+    );
+
+    // 3. darktable: normalized makers/models/lens (singular!) + 0001-01-01 GTimeSpan microseconds datetime_taken
+    let dt_dir = tmp.path().join("dt_parity");
+    fs::create_dir_all(&dt_dir).unwrap();
+    let dt_db = dt_dir.join("library.db");
+    fs::write(dt_dir.join("DT_01.ARW"), b"DT_ARW").unwrap();
+    {
+        let conn = Connection::open(&dt_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE film_rolls (id INTEGER PRIMARY KEY, folder TEXT);
+             CREATE TABLE makers (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE models (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE lens (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE images (id INTEGER PRIMARY KEY, film_id INTEGER, filename TEXT, version INTEGER, flags INTEGER, rating INTEGER, datetime_taken INTEGER, maker_id INTEGER, model_id INTEGER, lens_id INTEGER);
+             INSERT INTO film_rolls VALUES (1, ?1);
+             INSERT INTO makers VALUES (1, 'SONY');
+             INSERT INTO models VALUES (1, 'ILCE-7M4');
+             INSERT INTO lens VALUES (1, 'FE 35mm F1.4 GM');
+             INSERT INTO images VALUES (1, 1, 'DT_01.ARW', 0, 0, 5, 63902822400000000, 1, 1, 1);",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE film_rolls SET folder = ?1",
+            [dt_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
+    let dt_out = DarktableAdapter
+        .import(
+            &ImportSource::Path(dt_db),
+            &ImportOptions::new(actor("dt-par"), "dt-par"),
+        )
+        .unwrap();
+    let dt_a = &dt_out.state.active_assets()[0];
+    assert_eq!(dt_a.metadata.camera_make.as_deref(), Some("SONY"));
+    assert_eq!(dt_a.metadata.camera_model.as_deref(), Some("ILCE-7M4"));
+    assert_eq!(dt_a.metadata.lens.as_deref(), Some("FE 35mm F1.4 GM"));
+    assert_eq!(
+        dt_a.metadata.capture_time.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+}

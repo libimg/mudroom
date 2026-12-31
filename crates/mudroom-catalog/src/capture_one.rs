@@ -22,8 +22,8 @@ use crate::{
         VirtualCopyPolicy,
     },
     common::{
-        ImportedAssetInfo, apply_sidecar_to_state, asset_export_rel_path, dir_endpoint_uri,
-        export_assets_to_xmp_dir, file_uri_to_local_string, hash_file_blake3,
+        ImportedAssetInfo, apply_sidecar_to_state, asset_export_rel_path, coredata_to_iso8601,
+        dir_endpoint_uri, export_assets_to_xmp_dir, file_uri_to_local_string, hash_file_blake3,
         load_best_sidecar_for_asset, make_event, mark_asset_surrogate,
         normalize_color_label_for_policy, now_unix_ms, offline_surrogate_id, open_sqlite_readonly,
         probe_xmp_paired_media, sanitize_rel_path, sqlite_table_columns, sqlite_table_exists,
@@ -1926,12 +1926,19 @@ fn load_c1_images(conn: &Connection) -> Result<Vec<C1ImageRow>> {
         .map_err(|e| CatalogError::Io(format!("query ZIMAGE: {e}")))?;
     let rows = stmt
         .query_map([], |row| {
+            let capture_time = match row.get_ref(4)? {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Text(b) => String::from_utf8(b.to_vec()).ok(),
+                rusqlite::types::ValueRef::Real(f) => coredata_to_iso8601(f),
+                rusqlite::types::ValueRef::Integer(i) => coredata_to_iso8601(i as f64),
+                rusqlite::types::ValueRef::Blob(_) => None,
+            };
             Ok(C1ImageRow {
                 pk: row.get(0)?,
                 filename: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 loc_pk: row.get(2)?,
                 uid: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                capture_time: row.get(4)?,
+                capture_time,
                 camera_make: row.get(5)?,
                 camera_model: row.get(6)?,
                 lens: row.get(7)?,
@@ -2140,11 +2147,24 @@ fn import_c1_collections(
         .map_err(|e| CatalogError::Io(format!("query ZCOLLECTION: {e}")))?;
     let rows = stmt
         .query_map([], |row| {
+            let kind = match row.get_ref(3)? {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Text(b) => String::from_utf8(b.to_vec()).ok(),
+                rusqlite::types::ValueRef::Integer(i) => Some(match i {
+                    1 => "project".to_owned(),
+                    2 => "smart".to_owned(),
+                    3 => "group".to_owned(),
+                    4 => "set".to_owned(),
+                    _ => "album".to_owned(),
+                }),
+                rusqlite::types::ValueRef::Real(f) => Some(f.to_string()),
+                rusqlite::types::ValueRef::Blob(_) => None,
+            };
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
+                kind,
                 row.get::<_, Option<i64>>(4)?,
                 row.get::<_, Option<String>>(5)?,
             ))

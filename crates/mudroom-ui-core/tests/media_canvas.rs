@@ -17,7 +17,7 @@ use mudroom_ui_core::{
     CachedPreviewEntry, CatalogOpenRequest, CompareMode, CompareSide, CompareViewState,
     ContactSheetGridState, CullMode, GridCommand, GridKeyEvent, GridKeyKind, LocalBackend,
     LoupeViewState, MediaEncodedOutcome, MediaPreviewCache, MediaPreviewStatus, NavDirection,
-    PreviewOutputFormat, PreviewTier, ZoomMode, encode_preview_entry_as,
+    PreviewOutputFormat, PreviewTier, ZoomMode, decode_preview_from_file, encode_preview_entry_as,
     extract_embedded_jpeg_from_bytes, icc_looks_like_display_p3,
 };
 use tempfile::TempDir;
@@ -1109,4 +1109,35 @@ fn r2_regressions_26mp_jpeg_preflight_scale_and_dos_scan_bounds() {
 
     let detail_26mp = handle.asset_detail(&hex_26mp).unwrap();
     assert_eq!(detail_26mp.exif.dimensions, Some((6240, 4160)));
+
+    // 8. Lightroom `.lrprev` pyramid envelope (`AgHg` header + multi-level embedded JPEGs)
+    let small_lrprev_jpg = make_test_jpeg(32, 24, None);
+    let large_lrprev_jpg = make_test_jpeg(96, 64, None);
+    let mut lrprev = b"AgHg\x00\x01\x00\x00meta".to_vec();
+    lrprev.extend_from_slice(&small_lrprev_jpg);
+    lrprev.extend_from_slice(b"\x00\x00next");
+    lrprev.extend_from_slice(&large_lrprev_jpg);
+    let lrprev_path = media_dir.join("test_preview.lrprev");
+    fs::write(&lrprev_path, &lrprev).unwrap();
+
+    let thumb_lrprev = decode_preview_from_file(
+        &lrprev_path,
+        "lrprev-1",
+        PreviewTier::EmbeddedThumb,
+        1,
+        true,
+        Some("PreviewCache".to_owned()),
+    )
+    .unwrap();
+    assert_eq!((thumb_lrprev.width, thumb_lrprev.height), (32, 24));
+    let screen_lrprev = decode_preview_from_file(
+        &lrprev_path,
+        "lrprev-1",
+        PreviewTier::ScreenPreview1280,
+        2,
+        true,
+        Some("PreviewCache".to_owned()),
+    )
+    .unwrap();
+    assert_eq!((screen_lrprev.width, screen_lrprev.height), (96, 64));
 }

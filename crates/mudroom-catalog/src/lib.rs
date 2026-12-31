@@ -27,8 +27,8 @@ pub use adapter::{
     ColorLabelPolicy, ConflictRecord, ConversionDirection, ConversionPolicy, ConversionReport,
     ExportOptions, ExportTarget, FidelityTier, FieldDiagnostic, FolderCollectionPolicy,
     ImportOptions, ImportOutput, ImportSource, JudgmentCallNote, ParametricEditPolicy,
-    PickRejectPolicy, SidecarConflictPolicy, StarConversionReport, VirtualCopyPolicy,
-    XmpSidecarAdapter, convert_catalog, export_with_format, import_with_format,
+    PickRejectPolicy, PreviewImportMode, SidecarConflictPolicy, StarConversionReport,
+    VirtualCopyPolicy, XmpSidecarAdapter, convert_catalog, export_with_format, import_with_format,
 };
 pub use apple_photos::{
     APPLE_PHOTOS_MANIFEST_NAME, ApplePhotosAdapter, ApplePhotosManifest, ApplePhotosManifestAlbum,

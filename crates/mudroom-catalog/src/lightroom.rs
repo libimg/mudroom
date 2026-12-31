@@ -15,8 +15,8 @@ use crate::{
     adapter::{
         CatalogExporter, CatalogImporter, ConflictRecord, ConversionDirection, ConversionReport,
         ExportOptions, ExportTarget, FidelityTier, FieldDiagnostic, FolderCollectionPolicy,
-        ImportOptions, ImportOutput, ImportSource, ParametricEditPolicy, SidecarConflictPolicy,
-        VirtualCopyPolicy,
+        ImportOptions, ImportOutput, ImportSource, ParametricEditPolicy, PreviewImportMode,
+        SidecarConflictPolicy, VirtualCopyPolicy,
     },
     common::{
         ImportedAssetInfo, PASSTHROUGH_XMP_FOREIGN_KEY, XmpForeignEnvelope, apply_sidecar_to_state,
@@ -36,8 +36,9 @@ use crate::{
     },
     model::{
         Asset, AssetKey, CollectionId, CollectionRole, ColorLabel, CropRect, CurvePoint, EditDelta,
-        Flag, GpsCoords, LinkActionKind, LinkSuggestion, LinkSuggestionStatus, LocationBinding,
-        Orientation, PairKey, PairKind, Rating, SmartPredicate, TagPath, Variant, VariantId,
+        FaceRegion, Flag, GpsCoords, LinkActionKind, LinkSuggestion, LinkSuggestionStatus,
+        LocationBinding, Orientation, PairKey, PairKind, PersonId, Rating, RegionId, RegionKind,
+        RegionRect, RegionSubject, SmartPredicate, TagPath, TagProvenance, Variant, VariantId,
         VariantRef, truncate_clean_text,
     },
     xmp::{
@@ -315,6 +316,15 @@ fn find_child_dir_with_ext(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
     }
 }
 
+fn is_lrdata_dir(path: &Path) -> bool {
+    path.is_dir()
+        && (path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lrdata"))
+            || path.join("root-pixels.db").is_file()
+            || path.join("previews.db").is_file())
+}
+
 fn find_child_lrdata_when_no_downloader_media(dir: &Path) -> Result<Option<PathBuf>> {
     let mut lrdatas = Vec::new();
     let mut has_root_media_or_xmp = false;
@@ -330,7 +340,12 @@ fn find_child_lrdata_when_no_downloader_media(dir: &Path) -> Result<Option<PathB
                 .and_then(|n| n.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            if name_low.contains("smart") || p.join("root-pixels.db").is_file() {
+            if !name_low.contains("helper")
+                && (name_low.contains("smart")
+                    || name_low.contains("previews")
+                    || p.join("root-pixels.db").is_file()
+                    || p.join("previews.db").is_file())
+            {
                 lrdatas.push(p);
             }
         } else if p.is_file()
@@ -348,7 +363,7 @@ fn find_child_lrdata_when_no_downloader_media(dir: &Path) -> Result<Option<PathB
         0 => Ok(None),
         1 => Ok(lrdatas.into_iter().next()),
         n => Err(CatalogError::Conflict(format!(
-            "found {n} .lrdata Smart Preview packages in '{}'; specify the target .lrdata path explicitly",
+            "found {n} .lrdata Preview packages in '{}'; specify the target .lrdata path explicitly",
             dir.display()
         ))),
     }
@@ -358,6 +373,11 @@ struct ProbedSmartPreview {
     binding: LocationBinding,
     fingerprint: CaptureFingerprint,
     embedded_xmp: Option<XmpSidecar>,
+}
+
+struct ProbedStandardPreview {
+    binding: LocationBinding,
+    fingerprint: CaptureFingerprint,
 }
 
 fn import_lrcat_conn(
@@ -381,15 +401,26 @@ fn import_lrcat_conn(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let sp_index = load_smart_preview_index(catalog_dir, db_path, opts.ignore_locks, report)?;
+    let sp_index = if opts.previews.include_smart() {
+        load_smart_preview_index(catalog_dir, db_path, opts.ignore_locks, report)?
+    } else {
+        SmartPreviewIndex::default()
+    };
+    let std_prev_index = if opts.previews.include_standard() {
+        load_standard_preview_index(catalog_dir, db_path, opts.ignore_locks, report)?
+    } else {
+        StandardPreviewIndex::default()
+    };
     let roots = load_root_folders(conn, catalog_dir)?;
     let folders = load_folders(conn)?;
     let files = load_files(conn)?;
     let images = load_images(conn)?;
     let exif_map = load_exif_map(conn)?;
+    let iptc_map = load_iptc_map(conn)?;
     let xmp_blob_map = load_additional_xmp(conn)?;
     let keywords = load_keywords(conn)?;
     let image_keywords = load_image_keywords(conn)?;
+    let faces_by_image = load_lr_faces(conn, &keywords)?;
     let stack_map = load_stacks(conn)?;
     let develop_snapshots = load_develop_snapshots(conn)?;
     let develop_settings = load_develop_settings(conn)?;
@@ -414,6 +445,7 @@ fn import_lrcat_conn(
         disk_sidecar: Option<(RelPath, XmpSidecar)>,
         original_fp: CaptureFingerprint,
         smart_preview: Option<ProbedSmartPreview>,
+        standard_preview: Option<ProbedStandardPreview>,
     }
 
     let mut resolved_files: BTreeMap<i64, ResolvedFile> = BTreeMap::new();
@@ -524,18 +556,22 @@ fn import_lrcat_conn(
             }
         };
 
-        let img_uuids: Vec<&str> = images_by_root_file
+        let img_ids = images_by_root_file
             .get(&file.id_local)
-            .map(|ids| {
-                ids.iter()
-                    .filter_map(|id| images.get(id).map(|im| im.id_global.as_str()))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let img_uuids: Vec<&str> = img_ids
+            .iter()
+            .filter_map(|id| images.get(id).map(|im| im.id_global.as_str()))
+            .filter(|s| !s.is_empty())
+            .collect();
         let smart_preview = sp_index
             .find_for_file(&file.id_global, &img_uuids)
             .map(|entry| probe_smart_preview_entry(&sp_index, entry))
+            .transpose()?;
+        let standard_preview = std_prev_index
+            .find_for_file(&file.id_global, &img_uuids, img_ids)
+            .map(|entry| probe_standard_preview_entry(&std_prev_index, entry))
             .transpose()?;
 
         let stem_key = (file.folder, file.base_name.to_ascii_lowercase());
@@ -558,6 +594,7 @@ fn import_lrcat_conn(
                 disk_sidecar: sidecar_xmp,
                 original_fp,
                 smart_preview,
+                standard_preview,
             },
         );
     }
@@ -735,6 +772,14 @@ fn import_lrcat_conn(
                     merged_sidecar.metadata.gps = exif.gps;
                 }
             }
+            if let Some(iptc) = iptc_map.get(&img.id_local) {
+                if merged_sidecar.metadata.description.is_none() {
+                    merged_sidecar.metadata.description = iptc.caption.clone();
+                }
+                if merged_sidecar.metadata.rights.is_none() {
+                    merged_sidecar.metadata.rights = iptc.copyright.clone();
+                }
+            }
 
             if let Some(kw_ids) = image_keywords.get(&img.id_local) {
                 for kid in kw_ids {
@@ -794,6 +839,26 @@ fn import_lrcat_conn(
                     });
                 }
             }
+            if let Some(ref stdp) = rf.standard_preview {
+                let ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::UpsertLocation {
+                        asset_id,
+                        binding: stdp.binding.clone(),
+                    },
+                )?;
+                state.apply_event(&ev)?;
+                if opts.include_lossless_diagnostics {
+                    report.push_diagnostic(FieldDiagnostic {
+                        tier: FidelityTier::Lossless,
+                        field: "StandardPreview".to_owned(),
+                        asset_id: Some(asset_id),
+                        path: Some(stdp.binding.rel_path.to_string()),
+                        message: "attached Lightroom Previews.lrdata JPEG pyramid as LocationRole::PreviewCache".to_owned(),
+                    });
+                }
+            }
             let mut fp = CaptureFingerprint {
                 original_filename: Some(rf.rel_path.file_name().to_owned()),
                 camera_make: merged_sidecar.metadata.camera_make.clone(),
@@ -809,6 +874,9 @@ fn import_lrcat_conn(
             if let Some(ref sp) = rf.smart_preview {
                 fp.merge_missing(&sp.fingerprint);
             }
+            if let Some(ref stdp) = rf.standard_preview {
+                fp.merge_missing(&stdp.fingerprint);
+            }
             fp.sanitize();
             if !fp.is_empty() {
                 let ev = make_event(
@@ -820,6 +888,37 @@ fn import_lrcat_conn(
                     },
                 )?;
                 state.apply_event(&ev)?;
+            }
+            if let Some(faces) = faces_by_image.get(&img.id_local) {
+                for face in faces {
+                    if let RegionSubject::Named(ref pid) = face.subject
+                        && let Some(ref dn) = face.display_name
+                    {
+                        let ev = make_event(
+                            &mut clock,
+                            now_ms,
+                            CatalogOp::UpsertPerson {
+                                person_id: pid.clone(),
+                                display_name: Some(dn.clone()),
+                                cover_region: None,
+                                hidden: None,
+                            },
+                        )?;
+                        state.apply_event(&ev)?;
+                    }
+                    let mut region = face.clone();
+                    if matches!(region.provenance, TagProvenance::Human { .. }) {
+                        region.provenance = TagProvenance::Human {
+                            actor_id: opts.actor_id.clone(),
+                        };
+                    }
+                    let ev = make_event(
+                        &mut clock,
+                        now_ms,
+                        CatalogOp::UpsertFaceRegion { asset_id, region },
+                    )?;
+                    state.apply_event(&ev)?;
+                }
             }
             report.assets_processed += 1;
             if is_new {
@@ -1375,6 +1474,228 @@ fn load_exif_map(conn: &Connection) -> Result<BTreeMap<i64, LrExifMeta>> {
                 gps,
             },
         );
+    }
+    Ok(map)
+}
+
+fn load_lr_faces(
+    conn: &Connection,
+    keywords: &BTreeMap<i64, LrKeyword>,
+) -> Result<BTreeMap<i64, Vec<FaceRegion>>> {
+    let mut map: BTreeMap<i64, Vec<FaceRegion>> = BTreeMap::new();
+    if !sqlite_table_exists(conn, "AgLibraryFace") {
+        return Ok(map);
+    }
+    let fcols = sqlite_table_columns(conn, "AgLibraryFace");
+    for req in ["id_local", "image", "tl_x", "tl_y", "br_x", "br_y"] {
+        if !fcols.contains(req) {
+            return Ok(map);
+        }
+    }
+    let mut face_tags: BTreeMap<i64, (i64, bool)> = BTreeMap::new();
+    if sqlite_table_exists(conn, "AgLibraryKeywordFace") {
+        let kfcols = sqlite_table_columns(conn, "AgLibraryKeywordFace");
+        if kfcols.contains("face") && kfcols.contains("tag") {
+            let sel_rej = if kfcols.contains("userReject") {
+                "COALESCE(userReject, 0)"
+            } else {
+                "0"
+            };
+            let sel_pick = if kfcols.contains("userPick") {
+                "COALESCE(userPick, 1)"
+            } else {
+                "1"
+            };
+            let order_clause = if kfcols.contains("id_local") {
+                " ORDER BY id_local ASC"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT face, tag, {sel_rej}, {sel_pick} FROM AgLibraryKeywordFace{order_clause}"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(3)?.unwrap_or(1),
+                    ))
+                })
+            {
+                for (f_opt, t_opt, rej, pick) in rows.flatten() {
+                    if rej != 0 {
+                        continue;
+                    }
+                    if let (Some(fid), Some(tid)) = (f_opt, t_opt) {
+                        let is_pick = pick != 0;
+                        match face_tags.get_mut(&fid) {
+                            Some(entry) if !entry.1 && is_pick => *entry = (tid, true),
+                            Some(_) => {}
+                            None => {
+                                face_tags.insert(fid, (tid, is_pick));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let sel_region_type = if fcols.contains("regionType") {
+        "regionType"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT id_local, image, tl_x, tl_y, br_x, br_y, {sel_region_type} FROM AgLibraryFace ORDER BY id_local ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| CatalogError::Io(format!("query AgLibraryFace: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+                r.get::<_, Option<f64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })
+        .map_err(|e| CatalogError::Io(e.to_string()))?;
+
+    for row in rows {
+        let (face_id, img_opt, tl_x_opt, tl_y_opt, br_x_opt, br_y_opt, rtype_opt) =
+            row.map_err(|e| CatalogError::Io(e.to_string()))?;
+        let (Some(img_id), Some(tl_x), Some(tl_y), Some(br_x), Some(br_y)) =
+            (img_opt, tl_x_opt, tl_y_opt, br_x_opt, br_y_opt)
+        else {
+            continue;
+        };
+        let w = br_x - tl_x;
+        let h = br_y - tl_y;
+        let Ok(rect) = RegionRect::new(tl_x as f32, tl_y as f32, w as f32, h as f32) else {
+            continue;
+        };
+        let kind = match rtype_opt.unwrap_or(0) {
+            2 => RegionKind::Pet,
+            _ => RegionKind::Face,
+        };
+        let (subject, display_name, provenance) = match face_tags.get(&face_id) {
+            Some(&(tag_id, true)) => {
+                if let Some(kw) = keywords.get(&tag_id) {
+                    let name = kw.name.trim().to_owned();
+                    if name.is_empty() {
+                        (
+                            RegionSubject::Unassigned,
+                            None,
+                            TagProvenance::Auto {
+                                model: "lightroom-face".to_owned(),
+                                model_version: "v1".to_owned(),
+                                confidence: 1.0,
+                            },
+                        )
+                    } else {
+                        (
+                            RegionSubject::Named(PersonId::from_seed(&name)),
+                            Some(name),
+                            TagProvenance::Human {
+                                actor_id: crate::model::ActorId::parse("lightroom")?,
+                            },
+                        )
+                    }
+                } else {
+                    (
+                        RegionSubject::Unassigned,
+                        None,
+                        TagProvenance::Auto {
+                            model: "lightroom-face".to_owned(),
+                            model_version: "v1".to_owned(),
+                            confidence: 1.0,
+                        },
+                    )
+                }
+            }
+            Some(&(_, false)) | None => (
+                RegionSubject::Unassigned,
+                None,
+                TagProvenance::Auto {
+                    model: "lightroom-face".to_owned(),
+                    model_version: "v1".to_owned(),
+                    confidence: 1.0,
+                },
+            ),
+        };
+        map.entry(img_id).or_default().push(FaceRegion {
+            id: RegionId::parse(&format!("lr_face_{face_id}"))?,
+            rect,
+            kind,
+            subject,
+            display_name,
+            provenance,
+            detector_landmarks: None,
+        });
+    }
+    Ok(map)
+}
+
+#[derive(Debug, Clone, Default)]
+struct LrIptcMeta {
+    caption: Option<String>,
+    copyright: Option<String>,
+}
+
+fn load_iptc_map(conn: &Connection) -> Result<BTreeMap<i64, LrIptcMeta>> {
+    let mut map = BTreeMap::new();
+    if !sqlite_table_exists(conn, "AgLibraryIPTC") {
+        return Ok(map);
+    }
+    let cols = sqlite_table_columns(conn, "AgLibraryIPTC");
+    if !cols.contains("image") {
+        return Ok(map);
+    }
+    let sel_cap = if cols.contains("caption") {
+        "caption"
+    } else {
+        "NULL"
+    };
+    let sel_copy = if cols.contains("copyright") {
+        "copyright"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT image, {sel_cap}, {sel_copy} FROM AgLibraryIPTC");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| CatalogError::Io(format!("query AgLibraryIPTC: {e}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| CatalogError::Io(format!("read AgLibraryIPTC: {e}")))?;
+    for r in rows {
+        let (img_opt, cap_opt, copy_opt) =
+            r.map_err(|e| CatalogError::Io(format!("row AgLibraryIPTC: {e}")))?;
+        let Some(img_id) = img_opt else {
+            continue;
+        };
+        let caption = cap_opt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let copyright = copy_opt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if caption.is_some() || copyright.is_some() {
+            map.insert(img_id, LrIptcMeta { caption, copyright });
+        }
     }
     Ok(map)
 }
@@ -3005,14 +3326,6 @@ impl SmartPreviewIndex {
     }
 }
 
-fn is_lrdata_dir(path: &Path) -> bool {
-    path.is_dir()
-        && (path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("lrdata"))
-            || path.join("root-pixels.db").is_file())
-}
-
 fn discover_smart_preview_lrdata_dirs(catalog_dir: &Path, db_path: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = BTreeSet::new();
@@ -3234,31 +3547,394 @@ fn probe_smart_preview_entry(
     })
 }
 
-fn import_lrdata_standalone(
-    lrdata_dir: &Path,
-    opts: &ImportOptions,
+#[derive(Debug, Clone)]
+struct IndexedStandardPreview {
+    lrdata_idx: usize,
+    disk_path: PathBuf,
+    rel_path: RelPath,
+    byte_len: u64,
+    mtime_ns: Option<i64>,
+    orientation: Option<Orientation>,
+}
+
+#[derive(Debug, Default)]
+struct StandardPreviewIndex {
+    lrdata_roots: Vec<(PathBuf, EndpointUri)>,
+    by_key: BTreeMap<String, IndexedStandardPreview>,
+    by_image_id: BTreeMap<i64, String>,
+    uuid_aliases: BTreeMap<String, String>,
+}
+
+impl StandardPreviewIndex {
+    fn find_for_file(
+        &self,
+        file_id_global: &str,
+        image_uuids: &[&str],
+        image_ids: &[i64],
+    ) -> Option<&IndexedStandardPreview> {
+        for img_id in image_ids {
+            if let Some(key) = self.by_image_id.get(img_id)
+                && let Some(entry) = self.by_key.get(key)
+            {
+                return Some(entry);
+            }
+        }
+        let mut keys = Vec::new();
+        if !file_id_global.trim().is_empty() {
+            keys.push(file_id_global.trim().to_ascii_lowercase());
+        }
+        for iu in image_uuids {
+            let low = iu.trim().to_ascii_lowercase();
+            if !low.is_empty() && !keys.contains(&low) {
+                keys.push(low);
+            }
+        }
+        for k in &keys {
+            if let Some(entry) = self.by_key.get(k) {
+                return Some(entry);
+            }
+            if let Some(alias) = self.uuid_aliases.get(k)
+                && let Some(entry) = self.by_key.get(alias)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+}
+
+fn discover_standard_preview_lrdata_dirs(catalog_dir: &Path, db_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let db_stem = db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+
+    if let Some(stem) = db_path.file_stem().and_then(|s| s.to_str()) {
+        let cand = catalog_dir.join(format!("{stem} Previews.lrdata"));
+        if cand.is_dir() && seen.insert(cand.clone()) {
+            dirs.push(cand);
+        }
+    }
+    let generic = catalog_dir.join("Previews.lrdata");
+    if generic.is_dir() && seen.insert(generic.clone()) {
+        dirs.push(generic);
+    }
+
+    if let Some(ref stem_low) = db_stem
+        && let Ok(rd) = fs::read_dir(catalog_dir)
+    {
+        let mut extra: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lrdata"))
+            })
+            .collect();
+        extra.sort();
+        for p in extra {
+            if seen.contains(&p) {
+                continue;
+            }
+            let name_low = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if name_low.starts_with(stem_low)
+                && name_low.ends_with("previews.lrdata")
+                && !name_low.ends_with("smart previews.lrdata")
+                && !name_low.contains("helper")
+            {
+                seen.insert(p.clone());
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn load_standard_preview_index(
+    catalog_dir: &Path,
+    db_path: &Path,
+    ignore_locks: bool,
     report: &mut ConversionReport,
-) -> Result<ImportOutput> {
-    ensure_package_unlocked(lrdata_dir, opts.ignore_locks, report)?;
-    let mut index = SmartPreviewIndex::default();
+) -> Result<StandardPreviewIndex> {
+    let mut index = StandardPreviewIndex::default();
+    let lrdata_dirs = discover_standard_preview_lrdata_dirs(catalog_dir, db_path);
+    for lrdata_dir in lrdata_dirs {
+        populate_standard_preview_dir(&mut index, &lrdata_dir, ignore_locks, report)?;
+    }
+    Ok(index)
+}
+
+fn populate_standard_preview_dir(
+    index: &mut StandardPreviewIndex,
+    lrdata_dir: &Path,
+    ignore_locks: bool,
+    report: &mut ConversionReport,
+) -> Result<()> {
+    ensure_package_unlocked(lrdata_dir, ignore_locks, report)?;
+    let lrdata_idx = index.lrdata_roots.len();
     let ep_uri = dir_endpoint_uri(lrdata_dir)?;
     index.lrdata_roots.push((lrdata_dir.to_path_buf(), ep_uri));
 
-    let mut dng_paths = Vec::new();
+    struct CacheImageRow {
+        uuid: String,
+        digest: Option<String>,
+        orientation: Option<Orientation>,
+    }
+    let mut db_image_rows: Vec<CacheImageRow> = Vec::new();
+
+    let previews_db = lrdata_dir.join("previews.db");
+    if previews_db.is_file() {
+        ensure_path_inside_root(lrdata_dir, &previews_db)?;
+        let (conn, _guard) = open_sqlite_readonly(&previews_db, ignore_locks, report)?;
+        if sqlite_table_exists(&conn, "ImageCacheEntry") {
+            let cols = sqlite_table_columns(&conn, "ImageCacheEntry");
+            let opt = |c: &'static str| if cols.contains(c) { c } else { "NULL" };
+            let sql = format!(
+                "SELECT {}, {}, {}, {} FROM ImageCacheEntry",
+                opt("imageId"),
+                opt("uuid"),
+                opt("digest"),
+                opt("orientation"),
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+            {
+                for r in rows.flatten() {
+                    let (img_id_opt, uuid_opt, digest_opt, ori_opt) = r;
+                    if let Some(uuid) = uuid_opt
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let digest = digest_opt
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
+                        let orientation = ori_opt.as_deref().and_then(parse_lr_orientation);
+                        if let Some(ref dig) = digest {
+                            let composite = format!("{uuid}-{dig}");
+                            index.uuid_aliases.insert(uuid.clone(), composite.clone());
+                            if let Some(img_id) = img_id_opt {
+                                index.by_image_id.insert(img_id, composite);
+                            }
+                        } else if let Some(img_id) = img_id_opt {
+                            index.by_image_id.insert(img_id, uuid.clone());
+                        }
+                        db_image_rows.push(CacheImageRow {
+                            uuid,
+                            digest,
+                            orientation,
+                        });
+                    }
+                }
+            }
+        }
+        if sqlite_table_exists(&conn, "Pyramid") {
+            let cols = sqlite_table_columns(&conn, "Pyramid");
+            let opt = |c: &'static str| if cols.contains(c) { c } else { "NULL" };
+            let sql = format!(
+                "SELECT {}, {}, {}, {} FROM Pyramid",
+                opt("uuid"),
+                opt("digest"),
+                opt("pyramidUuid"),
+                opt("relativePath"),
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+            {
+                for r in rows.flatten() {
+                    let (uuid_opt, dig_opt, pyr_opt, rel_opt) = r;
+                    if let Some(uuid) = uuid_opt
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(dig) = dig_opt
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let composite = format!("{uuid}-{dig}");
+                            index.uuid_aliases.entry(uuid).or_insert(composite);
+                        } else if let Some(pyr) = pyr_opt
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                        {
+                            index.uuid_aliases.entry(uuid).or_insert(pyr);
+                        } else if let Some(rel) = rel_opt.filter(|s| !s.trim().is_empty())
+                            && let Ok(safe_rel) = sanitize_rel_path(&rel)
+                        {
+                            let (stem, _) = safe_rel.stem_and_ext();
+                            if !stem.is_empty() {
+                                index
+                                    .uuid_aliases
+                                    .entry(uuid)
+                                    .or_insert_with(|| stem.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut lrprev_paths = Vec::new();
     for entry in WalkDir::new(lrdata_dir).follow_links(false) {
         let entry = entry.map_err(|e| CatalogError::Io(e.to_string()))?;
         if entry.file_type().is_file()
             && entry
                 .path()
                 .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("dng"))
+                .is_some_and(|e| e.eq_ignore_ascii_case("lrprev"))
         {
-            dng_paths.push(entry.path().to_path_buf());
+            lrprev_paths.push(entry.path().to_path_buf());
         }
     }
-    dng_paths.sort();
+    lrprev_paths.sort();
 
+    let mut ori_by_key: BTreeMap<String, Orientation> = BTreeMap::new();
+    for CacheImageRow {
+        uuid,
+        digest,
+        orientation: ori_opt,
+    } in db_image_rows
+    {
+        if let Some(ori) = ori_opt {
+            if let Some(dig) = digest {
+                ori_by_key.insert(format!("{uuid}-{dig}"), ori);
+            }
+            ori_by_key.entry(uuid).or_insert(ori);
+        }
+    }
+
+    for lrprev_path in lrprev_paths {
+        ensure_path_inside_root(lrdata_dir, &lrprev_path)?;
+        let rel_os = lrprev_path
+            .strip_prefix(lrdata_dir)
+            .map_err(|e| CatalogError::Io(e.to_string()))?;
+        let rel_path = sanitize_rel_path(&rel_os.to_string_lossy())?;
+        let meta = fs::metadata(&lrprev_path)?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_nanos()).ok());
+        if let Some(stem) = lrprev_path.file_stem().and_then(|s| s.to_str()) {
+            let key = stem.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                let orientation = ori_by_key.get(&key).copied().or_else(|| {
+                    key.rsplit_once('-')
+                        .and_then(|(u, _)| ori_by_key.get(u).copied())
+                });
+                let indexed = IndexedStandardPreview {
+                    lrdata_idx,
+                    disk_path: lrprev_path,
+                    rel_path,
+                    byte_len: meta.len(),
+                    mtime_ns,
+                    orientation,
+                };
+                index.by_key.entry(key.clone()).or_insert(indexed);
+                // Real `.lrprev` filenames are `<uuid>-<digest>.lrprev`; also allow lookup by `<uuid>` when `-` separates digest.
+                if let Some((prefix, suffix)) = key.rsplit_once('-')
+                    && !prefix.is_empty()
+                    && suffix.len() >= 16
+                    && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    index.uuid_aliases.entry(prefix.to_owned()).or_insert(key);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn probe_standard_preview_entry(
+    index: &StandardPreviewIndex,
+    entry: &IndexedStandardPreview,
+) -> Result<ProbedStandardPreview> {
+    let (_, ep_uri) = &index.lrdata_roots[entry.lrdata_idx];
+    let emb = extract_embedded_jpeg_hashes_and_xmp(&entry.disk_path, false);
+    let mut fp = CaptureFingerprint {
+        pixel_width: emb.width,
+        pixel_height: emb.height,
+        dhash_64: emb.dhash_64,
+        phash_64: emb.phash_64,
+        ..CaptureFingerprint::default()
+    };
+    if let Some(ref xmp) = emb.embedded_xmp {
+        enrich_fingerprint_from_xmp(&mut fp, xmp);
+    }
+    fp.sanitize();
+
+    Ok(ProbedStandardPreview {
+        binding: LocationBinding {
+            endpoint_uri: ep_uri.clone(),
+            rel_path: entry.rel_path.clone(),
+            role: LocationRole::PreviewCache,
+            present: true,
+            byte_len: Some(entry.byte_len),
+            mtime_ns: entry.mtime_ns,
+            sidecar_path: None,
+            sidecar_blake3: None,
+        },
+        fingerprint: fp,
+    })
+}
+
+fn import_lrdata_standalone(
+    lrdata_dir: &Path,
+    opts: &ImportOptions,
+    report: &mut ConversionReport,
+) -> Result<ImportOutput> {
+    ensure_package_unlocked(lrdata_dir, opts.ignore_locks, report)?;
     let mut state = CatalogState::new(opts.catalog_id.clone())?;
+    if opts.previews == PreviewImportMode::None {
+        return Ok(ImportOutput {
+            state,
+            report: report.clone(),
+        });
+    }
+
+    let mut index = SmartPreviewIndex::default();
+    let ep_uri = dir_endpoint_uri(lrdata_dir)?;
+    index.lrdata_roots.push((lrdata_dir.to_path_buf(), ep_uri));
+
+    let mut dng_paths = Vec::new();
+    if opts.previews.include_smart() {
+        for entry in WalkDir::new(lrdata_dir).follow_links(false) {
+            let entry = entry.map_err(|e| CatalogError::Io(e.to_string()))?;
+            if entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dng"))
+            {
+                dng_paths.push(entry.path().to_path_buf());
+            }
+        }
+        dng_paths.sort();
+    }
+
     let now_ms = now_unix_ms();
     let mut clock = HlcClock::new(opts.actor_id.clone(), now_ms);
 
@@ -3324,6 +4000,110 @@ fn import_lrdata_standalone(
             report.assets_created += 1;
         } else {
             report.assets_updated += 1;
+        }
+    }
+
+    if opts.previews.include_standard() {
+        let mut std_idx = StandardPreviewIndex::default();
+        populate_standard_preview_dir(&mut std_idx, lrdata_dir, opts.ignore_locks, report)?;
+        let mut seen_paths = BTreeSet::new();
+        for (key, entry) in &std_idx.by_key {
+            if !seen_paths.insert(entry.disk_path.clone()) {
+                continue;
+            }
+            let probed = probe_standard_preview_entry(&std_idx, entry)?;
+            let ext_key = key
+                .rsplit_once('-')
+                .and_then(|(u, s)| {
+                    if !u.is_empty() && s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        Some(u)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(key.as_str());
+            let asset_id = offline_surrogate_id("lrdata", ext_key);
+            let is_new = !state.assets.contains_key(&AssetKey(asset_id));
+            if is_new {
+                let ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::UpsertAsset {
+                        asset_id,
+                        byte_len: None,
+                        format: Some("JPG".to_owned()),
+                        pair_key: None,
+                    },
+                )?;
+                state.apply_event(&ev)?;
+                mark_asset_surrogate(&mut state, &mut clock, now_ms, asset_id)?;
+            }
+            let ev = make_event(
+                &mut clock,
+                now_ms,
+                CatalogOp::UpsertLocation {
+                    asset_id,
+                    binding: probed.binding,
+                },
+            )?;
+            state.apply_event(&ev)?;
+            if is_new && let Some(ori) = entry.orientation {
+                let ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::SetCaptureInfo {
+                        asset_id,
+                        capture_time: None,
+                        camera_make: None,
+                        camera_model: None,
+                        lens: None,
+                        orientation: Some(ori),
+                        gps: None,
+                    },
+                )?;
+                state.apply_event(&ev)?;
+            } else if !is_new
+                && let Some(ori) = entry.orientation
+                && let Some(existing) = state.get_asset(asset_id)
+                && existing.metadata.orientation.is_none()
+            {
+                let ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::SetCaptureInfo {
+                        asset_id,
+                        capture_time: existing.metadata.capture_time.clone(),
+                        camera_make: existing.metadata.camera_make.clone(),
+                        camera_model: existing.metadata.camera_model.clone(),
+                        lens: existing.metadata.lens.clone(),
+                        orientation: Some(ori),
+                        gps: existing.metadata.gps,
+                    },
+                )?;
+                state.apply_event(&ev)?;
+            }
+            let mut fp = probed.fingerprint;
+            if fp.external_id.is_none() {
+                fp.external_id = Some(ext_key.to_owned());
+            }
+            fp.sanitize();
+            if !fp.is_empty() {
+                let ev = make_event(
+                    &mut clock,
+                    now_ms,
+                    CatalogOp::SetCaptureFingerprint {
+                        asset_id,
+                        fingerprint: fp,
+                    },
+                )?;
+                state.apply_event(&ev)?;
+            }
+            report.assets_processed += 1;
+            if is_new {
+                report.assets_created += 1;
+            } else {
+                report.assets_updated += 1;
+            }
         }
     }
 
@@ -4583,16 +5363,25 @@ fn import_lrlibrary_dir(
             } else {
                 LocationRole::PreviewCache
             };
-            Some(LocationBinding {
-                endpoint_uri: root_uri.clone(),
-                rel_path: prev_rel.clone(),
-                role,
-                present: true,
-                byte_len: Some(meta.len()),
-                mtime_ns,
-                sidecar_path: None,
-                sidecar_blake3: None,
-            })
+            let allowed = match role {
+                LocationRole::SmartPreview => opts.previews.include_smart(),
+                LocationRole::PreviewCache => opts.previews.include_standard(),
+                _ => true,
+            };
+            if allowed {
+                Some(LocationBinding {
+                    endpoint_uri: root_uri.clone(),
+                    rel_path: prev_rel.clone(),
+                    role,
+                    present: true,
+                    byte_len: Some(meta.len()),
+                    mtime_ns,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -5323,6 +6112,14 @@ pub fn import_lightroom_downloader_into_state(
         } else {
             LocationRole::Original
         };
+        let allowed = match role {
+            LocationRole::SmartPreview => opts.previews.include_smart(),
+            LocationRole::PreviewCache => opts.previews.include_standard(),
+            _ => true,
+        };
+        if !allowed {
+            continue;
+        }
 
         let binding = LocationBinding {
             endpoint_uri: root_uri.clone(),

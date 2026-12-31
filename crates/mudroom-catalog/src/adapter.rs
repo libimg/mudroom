@@ -384,6 +384,43 @@ pub enum ExportTarget {
     DryRun,
 }
 
+/// Policy governing which Lightroom `.lrdata` preview caches to index/attach during import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewImportMode {
+    /// Attach both Smart Preview DNGs (`LocationRole::SmartPreview`) and standard `.lrprev` JPEG previews (`LocationRole::PreviewCache`).
+    #[default]
+    All,
+    /// Attach only Smart Preview DNGs (`<Catalog> Smart Previews.lrdata`).
+    Smart,
+    /// Attach only standard JPEG pyramid previews (`<Catalog> Previews.lrdata`).
+    Standard,
+    /// Skip all `.lrdata` preview indexing/attachment during import.
+    None,
+}
+
+impl PreviewImportMode {
+    /// Canonical lowercase label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Smart => "smart",
+            Self::Standard => "standard",
+            Self::None => "none",
+        }
+    }
+
+    /// Returns `true` when Smart Previews (`.dng`) should be imported.
+    pub const fn include_smart(self) -> bool {
+        matches!(self, Self::All | Self::Smart)
+    }
+
+    /// Returns `true` when standard `.lrprev` JPEG previews should be imported.
+    pub const fn include_standard(self) -> bool {
+        matches!(self, Self::All | Self::Standard)
+    }
+}
+
 /// Options controlling catalog import behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportOptions {
@@ -399,6 +436,9 @@ pub struct ImportOptions {
     pub include_lossless_diagnostics: bool,
     /// Override active lock-file rejection for read-only snapshot inspection (`--ignore-locks`).
     pub ignore_locks: bool,
+    /// Which `.lrdata` preview caches to index and attach during import (`all`, `smart`, `standard`, `none`).
+    #[serde(default)]
+    pub previews: PreviewImportMode,
     /// Cross-format semantic conversion policy (`docs/ADAPTERS.md`).
     pub policy: ConversionPolicy,
 }
@@ -413,6 +453,7 @@ impl ImportOptions {
             prefer_blake3_relink: true,
             include_lossless_diagnostics: false,
             ignore_locks: false,
+            previews: PreviewImportMode::All,
             policy: ConversionPolicy::default(),
         }
     }

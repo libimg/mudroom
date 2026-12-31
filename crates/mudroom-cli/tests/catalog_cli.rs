@@ -1511,4 +1511,79 @@ fn cli_catalog_ingest_relink_link_and_promote_end_to_end() {
         rel_asset.fingerprint.xmp_document_id.as_deref(),
         Some("uuid:cli-rel-doc")
     );
+
+    // 8. `--previews` CLI flag (`all` | `smart` | `standard` | `none`) on `convert` & `inspect`
+    let lr_prev_dir = tmp.path().join("cli_lr_previews");
+    let lr_cat_file = create_min_lrcat(&lr_prev_dir);
+    let seeded_lr = LightroomAdapter
+        .import(
+            &ImportSource::Path(lr_cat_file.clone()),
+            &ImportOptions::new(ActorId::parse("cli-prev-seed").unwrap(), "cli-prev"),
+        )
+        .unwrap();
+    let asset_hex = seeded_lr.state.active_assets()[0].id.to_hex();
+    let lr_sp_dir = lr_prev_dir.join("shoot Smart Previews.lrdata");
+    let lr_std_dir = lr_prev_dir.join("shoot Previews.lrdata");
+    fs::create_dir_all(lr_sp_dir.join("0")).unwrap();
+    fs::create_dir_all(lr_std_dir.join("0")).unwrap();
+    fs::write(
+        lr_sp_dir.join(format!("0/mr-file-{asset_hex}.dng")),
+        &tiff_a,
+    )
+    .unwrap();
+    let mut lrprev_blob = b"AgHg\x00\x01".to_vec();
+    lrprev_blob.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+    lrprev_blob.resize(196, 0x55);
+    lrprev_blob.extend_from_slice(&[0xFF, 0xD9]);
+    fs::write(
+        lr_std_dir.join(format!(
+            "0/mr-img-{}-1-deadbeef01234567.lrprev",
+            &asset_hex[..8]
+        )),
+        &lrprev_blob,
+    )
+    .unwrap();
+
+    for (mode, expect_smart, expect_std) in [
+        ("all", true, true),
+        ("smart", true, false),
+        ("standard", false, true),
+        ("none", false, false),
+    ] {
+        let out_cat = tmp.path().join(format!("cli_prev_{mode}.mudroom.cat.json"));
+        let conv = Command::new(bin())
+            .args(["catalog", "convert"])
+            .arg(&lr_cat_file)
+            .arg(&out_cat)
+            .args(["--previews", mode, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            conv.status.success(),
+            "convert --previews {mode} failed: {}",
+            String::from_utf8_lossy(&conv.stderr)
+        );
+        let snap = mudroom_catalog::CanonicalCatalogSnapshot::read_from_file(&out_cat).unwrap();
+        let locs = &snap.state.active_assets()[0].locations;
+        assert_eq!(
+            locs.iter()
+                .any(|l| l.role == mudroom_core::LocationRole::SmartPreview),
+            expect_smart,
+            "mode={mode}"
+        );
+        assert_eq!(
+            locs.iter()
+                .any(|l| l.role == mudroom_core::LocationRole::PreviewCache),
+            expect_std,
+            "mode={mode}"
+        );
+    }
+
+    let insp = Command::new(bin())
+        .args(["catalog", "inspect"])
+        .arg(&lr_cat_file)
+        .args(["--previews", "standard", "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
 }

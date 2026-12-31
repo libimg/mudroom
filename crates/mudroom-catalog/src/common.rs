@@ -116,6 +116,43 @@ pub(crate) fn file_uri_to_local_string(uri: &EndpointUri) -> String {
         })
 }
 
+pub(crate) const CORE_DATA_EPOCH_OFFSET_SECS: i64 = 978_307_200;
+
+pub(crate) fn unix_secs_to_iso8601(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+pub(crate) fn coredata_to_iso8601(secs_since_2001: f64) -> Option<String> {
+    if !secs_since_2001.is_finite() {
+        return None;
+    }
+    let floored = secs_since_2001.floor();
+    if floored < (i64::MIN as f64) || floored > ((i64::MAX - CORE_DATA_EPOCH_OFFSET_SECS) as f64) {
+        return None;
+    }
+    let unix_secs = (floored as i64).checked_add(CORE_DATA_EPOCH_OFFSET_SECS)?;
+    Some(unix_secs_to_iso8601(unix_secs))
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
 pub(crate) fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -837,6 +874,41 @@ pub(crate) fn apply_sidecar_to_state(
         apply(CatalogOp::AddTag {
             asset_id,
             tag: tag.clone(),
+        })?;
+    }
+
+    for entry in sidecar.metadata.typed_tags.values() {
+        apply(CatalogOp::SetTypedTag {
+            asset_id,
+            key: entry.key.clone(),
+            value: Some(entry.value.clone()),
+            provenance: entry.provenance.clone(),
+        })?;
+    }
+
+    for (key, provenance) in &sidecar.metadata.rejected_tags {
+        apply(CatalogOp::SetTypedTag {
+            asset_id,
+            key: key.clone(),
+            value: None,
+            provenance: provenance.clone(),
+        })?;
+    }
+
+    for region in &sidecar.metadata.face_regions {
+        if let crate::model::RegionSubject::Named(ref person_id) = region.subject
+            && let Some(ref dn) = region.display_name
+        {
+            apply(CatalogOp::UpsertPerson {
+                person_id: person_id.clone(),
+                display_name: Some(dn.clone()),
+                cover_region: None,
+                hidden: None,
+            })?;
+        }
+        apply(CatalogOp::UpsertFaceRegion {
+            asset_id,
+            region: region.clone(),
         })?;
     }
 
@@ -1727,11 +1799,11 @@ pub(crate) fn extract_embedded_jpeg_hashes_and_xmp(
         ..ResourceBudget::default()
     };
 
-    // Scan boundedly for embedded JPEG streams (e.g. DNG IFD0/SubIFD lossy JPEG preview) and pick the highest-resolution decode.
+    // Scan boundedly for embedded JPEG streams (e.g. DNG IFD0/SubIFD lossy JPEG preview or `.lrprev` pyramid levels) and pick the highest-resolution decode.
     let mut best: Option<(u32, u32, u64, u64)> = None;
     let mut idx = 0usize;
     let mut attempts = 0usize;
-    while idx + 4 < bytes.len() && attempts < 8 {
+    while idx + 4 < bytes.len() && attempts < 16 {
         if bytes[idx] == 0xFF && bytes[idx + 1] == 0xD8 && bytes[idx + 2] == 0xFF {
             attempts += 1;
             let end_opt = find_jpeg_eoi_after_markers(&bytes, idx).or_else(|| {

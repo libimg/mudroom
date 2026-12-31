@@ -1391,6 +1391,11 @@ pub fn extract_embedded_jpeg_from_bytes(src: &[u8], prefer_largest: bool) -> Opt
         return scan_bounded_jpeg_soi_eoi(src, prefer_largest);
     }
 
+    // 5. Lightroom Classic `.lrprev` pyramid envelope (`AgHg` header + embedded JPEG levels).
+    if src.starts_with(b"AgHg") {
+        return scan_bounded_jpeg_soi_eoi(src, prefer_largest);
+    }
+
     None
 }
 

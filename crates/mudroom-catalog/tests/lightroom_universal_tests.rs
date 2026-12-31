@@ -5,10 +5,10 @@ use libimg_core::{BitDepth, ChannelLayout, ImageSpec, PixelFormat, SampleType};
 use mudroom_catalog::{
     ActorId, CatalogError, CatalogExporter, CatalogFormat, CatalogImporter, CollectionKind,
     CollectionRole, ExportOptions, ExportTarget, FidelityTier, Flag, ImportOptions, ImportSource,
-    IngestActionKind, IngestOptions, LightroomAdapter, LocationRole, Rating, RelinkOptions,
-    SidecarConflictPolicy, SmartPredicate, TagPath, VariantId, VariantRef, import_with_format,
-    ingest_paths_into_state, lightroom::import_lightroom_downloader_into_state,
-    relink_catalog_paths,
+    IngestActionKind, IngestOptions, LightroomAdapter, LocationRole, Orientation,
+    PreviewImportMode, Rating, RegionSubject, RelinkOptions, SidecarConflictPolicy, SmartPredicate,
+    TagPath, VariantId, VariantRef, import_with_format, ingest_paths_into_state,
+    lightroom::import_lightroom_downloader_into_state, relink_catalog_paths,
 };
 use mudroom_core::AssetId;
 use rusqlite::Connection;
@@ -1421,5 +1421,236 @@ fn r2_regression_guards_utf8_lua_split_conflicts_apple_manifest_and_no_eoi() {
             .fingerprint
             .dhash_64
             .is_none()
+    );
+}
+
+#[test]
+fn lrcat_converts_all_previews_iptc_develop_exif_faces_and_modes() {
+    use libimg_codec::encode_jpeg;
+
+    let tmp = TempDir::new().unwrap();
+    let cat_dir = tmp.path().join("LrAllPreviews");
+    fs::create_dir_all(&cat_dir).unwrap();
+
+    let lrcat = cat_dir.join("Master.lrcat");
+    let sp_dir = cat_dir.join("Master Smart Previews.lrdata");
+    let std_dir = cat_dir.join("Master Previews.lrdata");
+    fs::create_dir_all(sp_dir.join("A/B")).unwrap();
+    fs::create_dir_all(std_dir.join("1234/1")).unwrap();
+
+    let sp_dng = encode_test_tiff(48, 36, &make_textured_rgb8(48, 36, 9, false));
+    fs::write(sp_dir.join("A/B/file-uuid-1.dng"), &sp_dng).unwrap();
+    {
+        let sp_conn = Connection::open(sp_dir.join("root-pixels.db")).unwrap();
+        sp_conn
+            .execute_batch(
+                "CREATE TABLE RootPixels (uuid TEXT, digest TEXT, orientation TEXT);
+                 INSERT INTO RootPixels VALUES ('file-uuid-1', 'abcd1234', 'AB');",
+            )
+            .unwrap();
+    }
+
+    let fmt = PixelFormat::new(ChannelLayout::Rgb, SampleType::U8, BitDepth::B8, false).unwrap();
+    let small_jpg = encode_jpeg(
+        &ImageSpec::new(24, 18, fmt).unwrap(),
+        &make_textured_rgb8(24, 18, 12, false),
+    )
+    .unwrap();
+    let big_jpg = encode_jpeg(
+        &ImageSpec::new(64, 48, fmt).unwrap(),
+        &make_textured_rgb8(64, 48, 22, true),
+    )
+    .unwrap();
+
+    let mut lrprev_bytes = b"AgHg\x00\x01\x00\x00header_meta".to_vec();
+    lrprev_bytes.extend_from_slice(&small_jpg);
+    lrprev_bytes.extend_from_slice(b"\x00\x00level2");
+    lrprev_bytes.extend_from_slice(&big_jpg);
+    let lrprev_rel = "1234/1/12345678-aaaa-bbbb-cccc-ddddeeeeffff-deadbeef01234567.lrprev";
+    fs::write(std_dir.join(lrprev_rel), &lrprev_bytes).unwrap();
+    {
+        let prev_conn = Connection::open(std_dir.join("previews.db")).unwrap();
+        prev_conn
+            .execute_batch(
+                "CREATE TABLE ImageCacheEntry (imageId INTEGER, uuid TEXT, digest TEXT, orientation TEXT);
+                 INSERT INTO ImageCacheEntry VALUES (1000, '12345678-aaaa-bbbb-cccc-ddddeeeeffff', 'deadbeef01234567', 'BC');",
+            )
+            .unwrap();
+    }
+
+    {
+        let conn = Connection::open(&lrcat).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE AgLibraryRootFolder (id_local INTEGER PRIMARY KEY, absolutePath TEXT, relativePathFromCatalog TEXT, name TEXT);
+             CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, rootFolder INTEGER, pathFromRoot TEXT);
+             CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, folder INTEGER, baseName TEXT, extension TEXT, idx_filename TEXT, lc_idx_filename TEXT, id_global TEXT);
+             CREATE TABLE Adobe_images (id_local INTEGER PRIMARY KEY, rootFile INTEGER, id_global TEXT, captureTime TEXT, rating REAL, pick REAL, colorLabels TEXT, copyName TEXT, orientation TEXT);
+             CREATE TABLE AgLibraryIPTC (id_local INTEGER PRIMARY KEY, image INTEGER, caption TEXT, copyright TEXT);
+             CREATE TABLE AgInternedExifCameraMake (id_local INTEGER PRIMARY KEY, value TEXT);
+             CREATE TABLE AgInternedExifCameraModel (id_local INTEGER PRIMARY KEY, value TEXT);
+             CREATE TABLE AgInternedExifLens (id_local INTEGER PRIMARY KEY, value TEXT);
+             CREATE TABLE AgHarvestedExifMetadata (id_local INTEGER PRIMARY KEY, image INTEGER, cameraMakeRef INTEGER, cameraModelRef INTEGER, lensRef INTEGER, focalLength REAL, aperture REAL, shutterSpeed REAL, isoSpeedRating REAL, gpsLatitude REAL, gpsLongitude REAL);
+             CREATE TABLE Adobe_imageDevelopSettings (id_local INTEGER PRIMARY KEY, image INTEGER, text TEXT);
+             CREATE TABLE AgLibraryFace (id_local INTEGER PRIMARY KEY, image INTEGER, tl_x REAL, tl_y REAL, br_x REAL, br_y REAL, cluster INTEGER);
+             CREATE TABLE AgLibraryFaceCluster (id_local INTEGER PRIMARY KEY, keyFace INTEGER);
+             CREATE TABLE AgLibraryKeyword (id_local INTEGER PRIMARY KEY, name TEXT, parent INTEGER, geneology TEXT, includeOnExport INTEGER);
+             CREATE TABLE AgLibraryKeywordFace (id_local INTEGER PRIMARY KEY, face INTEGER, tag INTEGER, rankOrder REAL, userPick INTEGER);
+             INSERT INTO AgLibraryRootFolder VALUES (1, '/offline_nas/Shoot', NULL, 'Shoot');
+             INSERT INTO AgLibraryFolder VALUES (10, 1, '2026/');
+             INSERT INTO AgLibraryFile VALUES (100, 10, 'DSC_0001', 'NEF', 'DSC_0001.NEF', 'dsc_0001.nef', 'file-uuid-1');
+             INSERT INTO Adobe_images VALUES (1000, 100, 'img-uuid-1', '2026-08-15T12:34:56Z', 5, 1, 'Red', NULL, 'BC');
+             INSERT INTO AgLibraryIPTC VALUES (1, 1000, 'Alpine dawn', 'Copyright 2026 Tester');
+             INSERT INTO AgInternedExifCameraMake VALUES (1, 'NIKON CORPORATION');
+             INSERT INTO AgInternedExifCameraModel VALUES (1, 'NIKON Z 8');
+             INSERT INTO AgInternedExifLens VALUES (1, 'NIKKOR Z 24-70mm f/2.8 S');
+             INSERT INTO AgHarvestedExifMetadata VALUES (1, 1000, 1, 1, 1, 50.0, 2.8, 0.004, 200.0, 46.577, 7.909);
+             INSERT INTO Adobe_imageDevelopSettings VALUES (1, 1000, 's = { Exposure2012 = 0.75, Contrast2012 = 15, Highlights2012 = -20, Shadows2012 = 30, Whites2012 = 10, Blacks2012 = -10, Clarity2012 = 12, Dehaze = 8, Vibrance = 14, Saturation = 5, Temperature = 5600, Tint = 4, CropLeft = 0.1, CropTop = 0.1, CropRight = 0.9, CropBottom = 0.9, CropAngle = 1.5, Orientation = \"BC\" }');
+             INSERT INTO AgLibraryKeyword VALUES (1, 'Alice', NULL, '/1', 1);
+             INSERT INTO AgLibraryKeyword VALUES (2, 'AutoSuggest', NULL, '/2', 1);
+             INSERT INTO AgLibraryFace VALUES (501, 1000, 0.2, 0.1, 0.5, 0.4, 701);
+             INSERT INTO AgLibraryFace VALUES (502, 1000, 0.6, 0.2, 0.8, 0.5, 702);
+             INSERT INTO AgLibraryFaceCluster VALUES (701, 501);
+             INSERT INTO AgLibraryKeywordFace VALUES (1, 501, 1, 1.0, 1);
+             INSERT INTO AgLibraryKeywordFace VALUES (2, 502, 2, 0.0, 0);",
+        )
+        .unwrap();
+    }
+
+    // 1. Default `PreviewImportMode::All` attaches BOTH SmartPreview and PreviewCache + full metadata
+    let out_all = LightroomAdapter
+        .import(
+            &ImportSource::Path(lrcat.clone()),
+            &ImportOptions::new(actor("lr-all"), "lr-all"),
+        )
+        .unwrap();
+    assert_eq!(out_all.state.active_assets().len(), 1);
+    let a = &out_all.state.active_assets()[0];
+    assert!(a.is_surrogate);
+    assert!(
+        a.locations
+            .iter()
+            .any(|l| l.role == LocationRole::SmartPreview && l.present)
+    );
+    assert!(
+        a.locations
+            .iter()
+            .any(|l| l.role == LocationRole::PreviewCache && l.present)
+    );
+    assert_eq!(a.metadata.rating, Rating::new(5).unwrap());
+    assert_eq!(a.metadata.flag, Flag::Pick);
+    assert_eq!(
+        a.metadata.color_label.as_ref().map(|c| c.as_str()),
+        Some("Red")
+    );
+    assert_eq!(a.metadata.description.as_deref(), Some("Alpine dawn"));
+    assert_eq!(a.metadata.rights.as_deref(), Some("Copyright 2026 Tester"));
+    assert_eq!(a.metadata.camera_make.as_deref(), Some("NIKON CORPORATION"));
+    assert_eq!(a.metadata.camera_model.as_deref(), Some("NIKON Z 8"));
+    assert_eq!(a.metadata.lens.as_deref(), Some("NIKKOR Z 24-70mm f/2.8 S"));
+    assert_eq!(a.metadata.orientation, Some(Orientation::new(6).unwrap()));
+    assert!(a.metadata.gps.is_some());
+    assert!(a.fingerprint.dhash_64.is_some());
+    assert_eq!(a.metadata.face_regions.len(), 2);
+    let fr = &a.metadata.face_regions[0];
+    assert_eq!(fr.display_name.as_deref(), Some("Alice"));
+    assert!(matches!(fr.subject, RegionSubject::Named(_)));
+    let fr_unconfirmed = &a.metadata.face_regions[1];
+    assert_eq!(fr_unconfirmed.display_name, None);
+    assert!(matches!(fr_unconfirmed.subject, RegionSubject::Unassigned));
+    let master_edit = &a.variants.get(&VariantId::master()).unwrap().edit_delta;
+    assert!((master_edit.ev_delta.unwrap() - 0.75).abs() < 1e-4);
+    assert!((master_edit.contrast.unwrap() - 15.0).abs() < 1e-4);
+    assert!((master_edit.wb_temp_k.unwrap() - 5600.0).abs() < 1e-4);
+    assert!(master_edit.crop.is_some());
+
+    // 2. PreviewImportMode::Smart / Standard / None filtering
+    let mut opt_smart = ImportOptions::new(actor("lr-smart"), "lr-smart");
+    opt_smart.previews = PreviewImportMode::Smart;
+    let out_smart = LightroomAdapter
+        .import(&ImportSource::Path(lrcat.clone()), &opt_smart)
+        .unwrap();
+    let s_locs = &out_smart.state.active_assets()[0].locations;
+    assert!(s_locs.iter().any(|l| l.role == LocationRole::SmartPreview));
+    assert!(!s_locs.iter().any(|l| l.role == LocationRole::PreviewCache));
+
+    let mut opt_std = ImportOptions::new(actor("lr-std"), "lr-std");
+    opt_std.previews = PreviewImportMode::Standard;
+    let out_std = LightroomAdapter
+        .import(&ImportSource::Path(lrcat.clone()), &opt_std)
+        .unwrap();
+    let p_locs = &out_std.state.active_assets()[0].locations;
+    assert!(!p_locs.iter().any(|l| l.role == LocationRole::SmartPreview));
+    assert!(p_locs.iter().any(|l| l.role == LocationRole::PreviewCache));
+
+    let mut opt_none = ImportOptions::new(actor("lr-none"), "lr-none");
+    opt_none.previews = PreviewImportMode::None;
+    let out_none = LightroomAdapter
+        .import(&ImportSource::Path(lrcat), &opt_none)
+        .unwrap();
+    let n_locs = &out_none.state.active_assets()[0].locations;
+    assert!(!n_locs.iter().any(|l| l.role == LocationRole::SmartPreview));
+    assert!(!n_locs.iter().any(|l| l.role == LocationRole::PreviewCache));
+
+    // 3. Mudroom -> Lrcat -> Mudroom roundtrip preserves IPTC + Develop + ColorLabel + Orientation
+    let rt_lrcat = tmp.path().join("roundtrip.lrcat");
+    let mut exp_opts = ExportOptions::default();
+    exp_opts.allow_db_copy_write = true;
+    LightroomAdapter
+        .export(
+            &out_all.state,
+            &ExportTarget::Path(rt_lrcat.clone()),
+            &exp_opts,
+        )
+        .unwrap();
+    let rt_in = LightroomAdapter
+        .import(
+            &ImportSource::Path(rt_lrcat),
+            &ImportOptions::new(actor("rt"), "rt"),
+        )
+        .unwrap();
+    let rt_asset = &rt_in.state.active_assets()[0];
+    assert_eq!(
+        rt_asset.metadata.description.as_deref(),
+        Some("Alpine dawn")
+    );
+    assert_eq!(
+        rt_asset.metadata.rights.as_deref(),
+        Some("Copyright 2026 Tester")
+    );
+    assert_eq!(
+        rt_asset.metadata.color_label.as_ref().map(|c| c.as_str()),
+        Some("Red")
+    );
+    assert_eq!(
+        rt_asset.metadata.orientation,
+        Some(Orientation::new(6).unwrap())
+    );
+    assert!(
+        (rt_asset
+            .variants
+            .get(&VariantId::master())
+            .unwrap()
+            .edit_delta
+            .ev_delta
+            .unwrap()
+            - 0.75)
+            .abs()
+            < 1e-4
+    );
+
+    // 4. Standalone Previews.lrdata import deduplicates index aliases and creates 1 PreviewCache asset
+    let standalone_std = LightroomAdapter
+        .import(
+            &ImportSource::Path(std_dir),
+            &ImportOptions::new(actor("std-only"), "std-only"),
+        )
+        .unwrap();
+    assert_eq!(standalone_std.state.active_assets().len(), 1);
+    assert_eq!(standalone_std.report.assets_processed, 1);
+    assert!(
+        standalone_std.state.active_assets()[0]
+            .locations
+            .iter()
+            .any(|l| l.role == LocationRole::PreviewCache && l.present)
     );
 }

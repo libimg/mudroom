@@ -14,16 +14,18 @@ use crate::{
     },
     common::{
         ImportedAssetInfo, apply_sidecar_to_state, asset_export_rel_path, collect_xmp_files_in_dir,
-        dir_endpoint_uri, existing_or_master_variant, export_assets_to_xmp_dir, hash_file_blake3,
-        load_best_sidecar_for_asset, make_event, mark_asset_surrogate, non_empty_parent,
-        now_unix_ms, offline_surrogate_id, open_sqlite_readonly, probe_xmp_paired_media,
-        sanitize_rel_path, sqlite_table_columns, sqlite_table_exists,
+        coredata_to_iso8601, dir_endpoint_uri, existing_or_master_variant,
+        export_assets_to_xmp_dir, hash_file_blake3, load_best_sidecar_for_asset, make_event,
+        mark_asset_surrogate, non_empty_parent, now_unix_ms, offline_surrogate_id,
+        open_sqlite_readonly, probe_xmp_paired_media, sanitize_rel_path, sqlite_table_columns,
+        sqlite_table_exists,
     },
     crdt::{CatalogOp, CatalogState, DEFAULT_MAX_SNAPSHOT_BYTES, HlcClock},
     error::{CatalogError, Result, read_limited_string, write_atomic},
     model::{
-        AssetKey, CollectionId, CollectionKind, CollectionRole, Flag, GpsCoords, LocationBinding,
-        PairKey, PairKind, TagPath, VariantRef,
+        AssetKey, ClusterId, CollectionId, CollectionKind, CollectionRole, FaceRegion, Flag,
+        GpsCoords, LocationBinding, PairKey, PairKind, PersonId, RegionId, RegionKind, RegionRect,
+        RegionSubject, TagPath, TagProvenance, VariantRef,
     },
     xmp::{DEFAULT_MAX_XMP_BYTES, XmpSidecar},
 };
@@ -32,7 +34,6 @@ use crate::{
 pub const APPLE_PHOTOS_MANIFEST_NAME: &str = "apple_photos_manifest.json";
 
 const PASSTHROUGH_APPLE_AAE_KEY: &str = "apple_aae";
-const CORE_DATA_EPOCH_OFFSET_SECS: i64 = 978_307_200;
 
 /// Read-only `.photoslibrary` / PhotoKit export bundle + XMP bridge adapter for **Apple Photos**.
 #[derive(Debug, Default, Clone, Copy)]
@@ -856,6 +857,9 @@ struct ApAssetRow {
     burst_uuid: Option<String>,
     title: Option<String>,
     description: Option<String>,
+    camera_make: Option<String>,
+    camera_model: Option<String>,
+    lens: Option<String>,
 }
 
 fn import_photos_sqlite(
@@ -1050,16 +1054,21 @@ fn import_photos_sqlite(
             }
             _ => None,
         };
-        if capture_time.is_some() || gps.is_some() {
+        if capture_time.is_some()
+            || gps.is_some()
+            || row.camera_make.is_some()
+            || row.camera_model.is_some()
+            || row.lens.is_some()
+        {
             let ev = make_event(
                 &mut clock,
                 now_ms,
                 CatalogOp::SetCaptureInfo {
                     asset_id,
                     capture_time,
-                    camera_make: None,
-                    camera_model: None,
-                    lens: None,
+                    camera_make: row.camera_make,
+                    camera_model: row.camera_model,
+                    lens: row.lens,
                     orientation: None,
                     gps,
                 },
@@ -1145,6 +1154,16 @@ fn import_photos_sqlite(
 
     // Load albums & folders from ZGENERICALBUM
     import_ap_albums(&conn, &pk_to_asset, &mut state, &mut clock, now_ms, report)?;
+
+    // Load detected faces & named people from ZDETECTEDFACE + ZPERSON
+    import_ap_faces(
+        &conn,
+        &pk_to_asset,
+        &mut state,
+        &mut clock,
+        now_ms,
+        &opts.actor_id,
+    )?;
 
     Ok(ImportOutput {
         state,
@@ -1242,9 +1261,60 @@ fn load_ap_assets(conn: &Connection) -> Result<Vec<ApAssetRow>> {
         "NULL"
     };
 
+    let has_ext = sqlite_table_exists(conn, "ZEXTENDEDATTRIBUTES");
+    let ext_cols = if has_ext {
+        sqlite_table_columns(conn, "ZEXTENDEDATTRIBUTES")
+    } else {
+        BTreeSet::new()
+    };
+    let join_ext = if has_ext && ext_cols.contains("ZASSET") {
+        "LEFT JOIN ZEXTENDEDATTRIBUTES ea ON ea.ZASSET = a.Z_PK"
+    } else {
+        ""
+    };
+    let sel_make = if !join_ext.is_empty() && ext_cols.contains("ZCAMERAMAKE") {
+        "ea.ZCAMERAMAKE"
+    } else {
+        "NULL"
+    };
+    let sel_model = if !join_ext.is_empty() && ext_cols.contains("ZCAMERAMODEL") {
+        "ea.ZCAMERAMODEL"
+    } else {
+        "NULL"
+    };
+    let sel_lens = if !join_ext.is_empty() && ext_cols.contains("ZLENSMODEL") {
+        "ea.ZLENSMODEL"
+    } else {
+        "NULL"
+    };
+    let sel_lat_eff = if !join_ext.is_empty() && ext_cols.contains("ZLATITUDE") {
+        if cols.contains("ZLATITUDE") {
+            "COALESCE(NULLIF(a.ZLATITUDE, -180.0), ea.ZLATITUDE)"
+        } else {
+            "ea.ZLATITUDE"
+        }
+    } else {
+        sel_lat
+    };
+    let sel_lon_eff = if !join_ext.is_empty() && ext_cols.contains("ZLONGITUDE") {
+        if cols.contains("ZLONGITUDE") {
+            "COALESCE(NULLIF(a.ZLONGITUDE, -180.0), ea.ZLONGITUDE)"
+        } else {
+            "ea.ZLONGITUDE"
+        }
+    } else {
+        sel_lon
+    };
+    let where_clause = if cols.contains("ZTRASHEDSTATE") {
+        "WHERE COALESCE(a.ZTRASHEDSTATE, 0) = 0"
+    } else {
+        ""
+    };
+
     let sql = format!(
-        "SELECT a.Z_PK, {sel_uuid}, {sel_orig}, {sel_dir}, {sel_fav}, {sel_hid}, {sel_dc}, {sel_lat}, {sel_lon}, {sel_mg}, {sel_burst}, {sel_title}, {sel_desc}, {sel_disk_fname}
-         FROM ZASSET a {join_add} {join_desc}
+        "SELECT a.Z_PK, {sel_uuid}, {sel_orig}, {sel_dir}, {sel_fav}, {sel_hid}, {sel_dc}, {sel_lat_eff}, {sel_lon_eff}, {sel_mg}, {sel_burst}, {sel_title}, {sel_desc}, {sel_disk_fname}, {sel_make}, {sel_model}, {sel_lens}
+         FROM ZASSET a {join_add} {join_desc} {join_ext}
+         {where_clause}
          ORDER BY a.Z_PK ASC"
     );
     let mut stmt = conn
@@ -1269,6 +1339,9 @@ fn load_ap_assets(conn: &Connection) -> Result<Vec<ApAssetRow>> {
                 burst_uuid: row.get(10)?,
                 title: row.get(11)?,
                 description: row.get(12)?,
+                camera_make: row.get(14)?,
+                camera_model: row.get(15)?,
+                lens: row.get(16)?,
             })
         })
         .map_err(|e| CatalogError::Io(e.to_string()))?;
@@ -1457,37 +1530,186 @@ fn import_ap_albums(
     Ok(())
 }
 
-fn coredata_to_iso8601(secs_since_2001: f64) -> Option<String> {
-    if !secs_since_2001.is_finite() {
-        return None;
+fn import_ap_faces(
+    conn: &Connection,
+    pk_to_asset: &BTreeMap<i64, AssetId>,
+    state: &mut CatalogState,
+    clock: &mut HlcClock,
+    now_ms: i64,
+    actor_id: &crate::model::ActorId,
+) -> Result<()> {
+    if !sqlite_table_exists(conn, "ZDETECTEDFACE") {
+        return Ok(());
     }
-    let floored = secs_since_2001.floor();
-    if floored < (i64::MIN as f64) || floored > ((i64::MAX - CORE_DATA_EPOCH_OFFSET_SECS) as f64) {
-        return None;
+    let fcols = sqlite_table_columns(conn, "ZDETECTEDFACE");
+    let asset_col = if fcols.contains("ZASSETFORFACE") {
+        "f.ZASSETFORFACE"
+    } else if fcols.contains("ZASSET") {
+        "f.ZASSET"
+    } else {
+        return Ok(());
+    };
+    if !fcols.contains("ZCENTERX") || !fcols.contains("ZCENTERY") || !fcols.contains("ZSIZE") {
+        return Ok(());
     }
-    let unix_secs = (floored as i64).checked_add(CORE_DATA_EPOCH_OFFSET_SECS)?;
-    let days = unix_secs.div_euclid(86_400);
-    let secs_of_day = unix_secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3600;
-    let min = (secs_of_day % 3600) / 60;
-    let sec = secs_of_day % 60;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"
-    ))
-}
+    let has_person = sqlite_table_exists(conn, "ZPERSON");
+    let pcols = if has_person {
+        sqlite_table_columns(conn, "ZPERSON")
+    } else {
+        BTreeSet::new()
+    };
+    let person_fk = if fcols.contains("ZPERSONFORFACE") {
+        Some("f.ZPERSONFORFACE")
+    } else if fcols.contains("ZPERSON") {
+        Some("f.ZPERSON")
+    } else {
+        None
+    };
+    let join_person = match person_fk {
+        Some(fk) if has_person => format!("LEFT JOIN ZPERSON p ON p.Z_PK = {fk}"),
+        _ => String::new(),
+    };
+    let sel_name = if !join_person.is_empty() && pcols.contains("ZDISPLAYNAME") {
+        if pcols.contains("ZFULLNAME") {
+            "COALESCE(NULLIF(p.ZDISPLAYNAME, ''), p.ZFULLNAME)"
+        } else {
+            "p.ZDISPLAYNAME"
+        }
+    } else if !join_person.is_empty() && pcols.contains("ZFULLNAME") {
+        "p.ZFULLNAME"
+    } else {
+        "NULL"
+    };
+    let sel_uuid = if !join_person.is_empty() && pcols.contains("ZPERSONUUID") {
+        "p.ZPERSONUUID"
+    } else {
+        "NULL"
+    };
+    let sel_sw = if fcols.contains("ZSOURCEWIDTH") {
+        "f.ZSOURCEWIDTH"
+    } else {
+        "NULL"
+    };
+    let sel_sh = if fcols.contains("ZSOURCEHEIGHT") {
+        "f.ZSOURCEHEIGHT"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
+        "SELECT f.Z_PK, {asset_col}, f.ZCENTERX, f.ZCENTERY, f.ZSIZE, {sel_name}, {sel_uuid}, {sel_sw}, {sel_sh}
+         FROM ZDETECTEDFACE f {join_person}
+         ORDER BY f.Z_PK ASC"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| CatalogError::Io(format!("query ZDETECTEDFACE: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<f64>>(7)?,
+                r.get::<_, Option<f64>>(8)?,
+            ))
+        })
+        .map_err(|e| CatalogError::Io(e.to_string()))?;
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + if m <= 2 { 1 } else { 0 }, m, d)
+    for r in rows {
+        let (face_pk, asset_pk_opt, cx_opt, cy_opt, sz_opt, name_opt, puuid_opt, sw_opt, sh_opt) =
+            r.map_err(|e| CatalogError::Io(e.to_string()))?;
+        let (Some(asset_pk), Some(cx), Some(cy), Some(sz)) = (asset_pk_opt, cx_opt, cy_opt, sz_opt)
+        else {
+            continue;
+        };
+        let Some(&asset_id) = pk_to_asset.get(&asset_pk) else {
+            continue;
+        };
+        if !cx.is_finite() || !cy.is_finite() || !sz.is_finite() || sz <= 0.0 {
+            continue;
+        }
+        // Apple Photos stores Vision/CoreImage normalized coordinates (origin bottom-left -> flip Y to top-left),
+        // with ZSIZE normalized to min(ZSOURCEWIDTH, ZSOURCEHEIGHT) when source dimensions are present.
+        let (w_norm, h_norm) = match (sw_opt, sh_opt) {
+            (Some(sw), Some(sh)) if sw.is_finite() && sh.is_finite() && sw > 0.0 && sh > 0.0 => {
+                let min_dim = sw.min(sh);
+                ((sz * min_dim / sw) as f32, (sz * min_dim / sh) as f32)
+            }
+            _ => (sz as f32, sz as f32),
+        };
+        let top_left_cy = (1.0 - cy) as f32;
+        let Ok(rect) = RegionRect::from_mwg_area(cx as f32, top_left_cy, w_norm, h_norm) else {
+            continue;
+        };
+        let display_name = name_opt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let puuid = puuid_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (subject, provenance) = if let Some(ref dn) = display_name {
+            let pid = PersonId::from_seed(puuid.unwrap_or(dn.as_str()));
+            let ev = make_event(
+                clock,
+                now_ms,
+                CatalogOp::UpsertPerson {
+                    person_id: pid.clone(),
+                    display_name: Some(dn.clone()),
+                    cover_region: None,
+                    hidden: None,
+                },
+            )?;
+            state.apply_event(&ev)?;
+            (
+                RegionSubject::Named(pid),
+                TagProvenance::Human {
+                    actor_id: actor_id.clone(),
+                },
+            )
+        } else if let Some(u) = puuid
+            && let Ok(cid) = ClusterId::parse(&format!("ap_person_{u}"))
+        {
+            (
+                RegionSubject::Cluster(cid),
+                TagProvenance::Auto {
+                    model: "apple-photos-vision".to_owned(),
+                    model_version: "v1".to_owned(),
+                    confidence: 1.0,
+                },
+            )
+        } else {
+            (
+                RegionSubject::Unassigned,
+                TagProvenance::Auto {
+                    model: "apple-photos-vision".to_owned(),
+                    model_version: "v1".to_owned(),
+                    confidence: 1.0,
+                },
+            )
+        };
+        let region = FaceRegion {
+            id: RegionId::parse(&format!("ap_face_{face_pk}"))?,
+            rect,
+            kind: RegionKind::Face,
+            subject,
+            display_name,
+            provenance,
+            detector_landmarks: None,
+        };
+        let ev = make_event(
+            clock,
+            now_ms,
+            CatalogOp::UpsertFaceRegion { asset_id, region },
+        )?;
+        state.apply_event(&ev)?;
+    }
+
+    Ok(())
 }
 
 fn export_apple_photos_bundle(

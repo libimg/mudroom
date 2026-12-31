@@ -11,8 +11,8 @@ use mudroom_catalog::{
     CheckoutInitOptions, CheckoutMode, CollectionId, CollectionRole, ColorLabel, ColorLabelPolicy,
     ConversionPolicy, ConversionReport, ExportOptions, FidelityTier, Flag, FolderCollectionPolicy,
     HlcClock, ImportOptions, IngestOptions, LinkSuggestionStatus, LocationRole, MatchOptions,
-    ParametricEditPolicy, PgParam, PickRejectPolicy, ProjectedTagSource, Rating, RejectReason,
-    RelinkOptions, SearchSort, SidecarConflictPolicy, SidecarNaming, SmartPredicate,
+    ParametricEditPolicy, PgParam, PickRejectPolicy, PreviewImportMode, ProjectedTagSource, Rating,
+    RejectReason, RelinkOptions, SearchSort, SidecarConflictPolicy, SidecarNaming, SmartPredicate,
     SqliteCatalogStore, TagKey, TagKind, TagPath, TagProvenance, TagValue,
     TypedTagProvenanceAction, VirtualCopyPolicy, build_postgres_predicate_sql, convert_catalog,
     explain_sqlite_predicate_sql, import_with_format, ingest_paths_into_state, open_remote_hub,
@@ -241,6 +241,30 @@ impl PolicyArgs {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub(crate) enum PreviewModeArg {
+    /// Import both Smart Preview DNGs and standard Previews.lrdata JPEG pyramids.
+    #[default]
+    All,
+    /// Import only Smart Preview DNGs (`LocationRole::SmartPreview`).
+    Smart,
+    /// Import only standard Previews.lrdata JPEG previews (`LocationRole::PreviewCache`).
+    Standard,
+    /// Skip `.lrdata` preview caches during import.
+    None,
+}
+
+impl From<PreviewModeArg> for PreviewImportMode {
+    fn from(v: PreviewModeArg) -> Self {
+        match v {
+            PreviewModeArg::All => Self::All,
+            PreviewModeArg::Smart => Self::Smart,
+            PreviewModeArg::Standard => Self::Standard,
+            PreviewModeArg::None => Self::None,
+        }
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct InspectArgs {
     /// Catalog file or directory path.
@@ -251,6 +275,9 @@ pub(crate) struct InspectArgs {
     /// Bypass active SQLite lock files using a read-only snapshot copy.
     #[arg(long)]
     ignore_locks: bool,
+    /// Which `.lrdata` preview caches to index during Lightroom import (`all`, `smart`, `standard`, `none`).
+    #[arg(long, value_enum, default_value_t = PreviewModeArg::All)]
+    previews: PreviewModeArg,
     #[arg(long, default_value = "mudroom-cli")]
     actor: String,
     #[arg(long)]
@@ -291,6 +318,9 @@ pub(crate) struct ConvertArgs {
     /// Allow writing a backup-verified foreign catalog SQLite copy (.lrcat / .cocatalogdb / library.db / digikam4.db) or .cos tree.
     #[arg(long)]
     allow_db_copy_write: bool,
+    /// Which `.lrdata` preview caches to import (`all`, `smart`, `standard`, `none`).
+    #[arg(long, value_enum, default_value_t = PreviewModeArg::All)]
+    previews: PreviewModeArg,
     #[arg(long, default_value = "mudroom-cli")]
     actor: String,
     #[arg(long)]
@@ -640,6 +670,9 @@ pub(crate) struct CheckoutArgs {
     pg_password_env: Option<String>,
     #[arg(long)]
     ignore_locks: bool,
+    /// Which `.lrdata` preview caches to index when seeding from `--source` (`all`, `smart`, `standard`, `none`).
+    #[arg(long, value_enum, default_value_t = PreviewModeArg::All)]
+    previews: PreviewModeArg,
     #[arg(long, default_value = "mudroom-cli")]
     actor: String,
     #[arg(long)]
@@ -1006,6 +1039,7 @@ fn cmd_inspect(a: InspectArgs, json: bool) -> Result<()> {
     let cat_id = a.catalog_id.unwrap_or_else(|| default_catalog_id(&a.path));
     let mut opts = ImportOptions::new(actor, cat_id);
     opts.ignore_locks = a.ignore_locks;
+    opts.previews = a.previews.into();
     opts.policy = a.policy.build();
     opts.sidecar_naming = opts.policy.sidecar_naming;
 
@@ -1110,6 +1144,7 @@ fn cmd_convert(a: ConvertArgs, json: bool) -> Result<()> {
 
     let mut import_opts = ImportOptions::new(actor, cat_id);
     import_opts.ignore_locks = a.ignore_locks;
+    import_opts.previews = a.previews.into();
     import_opts.sidecar_naming = policy.sidecar_naming;
     import_opts.policy = policy.clone();
 
@@ -2195,13 +2230,14 @@ fn cmd_checkout(a: CheckoutArgs, json: bool) -> Result<()> {
                 .catalog_id
                 .clone()
                 .unwrap_or_else(|| default_catalog_id(src_path));
-            let imported = import_catalog_state_for_search(
-                src_path,
-                a.from,
-                actor.clone(),
-                cid.clone(),
-                a.ignore_locks,
-            )?;
+            let fmt = match a.from {
+                Some(f) => f,
+                None => CatalogFormat::infer_from_path(src_path)?,
+            };
+            let mut opts = ImportOptions::new(actor.clone(), cid.clone());
+            opts.ignore_locks = a.ignore_locks;
+            opts.previews = a.previews.into();
+            let imported = import_with_format(fmt, src_path, &opts)?.state;
             let eff_cid = if imported.catalog_id.is_empty() {
                 cid
             } else {
