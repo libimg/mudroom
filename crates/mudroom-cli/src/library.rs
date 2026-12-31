@@ -597,8 +597,7 @@ fn run_library(
                 if selected.is_empty() {
                     bail!("matching remote not found in library");
                 }
-                let mut reports = Vec::with_capacity(selected.len());
-                for (idx, rec) in selected.into_iter().enumerate() {
+                for rec in &selected {
                     let is_sqlite_peer = rec.remote.kind == RepoBackendKind::SqliteReplica
                         || rec.remote.redacted_uri.ends_with(".sqlite")
                         || rec.remote.redacted_uri.ends_with(".db");
@@ -608,6 +607,9 @@ fn run_library(
                             rec.remote.name
                         );
                     }
+                }
+                let mut reports = Vec::with_capacity(selected.len());
+                for (idx, rec) in selected.into_iter().enumerate() {
                     reports.push(pull_from_remote(&lib, &rec.remote, &cfg, idx == 0)?);
                 }
                 emit(json, &reports, || {

@@ -1092,10 +1092,10 @@ fn insert_events_tx(
     events: &[CatalogEvent],
     op_seq: Option<i64>,
 ) -> Result<Vec<CatalogEvent>> {
-    let mut check_stmt = conn.prepare(
+    let mut check_stmt = conn.prepare_cached(
         "SELECT event_json FROM catalog_events WHERE actor_id = ?1 AND wall_ms = ?2 AND logical = ?3",
     )?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO catalog_events (actor_id, wall_ms, logical, op_kind, event_json, op_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut inserted = Vec::new();
@@ -2197,7 +2197,7 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
         }
     }
 
-    // Normalize CRDT aliases across assets, collections, link_suggestions, and publish records (P1-4).
+    // Normalize CRDT aliases across assets, collections, link_suggestions, and publish records.
     let mut all_aliases: BTreeMap<AssetKey, LwwRegister<AssetAlias>> = BTreeMap::new();
     {
         let mut stmt = conn.prepare("SELECT from_id, alias_crdt_json FROM asset_aliases")?;
@@ -2209,7 +2209,7 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
         }
     }
     if !all_aliases.is_empty() {
-        let mut alias_state = CatalogState::new(&cur_cat_id)?;
+        let mut alias_state = CatalogState::new(&incoming.catalog_id)?;
         alias_state.aliases = all_aliases;
         let mut affected_pairs: Vec<(AssetId, AssetId, HlcTimestamp)> = Vec::new();
         for reg in alias_state.aliases.values() {
@@ -2343,8 +2343,24 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             }
             for (from_id, _, _) in &affected_pairs {
                 let fh = from_id.to_hex();
-                conn.execute("DELETE FROM assets WHERE asset_id = ?1", [&fh])?;
-                conn.execute("DELETE FROM catalog_fts WHERE asset_id = ?1", [&fh])?;
+                if let Some(rid) = conn
+                    .prepare_cached("SELECT rowid FROM assets WHERE asset_id = ?1")?
+                    .query_row([&fh], |r| r.get::<_, i64>(0))
+                    .optional()?
+                {
+                    conn.prepare_cached("DELETE FROM catalog_fts WHERE rowid = ?1")?
+                        .execute([rid])?;
+                }
+                conn.prepare_cached("DELETE FROM locations WHERE asset_id = ?1")?
+                    .execute([&fh])?;
+                conn.prepare_cached("DELETE FROM tags WHERE asset_id = ?1")?
+                    .execute([&fh])?;
+                conn.prepare_cached("DELETE FROM typed_tags WHERE asset_id = ?1")?
+                    .execute([&fh])?;
+                conn.prepare_cached("DELETE FROM variants WHERE asset_id = ?1")?
+                    .execute([&fh])?;
+                conn.prepare_cached("DELETE FROM assets WHERE asset_id = ?1")?
+                    .execute([&fh])?;
             }
             for (cid, cc) in &alias_state.collections {
                 upsert_single_collection_tx(conn, cid, cc)?;

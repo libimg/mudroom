@@ -748,6 +748,17 @@ pub fn push_to_remote(
             .any(|(a, &loc_cov)| loc_cov > 0 && remote_seqs.get(a).copied().unwrap_or(0) < loc_cov);
         let empty_remote_with_state = scan.ops.is_empty() && scan.ckpts.is_empty();
         if missing_remote_history || empty_remote_with_state {
+            if let Some(ref m) = ckpt_manifest {
+                for (rem_actor, &rem_cov) in &m.covered_seq {
+                    let loc_cov = updated_local_seqs.get(rem_actor).copied().unwrap_or(0);
+                    if rem_cov > loc_cov {
+                        return Err(CatalogError::Conflict(format!(
+                            "local store is behind remote '{}' checkpoint for actor '{rem_actor}' ({loc_cov} < {rem_cov}); pull before pushing checkpoint",
+                            remote.name
+                        )));
+                    }
+                }
+            }
             let state = lib.load_state()?;
             let has_state = !state.assets.is_empty()
                 || !state.collections.is_empty()
@@ -755,9 +766,11 @@ pub fn push_to_remote(
                 || !state.aliases.is_empty()
                 || !state.link_suggestions.is_empty()
                 || !state.batches.is_empty()
+                || !state.cluster_bindings.is_empty()
+                || !state.cluster_hidden.is_empty()
                 || !state.publish_records.is_empty()
                 || !state.publish_retracts.is_empty();
-            if has_state {
+            if has_state || missing_remote_history {
                 let ts_ms = next_ckpt_ts_ms(&scan);
                 write_checkpoint(
                     dest.as_ref(),
@@ -902,6 +915,9 @@ fn pull_from_remote_inner(
         let mut expected = local_seqs.get(actor).copied().unwrap_or(0) + 1;
         for (&seq, rf) in seq_map {
             if seq < expected {
+                if is_new_clone && actor == &local_actor {
+                    lib.record_applied_op_file(actor, seq, &rf.hash, None)?;
+                }
                 continue;
             }
             if seq > expected {
