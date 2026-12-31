@@ -80,6 +80,8 @@ export function HardwareFader(opts) {
     'data-modified': Math.abs(value - defVal) > 1e-4 ? 'true' : 'false',
   });
 
+  /** @type {HTMLElement | null} */
+  let labelBtn = null;
   const syncVisual = (/** @type {number} */ nextVal) => {
     const curPct = toPct(nextVal);
     const fillStart = Math.min(originPct, curPct);
@@ -91,6 +93,7 @@ export function HardwareFader(opts) {
     const isMod = Math.abs(nextVal - defVal) > 1e-4;
     wrap.dataset.modified = isMod ? 'true' : 'false';
     valSpan.textContent = fmt(nextVal);
+    if (labelBtn) labelBtn.setAttribute('aria-label', isMod ? `${label}, double-click to reset` : label);
   };
 
   /** @type {HTMLInputElement} */
@@ -125,18 +128,20 @@ export function HardwareFader(opts) {
     })
   );
 
-  const resetDot = el('button', {
-    type: 'button',
-    class: 'pro-reset-dot',
-    title: `Reset ${label}`,
-    'aria-label': `Reset ${label}`,
-    onClick: triggerReset,
-  });
+  labelBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'pro-slider-label',
+      title: `Double-click label or slider to reset ${label}`,
+    },
+    label
+  );
 
   const head = el(
     'div',
     { class: 'pro-slider-head', onDblClick: triggerReset },
-    el('span', { class: 'pro-slider-label' }, el('span', null, label), resetDot),
+    labelBtn,
     valSpan
   );
 

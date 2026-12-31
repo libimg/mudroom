@@ -128,7 +128,7 @@ export function renderOnboardingView(ctx) {
         'button',
         {
           type: 'button',
-          class: 'btn btn-primary',
+          class: store.libraryInitialized ? 'btn' : 'btn btn-primary',
           'data-testid': 'onboard-init-btn',
           onClick: async (/** @type {MouseEvent} */ ev) => {
             const w = beginWorking('Initializing Library...', /** @type {HTMLElement} */ (ev.currentTarget));
@@ -222,7 +222,7 @@ export function renderOnboardingView(ctx) {
       'button',
       {
         type: 'button',
-        class: 'btn btn-primary',
+        class: store.libraryInitialized ? 'btn btn-primary' : 'btn',
         style: { marginTop: 'auto' },
         'data-testid': 'onboard-import-btn',
         onClick: async (/** @type {MouseEvent} */ ev) => {

@@ -1,5 +1,5 @@
 // @ts-check
-import { beginWorking, el } from '../dom.js';
+import { beginWorking, closeModal, el, openModal, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { INITIAL_EDIT_DELTA } from '../state.js';
 import { FieldRow, SegmentedBar, StatusBadge } from '../components/index.js';
@@ -277,27 +277,34 @@ export function renderEditView(ctx) {
 
   const targetIds = store.getSelectedAssetIds();
 
+  const buildEditPatch = () => {
+    const tc = store.editDelta.tone_curve;
+    return {
+      ev: { op: 'set', value: Number(store.editDelta.ev_delta || 0) },
+      wb_temp_k: { op: 'set', value: Number(store.editDelta.wb_temp_k || 5500) },
+      wb_tint: { op: 'set', value: Number(store.editDelta.wb_tint || 0) },
+      contrast: { op: 'set', value: Number(store.editDelta.contrast || 0) },
+      highlights: { op: 'set', value: Number(store.editDelta.highlights || 0) },
+      shadows: { op: 'set', value: Number(store.editDelta.shadows || 0) },
+      whites: { op: 'set', value: Number(store.editDelta.whites || 0) },
+      blacks: { op: 'set', value: Number(store.editDelta.blacks || 0) },
+      clarity: { op: 'set', value: Number(store.editDelta.clarity || 0) },
+      vibrance: { op: 'set', value: Number(store.editDelta.vibrance || 0) },
+      saturation: { op: 'set', value: Number(store.editDelta.saturation || 0) },
+      rotation_deg: { op: 'set', value: Number(store.editDelta.rotation_deg || 0) },
+      tone_curve: Array.isArray(tc) && tc.length >= 2
+        ? { op: 'set', value: tc.map((p) => ({ x: Number(p.x), y: Number(p.y) })) }
+        : { op: 'clear' },
+    };
+  };
+
   const applyEditPatch = async (/** @type {boolean} */ dryRun = false, /** @type {HTMLElement | null} */ btn = null) => {
     const w = beginWorking(dryRun ? 'Planning edit batch...' : 'Applying edit batch...', btn);
     try {
-      const patch = {
-        ev: { op: 'set', value: Number(store.editDelta.ev_delta || 0) },
-        wb_temp_k: { op: 'set', value: Number(store.editDelta.wb_temp_k || 5500) },
-        wb_tint: { op: 'set', value: Number(store.editDelta.wb_tint || 0) },
-        contrast: { op: 'set', value: Number(store.editDelta.contrast || 0) },
-        highlights: { op: 'set', value: Number(store.editDelta.highlights || 0) },
-        shadows: { op: 'set', value: Number(store.editDelta.shadows || 0) },
-        whites: { op: 'set', value: Number(store.editDelta.whites || 0) },
-        blacks: { op: 'set', value: Number(store.editDelta.blacks || 0) },
-        clarity: { op: 'set', value: Number(store.editDelta.clarity || 0) },
-        vibrance: { op: 'set', value: Number(store.editDelta.vibrance || 0) },
-        saturation: { op: 'set', value: Number(store.editDelta.saturation || 0) },
-        rotation_deg: { op: 'set', value: Number(store.editDelta.rotation_deg || 0) },
-      };
       const res = await bridge.editApply({
         asset_ids: targetIds,
         variant: store.editVariant || 'master',
-        patch,
+        patch: buildEditPatch(),
         dry_run: dryRun,
       });
       const bRes = await bridge.listEditBatches();
@@ -549,7 +556,7 @@ export function renderEditView(ctx) {
           'button',
           {
             type: 'button',
-            class: 'btn btn-sm btn-primary',
+            class: 'btn btn-sm',
             'data-testid': 'edit-crop-apply-btn',
             onClick: async (/** @type {MouseEvent} */ ev) => {
               if (!active) return;
@@ -627,7 +634,7 @@ export function renderEditView(ctx) {
           'button',
           {
             type: 'button',
-            class: 'btn btn-sm btn-primary',
+            class: 'btn btn-sm',
             'data-testid': 'edit-match-look-btn',
             onClick: async (/** @type {MouseEvent} */ ev) => {
               if (!active) return;
@@ -769,12 +776,97 @@ export function renderEditView(ctx) {
     rerender();
   });
 
+  const openExportModal = () => {
+    const ids = targetIds.length ? targetIds : (active ? [active.asset_id] : []);
+    if (!ids.length) return;
+    const destIn = /** @type {HTMLInputElement} */ (
+      el('input', { type: 'text', placeholder: '/tmp/exported or file:///path/to/dir', 'data-testid': 'edit-export-dest-input' })
+    );
+    const fmtSel = /** @type {HTMLSelectElement} */ (
+      el(
+        'select',
+        { 'data-testid': 'edit-export-format-select' },
+        el('option', { value: 'jpeg' }, 'JPEG (8-bit sRGB)'),
+        el('option', { value: 'png' }, 'PNG (8-bit sRGB)'),
+        el('option', { value: 'tiff' }, 'TIFF (8-bit sRGB)')
+      )
+    );
+    const applyChk = /** @type {HTMLInputElement} */ (
+      el('input', { type: 'checkbox', checked: true, 'data-testid': 'edit-export-apply-chk' })
+    );
+    const outEl = el('div', { class: 'muted mono', 'data-testid': 'edit-export-summary' });
+    openModal({
+      title: `Export Edited File (${ids.length})`,
+      testId: 'edit-export-modal',
+      body: el(
+        'div',
+        { class: 'col' },
+        el('label', { class: 'field' }, 'Destination Folder / URI', destIn),
+        el('label', { class: 'field' }, 'Format', fmtSel),
+        el('label', { class: 'check' }, applyChk, 'Apply current edits before export'),
+        el(
+          'div',
+          { class: 'row' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-primary',
+              'data-testid': 'edit-export-run-btn',
+              onClick: async (/** @type {MouseEvent} */ ev) => {
+                const rawDest = destIn.value.trim();
+                if (!rawDest) {
+                  outEl.textContent = 'Enter a destination directory or file:// URI';
+                  return;
+                }
+                const variant = store.editVariant || 'master';
+                const w = beginWorking('Exporting edited files...', /** @type {HTMLElement} */ (ev.currentTarget));
+                try {
+                  if (applyChk.checked) {
+                    await bridge.editApply({
+                      asset_ids: ids,
+                      variant,
+                      patch: buildEditPatch(),
+                      dry_run: false,
+                    });
+                    const bRes = await bridge.listEditBatches();
+                    store.editBatches = bRes.batches || [];
+                  }
+                  const res = await bridge.publishCatalog({
+                    asset_ids: ids,
+                    variant,
+                    destination_uri: rawDest.startsWith('/') ? `file://${rawDest}` : rawDest,
+                    format: fmtSel.value,
+                    offline_policy: 'use_proxy',
+                    force: true,
+                    dry_run: false,
+                  });
+                  const count = res.report?.published ?? 0;
+                  outEl.textContent = `Exported ${plural(count, 'file')} as ${fmtSel.value.toUpperCase()} to ${rawDest}`;
+                  w.done(`Exported ${plural(count, 'file')}`, 'ok');
+                } catch (err) {
+                  outEl.textContent = `Error: ${/** @type {Error} */ (err).message}`;
+                  w.fail(err);
+                }
+              },
+            },
+            icon('upload', 13),
+            el('span', null, 'Export Files')
+          ),
+          el('button', { type: 'button', class: 'btn', onClick: () => closeModal() }, 'Close')
+        ),
+        outEl
+      ),
+    });
+  };
+
   const makeActionButtons = (/** @type {boolean} */ compact = false) =>
     el(
       'div',
       { class: 'row', style: { flexShrink: '0', gap: '6px' } },
       el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-primary`, 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('check', 12), el('span', { class: 'num' }, `Apply (${targetIds.length || assets.length})`)),
       el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-preview-btn', onClick: () => fetchPreview(true) }, icon('eye', 12), el('span', null, 'Preview')),
+      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-export-btn', onClick: openExportModal }, icon('upload', 12), el('span', null, 'Export')),
       el('button', {
         type: 'button',
         class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-ghost`,

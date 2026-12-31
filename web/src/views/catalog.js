@@ -453,7 +453,7 @@ export function renderCatalogView(ctx) {
       'div',
       { class: 'row', style: { gap: '6px' } },
       el('div', { class: 'search-field', style: { flex: '1 1 200px', minWidth: '0' } }, icon('search', 14), searchInput),
-      el('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-testid': 'catalog-search-btn', onClick: () => runSearch(searchInput.value) }, 'Search'),
+      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-search-btn', onClick: () => runSearch(searchInput.value) }, 'Search'),
       el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 13), el('span', null, 'Smart')),
       el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 13), el('span', null, 'Publish'))
     ),

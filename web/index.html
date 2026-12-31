@@ -24,8 +24,9 @@
         <span id="library-pill" class="status-chip status-muted">No Library</span>
       </div>
       <nav id="primary-nav" class="primary-nav" aria-label="Workspace views"></nav>
+      <div id="toast-root" class="toast-root" aria-live="polite"></div>
       <div class="header-actions">
-        <button id="install-btn" type="button" class="btn btn-primary btn-sm" hidden title="Install Mudroom PWA">Install</button>
+        <button id="install-btn" type="button" class="btn btn-sm" hidden title="Install Mudroom PWA">Install</button>
         <span id="sse-indicator" class="status-chip status-muted" title="Server event stream status">Syncing</span>
         <button id="theme-toggle-btn" type="button" class="btn btn-ghost btn-sm" title="Switch between Darkroom and Daylight theme">Darkroom</button>
       </div>
@@ -48,7 +49,6 @@
   </form>
 
   <div id="modal-root" class="modal-root modal-backdrop" hidden></div>
-  <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
   <script>
     if ('serviceWorker' in navigator && window.isSecureContext) {

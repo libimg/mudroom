@@ -451,7 +451,7 @@ function renderWatchersSubtab(ctx) {
             'button',
             {
               type: 'button',
-              class: 'btn btn-sm btn-primary',
+              class: 'btn btn-sm',
               'data-testid': `watcher-run-${w.id}`,
               onClick: async (/** @type {MouseEvent} */ ev) => {
                 const work = beginWorking(`Running watcher "${w.name}"...`, /** @type {HTMLElement} */ (ev.currentTarget));

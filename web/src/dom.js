@@ -98,11 +98,8 @@ export function toast(msg, kind = 'info', durationMs = 2200, allowDuplicate = fa
   if (!allowDuplicate && last && last.dataset.msg === msg && last.classList.contains(kind)) {
     return last;
   }
-  while (root.children.length >= 2 && root.firstElementChild) {
-    root.firstElementChild.remove();
-  }
-  const item = el('div', { class: `toast ${kind}`, 'data-msg': msg }, msg);
-  root.appendChild(item);
+  const item = el('div', { class: `toast ${kind}`, 'data-msg': msg, title: msg, onClick: () => item.remove() }, msg);
+  root.replaceChildren(item);
   if (durationMs > 0) {
     window.setTimeout(() => {
       item.remove();

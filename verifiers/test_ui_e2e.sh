@@ -828,7 +828,7 @@ def main():
             const cvr = canvas.getBoundingClientRect();
             const cr = consoleEl.getBoundingClientRect();
             if (lr.height < 460) return `viewer height ${lr.height} < 460`;
-            if (cvr.bottom > sr.bottom - 36) return `canvas bottom ${cvr.bottom} intrudes on stage bottom HUD (${sr.bottom})`;
+            if (cvr.bottom > sr.bottom + 1.5) return `canvas bottom ${cvr.bottom} overflows stage bottom (${sr.bottom})`;
             if (cvr.height > fr.height + 1.5) return `canvas height ${cvr.height} overflows frame height ${fr.height}`;
             if (cr.bottom > window.innerHeight + 1) return `console clipped bottom ${cr.bottom} > ${window.innerHeight}`;
             if (ws.scrollHeight > ws.clientHeight + 1) return `workspace vertical scroll ${ws.scrollHeight} > ${ws.clientHeight}`;
@@ -836,6 +836,46 @@ def main():
         })()""")
         if console_geom:
             raise RuntimeError(f"Resolve Console geometry check failed: {console_geom}")
+
+        slop_chk = cdp.eval_js("""(() => {
+            if (document.querySelector('.hud-pill, .tile-pill, .pro-reset-dot')) return 'legacy floating pill or reset dot present';
+            const tr = document.getElementById('toast-root')?.getBoundingClientRect();
+            const sc = document.querySelector('[data-testid="edit-bay-scopes"]')?.getBoundingClientRect();
+            if (tr && sc && tr.width > 0 && tr.height > 0 && tr.bottom > sc.top && tr.right > sc.left) {
+                return `toast-root (${tr.top}..${tr.bottom}) overlaps Scopes bay (${sc.top}..${sc.bottom})`;
+            }
+            return null;
+        })()""")
+        if slop_chk:
+            raise RuntimeError(f"Studio craft anti-slop check failed: {slop_chk}")
+
+        def run_ui_export(dest_dir: pathlib.Path, fmt: str):
+            cdp.click('[data-testid="edit-export-btn"]')
+            cdp.wait_for('[data-testid="edit-export-modal"]')
+            cdp.fill('[data-testid="edit-export-dest-input"]', str(dest_dir))
+            cdp.eval_js(f"""(() => {{
+                const s = document.querySelector('[data-testid="edit-export-format-select"]');
+                if (s) {{ s.value = {json.dumps(fmt)}; s.dispatchEvent(new Event('change', {{ bubbles: true }})); }}
+            }})()""")
+            cdp.click('[data-testid="edit-export-run-btn"]')
+            deadline_exp = time.time() + 8.0
+            summary_txt = ""
+            while time.time() < deadline_exp:
+                summary_txt = cdp.eval_js("document.querySelector('[data-testid=\"edit-export-summary\"]')?.innerText || ''") or ""
+                if "Exported 1 file" in summary_txt:
+                    break
+                if summary_txt.startswith("Error:"):
+                    raise RuntimeError(f"Edit Export failed ({fmt}): {summary_txt}")
+                time.sleep(0.1)
+            if "Exported 1 file" not in summary_txt:
+                raise RuntimeError(f"Edit Export timed out ({fmt}): summary={summary_txt!r}")
+            cdp.eval_js("document.querySelector('[data-testid=\"edit-export-modal\"] button[aria-label=\"Close modal\"]')?.click()")
+            return sorted(p for p in dest_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff"))
+
+        # Export unedited baseline PNG before adjusting sliders
+        base_png_files = run_ui_export(tmp_root / "export_base_png", "png")
+        if not base_png_files or not base_png_files[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError(f"Baseline PNG export invalid: {base_png_files}")
 
         # Reverse sync check: slider wb_temp_k -> wheel puck & readout
         cdp.fill('[data-testid="edit-slider-wb_temp_k"]', "4200")
@@ -871,6 +911,10 @@ def main():
             raise RuntimeError(f"Color Balance Wheel failed to sync wb_temp_k/wb_tint: {synced_wb}")
 
         cdp.fill('[data-testid="edit-slider-ev_delta"]', "0.75")
+        cdp.fill('[data-testid="edit-slider-highlights"]', "-25")
+        cdp.fill('[data-testid="edit-slider-shadows"]', "30")
+        cdp.fill('[data-testid="edit-slider-whites"]', "15")
+        cdp.fill('[data-testid="edit-slider-blacks"]', "-12")
         cdp.click('[data-testid="edit-preview-btn"]')
         time.sleep(0.4)
         parade_ok = cdp.eval_js("""(() => {
@@ -917,6 +961,48 @@ def main():
             raise RuntimeError(f"Auto-level did not keep Color Balance Wheel valid: {auto_wb_chk}")
         cdp.click('[data-testid="edit-tool-curve"]')
         cdp.wait_for('[data-testid="edit-card-curve"]')
+        cdp.fill('[data-testid="edit-slider-curve_shadow"]', "0.45")
+        cdp.click('[data-testid="edit-tool-light"]')
+        cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
+        cdp.fill('[data-testid="edit-slider-ev_delta"]', "1.15")
+        edit_png_files = run_ui_export(tmp_root / "export_edit_png", "png")
+        edit_jpg_files = run_ui_export(tmp_root / "export_edit_jpg", "jpeg")
+        edit_tif_files = run_ui_export(tmp_root / "export_edit_tif", "tiff")
+        if not edit_png_files or not edit_png_files[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError(f"Edited PNG export invalid: {edit_png_files}")
+        if not edit_jpg_files or not edit_jpg_files[0].read_bytes().startswith(b"\xff\xd8\xff"):
+            raise RuntimeError(f"Edited JPEG export invalid: {edit_jpg_files}")
+        tif_hdr = edit_tif_files[0].read_bytes()[:4] if edit_tif_files else b""
+        if not edit_tif_files or tif_hdr not in (b"II*\x00", b"MM\x00*"):
+            raise RuntimeError(f"Edited TIFF export invalid: {edit_tif_files} hdr={tif_hdr!r}")
+        base_b64 = base64.b64encode(base_png_files[0].read_bytes()).decode("ascii")
+        edit_b64 = base64.b64encode(edit_png_files[0].read_bytes()).decode("ascii")
+        px_diff = cdp.eval_js(f"""(async () => {{
+            const load = (src) => new Promise((res, rej) => {{
+                const img = new Image();
+                img.onload = () => {{
+                    const c = document.createElement('canvas');
+                    c.width = img.width; c.height = img.height;
+                    const ctx = c.getContext('2d');
+                    ctx.drawImage(img, 0, 0);
+                    res({{ w: img.width, h: img.height, d: ctx.getImageData(0, 0, img.width, img.height).data }});
+                }};
+                img.onerror = rej;
+                img.src = src;
+            }});
+            const a = await load('data:image/png;base64,{base_b64}');
+            const b = await load('data:image/png;base64,{edit_b64}');
+            if (a.w !== b.w || a.h !== b.h || a.d.length === 0) return {{ ok: false, reason: 'dim mismatch' }};
+            let diffSum = 0, changed = 0;
+            for (let i = 0; i < a.d.length; i += 4) {{
+                const dr = Math.abs(a.d[i] - b.d[i]) + Math.abs(a.d[i+1] - b.d[i+1]) + Math.abs(a.d[i+2] - b.d[i+2]);
+                if (dr > 3) changed++;
+                diffSum += dr;
+            }}
+            return {{ ok: changed > 100 && (diffSum / (a.d.length / 4)) > 3.0, changed, meanDiff: diffSum / (a.d.length / 4) }};
+        }})()""")
+        if not px_diff or not px_diff.get("ok"):
+            raise RuntimeError(f"Exported edited PNG did not differ from baseline PNG: {px_diff}")
         cdp.click('[data-testid="edit-tool-crop"]')
         cdp.wait_for('[data-testid="edit-crop-apply-btn"]')
         cdp.click('[data-testid="edit-crop-apply-btn"]')
@@ -1100,9 +1186,12 @@ def main():
                     const l = document.querySelector('.edit-workspace > .loupe-shell')?.getBoundingClientRect();
                     const t = document.querySelector('.mobile-edit-tabs')?.getBoundingClientRect();
                     const p = document.querySelector('.param-carousel');
+                    const ap = document.querySelector('[data-testid="edit-apply-batch-btn"]')?.getBoundingClientRect();
+                    const mn = document.getElementById('mobile-nav')?.getBoundingClientRect();
                     if (l && t && l.bottom > t.top + 1) return `loupe.bottom=${l.bottom} > tabs.top=${t.top}`;
                     if (l && l.height < 300) return `loupe.height=${l.height} < 300 (photo stage must dominate mobile Edit)`;
                     if (t && t.height < 28) return `tabs.height=${t.height} < 28`;
+                    if (ap && mn && ap.bottom > mn.top + 1) return `Apply button clipped by mobile-nav (${ap.bottom} > ${mn.top})`;
                     if (!p) return 'missing .param-carousel on mobile Edit';
                     return null;
                 })()""")

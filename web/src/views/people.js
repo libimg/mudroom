@@ -141,7 +141,7 @@ export function renderPeopleView(ctx) {
           'button',
           {
             type: 'button',
-            class: 'btn btn-sm btn-primary',
+            class: 'btn btn-sm',
             'data-testid': `cluster-name-btn-${cid}`,
             onClick: async () => {
               try {
@@ -356,7 +356,7 @@ export function renderPeopleView(ctx) {
               'button',
               {
                 type: 'button',
-                class: 'btn btn-sm btn-primary',
+                class: 'btn btn-sm',
                 'data-testid': 'people-merge-btn',
                 onClick: async () => {
                   try {

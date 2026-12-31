@@ -120,22 +120,7 @@ export function renderContactSheetGrid(opts) {
         'div',
         { class: 'tile-media' },
         img,
-        fallbackEl,
-        onlineCount === 0
-          ? el(
-              'span',
-              { class: 'tile-pill tile-pill-left' },
-              'Offline'
-            )
-          : null,
-        flag === 'pick' || flag === 'reject'
-          ? el(
-              'span',
-              { class: `tile-pill tile-pill-right ${flag === 'reject' ? 'tile-pill-reject' : 'tile-pill-pick'}` },
-              icon(flag === 'pick' ? 'check' : 'ban', 10),
-              flag === 'pick' ? 'Pick' : 'Reject'
-            )
-          : null
+        fallbackEl
       ),
       el(
         'div',
@@ -147,7 +132,13 @@ export function renderContactSheetGrid(opts) {
           starEls,
           el(
             'span',
-            { class: 'row', style: { gap: '5px' } },
+            { class: 'row', style: { gap: '5px', flexWrap: 'nowrap' } },
+            onlineCount === 0 ? el('span', { class: 'tile-status muted' }, 'Offline') : null,
+            flag === 'pick'
+              ? el('span', { class: 'tile-status tile-status-pick', title: 'Picked' }, icon('check', 10), 'Pick')
+              : flag === 'reject'
+                ? el('span', { class: 'tile-status tile-status-reject', title: 'Rejected' }, icon('ban', 10), 'Reject')
+                : null,
             dotColor ? el('span', { class: 'color-dot', style: { background: dotColor }, title: asset.color_label }) : null,
             (asset.tags || []).length > 0 ? el('span', { class: 'muted num' }, `${asset.tags.length}t`) : null
           )
@@ -519,27 +510,27 @@ export function renderLoupeDetailView(opts) {
   };
   img.src = imgUrl;
 
-  const topHud = el(
+  const topBar = el(
     'div',
-    { class: 'loupe-hud-top' },
+    { class: 'loupe-topbar' },
     el(
       'div',
-      { class: 'hud-pill', 'data-testid': 'loupe-file-hud' },
-      el('strong', { class: 'truncate', style: { fontSize: '12px' } }, asset.primary_filename || asset.short_id || asset.asset_id),
-      el('span', { class: 'hud-badge' }, 'P3')
+      { class: 'loupe-file-meta', 'data-testid': 'loupe-file-hud' },
+      el('span', { class: 'loupe-filename truncate' }, asset.primary_filename || asset.short_id || asset.asset_id),
+      el('span', { class: 'loupe-colorspace' }, 'P3')
     ),
     el(
       'div',
-      { class: 'hud-pill-group' },
+      { class: 'loupe-rail-actions' },
       el(
         'div',
-        { class: 'hud-pill hud-seg', role: 'group', 'aria-label': 'Zoom level', 'data-testid': 'loupe-zoom-hud' },
+        { class: 'loupe-seg', role: 'group', 'aria-label': 'Zoom level', 'data-testid': 'loupe-zoom-hud' },
         ...(['fit', '1:1', '2:1'].map((z) =>
           el(
             'button',
             {
               type: 'button',
-              class: `hud-btn ${zoomMode === z ? 'is-active' : ''}`,
+              class: `loupe-rail-btn ${zoomMode === z ? 'is-active' : ''}`,
               'aria-pressed': zoomMode === z ? 'true' : 'false',
               onClick: () => onZoomChange && onZoomChange(/** @type {any} */ (z)),
             },
@@ -549,31 +540,27 @@ export function renderLoupeDetailView(opts) {
       ),
       onClose
         ? el(
-            'div',
-            { class: 'hud-pill hud-seg' },
-            el(
-              'button',
-              { type: 'button', class: 'hud-btn', title: 'Back to contact sheet (G)', onClick: onClose },
-              icon('grid', 13),
-              el('span', null, 'Grid')
-            )
+            'button',
+            { type: 'button', class: 'loupe-rail-btn', title: 'Back to contact sheet (G)', onClick: onClose },
+            icon('grid', 13),
+            el('span', null, 'Grid')
           )
         : null
     )
   );
 
-  const bottomHud = onToggleOverlay
+  const bottomBar = onToggleOverlay
     ? el(
         'div',
-        { class: 'loupe-hud-bottom' },
+        { class: 'loupe-bottombar' },
         el(
           'div',
-          { class: 'hud-pill hud-seg', role: 'group', 'aria-label': 'Darkroom overlays', 'data-testid': 'loupe-overlay-hud' },
+          { class: 'loupe-seg', role: 'group', 'aria-label': 'Darkroom overlays', 'data-testid': 'loupe-overlay-hud' },
           el(
             'button',
             {
               type: 'button',
-              class: `hud-btn ${beforeAfter ? 'is-active' : ''}`,
+              class: `loupe-rail-btn ${beforeAfter ? 'is-active' : ''}`,
               'aria-pressed': beforeAfter ? 'true' : 'false',
               title: 'Before / After (\\)',
               onClick: () => onToggleOverlay('beforeAfter'),
@@ -585,7 +572,7 @@ export function renderLoupeDetailView(opts) {
             'button',
             {
               type: 'button',
-              class: `hud-btn ${showClipping ? 'is-active' : ''}`,
+              class: `loupe-rail-btn ${showClipping ? 'is-active' : ''}`,
               'aria-pressed': showClipping ? 'true' : 'false',
               title: 'Clipping warning (J)',
               onClick: () => onToggleOverlay('clipping'),
@@ -597,7 +584,7 @@ export function renderLoupeDetailView(opts) {
             'button',
             {
               type: 'button',
-              class: `hud-btn ${showCrop ? 'is-active' : ''}`,
+              class: `loupe-rail-btn ${showCrop ? 'is-active' : ''}`,
               'aria-pressed': showCrop ? 'true' : 'false',
               title: 'Crop rule-of-thirds grid (R)',
               onClick: () => onToggleOverlay('crop'),
@@ -609,7 +596,7 @@ export function renderLoupeDetailView(opts) {
             'button',
             {
               type: 'button',
-              class: `hud-btn ${showFaces ? 'is-active' : ''}`,
+              class: `loupe-rail-btn ${showFaces ? 'is-active' : ''}`,
               'aria-pressed': showFaces ? 'true' : 'false',
               title: 'Face overlays (F)',
               onClick: () => onToggleOverlay('faces'),
@@ -621,7 +608,7 @@ export function renderLoupeDetailView(opts) {
       )
     : null;
 
-  return el('div', { class: 'loupe-shell', 'data-testid': 'loupe-detail-view' }, topHud, stage, bottomHud);
+  return el('div', { class: 'loupe-shell', 'data-testid': 'loupe-detail-view' }, topBar, stage, bottomBar);
 }
 
 /**

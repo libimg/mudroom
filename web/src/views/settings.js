@@ -136,7 +136,7 @@ export function renderSettingsView(ctx) {
                 w.done('Migrate dry-run ready', 'ok');
               } catch (err) { w.fail(err); }
             } }, 'Migrate Dry-Run'),
-            el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'lib-migrate-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
+            el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-apply-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
               const w = beginWorking('Migrating Library...', /** @type {HTMLElement} */ (ev.currentTarget));
               try {
                 const r = await bridge.libraryMigrate({ target_path: migTo.value === 'sqlite' ? migTarget.value.trim() : undefined, dry_run: false });
