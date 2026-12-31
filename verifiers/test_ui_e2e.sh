@@ -660,13 +660,17 @@ def main():
         cdp.fill('[data-testid="loc-name-input"]', "TestCard")
         cdp.fill('[data-testid="loc-uri-input"]', f"file://{card_src}")
         cdp.click('[data-testid="loc-add-btn"]')
-        cdp.wait_for('[data-testid^="location-row-"]', timeout=8.0)
+        deadline_tc = time.time() + 8.0
+        while time.time() < deadline_tc:
+            if cdp.eval_js("document.body.innerText.includes('TestCard')"):
+                break
+            time.sleep(0.1)
         cdp.fill('[data-testid="loc-name-input"]', "TestArchive")
         cdp.fill('[data-testid="loc-uri-input"]', f"file://{archive_dst}")
         cdp.click('[data-testid="loc-add-btn"]')
         deadline_loc = time.time() + 8.0
         while time.time() < deadline_loc:
-            if cdp.eval_js("document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= 2"):
+            if cdp.eval_js("document.body.innerText.includes('TestArchive') && document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= 2"):
                 break
             time.sleep(0.08)
         cdp.click('[data-testid="loc-probe-all-btn"]')
@@ -763,9 +767,12 @@ def main():
         time.sleep(0.25)
 
         # Verify all rendered grid thumbnails actually loaded (naturalWidth > 0)
-        broken_thumbs = cdp.eval_js("""Array.from(document.querySelectorAll('[data-testid$="-contact-grid"] img')).filter(i => !i.complete || i.naturalWidth === 0).map(i => i.alt)""")
-        if broken_thumbs:
-            raise RuntimeError(f"Broken thumbnails in Catalog grid: {broken_thumbs}")
+        thumb_chk = cdp.eval_js("""(() => {
+            const imgs = Array.from(document.querySelectorAll('[data-testid$="-contact-grid"] img'));
+            return { total: imgs.length, broken: imgs.filter(i => !i.complete || i.naturalWidth === 0).map(i => i.alt) };
+        })()""")
+        if not thumb_chk or thumb_chk.get("total", 0) == 0 or thumb_chk.get("broken"):
+            raise RuntimeError(f"Broken or missing thumbnails in Catalog grid: {thumb_chk}")
 
         # Links tab + Loupe + Compare
         cdp.click('[data-testid="catalog-links-tab-btn"]')
@@ -818,10 +825,13 @@ def main():
         time.sleep(0.4)
         cdp.click('[data-testid="edit-reset-btn"]')
         time.sleep(0.2)
-        cdp.eval_js("document.querySelector('.edit-filmstrip')?.offsetHeight")
-        broken_film = cdp.eval_js("""Array.from(document.querySelectorAll('.edit-filmstrip img')).filter(i => !i.complete || i.naturalWidth === 0).map(i => i.alt)""")
-        if broken_film:
-            raise RuntimeError(f"Broken thumbnails in Edit filmstrip: {broken_film}")
+        cdp.eval_js("document.querySelector('[data-testid=\"edit-filmstrip\"]')?.offsetHeight")
+        film_chk = cdp.eval_js("""(() => {
+            const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] img'));
+            return { total: imgs.length, broken: imgs.filter(i => !i.complete || i.naturalWidth === 0).map(i => i.alt) };
+        })()""")
+        if not film_chk or film_chk.get("total", 0) == 0 or film_chk.get("broken"):
+            raise RuntimeError(f"Broken or missing thumbnails in Edit filmstrip: {film_chk}")
         print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply & undo verified")
 
         # 6. People View: toggle + Add Face Box, drag face box over overlay, confirm/split

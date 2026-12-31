@@ -350,13 +350,16 @@ function bindGlobalEvents() {
         if (prev) { store.setSingleSelection(prev.asset_id); renderApp(); }
       } else if (lower === 'g') {
         if (store.view === 'catalog') store.catalogSurface = 'grid';
+        else if (store.view === 'io' && store.ioSubtab === 'cull') store.cullSurface = 'grid';
         renderApp();
       } else if (e.key === ' ' && store.activeAssetId) {
         e.preventDefault();
         if (store.view === 'catalog') store.catalogSurface = 'loupe';
+        else if (store.view === 'io' && store.ioSubtab === 'cull') store.cullSurface = 'loupe';
         renderApp();
       } else if (lower === 'c' && store.activeAssetId) {
         if (store.view === 'catalog') store.catalogSurface = 'compare';
+        else if (store.view === 'io' && store.ioSubtab === 'cull') store.cullSurface = 'compare';
         renderApp();
       } else if (lower === 'e' && store.activeAssetId) {
         navigateTo('edit');

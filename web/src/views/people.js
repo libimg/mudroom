@@ -8,6 +8,8 @@ let selectedPersonId = null;
 let assignPersonIdDraft = '';
 /** @type {Record<string, any[]>} */
 const localRegions = {};
+/** @type {Record<string, { x: number, y: number, w: number, h: number }>} */
+const drawnRects = {};
 
 /**
  * Render the People View:
@@ -33,7 +35,16 @@ export function renderPeopleView(ctx) {
   const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
   if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
   const activeDetail = active ? store.assetDetails[active.asset_id] : null;
-  const serverRegions = activeDetail?.face_regions || active?.face_regions || [];
+  const overviewRegions = active ? (overview.asset_regions?.[active.asset_id] || []) : [];
+  const rawServerRegions = overviewRegions.length
+    ? overviewRegions
+    : (activeDetail?.face_regions || active?.face_regions || []);
+  const serverRegions = rawServerRegions.map((/** @type {any} */ r) => {
+    const rid = r.id || r.region_id;
+    const cachedRect = rid ? drawnRects[rid] : null;
+    const isFullFrame = r.rect && r.rect.x === 0 && r.rect.y === 0 && r.rect.w === 1 && r.rect.h === 1;
+    return (cachedRect && isFullFrame) ? { ...r, rect: cachedRect } : r;
+  });
   const faceRegions = serverRegions.length ? serverRegions : (active ? (localRegions[active.asset_id] || []) : []);
 
   const mergeSrc = /** @type {HTMLSelectElement} */ (
@@ -85,6 +96,10 @@ export function renderPeopleView(ctx) {
                   display_name: nextName,
                 });
                 store.peopleOverview = res.overview || store.peopleOverview;
+                if (store.activeAssetId) {
+                  delete localRegions[store.activeAssetId];
+                  store.assetDetails[store.activeAssetId] = await bridge.assetDetail(store.activeAssetId);
+                }
                 await refreshCatalog();
                 rerender();
                 toast('Person renamed', 'ok');
@@ -109,7 +124,7 @@ export function renderPeopleView(ctx) {
         'div',
         { class: 'row-between' },
         el('strong', { class: 'mono' }, cid),
-        el('span', { class: 'badge badge-warn' }, `${c.region_count} faces`)
+        el('span', { class: 'badge badge-warn' }, plural(c.region_count, 'face'))
       ),
       el(
         'div',
@@ -204,6 +219,7 @@ export function renderPeopleView(ctx) {
           showFaces: true,
           addFaceMode,
           faceRegions,
+          people,
           onConfirmRegion: async (reg) => {
             try {
               const pid = reg.subject?.Named || assignPersonIn.value.trim() || people[0]?.person?.id;
@@ -231,6 +247,7 @@ export function renderPeopleView(ctx) {
               addFaceMode = false;
               const pid = assignPersonIn.value.trim() || selectedPersonId || people[0]?.person?.id || undefined;
               const rid = `reg-${Date.now()}`;
+              drawnRects[rid] = rect;
               const res = await bridge.peopleRegion({
                 asset_id: active.asset_id,
                 region_id: rid,
@@ -319,6 +336,8 @@ export function renderPeopleView(ctx) {
                     regions: [{ asset_id: active.asset_id, region_id: faceRegions[0].id || faceRegions[0].region_id }],
                   });
                   store.peopleOverview = res.overview || store.peopleOverview;
+                  delete localRegions[active.asset_id];
+                  store.assetDetails[active.asset_id] = await bridge.assetDetail(active.asset_id);
                   await refreshCatalog();
                   rerender();
                   toast('Split face to new person', 'ok');

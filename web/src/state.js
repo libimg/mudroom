@@ -69,6 +69,8 @@ export class AppStore {
     /** @type {string[]} */
     this.queuedCullIds = [];
     this.cullAutoAdvance = true;
+    /** @type {'grid' | 'loupe' | 'compare'} */
+    this.cullSurface = 'grid';
 
     // Catalog
     /** @type {any[]} */

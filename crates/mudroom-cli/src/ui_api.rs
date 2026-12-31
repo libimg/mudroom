@@ -5143,13 +5143,40 @@ fn handle_edit_preview(mut req: Request, state: &Arc<ServerState>) {
     }
 }
 
+fn people_overview_json(cat_state: &mudroom_catalog::CatalogState) -> serde_json::Value {
+    let overview = summarize_people_and_clusters(cat_state);
+    let mut asset_regions: BTreeMap<String, Vec<mudroom_catalog::FaceRegion>> = BTreeMap::new();
+    for asset in cat_state.active_assets() {
+        let active_regs: Vec<mudroom_catalog::FaceRegion> = asset
+            .metadata
+            .face_regions
+            .iter()
+            .filter(|r| {
+                !matches!(
+                    r.provenance,
+                    mudroom_catalog::TagProvenance::Rejected { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        if !active_regs.is_empty() {
+            asset_regions.insert(asset.id.to_hex(), active_regs);
+        }
+    }
+    serde_json::json!({
+        "people": overview.people,
+        "clusters": overview.clusters,
+        "asset_regions": asset_regions,
+    })
+}
+
 fn handle_people_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => {
-                let overview = summarize_people_and_clusters(&cat_state);
+                let overview = people_overview_json(&cat_state);
                 json_response(200, &overview)
             }
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
@@ -5269,7 +5296,7 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], xmp_written))
             }) {
                 Ok((cat_state, evs, xmp_path)) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {
@@ -5318,7 +5345,7 @@ fn handle_people_confirm(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {
@@ -5386,7 +5413,7 @@ fn handle_people_reject(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {
@@ -5434,7 +5461,7 @@ fn handle_people_name_cluster(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {
@@ -5479,7 +5506,7 @@ fn handle_people_dismiss_cluster(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {
@@ -5527,7 +5554,7 @@ fn handle_people_merge(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {
@@ -5566,6 +5593,10 @@ fn handle_people_rename(mut req: Request, state: &Arc<ServerState>) {
     let resp = match read_json_body::<PeopleRenameBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
+                let display_name = body.display_name.trim();
+                if display_name.is_empty() {
+                    return Err(ApiErr::bad("display_name must not be empty"));
+                }
                 let pid = PersonId::parse(body.person_id.trim()).map_err(|e| e.to_string())?;
                 let exists_in_catalog = cat_state.active_people().iter().any(|p| p.id == pid)
                     || summarize_people_and_clusters(cat_state)
@@ -5579,7 +5610,7 @@ fn handle_people_rename(mut req: Request, state: &Arc<ServerState>) {
                     clock.tick(ms),
                     mudroom_catalog::CatalogOp::UpsertPerson {
                         person_id: pid,
-                        display_name: Some(body.display_name.trim().to_owned()),
+                        display_name: Some(display_name.to_owned()),
                         cover_region: None,
                         hidden: None,
                     },
@@ -5589,7 +5620,7 @@ fn handle_people_rename(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {
@@ -5662,7 +5693,7 @@ fn handle_people_split(mut req: Request, state: &Arc<ServerState>) {
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
-                    let overview = summarize_people_and_clusters(&cat_state);
+                    let overview = people_overview_json(&cat_state);
                     broadcast_sse_event(
                         state,
                         BackendEvent::PeopleUpdated {

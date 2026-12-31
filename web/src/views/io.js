@@ -2,9 +2,6 @@
 import { el, formatBytes, toast } from '../dom.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
-/** @type {'grid' | 'loupe' | 'compare'} */
-let cullSurface = 'grid';
-
 /** @param {any} r @returns {string} */
 function formatReachability(r) {
   if (!r) return 'unknown';
@@ -85,36 +82,60 @@ export function renderIoView(ctx) {
   return el('div', { class: 'col', 'data-testid': 'view-io' }, bar, body);
 }
 
+let locNameDraft = '';
+let locUriDraft = '';
+let locRoleDraft = 'source_only';
+
 /** @param {any} ctx */
 function renderLocationsSubtab(ctx) {
   const { store, bridge, refreshIo, rerender } = ctx;
-  const locName = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'SD Card A', 'data-testid': 'loc-name-input' }));
-  const inferredKindEl = el('div', { class: 'muted mono', style: { paddingTop: '8px' } }, 'Inferred from URI scheme');
+  const locName = /** @type {HTMLInputElement} */ (
+    el('input', {
+      type: 'text',
+      value: locNameDraft,
+      placeholder: 'SD Card A',
+      'data-testid': 'loc-name-input',
+      onInput: () => {
+        locNameDraft = locName.value;
+      },
+    })
+  );
+  const inferKindLabel = (/** @type {string} */ raw) => {
+    const u = raw.trim().toLowerCase();
+    if (u.startsWith('file://')) return 'local_disk';
+    if (u.startsWith('s3://') || u.startsWith('gs://') || u.startsWith('az://')) return 'cloud_bucket';
+    if (u.startsWith('smb://') || u.startsWith('sftp://')) return 'nas_share';
+    if (u.startsWith('http://') || u.startsWith('https://')) return 'http_endpoint';
+    return 'Inferred from URI scheme';
+  };
+  const inferredKindEl = el('div', { class: 'muted mono', style: { paddingTop: '8px' } }, inferKindLabel(locUriDraft));
   const locUri = /** @type {HTMLInputElement} */ (
     el('input', {
       type: 'text',
+      value: locUriDraft,
       placeholder: 'file:///Volumes/EOS_DIGITAL',
       'data-testid': 'loc-uri-input',
       onInput: () => {
-        const u = locUri.value.trim().toLowerCase();
-        if (u.startsWith('file://')) inferredKindEl.textContent = 'local_disk';
-        else if (u.startsWith('s3://') || u.startsWith('gs://') || u.startsWith('az://')) inferredKindEl.textContent = 'cloud_bucket';
-        else if (u.startsWith('smb://') || u.startsWith('sftp://')) inferredKindEl.textContent = 'nas_share';
-        else if (u.startsWith('http://') || u.startsWith('https://')) inferredKindEl.textContent = 'http_endpoint';
-        else inferredKindEl.textContent = 'Inferred from URI scheme';
+        locUriDraft = locUri.value;
+        inferredKindEl.textContent = inferKindLabel(locUri.value);
       },
     })
   );
   const locRole = /** @type {HTMLSelectElement} */ (
     el(
       'select',
-      { 'data-testid': 'loc-role-select' },
+      {
+        'data-testid': 'loc-role-select',
+        onChange: () => {
+          locRoleDraft = locRole.value;
+        },
+      },
       ...[
         ['source_only', 'Source Only (Card / Ingest)'],
         ['working_store', 'Working Store'],
         ['archive', 'Primary Archive'],
         ['mirror', 'Backup Mirror'],
-      ].map(([val, lbl]) => el('option', { value: val }, lbl))
+      ].map(([val, lbl]) => el('option', { value: val, selected: val === locRoleDraft }, lbl))
     )
   );
 
@@ -249,6 +270,8 @@ function renderLocationsSubtab(ctx) {
                     role: locRole.value,
                     scan: false,
                   });
+                  locNameDraft = '';
+                  locUriDraft = '';
                   locName.value = '';
                   locUri.value = '';
                   inferredKindEl.textContent = 'Inferred from URI scheme';
@@ -747,9 +770,9 @@ function renderCullSubtab(ctx) {
     el(
       'div',
       { class: 'row' },
-      el('button', { type: 'button', class: `btn btn-sm ${cullSurface === 'grid' ? 'btn-active' : ''}`, onClick: () => { cullSurface = 'grid'; rerender(); } }, 'Grid (G)'),
-      el('button', { type: 'button', class: `btn btn-sm ${cullSurface === 'loupe' ? 'btn-active' : ''}`, onClick: () => { cullSurface = 'loupe'; rerender(); } }, 'Loupe (Space)'),
-      el('button', { type: 'button', class: `btn btn-sm ${cullSurface === 'compare' ? 'btn-active' : ''}`, onClick: () => { cullSurface = 'compare'; rerender(); } }, 'Compare (C)'),
+      el('button', { type: 'button', class: `btn btn-sm ${store.cullSurface === 'grid' ? 'btn-active' : ''}`, onClick: () => { store.cullSurface = 'grid'; rerender(); } }, 'Grid (G)'),
+      el('button', { type: 'button', class: `btn btn-sm ${store.cullSurface === 'loupe' ? 'btn-active' : ''}`, onClick: () => { store.cullSurface = 'loupe'; rerender(); } }, 'Loupe (Space)'),
+      el('button', { type: 'button', class: `btn btn-sm ${store.cullSurface === 'compare' ? 'btn-active' : ''}`, onClick: () => { store.cullSurface = 'compare'; rerender(); } }, 'Compare (C)'),
       el(
         'label',
         { class: 'check' },
@@ -777,19 +800,19 @@ function renderCullSubtab(ctx) {
   );
 
   let surface;
-  if (cullSurface === 'loupe' && active) {
+  if (store.cullSurface === 'loupe' && active) {
     surface = renderLoupeDetailView({
       asset: active,
       bridge,
-      onClose: () => { cullSurface = 'grid'; rerender(); },
+      onClose: () => { store.cullSurface = 'grid'; rerender(); },
     });
-  } else if (cullSurface === 'compare') {
+  } else if (store.cullSurface === 'compare') {
     const sel = store.getSelectedAssetIds().map((id) => assets.find((/** @type {any} */ a) => a.asset_id === id)).filter(Boolean);
     surface = renderCompareView({
       leftAsset: sel[0] || assets[0] || null,
       rightAsset: sel[1] || assets[1] || null,
       bridge,
-      onClose: () => { cullSurface = 'grid'; rerender(); },
+      onClose: () => { store.cullSurface = 'grid'; rerender(); },
     });
   } else {
     surface = renderContactSheetGrid({
@@ -797,7 +820,7 @@ function renderCullSubtab(ctx) {
       store,
       bridge,
       hostMode: 'io_cull',
-      onOpenLoupe: () => { cullSurface = 'loupe'; rerender(); },
+      onOpenLoupe: () => { store.cullSurface = 'loupe'; rerender(); },
       onSelectionChange: () => rerender(),
     });
   }

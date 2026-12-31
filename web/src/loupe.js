@@ -248,6 +248,7 @@ export function drawRgbHistogram(canvas, source, serverBins = null) {
  *   delta?: any,
  *   previewSrcOverride?: string | null,
  *   faceRegions?: any[],
+ *   people?: any[],
  *   speedHudText?: string | null,
  *   onToggleOverlay?: (key: string) => void,
  *   onZoomChange?: (zoom: 'fit' | '1:1' | '2:1') => void,
@@ -272,6 +273,7 @@ export function renderLoupeDetailView(opts) {
     delta = null,
     previewSrcOverride = null,
     faceRegions = [],
+    people = [],
     speedHudText = null,
     onToggleOverlay,
     onZoomChange,
@@ -290,11 +292,21 @@ export function renderLoupeDetailView(opts) {
 
   // Face RegionRect overlay
   if (showFaces && (faceRegions.length > 0 || addFaceMode)) {
+    const personNamesById = new Map(
+      people
+        .filter((p) => p?.person?.id)
+        .map((p) => [String(p.person.id), String(p.person.display_name || p.person.id)])
+    );
     const overlay = el('div', { class: 'face-overlay', 'data-testid': 'face-overlay' });
     for (const reg of faceRegions) {
       const rect = reg.rect || { x: 0.25, y: 0.2, w: 0.2, h: 0.25 };
       const isAuto = reg.provenance?.kind === 'auto' || reg.provenance === 'auto';
-      const label = reg.display_name || (reg.subject?.Named ? reg.subject.Named : 'Unknown');
+      const namedId = reg.subject?.Named ? String(reg.subject.Named) : '';
+      const label =
+        (namedId && personNamesById.get(namedId)) ||
+        reg.display_name ||
+        namedId ||
+        'Unknown';
       const box = el(
         'div',
         {
