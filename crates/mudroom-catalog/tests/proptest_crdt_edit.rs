@@ -1639,9 +1639,14 @@ fn r2_mixed_causal_and_legacy_same_actor_ops_commute_and_coalesced_alias_merge_s
     assert!(resolved.variant_conflicts.is_empty());
     assert_eq!(resolved.variants[&master].edit_delta.ev_delta, Some(1.5));
 
-    // P1-2: `self` has alias `from -> to`; compacted `other` holds BOTH `from` (v_a@10) and `to` (no master).
-    let from_id = AssetId(blake3::hash(b"r2-from-aaa"));
-    let to_id = AssetId(blake3::hash(b"r2-to-zzz"));
+    // P1-2: `self` has alias `from -> to` (`from_id < to_id`); compacted `other` holds BOTH `from` (v_a@10) and `to` (no master).
+    let raw_a = AssetId(blake3::hash(b"r2-from-aaa"));
+    let raw_b = AssetId(blake3::hash(b"r2-to-zzz"));
+    let (from_id, to_id) = if raw_a.0.as_bytes() < raw_b.0.as_bytes() {
+        (raw_a, raw_b)
+    } else {
+        (raw_b, raw_a)
+    };
     let mut self_st = CatalogState::new("r2-alias-coal").unwrap();
     self_st
         .apply_events(&[
