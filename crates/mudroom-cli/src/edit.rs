@@ -1220,7 +1220,7 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool, ndjson: bool) -> Result<()> {
                     is_master: true,
                     look_profile_id: src.look_profile_id.clone(),
                     edit_delta: src.edit_delta.clone(),
-                    foreign_passthrough: BTreeMap::new(),
+                    foreign_passthrough: src.foreign_passthrough.clone(),
                 };
                 let base_revs = state.winning_variant_base_revs(asset.id, &promoted.id);
                 events.push(CatalogEvent::with_batch(

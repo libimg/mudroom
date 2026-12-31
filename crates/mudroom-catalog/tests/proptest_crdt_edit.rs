@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use mudroom_catalog::HlcTimestamp;
 use mudroom_catalog::{
     ActorId, BatchExecOptions, CatalogEvent, CatalogOp, CatalogState, ClusterId, CollectionId,
     CollectionRole, ColorLabel, ConflictPolicy, ConflictResolutionChoice, CropRect, EditDelta,
@@ -814,6 +815,7 @@ proptest! {
 
         let a_canon = s_canon.get_asset(aid).unwrap();
         let a_perm = s_perm.get_asset(aid).unwrap();
+        prop_assert_eq!(&s_canon, &s_perm);
         prop_assert_eq!(&a_canon.variants, &a_perm.variants);
         prop_assert_eq!(&a_canon.variant_conflicts, &a_perm.variant_conflicts);
 
@@ -1034,4 +1036,536 @@ proptest! {
         prop_assert_eq!(a_c.distinct_non_dead_copy_locations(&defs), expected_copies);
         prop_assert_eq!(s_canon.backup_satisfied_for_asset(aid, 2), !nas_dead);
     }
+}
+
+#[test]
+fn p1_remove_variant_commutativity_and_no_ghost_resurrection() {
+    let aid = AssetId(blake3::hash(b"p1-remove-variant"));
+    let master = VariantId::master();
+    let actor_a = ActorId::parse("actor-a").unwrap();
+    let actor_b = ActorId::parse("actor-b").unwrap();
+    let actor_c = ActorId::parse("actor-c").unwrap();
+    let ts = |a: &ActorId, wall: i64| HlcTimestamp::new(wall, 0, a.clone());
+
+    let upsert_asset = CatalogEvent::new(
+        ts(&actor_a, 1),
+        CatalogOp::UpsertAsset {
+            asset_id: aid,
+            byte_len: Some(100),
+            format: Some("DNG".to_owned()),
+            pair_key: None,
+        },
+    )
+    .unwrap();
+    // Case A: Legacy RemoveVariant (base_revs: []) commutes with UpsertVariant (base_revs: []).
+    let leg_up = CatalogEvent::new(
+        ts(&actor_a, 10),
+        CatalogOp::UpsertVariant {
+            asset_id: aid,
+            variant: Variant {
+                id: master.clone(),
+                name: None,
+                is_master: true,
+                look_profile_id: None,
+                edit_delta: EditDelta {
+                    ev_delta: Some(1.0),
+                    ..Default::default()
+                },
+                foreign_passthrough: BTreeMap::new(),
+            },
+            base_revs: Vec::new(),
+        },
+    )
+    .unwrap();
+    let leg_rem = CatalogEvent::new(
+        ts(&actor_b, 20),
+        CatalogOp::RemoveVariant {
+            asset_id: aid,
+            variant_id: master.clone(),
+            base_revs: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let mut s1 = CatalogState::new("p1-rem").unwrap();
+    s1.apply_events(&[upsert_asset.clone(), leg_up.clone(), leg_rem.clone()])
+        .unwrap();
+    let mut s2 = CatalogState::new("p1-rem").unwrap();
+    s2.apply_events(&[upsert_asset.clone(), leg_rem, leg_up])
+        .unwrap();
+    assert_eq!(s1, s2);
+    assert!(!s1.get_asset(aid).unwrap().variants.contains_key(&master));
+
+    // Case B: Causal 2-head RemoveVariant out-of-order never leaves a ghost fallback variant.
+    let t_e1 = ts(&actor_a, 10);
+    let t_e2 = ts(&actor_b, 20);
+    let e1 = CatalogEvent::new(
+        t_e1.clone(),
+        CatalogOp::UpsertVariant {
+            asset_id: aid,
+            variant: Variant {
+                id: master.clone(),
+                name: None,
+                is_master: true,
+                look_profile_id: None,
+                edit_delta: EditDelta {
+                    ev_delta: Some(0.5),
+                    ..Default::default()
+                },
+                foreign_passthrough: BTreeMap::new(),
+            },
+            base_revs: Vec::new(),
+        },
+    )
+    .unwrap();
+    let e2 = CatalogEvent::new(
+        t_e2.clone(),
+        CatalogOp::UpsertVariant {
+            asset_id: aid,
+            variant: Variant {
+                id: master.clone(),
+                name: None,
+                is_master: true,
+                look_profile_id: None,
+                edit_delta: EditDelta {
+                    ev_delta: Some(1.5),
+                    ..Default::default()
+                },
+                foreign_passthrough: BTreeMap::new(),
+            },
+            base_revs: Vec::new(),
+        },
+    )
+    .unwrap();
+    let r1 = CatalogEvent::new(
+        ts(&actor_a, 15),
+        CatalogOp::RemoveVariant {
+            asset_id: aid,
+            variant_id: master.clone(),
+            base_revs: vec![t_e1],
+        },
+    )
+    .unwrap();
+    let r2 = CatalogEvent::new(
+        ts(&actor_c, 30),
+        CatalogOp::RemoveVariant {
+            asset_id: aid,
+            variant_id: master.clone(),
+            base_revs: vec![t_e2],
+        },
+    )
+    .unwrap();
+
+    let mut c1 = CatalogState::new("p1-rem-c").unwrap();
+    c1.apply_events(&[
+        upsert_asset.clone(),
+        e1.clone(),
+        r1.clone(),
+        e2.clone(),
+        r2.clone(),
+    ])
+    .unwrap();
+    let mut c2 = CatalogState::new("p1-rem-c").unwrap();
+    c2.apply_events(&[upsert_asset, e1, e2, r2, r1]).unwrap();
+    assert!(!c1.get_asset(aid).unwrap().variants.contains_key(&master));
+    assert!(!c2.get_asset(aid).unwrap().variants.contains_key(&master));
+
+    // Even after compact_covered_watermarks prunes superseded, no ghost variant appears.
+    let wm = BTreeMap::from([
+        (actor_a.clone(), ts(&actor_a, 40)),
+        (actor_b.clone(), ts(&actor_b, 40)),
+        (actor_c.clone(), ts(&actor_c, 40)),
+    ]);
+    c2.compact_covered_watermarks(&wm);
+    assert!(!c2.get_asset(aid).unwrap().variants.contains_key(&master));
+}
+
+#[test]
+fn p1_unconditional_same_actor_preserves_unresolved_conflict_and_atomic_keep_b() {
+    let aid = AssetId(blake3::hash(b"p1-conflict-keep-editing"));
+    let master = VariantId::master();
+    let actor_a = ActorId::parse("actor-a").unwrap();
+    let actor_b = ActorId::parse("actor-b").unwrap();
+    let actor_c = ActorId::parse("actor-c").unwrap();
+    let mut clk_a = HlcClock::new(actor_a.clone(), 0);
+    let mut clk_b = HlcClock::new(actor_b.clone(), 0);
+    let mut clk_c = HlcClock::new(actor_c.clone(), 0);
+
+    let mut state = CatalogState::new("p1-keep-editing").unwrap();
+    state
+        .apply_events(&[CatalogEvent::new(
+            clk_a.tick(5),
+            CatalogOp::UpsertAsset {
+                asset_id: aid,
+                byte_len: Some(100),
+                format: Some("DNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap()])
+        .unwrap();
+
+    // Concurrent edits from A (with foreign_passthrough), C, and B (clean).
+    let t_a = clk_a.tick(10);
+    let t_c = clk_c.tick(15);
+    let t_b = clk_b.tick(20);
+    state
+        .apply_events(&[
+            CatalogEvent::new(
+                t_a.clone(),
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(0.5),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::from([(
+                            "crs".to_owned(),
+                            "mono".to_owned(),
+                        )]),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                t_c.clone(),
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(1.0),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                t_b.clone(),
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(1.5),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    // Check atomic non-Frankenstein winning master (1.5, foreign={}) and 2 unresolved conflicts.
+    let asset = state.get_asset(aid).unwrap();
+    assert_eq!(asset.variants[&master].edit_delta.ev_delta, Some(1.5));
+    assert!(asset.variants[&master].foreign_passthrough.is_empty());
+    assert_eq!(asset.variant_conflicts.len(), 2);
+
+    // "Keep editing before resolving": actor A edits winning master (base_revs=[t_b]);
+    // A's own earlier conflict head `t_a` MUST remain preserved!
+    let t_a2 = clk_a.tick(30);
+    state
+        .apply_events(&[CatalogEvent::new(
+            t_a2,
+            CatalogOp::UpsertVariant {
+                asset_id: aid,
+                variant: Variant {
+                    id: master.clone(),
+                    name: None,
+                    is_master: true,
+                    look_profile_id: None,
+                    edit_delta: EditDelta {
+                        ev_delta: Some(2.0),
+                        ..Default::default()
+                    },
+                    foreign_passthrough: BTreeMap::new(),
+                },
+                base_revs: vec![t_b],
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    let after_keep_editing = state.get_asset(aid).unwrap();
+    assert_eq!(after_keep_editing.variant_conflicts.len(), 2);
+    assert!(after_keep_editing.variant_conflicts.iter().any(|c| {
+        c.conflict_rev == t_a
+            && c.conflict_recipe
+                .foreign_passthrough
+                .get("crs")
+                .map(String::as_str)
+                == Some("mono")
+    }));
+
+    // Resolve `t_c` via KeepA, then resolve `t_a` via KeepB (choosing A's recipe with crs="mono"),
+    // verifying neither resolution breaks the remaining conflict nor leaks fields.
+    let res1 = state
+        .resolve_variant_conflict_events(
+            &VariantRef::master(aid),
+            Some(&t_c),
+            ConflictResolutionChoice::KeepA,
+            None,
+            &mut clk_a,
+            40,
+        )
+        .unwrap();
+    state.apply_events(&res1).unwrap();
+    assert_eq!(state.get_asset(aid).unwrap().variant_conflicts.len(), 1);
+
+    let res2 = state
+        .resolve_variant_conflict_events(
+            &VariantRef::master(aid),
+            Some(&t_a),
+            ConflictResolutionChoice::KeepB,
+            None,
+            &mut clk_a,
+            50,
+        )
+        .unwrap();
+    state.apply_events(&res2).unwrap();
+    let final_asset = state.get_asset(aid).unwrap();
+    assert!(final_asset.variant_conflicts.is_empty());
+    assert_eq!(final_asset.variants[&master].edit_delta.ev_delta, Some(0.5));
+    assert_eq!(
+        final_asset.variants[&master]
+            .foreign_passthrough
+            .get("crs")
+            .map(String::as_str),
+        Some("mono")
+    );
+}
+
+#[test]
+fn p1_dead_and_offline_location_defs_do_not_bypass_reachability_or_known_original() {
+    let aid = AssetId(blake3::hash(b"p1-dead-offline-loc"));
+    let actor = ActorId::parse("actor-a").unwrap();
+    let mut clk = HlcClock::new(actor, 100);
+    let loc_nas = LocationId::parse("loc-nas-stable").unwrap();
+
+    let mut state = CatalogState::new("p1-loc").unwrap();
+    state
+        .apply_events(&[
+            CatalogEvent::new(
+                clk.tick(10),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(100),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk.tick(11),
+                CatalogOp::UpsertLocationDef {
+                    def: LocationDef {
+                        location_id: loc_nas.clone(),
+                        label: "Studio NAS".to_owned(),
+                        kind: LocationKind::Nas,
+                        volume_identity: None,
+                        canonical_uri: Some("smb://nas.local/studio".to_owned()),
+                        role: LocationUsageRole::Archive,
+                        trust: LocationTrust::Trusted,
+                        wanted: LocationWanted::Full,
+                        min_copies: 1,
+                        owner_actor: None,
+                        retired: false,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk.tick(12),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_nas.clone(),
+                        rel_path: RelPath::parse("2026/a.dng").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: mudroom_catalog::LocationRole::Original,
+                        presence: ReplicaPresence::Present,
+                        byte_len: Some(100),
+                        mtime_ns: None,
+                        last_seen_ms: Some(12),
+                        last_verified_ms: Some(12),
+                        verified_by: None,
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    // Online vs Offline in local_reachability must NOT fall back to canonical_uri!
+    let defs = state.active_location_defs();
+    let asset = state.get_asset(aid).unwrap();
+    assert!(asset.has_known_original_with_defs(&defs));
+    let mut reach = BTreeMap::from([(
+        loc_nas.clone(),
+        mudroom_core::ReachabilityState::Offline {
+            last_seen_ms: Some(12),
+            reason: "NAS sleeping".to_owned(),
+        },
+    )]);
+    assert!(!asset.is_reachable_here(&defs, &reach, &BTreeMap::new()));
+    reach.insert(
+        loc_nas.clone(),
+        mudroom_core::ReachabilityState::Online {
+            latency_ms: Some(5),
+            free_bytes: None,
+            checked_at_ms: 13,
+        },
+    );
+    assert!(asset.is_reachable_here(&defs, &reach, &BTreeMap::new()));
+
+    // Marking LocationDef Dead must NOT leak into projected asset.locations / has_known_original_with_defs!
+    state
+        .apply_events(&[CatalogEvent::new(
+            clk.tick(15),
+            CatalogOp::UpsertLocationDef {
+                def: LocationDef {
+                    location_id: loc_nas.clone(),
+                    label: "Studio NAS".to_owned(),
+                    kind: LocationKind::Nas,
+                    volume_identity: None,
+                    canonical_uri: Some("smb://nas.local/studio".to_owned()),
+                    role: LocationUsageRole::Archive,
+                    trust: LocationTrust::Dead,
+                    wanted: LocationWanted::Manual,
+                    min_copies: 1,
+                    owner_actor: None,
+                    retired: false,
+                },
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    let dead_defs = state.active_location_defs();
+    let dead_asset = state.get_asset(aid).unwrap();
+    assert!(dead_asset.locations.is_empty());
+    assert!(!dead_asset.has_known_original_with_defs(&dead_defs));
+    assert_eq!(dead_asset.distinct_non_dead_copy_locations(&dead_defs), 0);
+}
+
+#[test]
+fn p1_symmetric_catalog_state_merge_across_alias_promotion_and_gc() {
+    let old_id = AssetId(blake3::hash(b"p1-surrogate-old"));
+    let new_id = AssetId(blake3::hash(b"p1-canonical-new"));
+    let master = VariantId::master();
+    let actor_a = ActorId::parse("actor-a").unwrap();
+    let actor_b = ActorId::parse("actor-b").unwrap();
+    let mut clk_a = HlcClock::new(actor_a.clone(), 100);
+    let mut clk_b = HlcClock::new(actor_b.clone(), 200);
+
+    let t_v1 = clk_a.tick(10);
+    let mut state_a = CatalogState::new("p1-alias").unwrap();
+    state_a
+        .apply_events(&[
+            CatalogEvent::new(
+                clk_a.tick(5),
+                CatalogOp::UpsertAsset {
+                    asset_id: old_id,
+                    byte_len: Some(100),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                t_v1.clone(),
+                CatalogOp::UpsertVariant {
+                    asset_id: old_id,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(0.5),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    // B receives A's state, promotes old_id -> new_id, supersedes v1 with v2, and compacts covered_watermarks.
+    let mut state_b = state_a.clone();
+    state_b
+        .apply_events(&[
+            CatalogEvent::new(
+                clk_b.tick(20),
+                CatalogOp::UpsertAsset {
+                    asset_id: new_id,
+                    byte_len: Some(200),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_b.tick(21),
+                CatalogOp::PromoteAsset {
+                    from_id: old_id,
+                    to_id: new_id,
+                    reason: Some("raw link".to_owned()),
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clk_b.tick(22),
+                CatalogOp::UpsertVariant {
+                    asset_id: new_id,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(1.5),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: vec![t_v1.clone()],
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    state_b.compact_covered_watermarks(&BTreeMap::from([(actor_a, t_v1)]));
+
+    let ab = state_a.merged(&state_b);
+    let ba = state_b.merged(&state_a);
+    assert_eq!(ab, ba);
+    let resolved = ab.get_asset(old_id).unwrap();
+    assert_eq!(resolved.id, new_id);
+    assert!(resolved.variant_conflicts.is_empty());
+    assert_eq!(resolved.variants[&master].edit_delta.ev_delta, Some(1.5));
 }

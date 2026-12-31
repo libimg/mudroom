@@ -15,7 +15,7 @@ use mudroom_core::{
     ReachabilityState, RelPath, RepoBackendKind, RepoRemote, RepoRole, RepoSyncStatus, SyncHealth,
     TransferError, TransferMode, WatcherId, WatcherSpec, normalize_location_uri_prefix,
     normalize_volume_identity, parse_query, redact_uri_credentials, resolve_library_path_pure,
-    upsert_location_alias_toml,
+    upsert_location_alias_toml, uri_has_inline_password,
 };
 use mudroom_io::{
     HttpConfig, ListingResult, ReadThroughMediaCache, SeenStore, TransferCommitObserver,
@@ -29,7 +29,7 @@ use crate::{
     adapter::{CatalogFormat, ImportOptions, import_with_format},
     common::{hash_file_blake3, make_event, now_unix_ms},
     crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp},
-    error::{CatalogError, Result},
+    error::{CatalogError, Result, write_atomic},
     matching::{
         IngestActionKind, MatchOptions, MatchOutcome, ProbedMediaFile,
         match_fingerprint_against_state, probe_media_file,
@@ -1302,7 +1302,11 @@ impl LibraryStore {
             return Ok(loc);
         }
 
-        let Ok(ep) = EndpointUri::parse(effective_uri) else {
+        let Ok(ep) = normalize_location_uri_prefix(effective_uri)
+            .ok()
+            .and_then(|norm| EndpointUri::parse(&norm).ok())
+            .ok_or(())
+        else {
             loc.reachability = ReachabilityState::Offline {
                 last_seen_ms: loc.last_online_ms,
                 reason: "invalid endpoint URI".to_owned(),
@@ -1789,7 +1793,15 @@ impl LibraryStore {
         local_uri: &str,
         config_path: Option<&Path>,
     ) -> Result<LocationRecord> {
-        let ep = EndpointUri::parse(local_uri)
+        if uri_has_inline_password(local_uri) {
+            return Err(CatalogError::invalid_field(
+                "local_uri",
+                "location alias URI must not embed inline credentials",
+            ));
+        }
+        let normalized_prefix = normalize_location_uri_prefix(local_uri)
+            .map_err(|e| CatalogError::invalid_field("local_uri", e.to_string()))?;
+        let ep = EndpointUri::parse(&normalized_prefix)
             .map_err(|e| CatalogError::invalid_field("local_uri", e.to_string()))?;
         let norm_uri = redact_uri_credentials(ep.as_str());
         if let Some(cfg_path) = config_path {
@@ -1808,8 +1820,7 @@ impl LibraryStore {
                     CatalogError::Io(format!("create dir {}: {e}", parent.display()))
                 })?;
             }
-            fs::write(cfg_path, serialized)
-                .map_err(|e| CatalogError::Io(format!("write {}: {e}", cfg_path.display())))?;
+            write_atomic(cfg_path, serialized.as_bytes())?;
         }
         let rec = if let Some(existing) = self.get_location(location_id)? {
             let mut updated = existing;
@@ -1858,7 +1869,9 @@ impl LibraryStore {
         cfg: &MudroomConfig,
     ) -> Result<Option<EndpointUri>> {
         if let Some(raw) = cfg.library.location_aliases.get(location_id) {
-            return EndpointUri::parse(raw)
+            let norm = normalize_location_uri_prefix(raw)
+                .map_err(|e| CatalogError::invalid_field("location_aliases", e.to_string()))?;
+            return EndpointUri::parse(&norm)
                 .map(Some)
                 .map_err(|e| CatalogError::invalid_field("location_aliases", e.to_string()));
         }
@@ -3215,6 +3228,9 @@ impl LibraryStore {
 
             // Merge states via CRDT v2 registers (VariantRecipeMvr preserves concurrent branches
             // non-destructively without synthetic merge events or false positives on sequential edits).
+            for wm in other_state.actor_watermarks.values() {
+                clock.receive(now_ms, wm);
+            }
             working.merge(&other_state);
 
             let newly_conflicted: Vec<VariantConflict> = working
@@ -3412,6 +3428,7 @@ impl LibraryStore {
             }
         }
 
+        let parent_loc_defs = parent_state.active_location_defs();
         let mut matched_keys = BTreeSet::new();
         for asset in parent_state.active_assets() {
             let ok = match predicate {
@@ -3420,7 +3437,7 @@ impl LibraryStore {
                     let k = AssetKey(asset.id);
                     let cols = asset_col_names.get(&k).cloned().unwrap_or_default();
                     let col_ids = asset_col_ids.get(&k).cloned().unwrap_or_default();
-                    pred.matches_with_ctx(&asset, &rows, &cols, &col_ids)
+                    pred.matches_with_ctx_and_defs(&asset, &rows, &cols, &col_ids, &parent_loc_defs)
                 }
                 None => true,
             };
@@ -3449,6 +3466,7 @@ impl LibraryStore {
         let mut slice_state = CatalogState::new(target_cat_id)?;
 
         let mut referenced_uris = BTreeSet::new();
+        let mut referenced_loc_ids = BTreeSet::new();
         let mut variants_included = 0usize;
         for key in &matched_keys {
             if let Some(ac) = parent_state.assets.get(key) {
@@ -3458,8 +3476,21 @@ impl LibraryStore {
                     for loc in &resolved.locations {
                         referenced_uris.insert(redact_uri_credentials(loc.endpoint_uri.as_str()));
                     }
+                    for rep in &resolved.replicas {
+                        referenced_loc_ids.insert(rep.location_id.clone());
+                        if let Some(def) = parent_state.get_location_def(&rep.location_id)
+                            && let Some(ref raw_uri) = def.canonical_uri
+                        {
+                            referenced_uris.insert(redact_uri_credentials(raw_uri));
+                        }
+                    }
                 }
                 slice_state.assets.insert(*key, cloned_ac);
+            }
+        }
+        for lid in &referenced_loc_ids {
+            if let Some(loc_crdt) = parent_state.locations.get(lid) {
+                slice_state.locations.insert(lid.clone(), loc_crdt.clone());
             }
         }
         for (from_key, alias_reg) in &parent_state.aliases {
@@ -3531,7 +3562,9 @@ impl LibraryStore {
         let scoped_locations: Vec<LocationRecord> = self
             .list_locations()?
             .into_iter()
-            .filter(|l| referenced_uris.contains(&l.redacted_uri))
+            .filter(|l| {
+                referenced_loc_ids.contains(&l.id) || referenced_uris.contains(&l.redacted_uri)
+            })
             .collect();
         let scoped_indexed: Vec<IndexedFileRecord> = self
             .list_all_indexed_files()?

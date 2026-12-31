@@ -2,14 +2,14 @@ use std::{collections::BTreeMap, fs, time::Instant};
 
 use mudroom_catalog::{
     ActorId, AssetKey, CatalogError, CatalogEvent, CatalogOp, CatalogPredicateQuery,
-    CatalogSearchQuery, CatalogState, CatalogStore, CollectionId, CollectionRole, ColorLabel, Flag,
-    GpsCoords, HlcClock, LibraryInitOptions, LibraryStore, LocationBinding, LocationRole, Rating,
-    RejectReason, ReplicaKey, ReplicaPresence, ReplicaState, STORE_CKPT_DIR, STORE_MANIFEST_NAME,
-    STORE_OPS_DIR, SearchSort, SmartPredicate, SqliteCatalogStore, TagKey, TagPath, TagProvenance,
-    TagValue, Variant, VariantId, VariantRef, XmpSidecar, build_sqlite_predicate_sql,
-    clone_from_remote, gc_store, local_sqlite_path_for, pull_from_remote, push_to_remote,
-    redact_uri_credentials, search_catalog_state, search_catalog_state_with_predicate,
-    sync_with_remote,
+    CatalogSearchQuery, CatalogState, CatalogStore, CollectionId, CollectionRole, ColorLabel,
+    EditDelta, Flag, GpsCoords, HlcClock, HlcTimestamp, LibraryInitOptions, LibraryStore,
+    LocationBinding, LocationRole, Rating, RejectReason, ReplicaKey, ReplicaPresence, ReplicaState,
+    STORE_CKPT_DIR, STORE_MANIFEST_NAME, STORE_OPS_DIR, SearchSort, SmartPredicate,
+    SqliteCatalogStore, TagKey, TagPath, TagProvenance, TagValue, Variant, VariantId, VariantRef,
+    XmpSidecar, build_sqlite_predicate_sql, clone_from_remote, gc_store, local_sqlite_path_for,
+    pull_from_remote, push_to_remote, redact_uri_credentials, search_catalog_state,
+    search_catalog_state_with_predicate, sync_with_remote,
 };
 use mudroom_core::{
     AssetId, CollisionPolicy, EndpointUri, LocationDef, LocationId, LocationKind, LocationTrust,
@@ -3002,4 +3002,334 @@ fn crdt_v2_local_location_alias_zero_crdt_events_and_no_cross_laptop_collision()
         probed.reachability,
         mudroom_core::ReachabilityState::Online { .. }
     ));
+}
+
+#[test]
+fn p1_real_pull_after_gc_unbatched_stale_upsert_and_schema_v4_readonly() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin_dir = dir.path().join("origin");
+    fs::create_dir_all(&origin_dir).unwrap();
+    let origin_uri = format!("file://{}", origin_dir.display());
+    let origin = RepoRemote {
+        name: "origin".to_owned(),
+        catalog_id: "mudroom".to_owned(),
+        kind: RepoBackendKind::TransportBundle,
+        redacted_uri: origin_uri,
+        auth_env: None,
+        role: RepoRole::ReadWriteMirror,
+        auto_sync: false,
+        priority: 100,
+    };
+
+    let lib_a = LibraryStore::init(
+        dir.path().join("lib_a.sqlite"),
+        LibraryInitOptions {
+            actor_id: Some(actor("a")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lib_b = LibraryStore::init(
+        dir.path().join("lib_b.sqlite"),
+        LibraryInitOptions {
+            actor_id: Some(actor("b")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let cfg = MudroomConfig::default();
+    let aid = asset_id(b"p1-real-pull-gc");
+    let master = VariantId::master();
+    let t_v1 = HlcTimestamp::new(100, 0, actor("a"));
+    lib_a
+        .append_events(&[
+            CatalogEvent::new(
+                HlcTimestamp::new(90, 0, actor("a")),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(128),
+                    format: Some("DNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                t_v1.clone(),
+                CatalogOp::UpsertVariant {
+                    asset_id: aid,
+                    variant: Variant {
+                        id: master.clone(),
+                        name: None,
+                        is_master: true,
+                        look_profile_id: None,
+                        edit_delta: EditDelta {
+                            ev_delta: Some(0.5),
+                            ..Default::default()
+                        },
+                        foreign_passthrough: BTreeMap::new(),
+                    },
+                    base_revs: Vec::new(),
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    lib_a.upsert_repo_remote(&origin).unwrap();
+    lib_b.upsert_repo_remote(&origin).unwrap();
+
+    push_to_remote(&lib_a, &origin, &cfg).unwrap();
+    pull_from_remote(&lib_b, &origin, &cfg, false).unwrap();
+
+    // B supersedes v1 with v2, pushes, and runs real gc_store.
+    lib_b
+        .append_events(&[CatalogEvent::new(
+            HlcTimestamp::new(200, 0, actor("b")),
+            CatalogOp::UpsertVariant {
+                asset_id: aid,
+                variant: Variant {
+                    id: master.clone(),
+                    name: None,
+                    is_master: true,
+                    look_profile_id: None,
+                    edit_delta: EditDelta {
+                        ev_delta: Some(1.5),
+                        ..Default::default()
+                    },
+                    foreign_passthrough: BTreeMap::new(),
+                },
+                base_revs: vec![t_v1.clone()],
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    push_to_remote(&lib_b, &origin, &cfg).unwrap();
+    gc_store(&lib_b, Some(&origin), 0, &cfg).unwrap();
+
+    // Real pull_from_remote(&lib_a) must NOT resurrect lib_a's stale v1 as a false conflict!
+    pull_from_remote(&lib_a, &origin, &cfg, false).unwrap();
+    let a_state = lib_a.load_state().unwrap();
+    let a_asset = a_state.get_asset(aid).unwrap();
+    assert!(a_asset.variant_conflicts.is_empty());
+    assert_eq!(a_asset.variants[&master].edit_delta.ev_delta, Some(1.5));
+
+    // Replaying an unbatched stale UpsertVariant (ts <= covered_watermarks[actor]) into a cold
+    // post-GC clone must NOT resurrect v1 either (P1-1b).
+    let lib_c = LibraryStore::init(
+        dir.path().join("lib_c.sqlite"),
+        LibraryInitOptions {
+            actor_id: Some(actor("c")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    lib_c.upsert_repo_remote(&origin).unwrap();
+    pull_from_remote(&lib_c, &origin, &cfg, false).unwrap();
+    lib_c
+        .append_events(&[CatalogEvent::new(
+            t_v1,
+            CatalogOp::UpsertVariant {
+                asset_id: aid,
+                variant: Variant {
+                    id: master.clone(),
+                    name: None,
+                    is_master: true,
+                    look_profile_id: None,
+                    edit_delta: EditDelta {
+                        ev_delta: Some(0.5),
+                        ..Default::default()
+                    },
+                    foreign_passthrough: BTreeMap::new(),
+                },
+                base_revs: Vec::new(),
+            },
+        )
+        .unwrap()])
+        .unwrap();
+    let c_asset = lib_c.load_state().unwrap().get_asset(aid).unwrap();
+    assert!(c_asset.variant_conflicts.is_empty());
+    assert_eq!(c_asset.variants[&master].edit_delta.ev_delta, Some(1.5));
+
+    // CopiesCmp SQLite vs CatalogState parity on multi-path + SmartPreview + Dead LocationDef (P2-3).
+    let loc_nas = LocationId::parse("loc-nas-copies").unwrap();
+    let loc_dead = LocationId::parse("loc-dead-copies").unwrap();
+    lib_c
+        .append_events(&[
+            CatalogEvent::new(
+                HlcTimestamp::new(300, 0, actor("c")),
+                CatalogOp::UpsertLocationDef {
+                    def: LocationDef {
+                        location_id: loc_nas.clone(),
+                        label: "NAS".to_owned(),
+                        kind: LocationKind::Nas,
+                        volume_identity: None,
+                        canonical_uri: None,
+                        role: LocationUsageRole::Archive,
+                        trust: LocationTrust::Trusted,
+                        wanted: LocationWanted::Full,
+                        min_copies: 1,
+                        owner_actor: None,
+                        retired: false,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                HlcTimestamp::new(301, 0, actor("c")),
+                CatalogOp::UpsertLocationDef {
+                    def: LocationDef {
+                        location_id: loc_dead.clone(),
+                        label: "Dead Disk".to_owned(),
+                        kind: LocationKind::RemovableMedia,
+                        volume_identity: None,
+                        canonical_uri: Some("file:///dead".to_owned()),
+                        role: LocationUsageRole::Archive,
+                        trust: LocationTrust::Dead,
+                        wanted: LocationWanted::Manual,
+                        min_copies: 1,
+                        owner_actor: None,
+                        retired: false,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                HlcTimestamp::new(302, 0, actor("c")),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_nas.clone(),
+                        rel_path: RelPath::parse("2026/a.dng").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: LocationRole::Original,
+                        presence: ReplicaPresence::PresentLastScan,
+                        byte_len: Some(128),
+                        mtime_ns: None,
+                        last_seen_ms: Some(302),
+                        last_verified_ms: None,
+                        verified_by: None,
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                HlcTimestamp::new(303, 0, actor("c")),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_nas,
+                        rel_path: RelPath::parse("2026/dup/a.dng").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: LocationRole::Original,
+                        presence: ReplicaPresence::Present,
+                        byte_len: Some(128),
+                        mtime_ns: None,
+                        last_seen_ms: Some(303),
+                        last_verified_ms: None,
+                        verified_by: None,
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                HlcTimestamp::new(304, 0, actor("c")),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: LocationId::parse("loc-preview").unwrap(),
+                        rel_path: RelPath::parse("cache/a.jpg").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: LocationRole::SmartPreview,
+                        presence: ReplicaPresence::Present,
+                        byte_len: Some(32),
+                        mtime_ns: None,
+                        last_seen_ms: Some(304),
+                        last_verified_ms: None,
+                        verified_by: None,
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                HlcTimestamp::new(305, 0, actor("c")),
+                CatalogOp::UpsertReplica {
+                    asset_id: aid,
+                    key: ReplicaKey {
+                        location_id: loc_dead,
+                        rel_path: RelPath::parse("old/a.dng").unwrap(),
+                    },
+                    replica: ReplicaState {
+                        role: LocationRole::Original,
+                        presence: ReplicaPresence::Present,
+                        byte_len: Some(128),
+                        mtime_ns: None,
+                        last_seen_ms: Some(305),
+                        last_verified_ms: None,
+                        verified_by: None,
+                        moved_to: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    let c_sql = SqliteCatalogStore::open_readonly(lib_c.path().unwrap()).unwrap();
+    let c_full = lib_c.load_state().unwrap();
+    let q_copies_1 = CatalogPredicateQuery {
+        predicate: SmartPredicate::parse_dsl("copies:1").unwrap(),
+        sort: SearchSort::Id,
+        desc: false,
+        limit: 10,
+        offset: 0,
+    };
+    let q_copies_2 = CatalogPredicateQuery {
+        predicate: SmartPredicate::parse_dsl("copies:>=2").unwrap(),
+        sort: SearchSort::Id,
+        desc: false,
+        limit: 10,
+        offset: 0,
+    };
+    let sql_1 = c_sql.search_with_predicate(&q_copies_1).unwrap();
+    let mem_1 = search_catalog_state_with_predicate(&c_full, &q_copies_1).unwrap();
+    assert_eq!(sql_1.len(), 1);
+    assert_eq!(sql_1, mem_1);
+    assert!(c_sql.search_with_predicate(&q_copies_2).unwrap().is_empty());
+    assert!(
+        search_catalog_state_with_predicate(&c_full, &q_copies_2)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Schema-v4 SQLite opened via open_readonly must succeed without `no such table: location_defs` (P1-6).
+    let v4_path = dir.path().join("v4_legacy.sqlite");
+    {
+        let _tmp_store = SqliteCatalogStore::open(&v4_path).unwrap();
+    }
+    {
+        let raw_conn = rusqlite::Connection::open(&v4_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "DROP TABLE location_defs; \
+                 DROP TABLE asset_replicas; \
+                 UPDATE catalog_meta SET value = '4' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+    }
+    let ro_v4 = SqliteCatalogStore::open_readonly(&v4_path).unwrap();
+    assert!(ro_v4.load_state().unwrap().locations.is_empty());
 }

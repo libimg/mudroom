@@ -802,12 +802,24 @@ pub fn upsert_location_alias_toml(
     let lib_map = lib_tbl
         .as_table_mut()
         .ok_or_else(|| bad_cfg("[library] in config must be a table"))?;
+    let legacy_mounts = match lib_map.remove("mounts") {
+        Some(toml::Value::Table(tbl)) => Some(tbl),
+        Some(_) => {
+            return Err(bad_cfg("[library.mounts] in config must be a table"));
+        }
+        None => None,
+    };
     let aliases_val = lib_map
         .entry("location_aliases")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
     let aliases_map = aliases_val
         .as_table_mut()
         .ok_or_else(|| bad_cfg("[library.location_aliases] in config must be a table"))?;
+    if let Some(mounts_tbl) = legacy_mounts {
+        for (k, v) in mounts_tbl {
+            aliases_map.entry(k).or_insert(v);
+        }
+    }
     aliases_map.insert(location_id.as_str().to_owned(), toml::Value::String(norm));
     toml::to_string_pretty(&doc).map_err(|e| bad_cfg(format!("serialize config TOML: {e}")))
 }

@@ -29,7 +29,7 @@ use crate::{
     },
 };
 
-const STORE_SCHEMA_VERSION: &str = "5";
+const STORE_SCHEMA_VERSION: &str = "6";
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 10_000;
 
@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS locations (
 CREATE TABLE IF NOT EXISTS location_defs (
     location_id TEXT PRIMARY KEY,
     active INTEGER NOT NULL,
+    retired INTEGER NOT NULL DEFAULT 0,
     display_name TEXT,
     canonical_uri TEXT,
     trust TEXT NOT NULL,
@@ -97,6 +98,7 @@ CREATE TABLE IF NOT EXISTS asset_replicas (
     presence TEXT NOT NULL,
     byte_len INTEGER,
     mtime_ns INTEGER,
+    last_verified_ms INTEGER,
     sidecar_path TEXT,
     sidecar_blake3 TEXT,
     PRIMARY KEY (asset_id, location_id, rel_path)
@@ -451,7 +453,12 @@ impl SqliteCatalogStore {
             )
             .optional()?;
         match cur.as_deref() {
-            Some(STORE_SCHEMA_VERSION) | Some("1") | Some("2") | Some("3") | Some("4") => {}
+            Some(STORE_SCHEMA_VERSION)
+            | Some("1")
+            | Some("2")
+            | Some("3")
+            | Some("4")
+            | Some("5") => {}
             Some(other) => {
                 return Err(CatalogError::Storage(format!(
                     "unsupported catalog cache schema_version '{other}' (expected {STORE_SCHEMA_VERSION})"
@@ -1244,7 +1251,15 @@ fn load_state_tx(conn: &Connection) -> Result<CatalogState> {
         }
     }
 
-    {
+    let has_location_defs: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'location_defs'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_location_defs {
         let mut stmt = conn.prepare("SELECT location_id, location_crdt_json FROM location_defs")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
@@ -1419,6 +1434,14 @@ fn upsert_single_collection_tx(
     Ok(())
 }
 
+fn location_def_projection_sig(
+    crdt: &LocationDefCrdt,
+    id: &LocationId,
+) -> Option<(bool, Option<String>)> {
+    crdt.resolve(id.clone())
+        .map(|d| (d.is_non_dead(), d.canonical_uri))
+}
+
 fn upsert_location_def_tx(
     conn: &Connection,
     id: &LocationId,
@@ -1426,7 +1449,7 @@ fn upsert_location_def_tx(
 ) -> Result<()> {
     let json = serde_json::to_string(crdt)?;
     let mut stmt = conn.prepare_cached(
-        "INSERT OR REPLACE INTO location_defs (location_id, active, display_name, canonical_uri, trust, wanted, location_crdt_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT OR REPLACE INTO location_defs (location_id, active, retired, display_name, canonical_uri, trust, wanted, location_crdt_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     if let Some(def) = crdt.resolve(id.clone()) {
         let trust_str = serde_json::to_string(&def.trust)?;
@@ -1434,6 +1457,7 @@ fn upsert_location_def_tx(
         stmt.execute(params![
             id.as_str(),
             1i64,
+            i64::from(def.retired),
             def.label,
             def.canonical_uri,
             trust_str,
@@ -1444,10 +1468,11 @@ fn upsert_location_def_tx(
         stmt.execute(params![
             id.as_str(),
             0i64,
+            0i64,
             Option::<String>::None,
             Option::<String>::None,
-            "\"ephemeral\"",
-            "\"none\"",
+            "\"dead\"",
+            "{\"mode\":\"manual\"}",
             json,
         ])?;
     }
@@ -1529,7 +1554,7 @@ fn upsert_single_asset_tx(
             "INSERT INTO locations (asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let mut rep_stmt = conn.prepare_cached(
-            "INSERT INTO asset_replicas (asset_id, location_id, rel_path, role, presence, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO asset_replicas (asset_id, location_id, rel_path, role, presence, byte_len, mtime_ns, last_verified_ms, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut tag_stmt =
             conn.prepare_cached("INSERT INTO tags (asset_id, tag_path) VALUES (?1, ?2)")?;
@@ -1543,25 +1568,33 @@ fn upsert_single_asset_tx(
             "INSERT INTO catalog_fts (rowid, asset_id, asset_hex, filenames, title, description, tags, collections, locations, camera_lens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
 
+        let mut filenames = BTreeSet::new();
         let mut effective_locations = asset.locations.clone();
         for rep in &asset.replicas {
             let role_str = rep.state.role.as_str();
             let pres_str = rep.state.presence.as_str();
+            let rel = rep.rel_path.as_str();
+            if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
+                filenames.insert(fname.to_owned());
+            }
+            filenames.insert(rel.to_owned());
             rep_stmt.execute(params![
                 aid_hex,
                 rep.location_id.as_str(),
-                rep.rel_path.as_str(),
+                rel,
                 role_str,
                 pres_str,
                 rep.state
                     .byte_len
                     .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
                 rep.state.mtime_ns,
+                rep.state.last_verified_ms,
                 rep.state.sidecar_path.as_ref().map(|p| p.as_str()),
                 rep.state.sidecar_blake3.map(|h| h.to_hex()),
             ])?;
             if rep.state.presence.is_alive()
                 && let Some(def) = location_defs.get(&rep.location_id)
+                && def.is_non_dead()
                 && let Some(ref raw_uri) = def.canonical_uri
                 && let Ok(ep) = EndpointUri::parse(raw_uri)
                 && !effective_locations
@@ -1581,7 +1614,6 @@ fn upsert_single_asset_tx(
             }
         }
 
-        let mut filenames = BTreeSet::new();
         let mut locs = Vec::new();
         for loc in &effective_locations {
             let rel = loc.rel_path.as_str();
@@ -1788,11 +1820,15 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     let mut actors: BTreeSet<ActorId> = BTreeSet::new();
     let mut promote_pairs: Vec<(AssetId, AssetId)> = Vec::new();
     let mut needs_ext = false;
+    let mut has_upsert_variant = false;
 
     for ev in events {
         actors.insert(ev.ts.actor_id.clone());
         if ev.batch_id.is_some() {
             needs_ext = true;
+        }
+        if matches!(ev.op, CatalogOp::UpsertVariant { .. }) {
+            has_upsert_variant = true;
         }
         match &ev.op {
             CatalogOp::UpsertAsset { asset_id, .. }
@@ -2041,6 +2077,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     }
 
     // Load only touched location definitions.
+    let mut prev_loc_sigs: BTreeMap<LocationId, Option<(bool, Option<String>)>> = BTreeMap::new();
     if !location_ids.is_empty() {
         let mut loc_stmt = conn.prepare_cached(
             "SELECT location_crdt_json FROM location_defs WHERE location_id = ?1",
@@ -2051,12 +2088,13 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
                 .optional()?
             {
                 let crdt: LocationDefCrdt = serde_json::from_str(&json)?;
+                prev_loc_sigs.insert(lid.clone(), location_def_projection_sig(&crdt, lid));
                 sparse.locations.insert(lid.clone(), crdt);
             }
         }
     }
 
-    if needs_ext
+    if (needs_ext || has_upsert_variant)
         && let Some(raw) = conn
             .query_row(
                 "SELECT value FROM catalog_meta WHERE key = 'state_ext_v1'",
@@ -2092,14 +2130,20 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     for (sid, ls_crdt) in &sparse.link_suggestions {
         upsert_link_suggestion_tx(conn, sid, ls_crdt)?;
     }
+    let mut changed_projection_lids: Vec<LocationId> = Vec::new();
     for (lid, loc_crdt) in &sparse.locations {
         upsert_location_def_tx(conn, lid, loc_crdt)?;
+        let prev_sig = prev_loc_sigs.get(lid).cloned().flatten();
+        let new_sig = location_def_projection_sig(loc_crdt, lid);
+        if prev_sig != new_sig {
+            changed_projection_lids.push(lid.clone());
+        }
     }
-    if !location_ids.is_empty() {
+    if !changed_projection_lids.is_empty() {
         let mut rep_asset_stmt = conn.prepare_cached(
             "SELECT DISTINCT asset_id FROM asset_replicas WHERE location_id = ?1",
         )?;
-        for lid in &location_ids {
+        for lid in &changed_projection_lids {
             for r in rep_asset_stmt.query_map([lid.as_str()], |r| r.get::<_, String>(0))? {
                 dirty_member_assets.insert(AssetKey::from_hex(&r?)?);
             }
@@ -2275,6 +2319,7 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             }
         }
     }
+    let prev_local_covered = ext_state.covered_watermarks.clone();
     for (act, ts) in &incoming.covered_watermarks {
         match ext_state.covered_watermarks.get_mut(act) {
             Some(cur) if ts > cur => *cur = ts.clone(),
@@ -2338,19 +2383,24 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             "SELECT DISTINCT asset_id FROM asset_replicas WHERE location_id = ?1",
         )?;
         for (lid, other_loc) in &incoming.locations {
-            for r in rep_asset_stmt.query_map([lid.as_str()], |r| r.get::<_, String>(0))? {
-                dirty_assets.insert(AssetKey::from_hex(&r?)?);
-            }
+            let mut prev_sig = None;
             let mut merged = other_loc.clone();
             if let Some(json) = loc_stmt
                 .query_row([lid.as_str()], |r| r.get::<_, String>(0))
                 .optional()?
             {
                 let mut cur: LocationDefCrdt = serde_json::from_str(&json)?;
+                prev_sig = location_def_projection_sig(&cur, lid);
                 cur.merge(other_loc);
                 merged = cur;
             }
+            let new_sig = location_def_projection_sig(&merged, lid);
             upsert_location_def_tx(conn, lid, &merged)?;
+            if prev_sig != new_sig {
+                for r in rep_asset_stmt.query_map([lid.as_str()], |r| r.get::<_, String>(0))? {
+                    dirty_assets.insert(AssetKey::from_hex(&r?)?);
+                }
+            }
         }
     }
     let loc_defs = load_location_defs_tx(conn)?;
@@ -2385,31 +2435,8 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
         }
     }
 
-    {
-        let mut asset_stmt =
-            conn.prepare_cached("SELECT asset_crdt_json FROM assets WHERE asset_id = ?1")?;
-        for key in dirty_assets {
-            let aid_hex = key.as_asset_id().to_hex();
-            let existing: Option<AssetCrdt> = asset_stmt
-                .query_row([&aid_hex], |r| r.get::<_, String>(0))
-                .optional()?
-                .map(|j| serde_json::from_str(&j))
-                .transpose()?;
-            let merged = match (existing, incoming.assets.get(&key)) {
-                (Some(mut cur), Some(inc)) => {
-                    cur.merge(inc);
-                    cur
-                }
-                (Some(cur), None) => cur,
-                (None, Some(inc)) => inc.clone(),
-                (None, None) => continue,
-            };
-            let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
-            upsert_single_asset_tx(conn, key, &merged, &cols, &loc_defs)?;
-        }
-    }
-
-    // Normalize CRDT aliases across assets, collections, link_suggestions, and publish records.
+    // Load merged aliases BEFORE merging assets so pre-promotion local assets align with
+    // compacted post-promotion incoming assets without resurrecting pruned heads.
     let mut all_aliases: BTreeMap<AssetKey, LwwRegister<AssetAlias>> = BTreeMap::new();
     {
         let mut stmt = conn.prepare("SELECT from_id, alias_crdt_json FROM asset_aliases")?;
@@ -2420,9 +2447,9 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             all_aliases.insert(key, reg);
         }
     }
-    if !all_aliases.is_empty() {
-        let mut alias_state = CatalogState::new(&incoming.catalog_id)?;
-        alias_state.aliases = all_aliases;
+    let mut alias_state = CatalogState::new(&incoming.catalog_id)?;
+    alias_state.aliases = all_aliases;
+    if !alias_state.aliases.is_empty() {
         let mut affected_pairs: Vec<(AssetId, AssetId, HlcTimestamp)> = Vec::new();
         for reg in alias_state.aliases.values() {
             let from_id = reg.value.from_id;
@@ -2586,13 +2613,72 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
                 let cols = load_asset_collections_sqlite(conn, &akey.as_asset_id().to_hex())?;
                 upsert_single_asset_tx(conn, akey, ac, &cols, &loc_defs)?;
             }
-            ext_state.publish_records = alias_state.publish_records;
-            ext_state.publish_retracts = alias_state.publish_retracts;
+            ext_state.publish_records = std::mem::take(&mut alias_state.publish_records);
+            ext_state.publish_retracts = std::mem::take(&mut alias_state.publish_retracts);
             let rewritten_ext = serde_json::to_string(&CatalogStateExt::from_state(&ext_state))?;
             conn.execute(
                 "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('state_ext_v1', ?1)",
                 [rewritten_ext.as_str()],
             )?;
+        }
+    }
+
+    {
+        let mut incoming_by_canon: BTreeMap<AssetKey, AssetCrdt> = BTreeMap::new();
+        let mut all_dirty: BTreeSet<AssetKey> = BTreeSet::new();
+        for key in dirty_assets {
+            let canon = AssetKey(alias_state.resolve_alias_id(key.as_asset_id()));
+            all_dirty.insert(canon);
+            if let Some(inc) = incoming.assets.get(&key) {
+                match incoming_by_canon.get_mut(&canon) {
+                    Some(cur) => cur.merge(inc),
+                    None => {
+                        incoming_by_canon.insert(canon, inc.clone());
+                    }
+                }
+            }
+        }
+        let mut asset_stmt =
+            conn.prepare_cached("SELECT asset_crdt_json FROM assets WHERE asset_id = ?1")?;
+        for key in all_dirty {
+            let aid_hex = key.as_asset_id().to_hex();
+            let existing: Option<AssetCrdt> = asset_stmt
+                .query_row([&aid_hex], |r| r.get::<_, String>(0))
+                .optional()?
+                .map(|j| serde_json::from_str(&j))
+                .transpose()?;
+            let merged = match (existing, incoming_by_canon.get(&key)) {
+                (Some(mut cur), Some(inc)) => {
+                    cur.merge_with_watermarks(
+                        inc,
+                        &prev_local_covered,
+                        &incoming.covered_watermarks,
+                    );
+                    cur
+                }
+                (Some(mut cur), None) => {
+                    if !incoming.covered_watermarks.is_empty() {
+                        cur.merge_with_watermarks(
+                            &AssetCrdt::default(),
+                            &prev_local_covered,
+                            &incoming.covered_watermarks,
+                        );
+                    }
+                    cur
+                }
+                (None, Some(inc)) => {
+                    let mut cur = AssetCrdt::default();
+                    cur.merge_with_watermarks(
+                        inc,
+                        &prev_local_covered,
+                        &incoming.covered_watermarks,
+                    );
+                    cur
+                }
+                (None, None) => continue,
+            };
+            let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
+            upsert_single_asset_tx(conn, key, &merged, &cols, &loc_defs)?;
         }
     }
 
@@ -2974,14 +3060,35 @@ fn compile_sqlite_pred(pred: &SmartPredicate, params: &mut Vec<Value>) -> Result
             Ok("EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND INSTR(LOWER(RTRIM(l.endpoint_uri, '/') || '/' || l.rel_path), LOWER(?)) > 0)".to_owned())
         }
         SmartPredicate::HasPresentLocation(want) => {
+            let cond = "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1) OR EXISTS (SELECT 1 FROM asset_replicas ar LEFT JOIN location_defs ld ON ld.location_id = ar.location_id WHERE ar.asset_id = a.asset_id AND ar.presence IN ('present', 'present_last_scan') AND (ld.location_id IS NULL OR (ld.active = 1 AND ld.trust != '\"dead\"' AND ld.retired = 0))))";
             if *want {
-                Ok("EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1)".to_owned())
+                Ok(cond.to_owned())
             } else {
-                Ok("NOT EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1)".to_owned())
+                Ok(format!("NOT {cond}"))
             }
         }
         SmartPredicate::CopiesCmp { op, count } => {
-            let lhs = "(SELECT COUNT(*) FROM locations l WHERE l.asset_id = a.asset_id)";
+            let lhs = "(SELECT COUNT(*) FROM (\
+                SELECT DISTINCT ar.location_id AS lid \
+                FROM asset_replicas ar \
+                LEFT JOIN location_defs ld ON ld.location_id = ar.location_id \
+                WHERE ar.asset_id = a.asset_id \
+                  AND ar.role IN ('original', 'backup_copy') \
+                  AND ar.presence IN ('present', 'present_last_scan') \
+                  AND (ld.location_id IS NULL OR (ld.active = 1 AND ld.trust != '\"dead\"' AND ld.retired = 0)) \
+                UNION \
+                SELECT DISTINCT l.endpoint_uri AS lid \
+                FROM locations l \
+                WHERE l.asset_id = a.asset_id \
+                  AND l.present = 1 \
+                  AND NOT EXISTS (\
+                    SELECT 1 FROM asset_replicas ar2 \
+                    JOIN location_defs ld2 ON ld2.location_id = ar2.location_id \
+                    WHERE ar2.asset_id = a.asset_id \
+                      AND ar2.rel_path = l.rel_path \
+                      AND ld2.canonical_uri = l.endpoint_uri\
+                  )\
+            ))";
             Ok(sqlite_int_cmp_sql(*op, lhs, i64::from(*count), params))
         }
         SmartPredicate::TextQuery(raw) => match build_fts5_match_expr(raw) {
@@ -3184,10 +3291,10 @@ fn compile_sqlite_pred(pred: &SmartPredicate, params: &mut Vec<Value>) -> Result
             AssetFieldKind::Lens => "a.lens IS NOT NULL".to_owned(),
             AssetFieldKind::ColorLabel => "a.color_label IS NOT NULL".to_owned(),
             AssetFieldKind::Location => {
-                "EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id)".to_owned()
+                "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id) OR EXISTS (SELECT 1 FROM asset_replicas ar WHERE ar.asset_id = a.asset_id AND ar.presence != 'dead'))".to_owned()
             }
             AssetFieldKind::PresentLocation => {
-                "EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1)".to_owned()
+                "(EXISTS (SELECT 1 FROM locations l WHERE l.asset_id = a.asset_id AND l.present = 1) OR EXISTS (SELECT 1 FROM asset_replicas ar LEFT JOIN location_defs ld ON ld.location_id = ar.location_id WHERE ar.asset_id = a.asset_id AND ar.presence IN ('present', 'present_last_scan') AND (ld.location_id IS NULL OR (ld.active = 1 AND ld.trust != '\"dead\"' AND ld.retired = 0))))".to_owned()
             }
             AssetFieldKind::Named(k) => {
                 params.push(Value::Text(k.canonical_key()));
@@ -3397,6 +3504,13 @@ fn build_state_hit(asset: &Asset, collections: Vec<String>) -> CatalogSearchHit 
     let mut filenames_set = BTreeSet::new();
     let mut locations = Vec::new();
     let mut present_locations = Vec::new();
+    for rep in &asset.replicas {
+        let rel = rep.rel_path.as_str();
+        if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
+            filenames_set.insert(fname.to_owned());
+        }
+        filenames_set.insert(rel.to_owned());
+    }
     for loc in &asset.locations {
         let rel = loc.rel_path.as_str();
         if let Some(fname) = rel.rsplit('/').next().filter(|s| !s.is_empty()) {
@@ -3487,6 +3601,7 @@ pub fn search_catalog_state_with_predicate(
         cols: Vec<String>,
     }
 
+    let loc_defs = state.active_location_defs();
     let mut matched = Vec::new();
     for asset in state.active_assets() {
         let rows = project_asset_typed_tags(&asset);
@@ -3494,7 +3609,7 @@ pub fn search_catalog_state_with_predicate(
         let cols = asset_col_names.get(&k).cloned().unwrap_or_default();
         let col_ids = asset_col_ids.get(&k).cloned().unwrap_or_default();
         if let Some(ref pred) = query.predicate
-            && !pred.matches_with_ctx(&asset, &rows, &cols, &col_ids)
+            && !pred.matches_with_ctx_and_defs(&asset, &rows, &cols, &col_ids, &loc_defs)
         {
             continue;
         }

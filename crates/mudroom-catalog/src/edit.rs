@@ -2032,16 +2032,11 @@ pub fn commit_edit_plan(
             .get_asset(item.asset_id)
             .ok_or_else(|| CatalogError::NotFound(format!("asset '{}'", item.asset_id)))?;
         let existing = asset.variants.get(&item.variant_id).cloned();
-        let prior_clean = existing.as_ref().map(|v| {
-            let mut c = v.clone();
-            c.foreign_passthrough = BTreeMap::new();
-            c
-        });
         let prior_rev = state.winning_variant_head(asset.id, &item.variant_id);
         prior_variants.push(BatchPriorVariant {
             asset_id: asset.id,
             variant_id: item.variant_id.clone(),
-            prior: prior_clean,
+            prior: existing.clone(),
             prior_rev,
             emitted_rev: None,
         });
@@ -2059,12 +2054,11 @@ pub fn commit_edit_plan(
         if item.variant_name.is_some() {
             next_var.name = item.variant_name.clone();
         }
-        // Reserve foreign_passthrough mutations strictly for SetVariantForeignPassthrough.
-        next_var.foreign_passthrough = BTreeMap::new();
         next_var.validate()?;
         pending_ops.push((asset.id, next_var));
     }
 
+    let meta_ts = clock.tick(now_ms);
     let mut batch_events = Vec::with_capacity(pending_ops.len());
     for (idx, (asset_id, variant)) in pending_ops.into_iter().enumerate() {
         let base_revs = state.winning_variant_base_revs(asset_id, &variant.id);
@@ -2096,7 +2090,7 @@ pub fn commit_edit_plan(
         prior_variants,
     };
     events.push(CatalogEvent::with_batch(
-        clock.tick(now_ms),
+        meta_ts,
         batch_id.clone(),
         CatalogOp::RecordBatchMeta { meta },
     )?);
@@ -2322,11 +2316,7 @@ pub fn undo_batch(
         }
         let current_before_undo = state
             .get_asset(canon_id)
-            .and_then(|a| a.variants.get(&pv.variant_id).cloned())
-            .map(|mut v| {
-                v.foreign_passthrough = BTreeMap::new();
-                v
-            });
+            .and_then(|a| a.variants.get(&pv.variant_id).cloned());
         let prior_rev = state.winning_variant_head(canon_id, &pv.variant_id);
         undo_prior_variants.push(BatchPriorVariant {
             asset_id: canon_id,
@@ -2349,8 +2339,7 @@ pub fn undo_batch(
         };
         match &pv.prior {
             Some(prior_var) => {
-                let mut restored = prior_var.clone();
-                restored.foreign_passthrough = BTreeMap::new();
+                let restored = prior_var.clone();
                 let base_revs = overwrite_heads();
                 ops.push(CatalogOp::UpsertVariant {
                     asset_id: canon_id,
@@ -2371,7 +2360,19 @@ pub fn undo_batch(
         }
     }
 
-    let mut events = Vec::with_capacity(ops.len() + 1);
+    let meta_ts = clock.tick(now_ms);
+    let mut op_events = Vec::with_capacity(ops.len());
+    for (idx, op) in ops.into_iter().enumerate() {
+        let ts = clock.tick(now_ms);
+        if matches!(op, CatalogOp::UpsertVariant { .. })
+            && let Some(upv) = undo_prior_variants.get_mut(idx)
+        {
+            upv.emitted_rev = Some(ts.clone());
+        }
+        op_events.push(CatalogEvent::with_batch(ts, undo_batch_id.clone(), op)?);
+    }
+
+    let mut events = Vec::with_capacity(op_events.len() + 1);
     let undo_meta = BatchMeta {
         batch_id: undo_batch_id.clone(),
         actor_id,
@@ -2380,21 +2381,15 @@ pub fn undo_batch(
         query: meta.query.clone(),
         target_variant: meta.target_variant.clone(),
         reverted_batch_id: Some(batch_id.clone()),
-        target_count: ops.len(),
+        target_count: op_events.len(),
         prior_variants: undo_prior_variants,
     };
     events.push(CatalogEvent::with_batch(
-        clock.tick(now_ms),
+        meta_ts,
         undo_batch_id.clone(),
         CatalogOp::RecordBatchMeta { meta: undo_meta },
     )?);
-    for op in ops {
-        events.push(CatalogEvent::with_batch(
-            clock.tick(now_ms),
-            undo_batch_id.clone(),
-            op,
-        )?);
-    }
+    events.extend(op_events);
 
     state.apply_events(&events)?;
 

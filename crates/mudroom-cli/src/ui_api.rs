@@ -1597,6 +1597,10 @@ struct LocationAliasBody {
 
 fn handle_library_locations_alias(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let resp = match read_json_body::<LocationAliasBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             if let Err(msg) = validate_no_inline_uri_secrets(body.uri.trim()) {

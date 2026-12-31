@@ -1044,8 +1044,8 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
             },
         )
         .unwrap();
-    // Under CRDT v2 atomic EditRecipe + MVR, the older concurrent edit (ev=0.5) is preserved
-    // cleanly as a pending conflict copy while the winning master (ev=1.5) carries the newer crs overlay.
+    // Under CRDT v2 atomic EditRecipe + MVR, concurrent edits never splice into a Frankenstein grade:
+    // node-other's clean grade (ev=1.5, foreign={}) and node-base's grade (ev=0.5, crs="x") stay atomic.
     assert_eq!(m_rep.virtual_copies_preserved, 1);
     let merged_asset = m_base.load_state().unwrap().get_asset(m_aid).unwrap();
     assert_eq!(
@@ -1057,22 +1057,20 @@ fn r1_regressions_skewed_slice_clock_partial_variant_merge_collections_readonly_
             .ev_delta,
         Some(1.5)
     );
-    assert_eq!(
+    assert!(
         merged_asset
             .variants
             .get(&master_vid)
             .unwrap()
             .foreign_passthrough
-            .get("crs")
-            .map(String::as_str),
-        Some("<crs:Tone>x</crs:Tone>")
+            .is_empty()
     );
-    assert!(
-        merged_asset
-            .variants
-            .values()
-            .any(|v| !v.is_master && v.edit_delta.ev_delta == Some(0.5))
-    );
+    assert!(merged_asset.variants.values().any(|v| {
+        !v.is_master
+            && v.edit_delta.ev_delta == Some(0.5)
+            && v.foreign_passthrough.get("crs").map(String::as_str)
+                == Some("<crs:Tone>x</crs:Tone>")
+    }));
     assert_eq!(merged_asset.variant_conflicts.len(), 1);
 
     // Idempotent second merge produces 0 new virtual copies.

@@ -1717,6 +1717,21 @@ impl Asset {
                 .any(|loc| loc.present && loc.role.is_original_tier())
     }
 
+    fn is_projected_location(
+        &self,
+        loc: &LocationBinding,
+        defs: &BTreeMap<LocationId, LocationDef>,
+    ) -> bool {
+        self.replicas.iter().any(|r| {
+            r.rel_path == loc.rel_path
+                && defs
+                    .get(&r.location_id)
+                    .and_then(|d| d.canonical_uri.as_deref())
+                    .and_then(|u| EndpointUri::parse(u).ok())
+                    .is_some_and(|ep| ep == loc.endpoint_uri)
+        })
+    }
+
     /// Returns `true` when at least one `Original` or `BackupCopy` replica/location is known on a non-dead [`LocationDef`].
     pub fn has_known_original_with_defs(&self, defs: &BTreeMap<LocationId, LocationDef>) -> bool {
         let from_replicas = self.replicas.iter().any(|r| {
@@ -1727,20 +1742,28 @@ impl Asset {
                     .is_none_or(LocationDef::is_non_dead)
         });
         from_replicas
-            || self
-                .locations
-                .iter()
-                .any(|loc| loc.present && loc.role.is_original_tier())
+            || self.locations.iter().any(|loc| {
+                !self.is_projected_location(loc, defs)
+                    && loc.present
+                    && loc.role.is_original_tier()
+                    && defs
+                        .get(&LocationId::from_uri(&loc.endpoint_uri))
+                        .is_none_or(LocationDef::is_non_dead)
+            })
     }
 
     /// Returns `true` when at least one `Original` or `BackupCopy` is reachable on *this* device right now.
     pub fn is_reachable_here(
         &self,
+        defs: &BTreeMap<LocationId, LocationDef>,
         local_reachability: &BTreeMap<LocationId, ReachabilityState>,
         local_aliases: &BTreeMap<LocationId, EndpointUri>,
     ) -> bool {
         let replica_reachable = self.replicas.iter().any(|r| {
-            if !r.state.role.is_original_tier() || !r.state.presence.is_available() {
+            if !r.state.role.is_original_tier()
+                || !r.state.presence.is_available()
+                || defs.get(&r.location_id).is_some_and(|d| !d.is_non_dead())
+            {
                 return false;
             }
             match local_reachability.get(&r.location_id) {
@@ -1753,17 +1776,21 @@ impl Asset {
             return true;
         }
         self.locations.iter().any(|loc| {
-            loc.present && loc.role.is_original_tier() && {
-                let lid = LocationId::from_uri(&loc.endpoint_uri);
-                !matches!(
-                    local_reachability.get(&lid),
-                    Some(
-                        ReachabilityState::Offline { .. }
-                            | ReachabilityState::AuthNeeded { .. }
-                            | ReachabilityState::Degraded { .. }
-                    )
-                )
-            }
+            !self.is_projected_location(loc, defs)
+                && loc.present
+                && loc.role.is_original_tier()
+                && {
+                    let lid = LocationId::from_uri(&loc.endpoint_uri);
+                    defs.get(&lid).is_none_or(LocationDef::is_non_dead)
+                        && !matches!(
+                            local_reachability.get(&lid),
+                            Some(
+                                ReachabilityState::Offline { .. }
+                                    | ReachabilityState::AuthNeeded { .. }
+                                    | ReachabilityState::Degraded { .. }
+                            )
+                        )
+                }
         })
     }
 
@@ -1784,13 +1811,12 @@ impl Asset {
                 distinct.insert(r.location_id.clone());
             }
         }
-        if self.replicas.is_empty() {
-            for loc in &self.locations {
-                if loc.present && loc.role.is_original_tier() {
-                    let lid = LocationId::from_uri(&loc.endpoint_uri);
-                    if defs.get(&lid).is_none_or(LocationDef::is_non_dead) {
-                        distinct.insert(lid);
-                    }
+        for loc in &self.locations {
+            if !self.is_projected_location(loc, defs) && loc.present && loc.role.is_original_tier()
+            {
+                let lid = LocationId::from_uri(&loc.endpoint_uri);
+                if defs.get(&lid).is_none_or(LocationDef::is_non_dead) {
+                    distinct.insert(lid);
                 }
             }
         }
@@ -2662,7 +2688,8 @@ impl SmartPredicate {
                 col_ids.push(col.id);
             }
         }
-        self.matches_with_ctx(asset, &rows, &col_names, &col_ids)
+        let defs = state.active_location_defs();
+        self.matches_with_ctx_and_defs(asset, &rows, &col_names, &col_ids, &defs)
     }
 
     pub(crate) fn matches_with_ctx(
@@ -2672,14 +2699,25 @@ impl SmartPredicate {
         col_names: &[String],
         col_ids: &[CollectionId],
     ) -> bool {
+        self.matches_with_ctx_and_defs(asset, rows, col_names, col_ids, &BTreeMap::new())
+    }
+
+    pub(crate) fn matches_with_ctx_and_defs(
+        &self,
+        asset: &Asset,
+        rows: &[ProjectedTypedTag],
+        col_names: &[String],
+        col_ids: &[CollectionId],
+        defs: &BTreeMap<LocationId, LocationDef>,
+    ) -> bool {
         match self {
             Self::And(preds) => preds
                 .iter()
-                .all(|p| p.matches_with_ctx(asset, rows, col_names, col_ids)),
+                .all(|p| p.matches_with_ctx_and_defs(asset, rows, col_names, col_ids, defs)),
             Self::Or(preds) => preds
                 .iter()
-                .any(|p| p.matches_with_ctx(asset, rows, col_names, col_ids)),
-            Self::Not(pred) => !pred.matches_with_ctx(asset, rows, col_names, col_ids),
+                .any(|p| p.matches_with_ctx_and_defs(asset, rows, col_names, col_ids, defs)),
+            Self::Not(pred) => !pred.matches_with_ctx_and_defs(asset, rows, col_names, col_ids, defs),
             Self::RatingGte(min) => asset.metadata.rating.as_i8() >= min.as_i8(),
             Self::RatingEq(exact) => asset.metadata.rating == *exact,
             Self::FlagIs(flag) => asset.metadata.flag == *flag,
@@ -2731,7 +2769,12 @@ impl SmartPredicate {
                 .iter()
                 .any(|loc| loc.endpoint_uri.as_str().starts_with(prefix)),
             Self::HasPresentLocation(want) => {
-                asset.locations.iter().any(|loc| loc.present) == *want
+                let has_present = asset.locations.iter().any(|loc| loc.present)
+                    || asset.replicas.iter().any(|r| {
+                        r.state.presence.is_available()
+                            && defs.get(&r.location_id).is_none_or(LocationDef::is_non_dead)
+                    });
+                has_present == *want
             }
             Self::TextQuery(raw) => match tokenize_search_text(raw) {
                 None => true,
@@ -2927,17 +2970,8 @@ impl SmartPredicate {
                     .is_some_and(|l| l.to_ascii_lowercase().contains(&q))
             }
             Self::CopiesCmp { op, count } => {
-                let actual = if !asset.replicas.is_empty() {
-                    let distinct: BTreeSet<&LocationId> = asset
-                        .replicas
-                        .iter()
-                        .filter(|r| r.state.presence.is_available())
-                        .map(|r| &r.location_id)
-                        .collect();
-                    u32::try_from(distinct.len()).unwrap_or(u32::MAX)
-                } else {
-                    u32::try_from(asset.locations.len()).unwrap_or(u32::MAX)
-                };
+                let actual =
+                    u32::try_from(asset.distinct_non_dead_copy_locations(defs)).unwrap_or(u32::MAX);
                 op.matches_u32(actual, *count)
             }
             Self::HasField(field) => match field {
@@ -2979,8 +3013,17 @@ impl SmartPredicate {
                 }
                 AssetFieldKind::Lens => asset.metadata.lens.is_some(),
                 AssetFieldKind::ColorLabel => asset.metadata.color_label.is_some(),
-                AssetFieldKind::Location => !asset.locations.is_empty(),
-                AssetFieldKind::PresentLocation => asset.locations.iter().any(|l| l.present),
+                AssetFieldKind::Location => {
+                    !asset.locations.is_empty()
+                        || asset.replicas.iter().any(|r| r.state.presence.is_alive())
+                }
+                AssetFieldKind::PresentLocation => {
+                    asset.locations.iter().any(|l| l.present)
+                        || asset.replicas.iter().any(|r| {
+                            r.state.presence.is_available()
+                                && defs.get(&r.location_id).is_none_or(LocationDef::is_non_dead)
+                        })
+                }
                 AssetFieldKind::Named(k) => {
                     rows.iter().any(|r| r.source.is_active() && r.key == *k)
                 }

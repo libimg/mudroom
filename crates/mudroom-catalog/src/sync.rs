@@ -420,7 +420,8 @@ fn fetch_latest_checkpoint(
         }
         let mut state = CatalogState::new(&manifest.catalog_id)?;
         state.actor_watermarks = manifest.covered_watermarks.clone();
-        state.covered_watermarks = manifest.covered_watermarks.clone();
+        // `covered_watermarks` is hydrated authoritatively by `GlobalLine::Ext` below; leaving it
+        // empty on pre-v2 checkpoints without `Ext` prevents wiping active heads on merge.
 
         let Some(globals_gz) = read_endpoint_bytes(
             src,
