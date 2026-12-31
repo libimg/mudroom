@@ -3160,7 +3160,6 @@ impl CatalogEngineHandle {
             resolved_sources
                 .surrogates
                 .into_iter()
-                .chain(resolved_sources.originals)
                 .map(|(p, _)| p)
                 .collect()
         } else {

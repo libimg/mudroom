@@ -1372,12 +1372,13 @@ paths = [
   "crates/mudroom-ui-core/src/local_backend.rs",
   "crates/mudroom-ui-core/src/catalog.rs",
   "crates/mudroom-ui/src/catalog_panel.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
 ]
 owner_ref = "crates/mudroom-ui"
-notes = "Backend SEARCH_DSL + inline parse-error hints landed in Wave 1B; DSL autocomplete chips & + Smart Collection button planned in Wave 2C."
+notes = "Backend SEARCH_DSL + inline parse-error hints + POST /api/catalog/collections smart_query persistence landed; DSL autocomplete chips & + Smart Collection UI wired in Wave 3B."
 [feature.test_layers]
 l1_unit = "missing"
-l2_ui = "missing"
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = "missing"
 
 [[feature]]

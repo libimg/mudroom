@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mudroom_core::AssetId;
+use mudroom_core::{AssetId, EndpointUri};
 use serde::Deserialize;
 
 use crate::backend::{
@@ -429,6 +429,24 @@ impl Drop for RemoteHttpBackend {
     }
 }
 
+fn serialize_multi_payload<T: serde::Serialize>(
+    req: &T,
+    sources: Option<&[EndpointUri]>,
+) -> Result<String, String> {
+    let mut val = serde_json::to_value(req).map_err(|e| e.to_string())?;
+    if let Some(srcs) = sources
+        && !srcs.is_empty()
+        && let Some(obj) = val.as_object_mut()
+    {
+        let arr: Vec<serde_json::Value> = srcs
+            .iter()
+            .map(|u| serde_json::Value::String(u.as_str().to_owned()))
+            .collect();
+        obj.insert("sources".to_owned(), serde_json::Value::Array(arr));
+    }
+    serde_json::to_string(&val).map_err(|e| e.to_string())
+}
+
 impl RemoteHttpBackend {
     /// Connects to a `mud ui --web` server at `base_url` (e.g. `http://127.0.0.1:7878` or `""` for same-origin).
     pub fn new(base_url: impl Into<String>) -> Self {
@@ -520,30 +538,42 @@ impl RemoteHttpBackend {
         native_impl::post_catalog(url, token, local_id, op, payload_res, shared);
     }
 
-    fn spawn_post_plan(&self, local_id: u64, req: PlanBackendRequest) {
+    fn spawn_post_plan(
+        &self,
+        local_id: u64,
+        sources: Option<Vec<EndpointUri>>,
+        req: PlanBackendRequest,
+    ) {
+        let payload = serialize_multi_payload(&req, sources.as_deref());
         let url = self.endpoint("/api/plan");
         let token = self.auth_token.clone();
         let shared = Arc::clone(&self.shared);
         let base_url = self.base_url.clone();
 
         #[cfg(target_arch = "wasm32")]
-        wasm_impl::post_plan(url, base_url, token, local_id, req, shared);
+        wasm_impl::post_plan(url, base_url, token, local_id, payload, shared);
 
         #[cfg(not(target_arch = "wasm32"))]
-        native_impl::post_plan(url, base_url, token, local_id, req, shared);
+        native_impl::post_plan(url, base_url, token, local_id, payload, shared);
     }
 
-    fn spawn_post_transfer(&self, local_id: u64, req: TransferBackendRequest) {
+    fn spawn_post_transfer(
+        &self,
+        local_id: u64,
+        sources: Option<Vec<EndpointUri>>,
+        req: TransferBackendRequest,
+    ) {
+        let payload = serialize_multi_payload(&req, sources.as_deref());
         let url = self.endpoint("/api/transfers");
         let token = self.auth_token.clone();
         let shared = Arc::clone(&self.shared);
         let base_url = self.base_url.clone();
 
         #[cfg(target_arch = "wasm32")]
-        wasm_impl::post_transfer(url, base_url, token, local_id, req, shared);
+        wasm_impl::post_transfer(url, base_url, token, local_id, payload, shared);
 
         #[cfg(not(target_arch = "wasm32"))]
-        native_impl::post_transfer(url, base_url, token, local_id, req, shared);
+        native_impl::post_transfer(url, base_url, token, local_id, payload, shared);
     }
 
     fn spawn_post_cancel(&self, server_id: u64) {
@@ -579,7 +609,26 @@ impl TransportUiBackend for RemoteHttpBackend {
             let mut st = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             st.pending_posts += 1;
         }
-        self.spawn_post_plan(local_id, req);
+        self.spawn_post_plan(local_id, None, req);
+        Ok(local_id)
+    }
+
+    fn plan_multi(
+        &mut self,
+        sources: Vec<EndpointUri>,
+        mut req: PlanBackendRequest,
+    ) -> Result<u64, String> {
+        if let Some(first) = sources.first() {
+            req.source = first.clone();
+        }
+        self.ensure_started();
+        self.next_id += 1;
+        let local_id = self.next_id;
+        {
+            let mut st = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            st.pending_posts += 1;
+        }
+        self.spawn_post_plan(local_id, Some(sources), req);
         Ok(local_id)
     }
 
@@ -591,7 +640,26 @@ impl TransportUiBackend for RemoteHttpBackend {
             let mut st = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             st.pending_posts += 1;
         }
-        self.spawn_post_transfer(local_id, req);
+        self.spawn_post_transfer(local_id, None, req);
+        Ok(local_id)
+    }
+
+    fn start_transfer_multi(
+        &mut self,
+        sources: Vec<EndpointUri>,
+        mut req: TransferBackendRequest,
+    ) -> Result<u64, String> {
+        if let Some(first) = sources.first() {
+            req.source = first.clone();
+        }
+        self.ensure_started();
+        self.next_id += 1;
+        let local_id = self.next_id;
+        {
+            let mut st = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+            st.pending_posts += 1;
+        }
+        self.spawn_post_transfer(local_id, Some(sources), req);
         Ok(local_id)
     }
 
@@ -1230,10 +1298,9 @@ mod native_impl {
 
     use super::{
         BackendEvent, CatalogOpKind, DoctorRequest, HttpMediaFetchOutput, JobKind,
-        PlanBackendRequest, RemoteMediaFetchArgs, RemoteSharedState, RouteBuilderState,
-        TransferBackendRequest, handle_asset_detail_response, handle_catalog_config_response,
-        handle_catalog_post_response, handle_doctor_response, handle_job_post_response,
-        handle_media_binary_response, join_endpoint,
+        RemoteMediaFetchArgs, RemoteSharedState, RouteBuilderState, handle_asset_detail_response,
+        handle_catalog_config_response, handle_catalog_post_response, handle_doctor_response,
+        handle_job_post_response, handle_media_binary_response, join_endpoint,
     };
 
     fn http_agent() -> Agent {
@@ -1355,14 +1422,11 @@ mod native_impl {
         base_url: String,
         token: Option<String>,
         local_id: u64,
-        req: PlanBackendRequest,
+        payload: Result<String, String>,
         shared: Arc<Mutex<RemoteSharedState>>,
     ) {
         thread::spawn(move || {
-            let res = match serde_json::to_string(&req) {
-                Ok(payload) => post_json(&url, token.as_deref(), &payload),
-                Err(e) => Err(e.to_string()),
-            };
+            let res = payload.and_then(|body| post_json(&url, token.as_deref(), &body));
             if let Some(sid) = handle_job_post_response(&shared, local_id, JobKind::Plan, res) {
                 let cancel_url = join_endpoint(&base_url, &format!("/api/transfers/{sid}/cancel"));
                 let _ = post_json(&cancel_url, token.as_deref(), "{}");
@@ -1375,14 +1439,11 @@ mod native_impl {
         base_url: String,
         token: Option<String>,
         local_id: u64,
-        req: TransferBackendRequest,
+        payload: Result<String, String>,
         shared: Arc<Mutex<RemoteSharedState>>,
     ) {
         thread::spawn(move || {
-            let res = match serde_json::to_string(&req) {
-                Ok(payload) => post_json(&url, token.as_deref(), &payload),
-                Err(e) => Err(e.to_string()),
-            };
+            let res = payload.and_then(|body| post_json(&url, token.as_deref(), &body));
             if let Some(sid) = handle_job_post_response(&shared, local_id, JobKind::Transfer, res) {
                 let cancel_url = join_endpoint(&base_url, &format!("/api/transfers/{sid}/cancel"));
                 let _ = post_json(&cancel_url, token.as_deref(), "{}");
@@ -1567,11 +1628,10 @@ mod wasm_impl {
     use wasm_bindgen_futures::{JsFuture, spawn_local};
 
     use super::{
-        BackendEvent, CatalogOpKind, DoctorRequest, JobKind, PlanBackendRequest,
-        RemoteMediaFetchArgs, RemoteSharedState, RouteBuilderState, TransferBackendRequest,
-        handle_asset_detail_response, handle_catalog_config_response, handle_catalog_post_response,
-        handle_doctor_response, handle_job_post_response, handle_media_json_response,
-        join_endpoint,
+        BackendEvent, CatalogOpKind, DoctorRequest, JobKind, RemoteMediaFetchArgs,
+        RemoteSharedState, RouteBuilderState, handle_asset_detail_response,
+        handle_catalog_config_response, handle_catalog_post_response, handle_doctor_response,
+        handle_job_post_response, handle_media_json_response, join_endpoint,
     };
 
     static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -1748,13 +1808,13 @@ mod wasm_impl {
         base_url: String,
         token: Option<String>,
         local_id: u64,
-        req: PlanBackendRequest,
+        payload: Result<String, String>,
         shared: Arc<Mutex<RemoteSharedState>>,
     ) {
         spawn_local(async move {
-            let res = match serde_json::to_string(&req) {
-                Ok(payload) => fetch_text("POST", &url, token.as_deref(), Some(&payload)).await,
-                Err(e) => Err(e.to_string()),
+            let res = match payload {
+                Ok(body) => fetch_text("POST", &url, token.as_deref(), Some(&body)).await,
+                Err(e) => Err(e),
             };
             if let Some(sid) = handle_job_post_response(&shared, local_id, JobKind::Plan, res) {
                 let cancel_url = join_endpoint(&base_url, &format!("/api/transfers/{sid}/cancel"));
@@ -1768,13 +1828,13 @@ mod wasm_impl {
         base_url: String,
         token: Option<String>,
         local_id: u64,
-        req: TransferBackendRequest,
+        payload: Result<String, String>,
         shared: Arc<Mutex<RemoteSharedState>>,
     ) {
         spawn_local(async move {
-            let res = match serde_json::to_string(&req) {
-                Ok(payload) => fetch_text("POST", &url, token.as_deref(), Some(&payload)).await,
-                Err(e) => Err(e.to_string()),
+            let res = match payload {
+                Ok(body) => fetch_text("POST", &url, token.as_deref(), Some(&body)).await,
+                Err(e) => Err(e),
             };
             if let Some(sid) = handle_job_post_response(&shared, local_id, JobKind::Transfer, res) {
                 let cancel_url = join_endpoint(&base_url, &format!("/api/transfers/{sid}/cancel"));

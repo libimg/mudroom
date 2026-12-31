@@ -309,6 +309,9 @@ pub trait TransportUiBackend: Send {
         sources: Vec<EndpointUri>,
         mut req: PlanBackendRequest,
     ) -> Result<u64, String> {
+        if sources.len() > 1 {
+            return Err("multi-source plan is not supported by this backend".to_owned());
+        }
         if let Some(first) = sources.into_iter().next() {
             req.source = first;
         }
@@ -324,6 +327,9 @@ pub trait TransportUiBackend: Send {
         sources: Vec<EndpointUri>,
         mut req: TransferBackendRequest,
     ) -> Result<u64, String> {
+        if sources.len() > 1 {
+            return Err("multi-source transfer is not supported by this backend".to_owned());
+        }
         if let Some(first) = sources.into_iter().next() {
             req.source = first;
         }

@@ -8,7 +8,7 @@ use mudroom_catalog::edit::{
     AutoOp, BatchExecOptions, ConflictPolicy, EditPatch, EditSelector, PatchValue, ScalarOp,
     commit_edit_plan, extract_look_profile_from_path, plan_edit_patch, plan_match_look, undo_batch,
 };
-use mudroom_catalog::library::{RebindLocationOptions, ScanLocationOptions};
+use mudroom_catalog::library::{RebindLocationOptions, RebindLocationReport, ScanLocationOptions};
 use mudroom_catalog::matching::resolve_link_suggestion;
 use mudroom_catalog::people::{
     assign_region_person, dismiss_cluster, merge_persons, name_cluster, reject_region,
@@ -20,19 +20,21 @@ use mudroom_catalog::publish::{
     execute_publish_plan, open_builtin_publish_destination, plan_publish,
 };
 use mudroom_catalog::{
-    ActorId, CatalogEvent, CatalogFormat, CatalogOp, CatalogState, CollectionId, CollectionKind,
-    CollectionRole, ColorLabel, CropRect, DeleteTagMode, EditDelta, ExportImageFormat, FaceRegion,
-    Flag, HlcClock, ImportOptions, LibraryInitOptions, LibraryMigrateOptions, LibraryStore,
-    MigrateTarget, MirrorDirection, PersonId, Rating, RegionId, RegionKind, RegionRect,
-    RegionSplit, RegionSubject, RejectReason, SmartPredicate, TagCollisionPolicy, TagPath,
-    TagProvenance, Variant, VariantId, VariantRef, import_with_format, resolve_library_path,
-    sanitize_publish_uri,
+    ActorId, AssetKey, CatalogError, CatalogEvent, CatalogFormat, CatalogOp, CatalogState,
+    CollectionId, CollectionKind, CollectionRole, ColorLabel, CropRect, DeleteTagMode,
+    EditConflictPolicy, EditDelta, ExportImageFormat, FaceRegion, Flag, HlcClock, ImportOptions,
+    IngestOptions, LibraryInitOptions, LibraryMergeOptions, LibraryMigrateOptions,
+    LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection, PersonId, Rating, RegionId,
+    RegionKind, RegionRect, RegionSplit, RegionSubject, RejectReason, SidecarNaming,
+    SmartPredicate, SplitMode, TagCollisionPolicy, TagPath, TagProvenance, Variant, VariantId,
+    VariantRef, import_with_format, ingest_paths_into_state, resolve_library_path,
+    sanitize_publish_uri, sidecar_rel_path,
 };
 use mudroom_core::{
     AssetId, EndpointUri, IngestFilterMode, LocationId, LocationKind, LocationRecord,
     LocationUsageRole, MudroomConfig, PathTransform, PathTransformConfig, ReachabilityState,
     RepoBackendKind, RepoRemote, RepoRole, ResourcePreset, TransferMode, WatcherId, WatcherSpec,
-    WatcherTriggerMode, parse_query, redact_uri_credentials,
+    WatcherTriggerMode, normalize_location_uri_prefix, parse_query, redact_uri_credentials,
 };
 use mudroom_io::{
     BatchTransferRequest, HttpConfig, ListingResult, TransportEngine, WatcherSourceInput,
@@ -46,12 +48,122 @@ use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 use crate::catalog::MudroomIoPublishDest;
+use crate::doctor::Redactor;
 use crate::edit::CatalogTarget;
 use crate::ui::{
-    MAX_JSON_BODY_BYTES, ServerState, broadcast_sse_event, build_catalog_redactor, error_json,
-    json_response, parse_query_params, read_json_body, record_active_catalog_ctx,
-    scrub_catalog_str,
+    MAX_JSON_BODY_BYTES, ServerState, broadcast_sse_event, build_catalog_redactor,
+    decode_url_segment, error_json, json_response, parse_query_params, read_json_body,
+    record_active_catalog_ctx, scrub_catalog_str, validate_no_inline_uri_secrets,
 };
+
+#[derive(Debug, Clone)]
+struct ApiErr {
+    status: u16,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiErr {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            code: "bad_request",
+            message: msg.into(),
+        }
+    }
+
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: 403,
+            code: "forbidden",
+            message: msg.into(),
+        }
+    }
+
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: 404,
+            code: "not_found",
+            message: msg.into(),
+        }
+    }
+
+    fn conflict(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            code,
+            message: msg.into(),
+        }
+    }
+
+    fn from_catalog(err: CatalogError) -> Self {
+        match err {
+            CatalogError::CycleDetected { .. } => Self::conflict("cycle_detected", err.to_string()),
+            CatalogError::Conflict(msg) => Self::conflict("conflict", msg),
+            CatalogError::NotFound(msg) => Self::not_found(msg),
+            other => Self::bad(other.to_string()),
+        }
+    }
+    fn from_anyhow(err: anyhow::Error) -> Self {
+        match err.downcast::<CatalogError>() {
+            Ok(cat_err) => Self::from_catalog(cat_err),
+            Err(other) => Self::bad(other.to_string()),
+        }
+    }
+}
+
+impl From<CatalogError> for ApiErr {
+    fn from(err: CatalogError) -> Self {
+        Self::from_catalog(err)
+    }
+}
+
+impl From<anyhow::Error> for ApiErr {
+    fn from(err: anyhow::Error) -> Self {
+        Self::from_anyhow(err)
+    }
+}
+
+impl From<String> for ApiErr {
+    fn from(message: String) -> Self {
+        Self::bad(message)
+    }
+}
+
+fn api_error_response(
+    err: impl Into<ApiErr>,
+    redactor: &Redactor,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let err = err.into();
+    let clean = scrub_catalog_str(redactor, &err.message);
+    json_response(
+        err.status,
+        &serde_json::json!({
+            "error": clean,
+            "code": err.code,
+        }),
+    )
+}
+
+fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+fn read_optional_json_body<T: serde::de::DeserializeOwned + Default>(
+    req: &mut Request,
+    max_bytes: usize,
+) -> std::result::Result<T, (u16, String)> {
+    if req.body_length() == Some(0) {
+        return Ok(T::default());
+    }
+    read_json_body::<T>(req, max_bytes)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CullItemDecision {
@@ -113,6 +225,18 @@ pub(crate) fn dispatch_extended_api(
             handle_library_migrate(req, state);
             None
         }
+        (Method::Post, "/api/library/merge") => {
+            handle_library_merge(req, state);
+            None
+        }
+        (Method::Post, "/api/library/split") => {
+            handle_library_split(req, state);
+            None
+        }
+        (Method::Post, "/api/library/import") => {
+            handle_library_import(req, state);
+            None
+        }
         (Method::Get, "/api/library/locations") => {
             handle_library_locations_list(req, state, raw_url);
             None
@@ -121,12 +245,24 @@ pub(crate) fn dispatch_extended_api(
             handle_library_locations_register(req, state);
             None
         }
+        (Method::Post, "/api/library/locations/probe") => {
+            handle_library_locations_probe(req, state);
+            None
+        }
         (Method::Post, "/api/library/locations/rebind") => {
             handle_library_locations_rebind(req, state);
             None
         }
         (Method::Post, "/api/library/locations/scan") => {
             handle_library_locations_scan(req, state);
+            None
+        }
+        (Method::Delete, p) if p.starts_with("/api/library/locations/") => {
+            handle_library_locations_delete(req, state, p, raw_url);
+            None
+        }
+        (Method::Get, "/api/io/index") => {
+            handle_io_index_list(req, state, raw_url);
             None
         }
         (Method::Get, "/api/library/link-suggestions") => {
@@ -158,7 +294,7 @@ pub(crate) fn dispatch_extended_api(
             None
         }
         (Method::Delete, p) if p.starts_with("/api/io/watchers/") => {
-            handle_watcher_delete(req, state, p);
+            handle_watcher_delete(req, state, p, raw_url);
             None
         }
         (Method::Get, "/api/io/cull/sessions") => {
@@ -194,7 +330,7 @@ pub(crate) fn dispatch_extended_api(
             None
         }
         (Method::Delete, p) if p.starts_with("/api/io/repo/remotes/") => {
-            handle_repo_remote_delete(req, state, p);
+            handle_repo_remote_delete(req, state, p, raw_url);
             None
         }
         (Method::Post, "/api/catalog/rate-flag-label") => {
@@ -230,7 +366,7 @@ pub(crate) fn dispatch_extended_api(
             None
         }
         (Method::Delete, p) if p.starts_with("/api/catalog/variants/") => {
-            handle_catalog_variant_delete(req, state, p);
+            handle_catalog_variant_delete(req, state, p, raw_url);
             None
         }
         (Method::Get, "/api/edit/batches") => {
@@ -293,11 +429,13 @@ pub(crate) fn dispatch_extended_api(
             handle_people_split(req, state);
             None
         }
-        (Method::Get, "/api/settings") => {
+        (Method::Get, "/api/settings") | (Method::Get, "/api/settings/config") => {
             handle_settings_get(req, state);
             None
         }
-        (Method::Put, "/api/settings") => {
+        (Method::Put, "/api/settings")
+        | (Method::Post, "/api/settings/config")
+        | (Method::Put, "/api/settings/config") => {
             handle_settings_put(req, state);
             None
         }
@@ -432,25 +570,32 @@ fn run_catalog_mutation<F, R>(
     state: &ServerState,
     explicit_path: Option<&str>,
     f: F,
-) -> std::result::Result<(CatalogState, Vec<CatalogEvent>, R), String>
+) -> std::result::Result<(CatalogState, Vec<CatalogEvent>, R), ApiErr>
 where
     F: FnOnce(
         &mut CatalogState,
         &mut HlcClock,
         i64,
-    ) -> std::result::Result<(Vec<CatalogEvent>, R), String>,
+    ) -> std::result::Result<(Vec<CatalogEvent>, R), ApiErr>,
 {
-    let (mut cat, target_path, _) = open_writable_catalog_target(state, explicit_path)?;
-    let (mut cat_state, _) = cat.load_state_and_events().map_err(|e| e.to_string())?;
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (mut cat, target_path, _) =
+        open_writable_catalog_target(state, explicit_path).map_err(ApiErr::bad)?;
+    let (mut cat_state, _) = cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
     let now_ms = now_utc_ms();
     let mut clock = cat
         .new_clock(&cat_state, now_ms)
-        .map_err(|e| e.to_string())?;
+        .map_err(ApiErr::from_anyhow)?;
     let (events, out) = f(&mut cat_state, &mut clock, now_ms)?;
     if !events.is_empty() {
-        cat_state.apply_events(&events).map_err(|e| e.to_string())?;
+        cat_state
+            .apply_events(&events)
+            .map_err(ApiErr::from_catalog)?;
         cat.commit_events(&events, &cat_state)
-            .map_err(|e| e.to_string())?;
+            .map_err(ApiErr::from_anyhow)?;
         refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
     }
     Ok((cat_state, events, out))
@@ -466,6 +611,9 @@ fn resolve_asset_ids(
     let mut out = Vec::with_capacity(raw_ids.len());
     for raw in raw_ids {
         let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("asset_id must not be empty".to_owned());
+        }
         if trimmed.len() == 64 {
             let id = AssetId::from_hex(trimmed).map_err(|e| e.to_string())?;
             let canon = state.resolve_alias_id(id);
@@ -761,117 +909,318 @@ fn to_catalog_format(fmt: CatalogFormatUi) -> CatalogFormat {
 fn handle_library_migrate(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<LibraryMigrateBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => match open_active_library(state, body.path.as_deref()) {
-            Ok((target, lib)) => {
-                if let Some(src_raw) = body
-                    .source_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let src = Path::new(src_raw);
-                    let fmt_res = match body.from_fmt {
-                        Some(f) => Ok(to_catalog_format(f)),
-                        None => CatalogFormat::infer_from_path(src),
-                    };
-                    match fmt_res {
-                        Ok(source_format) => {
-                            let actor = lib.actor_id().unwrap_or_else(|_| {
-                                ActorId::parse("mudroom-ui").expect("static actor")
-                            });
-                            let cat_id = lib.catalog_id().unwrap_or_else(|_| "mudroom".to_owned());
-                            let mut opts = ImportOptions::new(actor.clone(), cat_id);
-                            opts.ignore_locks = body.ignore_locks;
-                            match import_with_format(source_format, src, &opts) {
-                                Ok(imported) => {
-                                    let events_emitted = if body.dry_run {
-                                        imported.state.active_assets().len()
-                                    } else {
-                                        match imported
-                                            .state
-                                            .to_seed_events_now(&actor)
-                                            .and_then(|evs| lib.append_events(&evs))
-                                        {
-                                            Ok(n) => n,
-                                            Err(e) => {
-                                                let _ = req.respond(error_json(
-                                                    400,
-                                                    scrub_catalog_str(&redactor, &e.to_string()),
-                                                ));
-                                                return;
-                                            }
-                                        }
-                                    };
-                                    if !body.dry_run && !body.rebind_prefixes.is_empty() {
-                                        for (from_prefix, to_prefix) in &body.rebind_prefixes {
-                                            let _ = lib.rebind_location_prefix(
-                                                &RebindLocationOptions {
-                                                    from_prefix: from_prefix.clone(),
-                                                    to_prefix: to_prefix.clone(),
-                                                    volume_identity: None,
-                                                    verify: true,
-                                                },
-                                            );
-                                        }
-                                    }
-                                    if !body.dry_run {
-                                        refresh_catalog_from_library(state, &target, &lib);
-                                        broadcast_sse_event(
-                                            state,
-                                            BackendEvent::LibraryUpdated {
-                                                library_path: target.display().to_string(),
-                                            },
-                                            &redactor,
-                                        );
-                                        if let Ok(cid) = lib.catalog_id() {
-                                            broadcast_sse_event(
-                                                state,
-                                                BackendEvent::CatalogMutated {
-                                                    catalog_id: cid,
-                                                    batch_id: None,
-                                                    events_emitted,
-                                                },
-                                                &redactor,
-                                            );
-                                        }
-                                    }
-                                    json_response(
-                                        200,
-                                        &serde_json::json!({
-                                            "dry_run": body.dry_run,
-                                            "source_format": source_format.as_str(),
-                                            "assets_migrated": imported.state.active_assets().len(),
-                                            "collections_migrated": imported.state.active_collections().len(),
-                                            "events_emitted": events_emitted,
-                                        }),
-                                    )
-                                }
-                                Err(e) => {
-                                    error_json(400, scrub_catalog_str(&redactor, &e.to_string()))
-                                }
-                            }
-                        }
-                        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-                    }
-                } else {
-                    let migrate_target = match body
-                        .target_path
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match open_active_library(state, body.path.as_deref()) {
+                Ok((target, lib)) => {
+                    if let Some(src_raw) = body
+                        .source_path
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        Some(p) => MigrateTarget::Sqlite(PathBuf::from(p)),
-                        None => MigrateTarget::InPlace,
-                    };
-                    match lib.migrate(&LibraryMigrateOptions {
-                        target: migrate_target,
-                        rebind_prefixes: body.rebind_prefixes,
-                        verify: !body.dry_run,
-                        force: body.force,
+                        let src = Path::new(src_raw);
+                        let fmt_res = match body.from_fmt {
+                            Some(f) => Ok(to_catalog_format(f)),
+                            None => CatalogFormat::infer_from_path(src),
+                        };
+                        match fmt_res {
+                            Ok(source_format) => {
+                                let actor = lib.actor_id().unwrap_or_else(|_| {
+                                    ActorId::parse("mudroom-ui").expect("static actor")
+                                });
+                                let cat_id =
+                                    lib.catalog_id().unwrap_or_else(|_| "mudroom".to_owned());
+                                let mut opts = ImportOptions::new(actor.clone(), cat_id);
+                                opts.ignore_locks = body.ignore_locks;
+                                match import_with_format(source_format, src, &opts) {
+                                    Ok(imported) => {
+                                        let mut events_emitted = if body.dry_run {
+                                            0
+                                        } else {
+                                            match imported
+                                                .state
+                                                .to_seed_events_now(&actor)
+                                                .and_then(|evs| lib.append_events(&evs))
+                                            {
+                                                Ok(n) => n,
+                                                Err(e) => {
+                                                    let _ = req.respond(error_json(
+                                                        400,
+                                                        scrub_catalog_str(
+                                                            &redactor,
+                                                            &e.to_string(),
+                                                        ),
+                                                    ));
+                                                    return;
+                                                }
+                                            }
+                                        };
+                                        if !body.dry_run && !body.rebind_prefixes.is_empty() {
+                                            for (from_prefix, to_prefix) in &body.rebind_prefixes {
+                                                match lib.rebind_location_prefix(
+                                                    &RebindLocationOptions {
+                                                        from_prefix: from_prefix.clone(),
+                                                        to_prefix: to_prefix.clone(),
+                                                        volume_identity: None,
+                                                        verify: true,
+                                                    },
+                                                ) {
+                                                    Ok(reb_rep) => {
+                                                        events_emitted += reb_rep.events_emitted;
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = req.respond(error_json(
+                                                            400,
+                                                            scrub_catalog_str(
+                                                                &redactor,
+                                                                &e.to_string(),
+                                                            ),
+                                                        ));
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !body.dry_run {
+                                            refresh_catalog_from_library(state, &target, &lib);
+                                            broadcast_sse_event(
+                                                state,
+                                                BackendEvent::LibraryUpdated {
+                                                    library_path: target.display().to_string(),
+                                                },
+                                                &redactor,
+                                            );
+                                            if let Ok(cid) = lib.catalog_id() {
+                                                broadcast_sse_event(
+                                                    state,
+                                                    BackendEvent::CatalogMutated {
+                                                        catalog_id: cid,
+                                                        batch_id: None,
+                                                        events_emitted,
+                                                    },
+                                                    &redactor,
+                                                );
+                                            }
+                                        }
+                                        json_response(
+                                            200,
+                                            &serde_json::json!({
+                                                "dry_run": body.dry_run,
+                                                "source_format": source_format.as_str(),
+                                                "assets_migrated": imported.state.active_assets().len(),
+                                                "collections_migrated": imported.state.active_collections().len(),
+                                                "events_emitted": events_emitted,
+                                            }),
+                                        )
+                                    }
+                                    Err(e) => error_json(
+                                        400,
+                                        scrub_catalog_str(&redactor, &e.to_string()),
+                                    ),
+                                }
+                            }
+                            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                        }
+                    } else {
+                        let migrate_target = match body
+                            .target_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(p) => MigrateTarget::Sqlite(PathBuf::from(p)),
+                            None => MigrateTarget::InPlace,
+                        };
+                        match lib.migrate(&LibraryMigrateOptions {
+                            target: migrate_target,
+                            rebind_prefixes: body.rebind_prefixes,
+                            verify: !body.dry_run,
+                            force: body.force,
+                            dry_run: body.dry_run,
+                        }) {
+                            Ok(rep) => {
+                                if !body.dry_run {
+                                    refresh_catalog_from_library(state, &target, &lib);
+                                    broadcast_sse_event(
+                                        state,
+                                        BackendEvent::LibraryUpdated {
+                                            library_path: target.display().to_string(),
+                                        },
+                                        &redactor,
+                                    );
+                                }
+                                json_response(200, &rep)
+                            }
+                            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                        }
+                    }
+                }
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize)]
+struct LibraryMergeBody {
+    #[serde(default)]
+    path: Option<String>,
+    sources: Vec<String>,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default = "default_true")]
+    merge_collections_by_name: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn handle_library_merge(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<LibraryMergeBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let policy = match body
+                .policy
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("preserve_vc")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "preserve_vc" | "preserve-vc" => Ok(EditConflictPolicy::PreserveAsVirtualCopy),
+                "hlc_lww" | "hlc-lww" => Ok(EditConflictPolicy::HlcLww),
+                other => Err(format!("unknown merge conflict policy '{other}'")),
+            };
+            let source_paths: Vec<PathBuf> = body
+                .sources
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            match (policy, open_active_library(state, body.path.as_deref())) {
+                (Ok(policy), Ok((target, lib))) => {
+                    let opts = LibraryMergeOptions {
+                        policy,
+                        merge_collections_by_name: body.merge_collections_by_name,
                         dry_run: body.dry_run,
-                    }) {
+                    };
+                    match lib.merge_from_paths(&source_paths, &opts) {
                         Ok(rep) => {
                             if !body.dry_run {
+                                refresh_catalog_from_library(state, &target, &lib);
+                                broadcast_sse_event(
+                                    state,
+                                    BackendEvent::LibraryUpdated {
+                                        library_path: target.display().to_string(),
+                                    },
+                                    &redactor,
+                                );
+                                if let Ok(cid) = lib.catalog_id() {
+                                    broadcast_sse_event(
+                                        state,
+                                        BackendEvent::CatalogMutated {
+                                            catalog_id: cid,
+                                            batch_id: None,
+                                            events_emitted: rep.events_total,
+                                        },
+                                        &redactor,
+                                    );
+                                }
+                            }
+                            json_response(200, &rep)
+                        }
+                        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                    }
+                }
+                (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize)]
+struct LibrarySplitBody {
+    #[serde(default)]
+    path: Option<String>,
+    target_path: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    new_actor_id: Option<String>,
+    #[serde(default)]
+    prune_source: bool,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn handle_library_split(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<LibrarySplitBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mode_res = match body
+                .mode
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("checkout_slice")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "checkout_slice" | "checkout-slice" => Ok(SplitMode::CheckoutSlice),
+                "archive_extract" | "archive-extract" => Ok(SplitMode::ArchiveExtract),
+                other => Err(format!("unknown split mode '{other}'")),
+            };
+            let actor_res = match body
+                .new_actor_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => ActorId::parse(raw).map(Some).map_err(|e| e.to_string()),
+                None => Ok(None),
+            };
+            let dest_trim = body.target_path.trim();
+            if dest_trim.is_empty() {
+                let _ = req.respond(error_json(400, "target_path is required"));
+                return;
+            }
+            match (
+                mode_res,
+                actor_res,
+                open_active_library(state, body.path.as_deref()),
+            ) {
+                (Ok(mode), Ok(new_actor_id), Ok((target, lib))) => {
+                    let opts = LibrarySplitOptions {
+                        query: body.query.filter(|s| !s.trim().is_empty()),
+                        mode,
+                        new_actor_id,
+                        prune_source: body.prune_source,
+                        force: body.force,
+                        dry_run: body.dry_run,
+                    };
+                    match lib.split_to(Path::new(dest_trim), &opts) {
+                        Ok(rep) => {
+                            if !body.dry_run && body.prune_source {
                                 refresh_catalog_from_library(state, &target, &lib);
                                 broadcast_sse_event(
                                     state,
@@ -886,9 +1235,242 @@ fn handle_library_migrate(mut req: Request, state: &Arc<ServerState>) {
                         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                     }
                 }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    error_json(400, scrub_catalog_str(&redactor, &e))
+                }
             }
-            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-        },
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize)]
+struct LibraryImportBody {
+    #[serde(default)]
+    path: Option<String>,
+    source_path: String,
+    #[serde(default)]
+    format: Option<CatalogFormatUi>,
+    #[serde(default)]
+    ignore_locks: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<LibraryImportBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let src_raw = body.source_path.trim();
+            if src_raw.is_empty() {
+                let _ = req.respond(error_json(400, "source_path is required"));
+                return;
+            }
+            match open_active_library(state, body.path.as_deref()) {
+                Ok((target, lib)) => {
+                    let src_path = Path::new(src_raw);
+                    if body.format.is_none() && src_path.is_dir() {
+                        let canon_dir =
+                            fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+                        let uri_str = format!("file://{}", canon_dir.display());
+                        match EndpointUri::parse(&uri_str) {
+                            Ok(uri) => {
+                                let cfg = active_config(state);
+                                if body.dry_run {
+                                    let existing = lib.list_locations().unwrap_or_default();
+                                    json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "dry_run": true,
+                                            "mode": "folder_scan",
+                                            "source_uri": scrub_catalog_str(&redactor, uri.as_str()),
+                                            "existing_locations": existing.len(),
+                                            "events_emitted": 0,
+                                        }),
+                                    )
+                                } else {
+                                    match lib
+                                        .ensure_location_for_uri(
+                                            &uri,
+                                            LocationUsageRole::WorkingStore,
+                                            now_utc_ms(),
+                                        )
+                                        .and_then(|loc| {
+                                            let scan = lib.scan_location_index(
+                                                &loc.id,
+                                                &ScanLocationOptions::default(),
+                                                &cfg,
+                                            )?;
+                                            let ep = open_source_with(
+                                                &uri,
+                                                &HttpConfig::default(),
+                                                &cfg.cloud,
+                                                &cfg.nas,
+                                            )
+                                            .map_err(|e| CatalogError::Io(e.to_string()))?;
+                                            let listing = ep
+                                                .list(None)
+                                                .map_err(|e| CatalogError::Io(e.to_string()))?;
+                                            let mut paths = Vec::new();
+                                            if let ListingResult::Entries { entries, .. } = listing
+                                            {
+                                                for ent in entries {
+                                                    let p = canon_dir.join(&ent.key);
+                                                    if p.is_file() {
+                                                        paths.push(p);
+                                                    }
+                                                }
+                                            }
+                                            let mut cat_state = lib.load_state()?;
+                                            let actor = lib.actor_id()?;
+                                            let ingest_opts = IngestOptions {
+                                                root_dir: Some(canon_dir.clone()),
+                                                ..Default::default()
+                                            };
+                                            let (evs, rep) = ingest_paths_into_state(
+                                                &mut cat_state,
+                                                &actor,
+                                                &paths,
+                                                &ingest_opts,
+                                            )?;
+                                            let events_emitted = if evs.is_empty() {
+                                                0
+                                            } else {
+                                                lib.append_events(&evs)?
+                                            };
+                                            Ok((loc, scan, rep, events_emitted))
+                                        }) {
+                                        Ok((mut loc, scan, rep, events_emitted)) => {
+                                            loc.redacted_uri =
+                                                scrub_catalog_str(&redactor, &loc.redacted_uri);
+                                            refresh_catalog_from_library(state, &target, &lib);
+                                            broadcast_sse_event(
+                                                state,
+                                                BackendEvent::LibraryUpdated {
+                                                    library_path: target.display().to_string(),
+                                                },
+                                                &redactor,
+                                            );
+                                            if let Ok(cid) = lib.catalog_id() {
+                                                broadcast_sse_event(
+                                                    state,
+                                                    BackendEvent::CatalogMutated {
+                                                        catalog_id: cid,
+                                                        batch_id: None,
+                                                        events_emitted,
+                                                    },
+                                                    &redactor,
+                                                );
+                                            }
+                                            json_response(
+                                                200,
+                                                &serde_json::json!({
+                                                    "dry_run": false,
+                                                    "mode": "folder_scan",
+                                                    "location": loc,
+                                                    "scan_report": scan,
+                                                    "ingest_report": rep,
+                                                    "events_emitted": events_emitted,
+                                                }),
+                                            )
+                                        }
+                                        Err(e) => error_json(
+                                            400,
+                                            scrub_catalog_str(&redactor, &e.to_string()),
+                                        ),
+                                    }
+                                }
+                            }
+                            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                        }
+                    } else {
+                        let fmt_res = match body.format {
+                            Some(f) => Ok(to_catalog_format(f)),
+                            None => CatalogFormat::infer_from_path(src_path),
+                        };
+                        match fmt_res {
+                            Ok(source_format) => {
+                                let actor = lib.actor_id().unwrap_or_else(|_| {
+                                    ActorId::parse("mudroom-ui").expect("static actor")
+                                });
+                                let cat_id =
+                                    lib.catalog_id().unwrap_or_else(|_| "mudroom".to_owned());
+                                let mut opts = ImportOptions::new(actor.clone(), cat_id);
+                                opts.ignore_locks = body.ignore_locks;
+                                match import_with_format(source_format, src_path, &opts) {
+                                    Ok(imported) => {
+                                        let events_emitted = if body.dry_run {
+                                            0
+                                        } else {
+                                            match imported
+                                                .state
+                                                .to_seed_events_now(&actor)
+                                                .and_then(|evs| lib.append_events(&evs))
+                                            {
+                                                Ok(n) => n,
+                                                Err(e) => {
+                                                    let _ = req.respond(error_json(
+                                                        400,
+                                                        scrub_catalog_str(
+                                                            &redactor,
+                                                            &e.to_string(),
+                                                        ),
+                                                    ));
+                                                    return;
+                                                }
+                                            }
+                                        };
+                                        if !body.dry_run {
+                                            refresh_catalog_from_library(state, &target, &lib);
+                                            broadcast_sse_event(
+                                                state,
+                                                BackendEvent::LibraryUpdated {
+                                                    library_path: target.display().to_string(),
+                                                },
+                                                &redactor,
+                                            );
+                                            if let Ok(cid) = lib.catalog_id() {
+                                                broadcast_sse_event(
+                                                    state,
+                                                    BackendEvent::CatalogMutated {
+                                                        catalog_id: cid,
+                                                        batch_id: None,
+                                                        events_emitted,
+                                                    },
+                                                    &redactor,
+                                                );
+                                            }
+                                        }
+                                        json_response(
+                                            200,
+                                            &serde_json::json!({
+                                                "dry_run": body.dry_run,
+                                                "mode": "catalog_import",
+                                                "source_format": source_format.as_str(),
+                                                "assets_imported": imported.state.active_assets().len(),
+                                                "collections_imported": imported.state.active_collections().len(),
+                                                "events_emitted": events_emitted,
+                                            }),
+                                        )
+                                    }
+                                    Err(e) => error_json(
+                                        400,
+                                        scrub_catalog_str(&redactor, &e.to_string()),
+                                    ),
+                                }
+                            }
+                            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                        }
+                    }
+                }
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     };
     let _ = req.respond(resp);
@@ -936,110 +1518,256 @@ struct LocationRegisterBody {
 fn handle_library_locations_register(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<LocationRegisterBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => match (
-            EndpointUri::parse(body.uri.trim()),
-            open_active_library(state, body.path.as_deref()),
-        ) {
-            (Ok(uri), Ok((target, lib))) => {
-                let loc_res = if let Some(raw_id) = body
-                    .location_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    LocationId::parse(raw_id)
-                        .map_err(|e| e.to_string())
-                        .and_then(|id| {
-                            let label = body
-                                .name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(raw_id)
-                                .to_owned();
-                            let mut rec = LocationRecord {
-                                id,
-                                name: label,
-                                kind: LocationKind::from_scheme(uri.scheme()),
-                                redacted_uri: redact_uri_credentials(uri.as_str()),
-                                volume_identity: None,
-                                role: body.role.unwrap_or_default(),
-                                auth_binding: None,
-                                reachability: ReachabilityState::Offline {
-                                    last_seen_ms: None,
-                                    reason: "registered".to_owned(),
-                                },
-                                last_online_ms: None,
-                                indexed_file_count: 0,
-                                indexed_total_bytes: 0,
-                            };
-                            lib.upsert_location(&rec).map_err(|e| e.to_string())?;
-                            rec.redacted_uri = scrub_catalog_str(&redactor, &rec.redacted_uri);
-                            Ok(rec)
-                        })
-                } else {
-                    let role = body.role.unwrap_or_default();
-                    lib.ensure_location_for_uri(&uri, role, now_utc_ms())
-                        .map(|mut rec| {
-                            if let Some(lbl) = body
-                                .name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                rec.name = lbl.to_owned();
-                                let _ = lib.upsert_location(&rec);
-                            }
-                            rec.redacted_uri = scrub_catalog_str(&redactor, &rec.redacted_uri);
-                            rec
-                        })
-                        .map_err(|e| e.to_string())
-                };
-                match loc_res {
-                    Ok(loc) => {
-                        let scan_report = if body.scan {
-                            let cfg = active_config(state);
-                            match lib.scan_location_index(
-                                &loc.id,
-                                &ScanLocationOptions::default(),
-                                &cfg,
-                            ) {
-                                Ok(r) => Some(r),
-                                Err(e) => {
-                                    let _ = req.respond(error_json(
-                                        400,
-                                        scrub_catalog_str(&redactor, &e.to_string()),
-                                    ));
-                                    return;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        broadcast_sse_event(
-                            state,
-                            BackendEvent::LibraryUpdated {
-                                library_path: target.display().to_string(),
-                            },
-                            &redactor,
-                        );
-                        json_response(
-                            200,
-                            &serde_json::json!({
-                                "location": loc,
-                                "scan_report": scan_report,
-                            }),
-                        )
-                    }
-                    Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-                }
+        Ok(body) => {
+            if let Err(msg) = validate_no_inline_uri_secrets(body.uri.trim()) {
+                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                return;
             }
-            (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-            (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-        },
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match (
+                EndpointUri::parse(body.uri.trim()),
+                open_active_library(state, body.path.as_deref()),
+            ) {
+                (Ok(uri), Ok((target, lib))) => {
+                    let loc_res = if let Some(raw_id) = body
+                        .location_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        LocationId::parse(raw_id)
+                            .map_err(|e| e.to_string())
+                            .and_then(|id| {
+                                let label = body
+                                    .name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(raw_id)
+                                    .to_owned();
+                                let mut rec = LocationRecord {
+                                    id,
+                                    name: label,
+                                    kind: LocationKind::from_scheme(uri.scheme()),
+                                    redacted_uri: redact_uri_credentials(uri.as_str()),
+                                    volume_identity: None,
+                                    role: body.role.unwrap_or_default(),
+                                    auth_binding: None,
+                                    reachability: ReachabilityState::Offline {
+                                        last_seen_ms: None,
+                                        reason: "registered".to_owned(),
+                                    },
+                                    last_online_ms: None,
+                                    indexed_file_count: 0,
+                                    indexed_total_bytes: 0,
+                                };
+                                lib.upsert_location(&rec).map_err(|e| e.to_string())?;
+                                rec.redacted_uri = scrub_catalog_str(&redactor, &rec.redacted_uri);
+                                Ok(rec)
+                            })
+                    } else {
+                        let role = body.role.unwrap_or_default();
+                        lib.ensure_location_for_uri(&uri, role, now_utc_ms())
+                            .map_err(|e| e.to_string())
+                            .and_then(|mut rec| {
+                                if let Some(lbl) = body
+                                    .name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    rec.name = lbl.to_owned();
+                                    lib.upsert_location(&rec).map_err(|e| e.to_string())?;
+                                }
+                                rec.redacted_uri = scrub_catalog_str(&redactor, &rec.redacted_uri);
+                                Ok(rec)
+                            })
+                    };
+                    match loc_res {
+                        Ok(loc) => {
+                            let scan_report = if body.scan {
+                                let cfg = active_config(state);
+                                match lib.scan_location_index(
+                                    &loc.id,
+                                    &ScanLocationOptions::default(),
+                                    &cfg,
+                                ) {
+                                    Ok(r) => Some(r),
+                                    Err(e) => {
+                                        let _ = req.respond(error_json(
+                                            400,
+                                            scrub_catalog_str(&redactor, &e.to_string()),
+                                        ));
+                                        return;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::LibraryUpdated {
+                                    library_path: target.display().to_string(),
+                                },
+                                &redactor,
+                            );
+                            json_response(
+                                200,
+                                &serde_json::json!({
+                                    "location": loc,
+                                    "scan_report": scan_report,
+                                }),
+                            )
+                        }
+                        Err(e) => api_error_response(e, &redactor),
+                    }
+                }
+                (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+            }
+        }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     };
     let _ = req.respond(resp);
+}
+
+#[derive(Deserialize)]
+struct LocationProbeBody {
+    #[serde(default)]
+    path: Option<String>,
+    location_id: String,
+}
+
+fn handle_library_locations_probe(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<LocationProbeBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match (
+                LocationId::parse(body.location_id.trim()),
+                open_active_library(state, body.path.as_deref()),
+            ) {
+                (Ok(loc_id), Ok((target, lib))) => {
+                    let cfg = active_config(state);
+                    match lib.probe_location_presence(&loc_id, &cfg) {
+                        Ok(mut loc) => {
+                            loc.redacted_uri = scrub_catalog_str(&redactor, &loc.redacted_uri);
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::LibraryUpdated {
+                                    library_path: target.display().to_string(),
+                                },
+                                &redactor,
+                            );
+                            json_response(200, &serde_json::json!({ "location": loc }))
+                        }
+                        Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
+                    }
+                }
+                (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn handle_library_locations_delete(
+    req: Request,
+    state: &Arc<ServerState>,
+    path: &str,
+    raw_url: &str,
+) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let raw_id = decode_url_segment(path.strip_prefix("/api/library/locations/").unwrap_or(""));
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let resp = match (
+        LocationId::parse(raw_id.trim()),
+        open_active_library(state, params.get("path").map(String::as_str)),
+    ) {
+        (Ok(loc_id), Ok((target, lib))) => match lib.remove_location(&loc_id) {
+            Ok(removed) => {
+                broadcast_sse_event(
+                    state,
+                    BackendEvent::LibraryUpdated {
+                        library_path: target.display().to_string(),
+                    },
+                    &redactor,
+                );
+                json_response(
+                    200,
+                    &serde_json::json!({
+                        "location_id": loc_id,
+                        "removed": removed,
+                    }),
+                )
+            }
+            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+        },
+        (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+        (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn preview_uri_prefix_matches(raw: &str, from_norm: &str) -> bool {
+    let trimmed = raw.trim_end_matches('/');
+    let from_trimmed = from_norm.trim_end_matches('/');
+    trimmed == from_trimmed || trimmed.starts_with(&format!("{from_trimmed}/"))
+}
+
+fn preview_rebind_location_prefix(
+    lib: &LibraryStore,
+    from_raw: &str,
+    to_raw: &str,
+) -> std::result::Result<RebindLocationReport, CatalogError> {
+    let from_norm = normalize_location_uri_prefix(from_raw)
+        .map_err(|e| CatalogError::InvalidPath(e.to_string()))?;
+    let to_norm = normalize_location_uri_prefix(to_raw)
+        .map_err(|e| CatalogError::InvalidPath(e.to_string()))?;
+    let locs = lib.list_locations()?;
+    let mut locations_rebound = 0usize;
+    let mut prefixes = vec![from_norm.clone()];
+    for loc in &locs {
+        if preview_uri_prefix_matches(&loc.redacted_uri, &from_norm) {
+            locations_rebound += 1;
+            prefixes.push(loc.redacted_uri.clone());
+        }
+    }
+    let state = lib.load_state()?;
+    let mut assets_rebound = std::collections::BTreeSet::new();
+    let mut bindings_rebound = 0usize;
+    for asset in state.active_assets() {
+        for b in &asset.locations {
+            if prefixes
+                .iter()
+                .any(|p| preview_uri_prefix_matches(b.endpoint_uri.as_str(), p))
+            {
+                assets_rebound.insert(AssetKey(asset.id));
+                bindings_rebound += 1;
+            }
+        }
+    }
+    Ok(RebindLocationReport {
+        locations_rebound,
+        assets_rebound: assets_rebound.len(),
+        bindings_rebound,
+        events_emitted: 0,
+        normalized_from: from_norm,
+        normalized_to: to_norm,
+        normalized_volume_identity: None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -1055,30 +1783,66 @@ struct LocationRebindBody {
 fn handle_library_locations_rebind(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<LocationRebindBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => match open_active_library(state, body.path.as_deref()) {
-            Ok((target, lib)) => match lib.rebind_location_prefix(&RebindLocationOptions {
-                from_prefix: body.from_prefix.trim().to_owned(),
-                to_prefix: body.to_prefix.trim().to_owned(),
-                volume_identity: None,
-                verify: !body.dry_run,
-            }) {
-                Ok(rep) => {
-                    if !body.dry_run {
-                        refresh_catalog_from_library(state, &target, &lib);
-                        broadcast_sse_event(
-                            state,
-                            BackendEvent::LibraryUpdated {
-                                library_path: target.display().to_string(),
-                            },
-                            &redactor,
-                        );
+        Ok(body) => {
+            let from_trim = body.from_prefix.trim();
+            let to_trim = body.to_prefix.trim();
+            if let Err(msg) = validate_no_inline_uri_secrets(from_trim)
+                .and_then(|()| validate_no_inline_uri_secrets(to_trim))
+            {
+                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                return;
+            }
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match open_active_library(state, body.path.as_deref()) {
+                Ok((target, lib)) => {
+                    let rep_res = if body.dry_run {
+                        preview_rebind_location_prefix(&lib, from_trim, to_trim)
+                    } else {
+                        lib.rebind_location_prefix(&RebindLocationOptions {
+                            from_prefix: from_trim.to_owned(),
+                            to_prefix: to_trim.to_owned(),
+                            volume_identity: None,
+                            verify: true,
+                        })
+                    };
+                    match rep_res {
+                        Ok(mut rep) => {
+                            rep.normalized_from =
+                                scrub_catalog_str(&redactor, &rep.normalized_from);
+                            rep.normalized_to = scrub_catalog_str(&redactor, &rep.normalized_to);
+                            if !body.dry_run {
+                                refresh_catalog_from_library(state, &target, &lib);
+                                broadcast_sse_event(
+                                    state,
+                                    BackendEvent::LibraryUpdated {
+                                        library_path: target.display().to_string(),
+                                    },
+                                    &redactor,
+                                );
+                            }
+                            json_response(
+                                200,
+                                &serde_json::json!({
+                                    "dry_run": body.dry_run,
+                                    "locations_rebound": rep.locations_rebound,
+                                    "assets_rebound": rep.assets_rebound,
+                                    "bindings_rebound": rep.bindings_rebound,
+                                    "events_emitted": rep.events_emitted,
+                                    "normalized_from": rep.normalized_from,
+                                    "normalized_to": rep.normalized_to,
+                                    "normalized_volume_identity": rep.normalized_volume_identity,
+                                }),
+                            )
+                        }
+                        Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
                     }
-                    json_response(200, &rep)
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-            },
-            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-        },
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     };
     let _ = req.respond(resp);
@@ -1094,30 +1858,91 @@ struct LocationScanBody {
 fn handle_library_locations_scan(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<LocationScanBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => match (
-            LocationId::parse(body.location_id.trim()),
-            open_active_library(state, body.path.as_deref()),
-        ) {
-            (Ok(loc_id), Ok((target, lib))) => {
-                let cfg = active_config(state);
-                match lib.scan_location_index(&loc_id, &ScanLocationOptions::default(), &cfg) {
-                    Ok(rep) => {
-                        broadcast_sse_event(
-                            state,
-                            BackendEvent::LibraryUpdated {
-                                library_path: target.display().to_string(),
-                            },
-                            &redactor,
-                        );
-                        json_response(200, &rep)
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match (
+                LocationId::parse(body.location_id.trim()),
+                open_active_library(state, body.path.as_deref()),
+            ) {
+                (Ok(loc_id), Ok((target, lib))) => {
+                    let cfg = active_config(state);
+                    match lib.scan_location_index(&loc_id, &ScanLocationOptions::default(), &cfg) {
+                        Ok(rep) => {
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::LibraryUpdated {
+                                    library_path: target.display().to_string(),
+                                },
+                                &redactor,
+                            );
+                            json_response(200, &rep)
+                        }
+                        Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
                     }
-                    Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                 }
+                (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
             }
-            (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-            (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-        },
+        }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn handle_io_index_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+        Ok((target, lib)) => {
+            let files_res = match params
+                .get("location_id")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_loc) => LocationId::parse(raw_loc)
+                    .map_err(|e| ApiErr::bad(e.to_string()))
+                    .and_then(|loc_id| {
+                        lib.list_indexed_files(&loc_id)
+                            .map_err(ApiErr::from_catalog)
+                    }),
+                None => lib.list_all_indexed_files().map_err(ApiErr::from_catalog),
+            };
+            match files_res {
+                Ok(mut files) => {
+                    if let Some(q) = params
+                        .get("q")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let q_low = q.to_ascii_lowercase();
+                        files.retain(|f| f.rel_path.as_str().to_ascii_lowercase().contains(&q_low));
+                    }
+                    let total = files.len();
+                    if let Some(limit) = params
+                        .get("limit")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|l| *l > 0)
+                    {
+                        files.truncate(limit);
+                    }
+                    json_response(
+                        200,
+                        &serde_json::json!({
+                            "library_path": target.display().to_string(),
+                            "total": total,
+                            "files": files,
+                        }),
+                    )
+                }
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
+        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
     };
     let _ = req.respond(resp);
 }
@@ -1128,7 +1953,17 @@ fn handle_link_suggestions_list(req: Request, state: &Arc<ServerState>, raw_url:
     let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => {
-                let suggestions = cat_state.link_suggestions();
+                let mut suggestions = cat_state.link_suggestions();
+                for s in &mut suggestions {
+                    s.rationale = scrub_catalog_str(&redactor, &s.rationale);
+                    let scrubbed_ep =
+                        scrub_catalog_str(&redactor, s.incoming_location.endpoint_uri.as_str());
+                    if scrubbed_ep != s.incoming_location.endpoint_uri.as_str()
+                        && let Ok(parsed) = EndpointUri::parse(&scrubbed_ep)
+                    {
+                        s.incoming_location.endpoint_uri = parsed;
+                    }
+                }
                 json_response(
                     200,
                     &serde_json::json!({
@@ -1156,19 +1991,24 @@ fn handle_link_suggestion_resolve(mut req: Request, state: &Arc<ServerState>, pa
         .strip_prefix("/api/library/link-suggestions/")
         .unwrap_or("");
     let (id, confirm) = if let Some(s) = rest.strip_suffix("/confirm") {
-        (s.trim().to_owned(), true)
+        (decode_url_segment(s).trim().to_owned(), true)
     } else if let Some(s) = rest.strip_suffix("/reject") {
-        (s.trim().to_owned(), false)
+        (decode_url_segment(s).trim().to_owned(), false)
     } else {
         let _ = req.respond(error_json(404, "unknown link-suggestion action"));
         return;
     };
-    let body =
-        read_json_body::<OptionalPathBody>(&mut req, MAX_JSON_BODY_BYTES).unwrap_or_default();
+    let body = match read_optional_json_body::<OptionalPathBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &msg)));
+            return;
+        }
+    };
     let resp = match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, _| {
         let actor = clock.last().actor_id.clone();
-        let evs =
-            resolve_link_suggestion(cat_state, &actor, &id, confirm).map_err(|e| e.to_string())?;
+        let evs = resolve_link_suggestion(cat_state, &actor, &id, confirm)
+            .map_err(ApiErr::from_catalog)?;
         Ok((evs, ()))
     }) {
         Ok((cat_state, evs, ())) => {
@@ -1191,7 +2031,7 @@ fn handle_link_suggestion_resolve(mut req: Request, state: &Arc<ServerState>, pa
                 }),
             )
         }
-        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+        Err(e) => api_error_response(e, &redactor),
     };
     let _ = req.respond(resp);
 }
@@ -1371,17 +2211,26 @@ fn handle_watcher_action(mut req: Request, state: &Arc<ServerState>, path: &str)
     let redactor = build_catalog_redactor(state, None, None);
     let rest = path.strip_prefix("/api/io/watchers/").unwrap_or("");
     let (raw_id, action) = if let Some(id) = rest.strip_suffix("/enable") {
-        (id, "enable")
+        (decode_url_segment(id), "enable")
     } else if let Some(id) = rest.strip_suffix("/disable") {
-        (id, "disable")
+        (decode_url_segment(id), "disable")
     } else if let Some(id) = rest.strip_suffix("/run-once") {
-        (id, "run-once")
+        (decode_url_segment(id), "run-once")
     } else {
         let _ = req.respond(error_json(404, "unknown watcher action"));
         return;
     };
-    let body =
-        read_json_body::<OptionalPathBody>(&mut req, MAX_JSON_BODY_BYTES).unwrap_or_default();
+    let body = match read_optional_json_body::<OptionalPathBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &msg)));
+            return;
+        }
+    };
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let resp = match (
         WatcherId::parse(raw_id.trim()),
         open_active_library(state, body.path.as_deref()),
@@ -1403,7 +2252,7 @@ fn handle_watcher_action(mut req: Request, state: &Arc<ServerState>, path: &str)
                     Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                 }
             }
-            "run-once" => match run_watcher_once_inner(state, &target, &lib, &wid) {
+            "run-once" => match run_watcher_once_inner(state, &target, &lib, &wid, &redactor) {
                 Ok(res) => {
                     broadcast_sse_event(
                         state,
@@ -1414,7 +2263,7 @@ fn handle_watcher_action(mut req: Request, state: &Arc<ServerState>, path: &str)
                     );
                     json_response(200, &res)
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             },
             _ => error_json(404, "unknown watcher action"),
         },
@@ -1429,6 +2278,7 @@ fn run_watcher_once_inner(
     lib_path: &Path,
     lib: &LibraryStore,
     wid: &WatcherId,
+    redactor: &Redactor,
 ) -> std::result::Result<mudroom_io::WatcherIngestResult, String> {
     let spec = lib
         .get_watcher_spec(wid)
@@ -1436,10 +2286,14 @@ fn run_watcher_once_inner(
         .ok_or_else(|| format!("watcher '{wid}' not found"))?;
     let cfg = active_config(state);
     let mut src_inputs = Vec::with_capacity(spec.sources.len());
+    let mut first_source_uri: Option<String> = None;
     for ws in &spec.sources {
         let probed = lib
             .probe_location_presence(&ws.location_id, &cfg)
             .map_err(|e| e.to_string())?;
+        if first_source_uri.is_none() {
+            first_source_uri = Some(scrub_catalog_str(redactor, &probed.redacted_uri));
+        }
         let online = matches!(probed.reachability, ReachabilityState::Online { .. });
         let ep = if online {
             let uri = EndpointUri::parse(&probed.redacted_uri).map_err(|e| e.to_string())?;
@@ -1454,13 +2308,15 @@ fn run_watcher_once_inner(
             endpoint: ep,
         });
     }
+    let mut dest_uris: Vec<String> = Vec::new();
     let mut dest_eps = Vec::new();
-    if spec.filter_mode == IngestFilterMode::Immediate {
-        for did in &spec.dest_location_ids {
-            let loc = lib
-                .get_location(did)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("destination location '{did}' not found"))?;
+    for did in &spec.dest_location_ids {
+        let loc = lib
+            .get_location(did)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("destination location '{did}' not found"))?;
+        dest_uris.push(scrub_catalog_str(redactor, &loc.redacted_uri));
+        if spec.filter_mode == IngestFilterMode::Immediate {
             let uri = EndpointUri::parse(&loc.redacted_uri).map_err(|e| e.to_string())?;
             dest_eps.push(
                 open_dest_with(&uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas)
@@ -1484,6 +2340,24 @@ fn run_watcher_once_inner(
     let res = run_watcher_spec_once(&spec, &src_inputs, &dest_eps, &eng, lib.seen_store(), None)
         .map_err(|e| e.to_string())?;
     refresh_catalog_from_library(state, lib_path, lib);
+    let emitted = obs
+        .reports()
+        .iter()
+        .map(|r| r.locations_attached)
+        .sum::<usize>();
+    if emitted > 0
+        && let Ok(cid) = lib.catalog_id()
+    {
+        broadcast_sse_event(
+            state,
+            BackendEvent::CatalogMutated {
+                catalog_id: cid,
+                batch_id: None,
+                events_emitted: emitted,
+            },
+            redactor,
+        );
+    }
     if !res.queued_for_filter.is_empty() {
         let mut guard = state
             .cull_sessions
@@ -1494,11 +2368,17 @@ fn run_watcher_once_inner(
             .entry(sess_id.clone())
             .or_insert_with(|| CullSessionState {
                 session_id: sess_id,
-                source_uri: None,
-                destinations: Vec::new(),
+                source_uri: first_source_uri.clone(),
+                destinations: dest_uris.clone(),
                 items: BTreeMap::new(),
                 updated_at_ms: now_utc_ms(),
             });
+        if entry.source_uri.is_none() {
+            entry.source_uri = first_source_uri;
+        }
+        if entry.destinations.is_empty() {
+            entry.destinations = dest_uris;
+        }
         for q in &res.queued_for_filter {
             entry
                 .items
@@ -1518,10 +2398,18 @@ fn run_watcher_once_inner(
     Ok(res)
 }
 
-fn handle_watcher_delete(req: Request, state: &Arc<ServerState>, path: &str) {
-    let redactor = build_catalog_redactor(state, None, None);
-    let raw_id = path.strip_prefix("/api/io/watchers/").unwrap_or("").trim();
-    let resp = match (WatcherId::parse(raw_id), open_active_library(state, None)) {
+fn handle_watcher_delete(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let raw_id = decode_url_segment(path.strip_prefix("/api/io/watchers/").unwrap_or(""));
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let resp = match (
+        WatcherId::parse(raw_id.trim()),
+        open_active_library(state, params.get("path").map(String::as_str)),
+    ) {
         (Ok(wid), Ok((_, lib))) => match lib.delete_watcher_spec(&wid) {
             Ok(removed) => {
                 broadcast_sse_event(
@@ -1550,12 +2438,23 @@ fn handle_watcher_delete(req: Request, state: &Arc<ServerState>, path: &str) {
 fn handle_cull_sessions_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, None);
+    let mut sessions: Vec<CullSessionState> = state
+        .cull_sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
     if let Some(src_raw) = params
         .get("source")
         .map(String::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if let Err(msg) = validate_no_inline_uri_secrets(src_raw) {
+            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+            return;
+        }
         let cfg = active_config(state);
         match EndpointUri::parse(src_raw)
             .map_err(|e| e.to_string())
@@ -1568,32 +2467,36 @@ fn handle_cull_sessions_list(req: Request, state: &Arc<ServerState>, raw_url: &s
                 }
             }) {
             Ok((uri, entries)) => {
-                let sess_id = format!("source:{}", uri.as_str());
-                let mut guard = state
-                    .cull_sessions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let sess = guard
-                    .entry(sess_id.clone())
-                    .or_insert_with(|| CullSessionState {
+                let clean_uri = scrub_catalog_str(&redactor, uri.as_str());
+                let sess_id = format!("source:{clean_uri}");
+                let mut items = BTreeMap::new();
+                for e in entries {
+                    items.insert(
+                        e.key.clone(),
+                        CullItemDecision {
+                            key: e.key,
+                            asset_id: e.blake3.map(|h| h.to_hex()),
+                            flag: None,
+                            rating: None,
+                            color_label: None,
+                            copy: true,
+                            size_bytes: e.size_bytes,
+                        },
+                    );
+                }
+                if let Some(existing) = sessions.iter_mut().find(|s| s.session_id == sess_id) {
+                    for (k, v) in items {
+                        existing.items.entry(k).or_insert(v);
+                    }
+                } else {
+                    sessions.push(CullSessionState {
                         session_id: sess_id,
-                        source_uri: Some(scrub_catalog_str(&redactor, uri.as_str())),
+                        source_uri: Some(clean_uri),
                         destinations: Vec::new(),
-                        items: BTreeMap::new(),
+                        items,
                         updated_at_ms: now_utc_ms(),
                     });
-                for e in entries {
-                    sess.items.entry(e.key.clone()).or_insert(CullItemDecision {
-                        key: e.key,
-                        asset_id: e.blake3.map(|h| h.to_hex()),
-                        flag: None,
-                        rating: None,
-                        color_label: None,
-                        copy: true,
-                        size_bytes: e.size_bytes,
-                    });
                 }
-                sess.updated_at_ms = now_utc_ms();
             }
             Err(e) => {
                 let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
@@ -1601,13 +2504,6 @@ fn handle_cull_sessions_list(req: Request, state: &Arc<ServerState>, raw_url: &s
             }
         }
     }
-    let sessions: Vec<CullSessionState> = state
-        .cull_sessions
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .values()
-        .cloned()
-        .collect();
     let _ = req.respond(json_response(
         200,
         &serde_json::json!({ "sessions": sessions }),
@@ -1637,6 +2533,131 @@ fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<CullDecideBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
+            if let Err(msg) = validate_no_inline_uri_secrets(body.session_id.trim()) {
+                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                return;
+            }
+            let clean_session_id = scrub_catalog_str(&redactor, body.session_id.trim());
+            let clean_source_uri = match body
+                .source_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    if let Err(msg) = validate_no_inline_uri_secrets(raw) {
+                        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                        return;
+                    }
+                    match EndpointUri::parse(raw) {
+                        Ok(ep) => Some(scrub_catalog_str(&redactor, ep.as_str())),
+                        Err(e) => {
+                            let _ = req.respond(error_json(
+                                400,
+                                scrub_catalog_str(&redactor, &format!("invalid source_uri: {e}")),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                None => None,
+            };
+            let mut clean_destinations = Vec::with_capacity(body.destinations.len());
+            for raw in &body.destinations {
+                let trimmed = raw.trim();
+                if let Err(msg) = validate_no_inline_uri_secrets(trimmed) {
+                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                    return;
+                }
+                match EndpointUri::parse(trimmed) {
+                    Ok(ep) => clean_destinations.push(scrub_catalog_str(&redactor, ep.as_str())),
+                    Err(e) => {
+                        let _ = req.respond(error_json(
+                            400,
+                            scrub_catalog_str(&redactor, &format!("invalid destination URI: {e}")),
+                        ));
+                        return;
+                    }
+                }
+            }
+            if body.persist_to_catalog {
+                match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
+                    let mut evs = Vec::new();
+                    for d in &body.decisions {
+                        let Some(raw_aid) = d
+                            .asset_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let aid = resolve_one_asset_id(cat_state, raw_aid).map_err(ApiErr::bad)?;
+                        if let Some(f) = d.flag.as_deref() {
+                            let flag = f.parse::<Flag>().map_err(|e| ApiErr::bad(e.to_string()))?;
+                            evs.push(
+                                CatalogEvent::new(
+                                    clock.tick(ms),
+                                    CatalogOp::SetFlag {
+                                        asset_id: aid,
+                                        flag,
+                                    },
+                                )
+                                .map_err(ApiErr::from_catalog)?,
+                            );
+                        }
+                        if let Some(r) = d.rating {
+                            let rating = Rating::new(r).map_err(|e| ApiErr::bad(e.to_string()))?;
+                            evs.push(
+                                CatalogEvent::new(
+                                    clock.tick(ms),
+                                    CatalogOp::SetRating {
+                                        asset_id: aid,
+                                        rating,
+                                    },
+                                )
+                                .map_err(ApiErr::from_catalog)?,
+                            );
+                        }
+                        if let Some(c) = d.color_label.as_deref() {
+                            let label = if c.trim().is_empty() || c.eq_ignore_ascii_case("none") {
+                                None
+                            } else {
+                                Some(ColorLabel::parse(c).map_err(|e| ApiErr::bad(e.to_string()))?)
+                            };
+                            evs.push(
+                                CatalogEvent::new(
+                                    clock.tick(ms),
+                                    CatalogOp::SetColorLabel {
+                                        asset_id: aid,
+                                        label,
+                                    },
+                                )
+                                .map_err(ApiErr::from_catalog)?,
+                            );
+                        }
+                    }
+                    Ok((evs, ()))
+                }) {
+                    Ok((cat_state, evs, ())) => {
+                        if !evs.is_empty() {
+                            broadcast_sse_event(
+                                state,
+                                BackendEvent::CatalogMutated {
+                                    catalog_id: cat_state.catalog_id,
+                                    batch_id: None,
+                                    events_emitted: evs.len(),
+                                },
+                                &redactor,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let _ = req.respond(api_error_response(e, &redactor));
+                        return;
+                    }
+                }
+            }
             let sess_snapshot = {
                 let mut guard = state
                     .cull_sessions
@@ -1644,19 +2665,19 @@ fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
                     .unwrap_or_else(|p| p.into_inner());
                 let sess =
                     guard
-                        .entry(body.session_id.clone())
+                        .entry(clean_session_id.clone())
                         .or_insert_with(|| CullSessionState {
-                            session_id: body.session_id.clone(),
-                            source_uri: body.source_uri.clone(),
-                            destinations: body.destinations.clone(),
+                            session_id: clean_session_id.clone(),
+                            source_uri: clean_source_uri.clone(),
+                            destinations: clean_destinations.clone(),
                             items: BTreeMap::new(),
                             updated_at_ms: now_utc_ms(),
                         });
-                if body.source_uri.is_some() {
-                    sess.source_uri = body.source_uri.clone();
+                if clean_source_uri.is_some() {
+                    sess.source_uri = clean_source_uri;
                 }
-                if !body.destinations.is_empty() {
-                    sess.destinations = body.destinations.clone();
+                if !clean_destinations.is_empty() {
+                    sess.destinations = clean_destinations;
                 }
                 for d in &body.decisions {
                     sess.items.insert(d.key.clone(), d.clone());
@@ -1664,67 +2685,6 @@ fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
                 sess.updated_at_ms = now_utc_ms();
                 sess.clone()
             };
-            if body.persist_to_catalog {
-                let _ =
-                    run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
-                        let mut evs = Vec::new();
-                        for d in &body.decisions {
-                            let Some(raw_aid) = d.asset_id.as_deref() else {
-                                continue;
-                            };
-                            let Ok(aid) = resolve_one_asset_id(cat_state, raw_aid) else {
-                                continue;
-                            };
-                            if let Some(f) = d.flag.as_deref()
-                                && let Ok(flag) = f.parse::<Flag>()
-                            {
-                                evs.push(
-                                    CatalogEvent::new(
-                                        clock.tick(ms),
-                                        CatalogOp::SetFlag {
-                                            asset_id: aid,
-                                            flag,
-                                        },
-                                    )
-                                    .map_err(|e| e.to_string())?,
-                                );
-                            }
-                            if let Some(r) = d.rating
-                                && let Ok(rating) = Rating::new(r)
-                            {
-                                evs.push(
-                                    CatalogEvent::new(
-                                        clock.tick(ms),
-                                        CatalogOp::SetRating {
-                                            asset_id: aid,
-                                            rating,
-                                        },
-                                    )
-                                    .map_err(|e| e.to_string())?,
-                                );
-                            }
-                            if let Some(c) = d.color_label.as_deref() {
-                                let label = if c.trim().is_empty() || c.eq_ignore_ascii_case("none")
-                                {
-                                    None
-                                } else {
-                                    ColorLabel::parse(c).ok()
-                                };
-                                evs.push(
-                                    CatalogEvent::new(
-                                        clock.tick(ms),
-                                        CatalogOp::SetColorLabel {
-                                            asset_id: aid,
-                                            label,
-                                        },
-                                    )
-                                    .map_err(|e| e.to_string())?,
-                                );
-                            }
-                        }
-                        Ok((evs, ()))
-                    });
-            }
             broadcast_sse_event(
                 state,
                 BackendEvent::IoStateUpdated {
@@ -1761,18 +2721,22 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<CullCommitBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
+            let clean_session_id = scrub_catalog_str(&redactor, body.session_id.trim());
             let sess = {
                 state
                     .cull_sessions
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .get(&body.session_id)
+                    .get(&clean_session_id)
                     .cloned()
             };
             let Some(sess) = sess else {
                 let _ = req.respond(error_json(
                     404,
-                    format!("cull session '{}' not found", body.session_id),
+                    scrub_catalog_str(
+                        &redactor,
+                        &format!("cull session '{clean_session_id}' not found"),
+                    ),
                 ));
                 return;
             };
@@ -1794,10 +2758,24 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                 ));
                 return;
             };
+            if let Err(msg) = validate_no_inline_uri_secrets(src_str) {
+                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                return;
+            }
             if dest_raws.is_empty() {
                 let _ = req.respond(error_json(400, "at least one destination URI is required"));
                 return;
             }
+            for d in &dest_raws {
+                if let Err(msg) = validate_no_inline_uri_secrets(d.trim()) {
+                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                    return;
+                }
+            }
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let cfg = active_config(state);
             let commit_res = (|| -> std::result::Result<(usize, usize, usize, usize), String> {
                 let src_uri = EndpointUri::parse(src_str).map_err(|e| e.to_string())?;
@@ -1898,9 +2876,8 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                             if let Some(aid) =
                                 target_aid.filter(|id| cat_state.get_asset(*id).is_some())
                             {
-                                if let Some(fl) = dec.flag.as_deref()
-                                    && let Ok(flag) = fl.parse::<Flag>()
-                                {
+                                if let Some(fl) = dec.flag.as_deref() {
+                                    let flag = fl.parse::<Flag>().map_err(|e| e.to_string())?;
                                     extra_evs.push(
                                         CatalogEvent::new(
                                             clock.tick(ms),
@@ -1912,9 +2889,8 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                                         .map_err(|e| e.to_string())?,
                                     );
                                 }
-                                if let Some(r) = dec.rating
-                                    && let Ok(rating) = Rating::new(r)
-                                {
+                                if let Some(r) = dec.rating {
+                                    let rating = Rating::new(r).map_err(|e| e.to_string())?;
                                     extra_evs.push(
                                         CatalogEvent::new(
                                             clock.tick(ms),
@@ -1931,7 +2907,7 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                                         if c.trim().is_empty() || c.eq_ignore_ascii_case("none") {
                                             None
                                         } else {
-                                            ColorLabel::parse(c).ok()
+                                            Some(ColorLabel::parse(c).map_err(|e| e.to_string())?)
                                         };
                                     extra_evs.push(
                                         CatalogEvent::new(
@@ -1976,14 +2952,14 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                     broadcast_sse_event(
                         state,
                         BackendEvent::IoStateUpdated {
-                            scope: format!("cull:{}", body.session_id),
+                            scope: format!("cull:{clean_session_id}"),
                         },
                         &redactor,
                     );
                     json_response(
                         200,
                         &serde_json::json!({
-                            "session_id": body.session_id,
+                            "session_id": clean_session_id,
                             "committed_count": committed_count,
                             "skipped_count": skipped_count,
                             "failed_count": failed_count,
@@ -1991,7 +2967,7 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -2241,55 +3217,72 @@ const fn default_remote_priority() -> u16 {
 fn handle_repo_remote_upsert(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<RepoRemoteUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => match open_active_library(state, body.path.as_deref()) {
-            Ok((_, lib)) => {
-                let cid = match body.catalog_id {
-                    Some(c) if !c.trim().is_empty() => Ok(c.trim().to_owned()),
-                    _ => lib.catalog_id().map_err(|e| e.to_string()),
-                };
-                match cid {
-                    Ok(catalog_id) => {
-                        let remote = RepoRemote {
-                            name: body.name,
-                            catalog_id,
-                            kind: body.kind,
-                            redacted_uri: redact_uri_credentials(body.uri.trim()),
-                            auth_env: body.auth_env,
-                            role: body.role,
-                            auto_sync: body.auto_sync,
-                            priority: body.priority,
-                        };
-                        match lib.upsert_repo_remote(&remote) {
-                            Ok(()) => {
-                                broadcast_sse_event(
-                                    state,
-                                    BackendEvent::IoStateUpdated {
-                                        scope: format!("repo:{}", remote.name),
-                                    },
-                                    &redactor,
-                                );
-                                json_response(200, &remote)
-                            }
-                            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-                        }
-                    }
-                    Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-                }
+        Ok(body) => {
+            if let Err(msg) = validate_no_inline_uri_secrets(body.uri.trim()) {
+                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                return;
             }
-            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-        },
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match open_active_library(state, body.path.as_deref()) {
+                Ok((_, lib)) => {
+                    let cid = match body.catalog_id {
+                        Some(c) if !c.trim().is_empty() => Ok(c.trim().to_owned()),
+                        _ => lib.catalog_id().map_err(|e| e.to_string()),
+                    };
+                    match cid {
+                        Ok(catalog_id) => {
+                            let mut remote = RepoRemote {
+                                name: body.name,
+                                catalog_id,
+                                kind: body.kind,
+                                redacted_uri: redact_uri_credentials(body.uri.trim()),
+                                auth_env: body.auth_env,
+                                role: body.role,
+                                auto_sync: body.auto_sync,
+                                priority: body.priority,
+                            };
+                            match remote.validate().map_err(|e| e.to_string()).and_then(|()| {
+                                lib.upsert_repo_remote(&remote).map_err(|e| e.to_string())
+                            }) {
+                                Ok(()) => {
+                                    remote.redacted_uri =
+                                        scrub_catalog_str(&redactor, &remote.redacted_uri);
+                                    broadcast_sse_event(
+                                        state,
+                                        BackendEvent::IoStateUpdated {
+                                            scope: format!("repo:{}", remote.name),
+                                        },
+                                        &redactor,
+                                    );
+                                    json_response(200, &remote)
+                                }
+                                Err(e) => api_error_response(e, &redactor),
+                            }
+                        }
+                        Err(e) => api_error_response(e, &redactor),
+                    }
+                }
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     };
     let _ = req.respond(resp);
 }
 
-fn handle_repo_remote_delete(req: Request, state: &Arc<ServerState>, path: &str) {
-    let redactor = build_catalog_redactor(state, None, None);
-    let name = path
-        .strip_prefix("/api/io/repo/remotes/")
-        .unwrap_or("")
-        .trim();
-    let resp = match open_active_library(state, None) {
+fn handle_repo_remote_delete(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let decoded = decode_url_segment(path.strip_prefix("/api/io/repo/remotes/").unwrap_or(""));
+    let name = decoded.trim();
+    let _write_guard = state
+        .catalog_write_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((_, lib)) => match lib.remove_repo_remote(name) {
             Ok(removed) => {
                 broadcast_sse_event(
@@ -2323,7 +3316,7 @@ struct RateFlagLabelBody {
     rating: Option<i8>,
     #[serde(default)]
     flag: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     color_label: Option<Option<String>>,
 }
 
@@ -2332,11 +3325,11 @@ fn handle_catalog_rate_flag_label(mut req: Request, state: &Arc<ServerState>) {
     let resp = match read_json_body::<RateFlagLabelBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
-                let ids = resolve_asset_ids(cat_state, &body.asset_ids)?;
+                let ids = resolve_asset_ids(cat_state, &body.asset_ids).map_err(ApiErr::bad)?;
                 let mut evs = Vec::new();
                 for aid in &ids {
                     if let Some(r) = body.rating {
-                        let rating = Rating::new(r).map_err(|e| e.to_string())?;
+                        let rating = Rating::new(r).map_err(|e| ApiErr::bad(e.to_string()))?;
                         evs.push(
                             CatalogEvent::new(
                                 clock.tick(ms),
@@ -2345,11 +3338,11 @@ fn handle_catalog_rate_flag_label(mut req: Request, state: &Arc<ServerState>) {
                                     rating,
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                     if let Some(ref f) = body.flag {
-                        let flag = f.parse::<Flag>().map_err(|e| e.to_string())?;
+                        let flag = f.parse::<Flag>().map_err(|e| ApiErr::bad(e.to_string()))?;
                         evs.push(
                             CatalogEvent::new(
                                 clock.tick(ms),
@@ -2358,13 +3351,15 @@ fn handle_catalog_rate_flag_label(mut req: Request, state: &Arc<ServerState>) {
                                     flag,
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                     if let Some(ref opt_c) = body.color_label {
                         let label = match opt_c.as_deref().map(str::trim) {
                             None | Some("") | Some("none") => None,
-                            Some(raw) => Some(ColorLabel::parse(raw).map_err(|e| e.to_string())?),
+                            Some(raw) => Some(
+                                ColorLabel::parse(raw).map_err(|e| ApiErr::bad(e.to_string()))?,
+                            ),
                         };
                         evs.push(
                             CatalogEvent::new(
@@ -2374,7 +3369,7 @@ fn handle_catalog_rate_flag_label(mut req: Request, state: &Arc<ServerState>) {
                                     label,
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                 }
@@ -2399,7 +3394,7 @@ fn handle_catalog_rate_flag_label(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -2412,13 +3407,13 @@ struct CatalogMetadataBody {
     #[serde(default)]
     path: Option<String>,
     asset_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     title: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     description: Option<Option<String>>,
     #[serde(default)]
     creator: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     rights: Option<Option<String>>,
 }
 
@@ -2427,7 +3422,7 @@ fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
     let resp = match read_json_body::<CatalogMetadataBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
-                let ids = resolve_asset_ids(cat_state, &body.asset_ids)?;
+                let ids = resolve_asset_ids(cat_state, &body.asset_ids).map_err(ApiErr::bad)?;
                 let mut evs = Vec::new();
                 for aid in &ids {
                     if let Some(ref title) = body.title {
@@ -2444,7 +3439,7 @@ fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
                                     title: clean,
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                     if let Some(ref desc) = body.description {
@@ -2461,7 +3456,7 @@ fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
                                     description: clean,
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                     if let Some(ref creators) = body.creator {
@@ -2473,7 +3468,7 @@ fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
                                     creator: creators.clone(),
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                     if let Some(ref rights) = body.rights {
@@ -2490,7 +3485,7 @@ fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
                                     rights: clean,
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                 }
@@ -2515,7 +3510,7 @@ fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -2558,7 +3553,37 @@ struct CatalogTagsMutateBody {
     #[serde(default)]
     new_parent: Option<String>,
     #[serde(default)]
+    on_collision: Option<String>,
+    #[serde(default)]
+    rename_leaf: Option<String>,
+    #[serde(default)]
     recursive: bool,
+}
+
+fn parse_tag_collision_policy(
+    raw: Option<&str>,
+    rename_leaf: Option<&str>,
+) -> std::result::Result<TagCollisionPolicy, ApiErr> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("merge")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "merge" => Ok(TagCollisionPolicy::Merge),
+        "reject" | "error" | "abort" => Ok(TagCollisionPolicy::Reject),
+        "rename" | "suffix" => {
+            let leaf = rename_leaf
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiErr::bad("rename_leaf is required when on_collision=rename"))?;
+            Ok(TagCollisionPolicy::Rename(leaf.to_owned()))
+        }
+        other => Err(ApiErr::bad(format!(
+            "unknown tag collision policy '{other}'"
+        ))),
+    }
 }
 
 fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
@@ -2567,15 +3592,22 @@ fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let mut evs = Vec::new();
-                match body.action.trim().to_ascii_lowercase().as_str() {
+                let action = body.action.trim().to_ascii_lowercase();
+                let collision = parse_tag_collision_policy(
+                    body.on_collision.as_deref(),
+                    body.rename_leaf.as_deref(),
+                )?;
+                match action.as_str() {
                     "add" | "remove" => {
-                        let is_add = body.action.eq_ignore_ascii_case("add");
+                        let is_add = action == "add";
                         let tag_raw = body
                             .tag
                             .as_deref()
-                            .ok_or_else(|| "tag is required".to_owned())?;
-                        let tag = TagPath::parse(tag_raw).map_err(|e| e.to_string())?;
-                        let ids = resolve_asset_ids(cat_state, &body.asset_ids)?;
+                            .ok_or_else(|| ApiErr::bad("tag is required"))?;
+                        let tag =
+                            TagPath::parse(tag_raw).map_err(|e| ApiErr::bad(e.to_string()))?;
+                        let ids =
+                            resolve_asset_ids(cat_state, &body.asset_ids).map_err(ApiErr::bad)?;
                         for aid in ids {
                             let op = if is_add {
                                 CatalogOp::AddTag {
@@ -2589,7 +3621,8 @@ fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
                                 }
                             };
                             evs.push(
-                                CatalogEvent::new(clock.tick(ms), op).map_err(|e| e.to_string())?,
+                                CatalogEvent::new(clock.tick(ms), op)
+                                    .map_err(ApiErr::from_catalog)?,
                             );
                         }
                     }
@@ -2598,26 +3631,32 @@ fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
                             body.from_tag
                                 .as_deref()
                                 .or(body.tag.as_deref())
-                                .ok_or_else(|| "from_tag is required".to_owned())?,
+                                .ok_or_else(|| ApiErr::bad("from_tag is required"))?,
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| ApiErr::bad(e.to_string()))?;
                         let to_raw = body
                             .to_tag
                             .as_deref()
-                            .ok_or_else(|| "to_tag is required".to_owned())?;
-                        let new_leaf = to_raw.rsplit('|').next().unwrap_or(to_raw).trim();
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| ApiErr::bad("to_tag is required"))?;
+                        if to_raw.contains('|') {
+                            return Err(ApiErr::bad(
+                                "rename `to_tag` must be a single leaf segment without `|` (use `reparent` to move across parents)",
+                            ));
+                        }
                         evs = cat_state
-                            .rename_tag(clock, ms, &from, new_leaf, TagCollisionPolicy::Merge)
-                            .map_err(|e| e.to_string())?;
+                            .rename_tag(clock, ms, &from, to_raw, collision)
+                            .map_err(ApiErr::from_catalog)?;
                     }
                     "reparent" => {
                         let from = TagPath::parse(
                             body.from_tag
                                 .as_deref()
                                 .or(body.tag.as_deref())
-                                .ok_or_else(|| "from_tag is required".to_owned())?,
+                                .ok_or_else(|| ApiErr::bad("from_tag is required"))?,
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| ApiErr::bad(e.to_string()))?;
                         let parent = body
                             .new_parent
                             .as_deref()
@@ -2625,42 +3664,36 @@ fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
                             .filter(|s| !s.is_empty())
                             .map(TagPath::parse)
                             .transpose()
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| ApiErr::bad(e.to_string()))?;
                         evs = cat_state
-                            .reparent_tag(
-                                clock,
-                                ms,
-                                &from,
-                                parent.as_ref(),
-                                TagCollisionPolicy::Merge,
-                            )
-                            .map_err(|e| e.to_string())?;
+                            .reparent_tag(clock, ms, &from, parent.as_ref(), collision)
+                            .map_err(ApiErr::from_catalog)?;
                     }
                     "merge" => {
                         let from = TagPath::parse(
                             body.from_tag
                                 .as_deref()
-                                .ok_or_else(|| "from_tag is required".to_owned())?,
+                                .ok_or_else(|| ApiErr::bad("from_tag is required"))?,
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| ApiErr::bad(e.to_string()))?;
                         let to = TagPath::parse(
                             body.to_tag
                                 .as_deref()
-                                .ok_or_else(|| "to_tag is required".to_owned())?,
+                                .ok_or_else(|| ApiErr::bad("to_tag is required"))?,
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| ApiErr::bad(e.to_string()))?;
                         evs = cat_state
                             .merge_tags(clock, ms, &from, &to, true)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(ApiErr::from_catalog)?;
                     }
                     "delete" => {
                         let tag = TagPath::parse(
                             body.tag
                                 .as_deref()
                                 .or(body.from_tag.as_deref())
-                                .ok_or_else(|| "tag is required".to_owned())?,
+                                .ok_or_else(|| ApiErr::bad("tag is required"))?,
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| ApiErr::bad(e.to_string()))?;
                         let mode = if body.recursive {
                             DeleteTagMode::DeleteSubtree
                         } else {
@@ -2668,9 +3701,9 @@ fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
                         };
                         evs = cat_state
                             .delete_tag(clock, ms, &tag, mode)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(ApiErr::from_catalog)?;
                     }
-                    other => return Err(format!("unknown tag action '{other}'")),
+                    other => return Err(ApiErr::bad(format!("unknown tag action '{other}'"))),
                 }
                 Ok((evs, ()))
             }) {
@@ -2693,7 +3726,7 @@ fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -2727,7 +3760,7 @@ fn summarize_collections(cat_state: &CatalogState) -> Vec<CollectionSummaryRow> 
                         .evaluate_smart_collection(&c.id)
                         .map(|v| v.len())
                         .unwrap_or(0);
-                    ("smart".to_owned(), Some(format!("{query:?}")), count)
+                    ("smart".to_owned(), serde_json::to_string(query).ok(), count)
                 }
                 CollectionKind::Container => ("folder".to_owned(), None, 0),
             };
@@ -2794,23 +3827,25 @@ fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>)
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let mut evs = Vec::new();
                 let mut affected_id = body.id.clone();
-                match body.action.trim().to_ascii_lowercase().as_str() {
+                let action = body.action.trim().to_ascii_lowercase();
+                match action.as_str() {
                     "upsert" => {
                         let name = body
                             .name
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .ok_or_else(|| "collection name is required".to_owned())?
+                            .ok_or_else(|| ApiErr::bad("collection name is required"))?
                             .to_owned();
                         let col_id =
                             match body.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                Some(raw) => CollectionId::parse(raw).map_err(|e| e.to_string())?,
+                                Some(raw) => CollectionId::parse(raw)
+                                    .map_err(|e| ApiErr::bad(e.to_string()))?,
                                 None => {
                                     let h =
                                         mudroom_io::hash_bytes(format!("{name}:{ms}").as_bytes());
                                     CollectionId::parse(&format!("col-{}", h.short_hex_8()))
-                                        .map_err(|e| e.to_string())?
+                                        .map_err(|e| ApiErr::bad(e.to_string()))?
                                 }
                             };
                         affected_id = Some(col_id.to_string());
@@ -2821,7 +3856,7 @@ fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>)
                             .filter(|s| !s.is_empty())
                             .map(CollectionId::parse)
                             .transpose()
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| ApiErr::bad(e.to_string()))?;
                         let smart_query = match body
                             .smart_query
                             .as_deref()
@@ -2829,9 +3864,10 @@ fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>)
                             .filter(|s| !s.is_empty())
                         {
                             Some(q) => {
-                                let parsed = parse_query(q).map_err(|e| e.format_with_input(q))?;
+                                let parsed = parse_query(q)
+                                    .map_err(|e| ApiErr::bad(e.format_with_input(q)))?;
                                 SmartPredicate::from_parsed_query(&parsed)
-                                    .map_err(|e| e.to_string())?
+                                    .map_err(ApiErr::from_catalog)?
                             }
                             None => None,
                         };
@@ -2854,40 +3890,45 @@ fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>)
                                     smart_query,
                                 },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                     "delete" => {
                         let raw = body
                             .id
                             .as_deref()
-                            .ok_or_else(|| "collection id is required".to_owned())?;
-                        let col_id = CollectionId::parse(raw.trim()).map_err(|e| e.to_string())?;
+                            .ok_or_else(|| ApiErr::bad("collection id is required"))?;
+                        let col_id = CollectionId::parse(raw.trim())
+                            .map_err(|e| ApiErr::bad(e.to_string()))?;
                         evs.push(
                             CatalogEvent::new(
                                 clock.tick(ms),
                                 CatalogOp::RemoveCollection { id: col_id },
                             )
-                            .map_err(|e| e.to_string())?,
+                            .map_err(ApiErr::from_catalog)?,
                         );
                     }
                     "add_items" | "remove_items" => {
-                        let is_add = body.action.eq_ignore_ascii_case("add_items");
+                        let is_add = action == "add_items";
                         let raw = body
                             .id
                             .as_deref()
-                            .ok_or_else(|| "collection id is required".to_owned())?;
-                        let col_id = CollectionId::parse(raw.trim()).map_err(|e| e.to_string())?;
+                            .ok_or_else(|| ApiErr::bad("collection id is required"))?;
+                        let col_id = CollectionId::parse(raw.trim())
+                            .map_err(|e| ApiErr::bad(e.to_string()))?;
                         let vid = match body
                             .variant_id
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            Some(v) => VariantId::parse(v).map_err(|e| e.to_string())?,
+                            Some(v) => {
+                                VariantId::parse(v).map_err(|e| ApiErr::bad(e.to_string()))?
+                            }
                             None => VariantId::master(),
                         };
-                        let ids = resolve_asset_ids(cat_state, &body.asset_ids)?;
+                        let ids =
+                            resolve_asset_ids(cat_state, &body.asset_ids).map_err(ApiErr::bad)?;
                         for (idx, aid) in ids.into_iter().enumerate() {
                             let item = VariantRef {
                                 asset_id: aid,
@@ -2906,11 +3947,14 @@ fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>)
                                 }
                             };
                             evs.push(
-                                CatalogEvent::new(clock.tick(ms), op).map_err(|e| e.to_string())?,
+                                CatalogEvent::new(clock.tick(ms), op)
+                                    .map_err(ApiErr::from_catalog)?,
                             );
                         }
                     }
-                    other => return Err(format!("unknown collection action '{other}'")),
+                    other => {
+                        return Err(ApiErr::bad(format!("unknown collection action '{other}'")));
+                    }
                 }
                 Ok((evs, affected_id))
             }) {
@@ -2934,7 +3978,7 @@ fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>)
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -2992,15 +4036,21 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<CatalogPublishBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let cfg = active_config(state);
             let res = (|| -> std::result::Result<serde_json::Value, String> {
                 let (mut cat, target_path, root) =
                     open_writable_catalog_target(state, body.path.as_deref())?;
                 let (mut cat_state, _) = cat.load_state_and_events().map_err(|e| e.to_string())?;
                 let raw_dest = body.destination_uri.trim().to_owned();
-                let clean_dest = sanitize_publish_uri(&raw_dest);
-                let target_id =
-                    sanitize_publish_uri(body.target_id.as_deref().unwrap_or(&clean_dest));
+                let clean_dest = scrub_catalog_str(&redactor, &sanitize_publish_uri(&raw_dest));
+                let target_id = scrub_catalog_str(
+                    &redactor,
+                    &sanitize_publish_uri(body.target_id.as_deref().unwrap_or(&clean_dest)),
+                );
                 let target_kind = PublishTargetKind::infer_from_uri(&raw_dest);
                 let selector = if let Some(q) = body
                     .query
@@ -3021,24 +4071,56 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
                 } else {
                     EditSelector::All
                 };
-                let format = match body.format.as_deref().map(str::trim).unwrap_or("jpeg") {
-                    "png" => ExportImageFormat::Png,
-                    "tiff" => ExportImageFormat::Tiff,
-                    _ => ExportImageFormat::Jpeg {
+                let format = match body
+                    .format
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("jpeg")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "jpeg" | "jpg" => ExportImageFormat::Jpeg {
                         quality: body.quality.clamp(1, 100),
                     },
+                    "png" => ExportImageFormat::Png,
+                    "tiff" | "tif" => ExportImageFormat::Tiff,
+                    other => return Err(format!("unsupported publish format '{other}'")),
                 };
-                let metadata_policy = match body.metadata_policy.as_deref().map(str::trim) {
-                    Some("keep_all") => libimg_core::MetadataPolicy::KeepAll,
-                    Some("strip_all") | Some("strip_all_except_color") => {
+                let metadata_policy = match body
+                    .metadata_policy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("web_safe")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "web_safe" | "web-safe" => libimg_core::MetadataPolicy::web_safe(),
+                    "keep_all" | "keep-all" => libimg_core::MetadataPolicy::KeepAll,
+                    "strip_all" | "strip-all" | "strip_all_except_color" => {
                         libimg_core::MetadataPolicy::StripAllExceptColor
                     }
-                    _ => libimg_core::MetadataPolicy::web_safe(),
+                    other => {
+                        return Err(format!("unsupported publish metadata_policy '{other}'"));
+                    }
                 };
-                let offline_policy = match body.offline_policy.as_deref().map(str::trim) {
-                    Some("fail") => PublishOffline::FailIfAnyOffline,
-                    Some("use_proxy") => PublishOffline::UseProxyIfAvailable,
-                    _ => PublishOffline::SkipOffline,
+                let offline_policy = match body
+                    .offline_policy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("skip")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "skip" | "skip_offline" | "skip-offline" => PublishOffline::SkipOffline,
+                    "use_proxy" | "use-proxy" | "use_proxy_if_available" => {
+                        PublishOffline::UseProxyIfAvailable
+                    }
+                    "fail" | "fail_if_any_offline" | "fail-if-any-offline" => {
+                        PublishOffline::FailIfAnyOffline
+                    }
+                    other => return Err(format!("unsupported publish offline_policy '{other}'")),
                 };
                 let preset = PublishRenderPreset {
                     format,
@@ -3057,7 +4139,7 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
                     force: body.force,
                 };
                 let roots: Vec<PathBuf> = root.into_iter().collect();
-                let plan = plan_publish(
+                let mut plan = plan_publish(
                     &cat_state,
                     &selector,
                     &body.variant,
@@ -3066,6 +4148,9 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
                     &roots,
                 )
                 .map_err(|e| e.to_string())?;
+                plan.target.destination_uri =
+                    scrub_catalog_str(&redactor, &plan.target.destination_uri);
+                plan.target.target_id = scrub_catalog_str(&redactor, &plan.target.target_id);
                 if body.dry_run {
                     return Ok(serde_json::json!({
                         "dry_run": true,
@@ -3088,7 +4173,7 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
                     };
                 let ms = now_utc_ms();
                 let mut clock = cat.new_clock(&cat_state, ms).map_err(|e| e.to_string())?;
-                let (events, report) = execute_publish_plan(
+                let (events, mut report) = execute_publish_plan(
                     &mut cat_state,
                     &mut clock,
                     ms,
@@ -3097,6 +4182,13 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
                     &libimg_core::ResourceBudget::default(),
                 )
                 .map_err(|e| e.to_string())?;
+                report.target_id = scrub_catalog_str(&redactor, &report.target_id);
+                for rec in &mut report.records {
+                    rec.target_id = scrub_catalog_str(&redactor, &rec.target_id);
+                    if let Some(ref mut url) = rec.remote_url {
+                        *url = scrub_catalog_str(&redactor, url);
+                    }
+                }
                 if !events.is_empty() {
                     cat.commit_events(&events, &cat_state)
                         .map_err(|e| e.to_string())?;
@@ -3118,7 +4210,7 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
             })();
             match res {
                 Ok(v) => json_response(200, &v),
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -3144,34 +4236,58 @@ fn handle_catalog_variant_fork(mut req: Request, state: &Arc<ServerState>) {
     let resp = match read_json_body::<VariantForkBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
-                let aid = resolve_one_asset_id(cat_state, &body.asset_id)?;
-                let asset = cat_state
-                    .get_asset(aid)
-                    .ok_or_else(|| format!("asset '{}' not found", body.asset_id))?;
+                let aid = resolve_one_asset_id(cat_state, &body.asset_id).map_err(ApiErr::bad)?;
+                let asset = cat_state.get_asset(aid).ok_or_else(|| {
+                    ApiErr::not_found(format!("asset '{}' not found", body.asset_id))
+                })?;
                 let src_vid = match body
                     .fork_from
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(v) => VariantId::parse(v).map_err(|e| e.to_string())?,
+                    Some(v) => VariantId::parse(v).map_err(|e| ApiErr::bad(e.to_string()))?,
                     None => VariantId::master(),
                 };
-                let base_var = asset
-                    .variants
-                    .get(&src_vid)
-                    .cloned()
-                    .unwrap_or_else(Variant::master);
+                let base_var = match asset.variants.get(&src_vid) {
+                    Some(v) => v.clone(),
+                    None if src_vid == VariantId::master() => Variant::master(),
+                    None => {
+                        return Err(ApiErr::not_found(format!(
+                            "source variant '{src_vid}' not found on asset '{}'",
+                            aid.to_hex()
+                        )));
+                    }
+                };
                 let new_vid = match body
                     .variant_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(v) => VariantId::parse(v).map_err(|e| e.to_string())?,
+                    Some(v) => {
+                        let parsed = VariantId::parse(v).map_err(|e| ApiErr::bad(e.to_string()))?;
+                        if parsed == VariantId::master() {
+                            return Err(ApiErr::bad("cannot fork into `master` variant"));
+                        }
+                        if asset.variants.contains_key(&parsed) {
+                            return Err(ApiErr::conflict(
+                                "variant_exists",
+                                format!("variant '{parsed}' already exists on asset"),
+                            ));
+                        }
+                        parsed
+                    }
                     None => {
-                        let idx = asset.variants.len() + 1;
-                        VariantId::parse(&format!("vc-{idx}")).map_err(|e| e.to_string())?
+                        let mut idx = 1usize;
+                        loop {
+                            let cand = VariantId::parse(&format!("vc-{idx}"))
+                                .map_err(|e| ApiErr::bad(e.to_string()))?;
+                            if !asset.variants.contains_key(&cand) {
+                                break cand;
+                            }
+                            idx += 1;
+                        }
                     }
                 };
                 let variant = Variant {
@@ -3189,7 +4305,7 @@ fn handle_catalog_variant_fork(mut req: Request, state: &Arc<ServerState>) {
                         variant,
                     },
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(ApiErr::from_catalog)?;
                 Ok((vec![ev], (aid.to_hex(), new_vid.to_string())))
             }) {
                 Ok((cat_state, evs, (asset_id, variant_id))) => {
@@ -3212,7 +4328,7 @@ fn handle_catalog_variant_fork(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -3220,8 +4336,14 @@ fn handle_catalog_variant_fork(mut req: Request, state: &Arc<ServerState>) {
     let _ = req.respond(resp);
 }
 
-fn handle_catalog_variant_delete(req: Request, state: &Arc<ServerState>, path: &str) {
-    let redactor = build_catalog_redactor(state, None, None);
+fn handle_catalog_variant_delete(
+    req: Request,
+    state: &Arc<ServerState>,
+    path: &str,
+    raw_url: &str,
+) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let rest = path.strip_prefix("/api/catalog/variants/").unwrap_or("");
     let Some((raw_aid, raw_vid)) = rest.split_once('/') else {
         let _ = req.respond(error_json(
@@ -3230,22 +4352,29 @@ fn handle_catalog_variant_delete(req: Request, state: &Arc<ServerState>, path: &
         ));
         return;
     };
-    let resp = match run_catalog_mutation(state, None, |cat_state, clock, ms| {
-        let aid = resolve_one_asset_id(cat_state, raw_aid)?;
-        let vid = VariantId::parse(raw_vid.trim()).map_err(|e| e.to_string())?;
-        if vid == VariantId::master() {
-            return Err("cannot delete master variant".to_owned());
-        }
-        let ev = CatalogEvent::new(
-            clock.tick(ms),
-            CatalogOp::RemoveVariant {
-                asset_id: aid,
-                variant_id: vid.clone(),
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        Ok((vec![ev], (aid.to_hex(), vid.to_string())))
-    }) {
+    let aid_decoded = decode_url_segment(raw_aid);
+    let vid_decoded = decode_url_segment(raw_vid);
+    let resp = match run_catalog_mutation(
+        state,
+        params.get("path").map(String::as_str),
+        |cat_state, clock, ms| {
+            let aid = resolve_one_asset_id(cat_state, &aid_decoded).map_err(ApiErr::bad)?;
+            let vid =
+                VariantId::parse(vid_decoded.trim()).map_err(|e| ApiErr::bad(e.to_string()))?;
+            if vid == VariantId::master() {
+                return Err(ApiErr::bad("cannot delete master variant"));
+            }
+            let ev = CatalogEvent::new(
+                clock.tick(ms),
+                CatalogOp::RemoveVariant {
+                    asset_id: aid,
+                    variant_id: vid.clone(),
+                },
+            )
+            .map_err(ApiErr::from_catalog)?;
+            Ok((vec![ev], (aid.to_hex(), vid.to_string())))
+        },
+    ) {
         Ok((cat_state, evs, (asset_id, variant_id))) => {
             broadcast_sse_event(
                 state,
@@ -3266,7 +4395,7 @@ fn handle_catalog_variant_delete(req: Request, state: &Arc<ServerState>, path: &
                 }),
             )
         }
-        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+        Err(e) => api_error_response(e, &redactor),
     };
     let _ = req.respond(resp);
 }
@@ -3337,16 +4466,23 @@ fn handle_edit_apply(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<EditApplyBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
-            let res = (|| -> std::result::Result<serde_json::Value, String> {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
                 let (mut cat, target_path, root) =
-                    open_writable_catalog_target(state, body.path.as_deref())?;
-                let (mut cat_state, _) = cat.load_state_and_events().map_err(|e| e.to_string())?;
+                    open_writable_catalog_target(state, body.path.as_deref())
+                        .map_err(ApiErr::bad)?;
+                let (mut cat_state, _) =
+                    cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
                 let selector = build_edit_selector(
                     &cat_state,
                     &body.asset_ids,
                     body.query.as_deref(),
                     body.collection.as_deref(),
-                )?;
+                )
+                .map_err(ApiErr::bad)?;
                 let fork_from = body
                     .fork_from
                     .as_deref()
@@ -3354,7 +4490,7 @@ fn handle_edit_apply(mut req: Request, state: &Arc<ServerState>) {
                     .filter(|s| !s.is_empty())
                     .map(VariantId::parse)
                     .transpose()
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ApiErr::bad(e.to_string()))?;
                 let mut exec_opts = BatchExecOptions::default();
                 if let Some(r) = root {
                     exec_opts.search_roots.push(r);
@@ -3368,7 +4504,7 @@ fn handle_edit_apply(mut req: Request, state: &Arc<ServerState>) {
                     "api edit apply",
                     &exec_opts,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(ApiErr::from_catalog)?;
                 if body.dry_run {
                     return Ok(serde_json::json!({
                         "dry_run": true,
@@ -3376,13 +4512,13 @@ fn handle_edit_apply(mut req: Request, state: &Arc<ServerState>) {
                     }));
                 }
                 let ms = now_utc_ms();
-                let mut clock = cat.new_clock(&cat_state, ms).map_err(|e| e.to_string())?;
+                let mut clock = cat.new_clock(&cat_state, ms).map_err(ApiErr::from_anyhow)?;
                 let (events, report) =
                     commit_edit_plan(&mut cat_state, &mut clock, ms, &plan, None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_catalog)?;
                 if !events.is_empty() {
                     cat.commit_events(&events, &cat_state)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_anyhow)?;
                     refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
                 }
                 broadcast_sse_event(
@@ -3402,7 +4538,7 @@ fn handle_edit_apply(mut req: Request, state: &Arc<ServerState>) {
             })();
             match res {
                 Ok(v) => json_response(200, &v),
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -3440,10 +4576,16 @@ fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<EditMatchLookBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
-            let res = (|| -> std::result::Result<serde_json::Value, String> {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
                 let (mut cat, target_path, root) =
-                    open_writable_catalog_target(state, body.path.as_deref())?;
-                let (mut cat_state, _) = cat.load_state_and_events().map_err(|e| e.to_string())?;
+                    open_writable_catalog_target(state, body.path.as_deref())
+                        .map_err(ApiErr::bad)?;
+                let (mut cat_state, _) =
+                    cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
                 let mut exec_opts = BatchExecOptions::default();
                 if let Some(ref r) = root {
                     exec_opts.search_roots.push(r.clone());
@@ -3461,23 +4603,28 @@ fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let aid = resolve_one_asset_id(&cat_state, ha)?;
+                    let aid = resolve_one_asset_id(&cat_state, ha).map_err(ApiErr::bad)?;
                     let asset = cat_state
                         .get_asset(aid)
-                        .ok_or_else(|| format!("hero asset '{ha}' not found"))?;
+                        .ok_or_else(|| ApiErr::not_found(format!("hero asset '{ha}' not found")))?;
                     mudroom_catalog::resolve_local_asset_path(&asset, &exec_opts.search_roots)
-                        .ok_or_else(|| format!("no readable local file for hero asset '{ha}'"))?
+                        .ok_or_else(|| {
+                            ApiErr::not_found(format!(
+                                "no readable local file for hero asset '{ha}'"
+                            ))
+                        })?
                 } else {
-                    return Err("hero_asset_id or hero_path is required".to_owned());
+                    return Err(ApiErr::bad("hero_asset_id or hero_path is required"));
                 };
                 let profile = extract_look_profile_from_path(&hero_file, &exec_opts.budget)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(ApiErr::from_catalog)?;
                 let selector = build_edit_selector(
                     &cat_state,
                     &body.asset_ids,
                     body.query.as_deref(),
                     body.collection.as_deref(),
-                )?;
+                )
+                .map_err(ApiErr::bad)?;
                 let fork_from = body
                     .fork_from
                     .as_deref()
@@ -3485,7 +4632,7 @@ fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
                     .filter(|s| !s.is_empty())
                     .map(VariantId::parse)
                     .transpose()
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ApiErr::bad(e.to_string()))?;
                 let match_opts = mudroom_catalog::MatchLookOptions {
                     profile,
                     look_profile_id: body
@@ -3504,7 +4651,7 @@ fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
                     "api edit match-look",
                     &exec_opts,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(ApiErr::from_catalog)?;
                 if body.dry_run {
                     return Ok(serde_json::json!({
                         "dry_run": true,
@@ -3512,13 +4659,13 @@ fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
                     }));
                 }
                 let ms = now_utc_ms();
-                let mut clock = cat.new_clock(&cat_state, ms).map_err(|e| e.to_string())?;
+                let mut clock = cat.new_clock(&cat_state, ms).map_err(ApiErr::from_anyhow)?;
                 let (events, report) =
                     commit_edit_plan(&mut cat_state, &mut clock, ms, &plan, None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_catalog)?;
                 if !events.is_empty() {
                     cat.commit_events(&events, &cat_state)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_anyhow)?;
                     refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
                 }
                 broadcast_sse_event(
@@ -3538,7 +4685,7 @@ fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
             })();
             match res {
                 Ok(v) => json_response(200, &v),
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -3572,6 +4719,10 @@ fn handle_edit_auto_level(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<EditAutoLevelBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut auto_ops = vec![AutoOp::AutoLevel {
                 target_clip_pct: body.target_clip_pct,
             }];
@@ -3585,16 +4736,19 @@ fn handle_edit_auto_level(mut req: Request, state: &Arc<ServerState>) {
                 auto_ops,
                 ..Default::default()
             };
-            let res = (|| -> std::result::Result<serde_json::Value, String> {
+            let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
                 let (mut cat, target_path, root) =
-                    open_writable_catalog_target(state, body.path.as_deref())?;
-                let (mut cat_state, _) = cat.load_state_and_events().map_err(|e| e.to_string())?;
+                    open_writable_catalog_target(state, body.path.as_deref())
+                        .map_err(ApiErr::bad)?;
+                let (mut cat_state, _) =
+                    cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
                 let selector = build_edit_selector(
                     &cat_state,
                     &body.asset_ids,
                     body.query.as_deref(),
                     body.collection.as_deref(),
-                )?;
+                )
+                .map_err(ApiErr::bad)?;
                 let mut exec_opts = BatchExecOptions::default();
                 if let Some(r) = root {
                     exec_opts.search_roots.push(r);
@@ -3608,7 +4762,7 @@ fn handle_edit_auto_level(mut req: Request, state: &Arc<ServerState>) {
                     "api edit auto-level",
                     &exec_opts,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(ApiErr::from_catalog)?;
                 if body.dry_run {
                     return Ok(serde_json::json!({
                         "dry_run": true,
@@ -3616,13 +4770,13 @@ fn handle_edit_auto_level(mut req: Request, state: &Arc<ServerState>) {
                     }));
                 }
                 let ms = now_utc_ms();
-                let mut clock = cat.new_clock(&cat_state, ms).map_err(|e| e.to_string())?;
+                let mut clock = cat.new_clock(&cat_state, ms).map_err(ApiErr::from_anyhow)?;
                 let (events, report) =
                     commit_edit_plan(&mut cat_state, &mut clock, ms, &plan, None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_catalog)?;
                 if !events.is_empty() {
                     cat.commit_events(&events, &cat_state)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_anyhow)?;
                     refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
                 }
                 broadcast_sse_event(
@@ -3642,7 +4796,7 @@ fn handle_edit_auto_level(mut req: Request, state: &Arc<ServerState>) {
             })();
             match res {
                 Ok(v) => json_response(200, &v),
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -3657,9 +4811,9 @@ struct EditCropBody {
     asset_id: String,
     #[serde(default = "default_master_variant")]
     variant: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     crop: Option<Option<CropRect>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     rotation_deg: Option<Option<f64>>,
     #[serde(default)]
     auto_crop: bool,
@@ -3673,6 +4827,10 @@ fn handle_edit_crop(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<EditCropBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut patch = EditPatch::default();
             if body.auto_crop {
                 patch.auto_ops.push(AutoOp::AutoCrop {
@@ -3691,11 +4849,13 @@ fn handle_edit_crop(mut req: Request, state: &Arc<ServerState>) {
                     None => ScalarOp::Clear,
                 });
             }
-            let res = (|| -> std::result::Result<serde_json::Value, String> {
+            let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
                 let (mut cat, target_path, root) =
-                    open_writable_catalog_target(state, body.path.as_deref())?;
-                let (mut cat_state, _) = cat.load_state_and_events().map_err(|e| e.to_string())?;
-                let aid = resolve_one_asset_id(&cat_state, &body.asset_id)?;
+                    open_writable_catalog_target(state, body.path.as_deref())
+                        .map_err(ApiErr::bad)?;
+                let (mut cat_state, _) =
+                    cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
+                let aid = resolve_one_asset_id(&cat_state, &body.asset_id).map_err(ApiErr::bad)?;
                 let mut exec_opts = BatchExecOptions::default();
                 if let Some(r) = root {
                     exec_opts.search_roots.push(r);
@@ -3709,7 +4869,7 @@ fn handle_edit_crop(mut req: Request, state: &Arc<ServerState>) {
                     "api edit crop",
                     &exec_opts,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(ApiErr::from_catalog)?;
                 if body.dry_run {
                     return Ok(serde_json::json!({
                         "dry_run": true,
@@ -3717,13 +4877,13 @@ fn handle_edit_crop(mut req: Request, state: &Arc<ServerState>) {
                     }));
                 }
                 let ms = now_utc_ms();
-                let mut clock = cat.new_clock(&cat_state, ms).map_err(|e| e.to_string())?;
+                let mut clock = cat.new_clock(&cat_state, ms).map_err(ApiErr::from_anyhow)?;
                 let (events, report) =
                     commit_edit_plan(&mut cat_state, &mut clock, ms, &plan, None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_catalog)?;
                 if !events.is_empty() {
                     cat.commit_events(&events, &cat_state)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_anyhow)?;
                     refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
                 }
                 broadcast_sse_event(
@@ -3743,7 +4903,7 @@ fn handle_edit_crop(mut req: Request, state: &Arc<ServerState>) {
             })();
             match res {
                 Ok(v) => json_response(200, &v),
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -3764,20 +4924,38 @@ fn handle_edit_undo_batch(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<EditUndoBatchBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
-            let res = (|| -> std::result::Result<mudroom_catalog::UndoBatchReport, String> {
-                let (mut cat, target_path, _) =
-                    open_writable_catalog_target(state, body.path.as_deref())?;
-                let (mut cat_state, events_log) =
-                    cat.load_state_and_events().map_err(|e| e.to_string())?;
-                let batch_id = mudroom_catalog::BatchId::parse(body.batch_id.trim())
-                    .map_err(|e| e.to_string())?;
-                let policy = match body.conflict_policy.as_deref().map(str::trim) {
-                    Some("skip") => ConflictPolicy::Skip,
-                    Some("force") => ConflictPolicy::Force,
-                    _ => ConflictPolicy::Abort,
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let res = (|| -> std::result::Result<mudroom_catalog::UndoBatchReport, ApiErr> {
+                let policy = match body
+                    .conflict_policy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("abort")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "abort" => ConflictPolicy::Abort,
+                    "skip" => ConflictPolicy::Skip,
+                    "force" => ConflictPolicy::Force,
+                    other => {
+                        return Err(ApiErr::bad(format!(
+                            "unknown undo conflict_policy '{other}'"
+                        )));
+                    }
                 };
+                let (mut cat, target_path, _) =
+                    open_writable_catalog_target(state, body.path.as_deref())
+                        .map_err(ApiErr::bad)?;
+                let (mut cat_state, events_log) =
+                    cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
+                let batch_id = mudroom_catalog::BatchId::parse(body.batch_id.trim())
+                    .map_err(|e| ApiErr::bad(e.to_string()))?;
                 let ms = now_utc_ms();
-                let mut clock = cat.new_clock(&cat_state, ms).map_err(|e| e.to_string())?;
+                let mut clock = cat.new_clock(&cat_state, ms).map_err(ApiErr::from_anyhow)?;
                 let (events, report) = undo_batch(
                     &mut cat_state,
                     &events_log,
@@ -3786,10 +4964,10 @@ fn handle_edit_undo_batch(mut req: Request, state: &Arc<ServerState>) {
                     &batch_id,
                     policy,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(ApiErr::from_catalog)?;
                 if !events.is_empty() {
                     cat.commit_events(&events, &cat_state)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(ApiErr::from_anyhow)?;
                     refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
                 }
                 broadcast_sse_event(
@@ -3805,7 +4983,7 @@ fn handle_edit_undo_batch(mut req: Request, state: &Arc<ServerState>) {
             })();
             match res {
                 Ok(rep) => json_response(200, &rep),
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -3842,7 +5020,10 @@ fn handle_edit_preview(mut req: Request, state: &Arc<ServerState>) {
                     None => {
                         let _ = req.respond(error_json(
                             400,
-                            format!("invalid preview format '{raw_fmt}'"),
+                            scrub_catalog_str(
+                                &redactor,
+                                &format!("invalid preview format '{raw_fmt}'"),
+                            ),
                         ));
                         return;
                     }
@@ -3964,8 +5145,9 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
     let resp = match read_json_body::<PeopleUpsertRegionBody>(&mut req, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
-                let aid = resolve_one_asset_id(cat_state, &body.asset_id)?;
-                let rid = RegionId::parse(body.region_id.trim()).map_err(|e| e.to_string())?;
+                let aid = resolve_one_asset_id(cat_state, &body.asset_id).map_err(ApiErr::bad)?;
+                let rid = RegionId::parse(body.region_id.trim())
+                    .map_err(|e| ApiErr::bad(e.to_string()))?;
                 let pid = body
                     .person_id
                     .as_deref()
@@ -3973,7 +5155,7 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                     .filter(|s| !s.is_empty())
                     .map(PersonId::parse)
                     .transpose()
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ApiErr::bad(e.to_string()))?;
                 let cid = body
                     .cluster_id
                     .as_deref()
@@ -3981,7 +5163,7 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                     .filter(|s| !s.is_empty())
                     .map(mudroom_catalog::ClusterId::parse)
                     .transpose()
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ApiErr::bad(e.to_string()))?;
                 let subject = match (pid, cid) {
                     (Some(p), _) => RegionSubject::Named(p),
                     (None, Some(c)) => RegionSubject::Cluster(c),
@@ -3999,13 +5181,63 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                     detector_landmarks: None,
                 };
                 let ev = upsert_face_region(cat_state, clock, ms, aid, region)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(ApiErr::from_catalog)?;
+                let mut xmp_written: Option<String> = None;
                 if body.sync_xmp {
-                    let _ = sync_asset_regions_to_xmp(cat_state, aid, None);
+                    let asset = cat_state.get_asset(aid).ok_or_else(|| {
+                        ApiErr::not_found(format!("asset '{}' not found", aid.to_hex()))
+                    })?;
+                    let mut xmp =
+                        sync_asset_regions_to_xmp(cat_state, aid, None).ok_or_else(|| {
+                            ApiErr::not_found(format!("asset '{}' not found", aid.to_hex()))
+                        })?;
+                    let mut updated_state = cat_state.clone();
+                    updated_state
+                        .apply_event(&ev)
+                        .map_err(ApiErr::from_catalog)?;
+                    if let Some(updated_xmp) = sync_asset_regions_to_xmp(&updated_state, aid, None)
+                    {
+                        xmp = updated_xmp;
+                    }
+                    let local_file = asset
+                        .locations
+                        .iter()
+                        .find_map(|b| {
+                            if b.endpoint_uri.scheme() == mudroom_core::EndpointScheme::File {
+                                b.endpoint_uri
+                                    .file_path_str()
+                                    .ok()
+                                    .map(|base| PathBuf::from(base).join(b.rel_path.as_str()))
+                                    .filter(|p| p.exists())
+                            } else {
+                                None
+                            }
+                        })
+                        .ok_or_else(|| {
+                            ApiErr::bad(
+                                "sync_xmp=true requires a readable local file location for this asset",
+                            )
+                        })?;
+                    let rel = asset
+                        .locations
+                        .iter()
+                        .find(|b| b.endpoint_uri.scheme() == mudroom_core::EndpointScheme::File)
+                        .map(|b| b.rel_path.clone())
+                        .ok_or_else(|| ApiErr::bad("no local file rel_path"))?;
+                    let xmp_rel = sidecar_rel_path(&rel, SidecarNaming::FileWithExt)
+                        .map_err(ApiErr::from_catalog)?;
+                    let xmp_path = local_file.parent().unwrap_or_else(|| Path::new(".")).join(
+                        Path::new(xmp_rel.as_str())
+                            .file_name()
+                            .unwrap_or_else(|| std::ffi::OsStr::new("sidecar.xmp")),
+                    );
+                    xmp.write_file(&xmp_path)
+                        .map_err(|e| ApiErr::bad(format!("write XMP sidecar failed: {e}")))?;
+                    xmp_written = Some(xmp_path.display().to_string());
                 }
-                Ok((vec![ev], ()))
+                Ok((vec![ev], xmp_written))
             }) {
-                Ok((cat_state, evs, ())) => {
+                Ok((cat_state, evs, xmp_path)) => {
                     let overview = summarize_people_and_clusters(&cat_state);
                     broadcast_sse_event(
                         state,
@@ -4020,11 +5252,12 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
                         &serde_json::json!({
                             "catalog_id": cat_state.catalog_id,
                             "events_emitted": evs.len(),
+                            "xmp_path": xmp_path,
                             "overview": overview,
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -4072,7 +5305,7 @@ fn handle_people_confirm(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -4101,19 +5334,24 @@ fn handle_people_reject(mut req: Request, state: &Arc<ServerState>) {
                     .reason
                     .as_deref()
                     .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or("not-a-face")
                 {
+                    "not-a-face" | "not_a_face" => RejectReason::NotAFace,
                     "dismissed-auto" | "dismissed_auto" => RejectReason::DismissedAutoTag,
                     "ignored-cluster" | "ignored_cluster" => RejectReason::IgnoredCluster,
                     raw if raw.starts_with("wrong-person:") => {
                         let pid_str = raw.trim_start_matches("wrong-person:").trim();
-                        let pid = PersonId::parse(pid_str).map_err(|e| e.to_string())?;
+                        let pid =
+                            PersonId::parse(pid_str).map_err(|e| ApiErr::bad(e.to_string()))?;
                         RejectReason::WrongPerson(pid.as_str().to_owned())
                     }
-                    _ => RejectReason::NotAFace,
+                    other => {
+                        return Err(ApiErr::bad(format!("unknown reject reason '{other}'")));
+                    }
                 };
                 let ev = reject_region(cat_state, clock, ms, aid, rid, reason)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(ApiErr::from_catalog)?;
                 Ok((vec![ev], ()))
             }) {
                 Ok((cat_state, evs, ())) => {
@@ -4135,7 +5373,7 @@ fn handle_people_reject(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -4183,7 +5421,7 @@ fn handle_people_name_cluster(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -4228,7 +5466,7 @@ fn handle_people_dismiss_cluster(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -4276,7 +5514,7 @@ fn handle_people_merge(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -4349,7 +5587,7 @@ fn handle_people_split(mut req: Request, state: &Arc<ServerState>) {
                         }),
                     )
                 }
-                Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
@@ -4357,8 +5595,34 @@ fn handle_people_split(mut req: Request, state: &Arc<ServerState>) {
     let _ = req.respond(resp);
 }
 
+fn scrub_mudroom_config_for_response(redactor: &Redactor, mut cfg: MudroomConfig) -> MudroomConfig {
+    for r in &mut cfg.library.repo_remotes {
+        r.redacted_uri = scrub_catalog_str(redactor, &r.redacted_uri);
+    }
+    cfg
+}
+
+pub(crate) fn route_defaults_for_state(
+    state: &ServerState,
+    cfg: &MudroomConfig,
+    redactor: &Redactor,
+) -> RouteBuilderState {
+    let mut route = RouteBuilderState::from_mudroom_config(cfg);
+    if let Ok((_, lib)) = open_active_library(state, None)
+        && let Ok(mut locs) = lib.list_locations()
+    {
+        for l in &mut locs {
+            l.redacted_uri = scrub_catalog_str(redactor, &l.redacted_uri);
+        }
+        route = route.with_library_locations(&locs);
+    }
+    route
+}
+
 fn handle_settings_get(req: Request, state: &Arc<ServerState>) {
-    let cfg = active_config(state);
+    let redactor = build_catalog_redactor(state, None, None);
+    let cfg = scrub_mudroom_config_for_response(&redactor, active_config(state));
+    let route_defaults = route_defaults_for_state(state, &cfg, &redactor);
     let cfg_path = state
         .config_path
         .lock()
@@ -4376,7 +5640,7 @@ fn handle_settings_get(req: Request, state: &Arc<ServerState>) {
             "config": cfg,
             "config_path": cfg_path,
             "source": source,
-            "route_defaults": RouteBuilderState::from_mudroom_config(&cfg),
+            "route_defaults": route_defaults,
         }),
     ));
 }
@@ -4388,10 +5652,44 @@ struct SettingsPutBody {
     config_path: Option<String>,
 }
 
+fn write_config_atomically(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    use std::io::Write as _;
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
     let redactor = build_catalog_redactor(state, None, None);
     let resp = match read_json_body::<SettingsPutBody>(&mut req, MAX_JSON_BODY_BYTES) {
-        Ok(body) => {
+        Ok(mut body) => {
+            for r in &body.config.library.repo_remotes {
+                if let Err(msg) = validate_no_inline_uri_secrets(&r.redacted_uri) {
+                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                    return;
+                }
+                if let Some(ref ae) = r.auth_env
+                    && let Err(e) = mudroom_core::validate_env_name(ae)
+                {
+                    let _ = req.respond(error_json(
+                        400,
+                        scrub_catalog_str(&redactor, &e.to_string()),
+                    ));
+                    return;
+                }
+            }
             if let Err(e) = body.config.validate() {
                 let _ = req.respond(error_json(
                     400,
@@ -4399,50 +5697,55 @@ fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
                 ));
                 return;
             }
-            let target_path = body
+            let target_path = if let Some(raw_cp) = body
                 .config_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    state
-                        .config_path
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                })
-                .or_else(|| {
-                    std::env::var_os("XDG_CONFIG_HOME")
-                        .filter(|s| !s.is_empty())
-                        .map(|d| PathBuf::from(d).join("mudroom").join("config.toml"))
-                        .or_else(|| {
-                            std::env::var_os("HOME")
-                                .filter(|s| !s.is_empty())
-                                .map(|h| PathBuf::from(h).join(".config/mudroom/config.toml"))
-                        })
-                });
+            {
+                if state.allow_remote {
+                    let _ = req.respond(api_error_response(
+                        ApiErr::forbidden(
+                            "overriding config_path is disabled when --allow-remote is enabled",
+                        ),
+                        &redactor,
+                    ));
+                    return;
+                }
+                Some(PathBuf::from(raw_cp))
+            } else {
+                state
+                    .config_path
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .or_else(|| {
+                        std::env::var_os("XDG_CONFIG_HOME")
+                            .filter(|s| !s.is_empty())
+                            .map(|d| PathBuf::from(d).join("mudroom").join("config.toml"))
+                            .or_else(|| {
+                                std::env::var_os("HOME")
+                                    .filter(|s| !s.is_empty())
+                                    .map(|h| PathBuf::from(h).join(".config/mudroom/config.toml"))
+                            })
+                    })
+            };
             let Some(path) = target_path else {
                 let _ = req.respond(error_json(400, "cannot resolve target config.toml path"));
                 return;
             };
+            body.config = scrub_mudroom_config_for_response(&redactor, body.config);
             let toml_str = match toml::to_string_pretty(&body.config) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = req.respond(error_json(400, format!("serialize TOML failed: {e}")));
+                    let _ = req.respond(error_json(
+                        400,
+                        scrub_catalog_str(&redactor, &format!("serialize TOML failed: {e}")),
+                    ));
                     return;
                 }
             };
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-                && let Err(e) = fs::create_dir_all(parent)
-            {
-                let _ = req.respond(error_json(
-                    400,
-                    scrub_catalog_str(&redactor, &e.to_string()),
-                ));
-                return;
-            }
-            if let Err(e) = fs::write(&path, toml_str) {
+            if let Err(e) = write_config_atomically(&path, &toml_str) {
                 let _ = req.respond(error_json(
                     400,
                     scrub_catalog_str(&redactor, &e.to_string()),
@@ -4453,6 +5756,11 @@ fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
                 .mudroom_config
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = body.config.clone();
+            *state
+                .default_route
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) =
+                RouteBuilderState::from_mudroom_config(&body.config);
             *state.config_path.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.clone());
             *state
                 .config_source

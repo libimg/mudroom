@@ -1708,6 +1708,12 @@ mod tests {
     fn io_destination_textedit_fills_row_and_quick_chips_replace_active() {
         let mut app = MudroomApp::new(Box::new(PreviewBackend::new()));
         app.state.ui_mode = UiMode::Io;
+        app.state.set_source("file:///tmp/test-card".to_owned());
+        app.state.add_destination("file:///tmp/test-raw".to_owned());
+        app.state
+            .add_destination("smb://nas.local/photos".to_owned());
+        app.state
+            .add_destination("s3://mudroom-archive/2026".to_owned());
         assert_eq!(app.state.route.dest_inputs.len(), 3);
 
         for (vw, vh, min_expected_w) in [
@@ -1731,7 +1737,7 @@ mod tests {
             for clipped in &output.shapes {
                 match &clipped.shape {
                     egui::epaint::Shape::Text(t)
-                        if t.galley.text().contains("file:///photos/raw") =>
+                        if t.galley.text().contains("file:///tmp/test-raw") =>
                     {
                         text_pos = Some(t.pos);
                     }

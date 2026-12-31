@@ -176,7 +176,7 @@ All four lifecycle operations share two safety invariants:
 | :--- | :--- | :--- |
 | **Init / Open / Status / Doctor** | `mud library {init, open, status}` (`--json`), `mud doctor` | `GET /api/library/status`, `POST /api/library/{init,open}` |
 | **Onboard Import** | `mud catalog inspect <src>`, `mud catalog convert <src> <dst> --dry-run` | `POST /api/library/import` (Lightroom/folder/catalog), `POST /api/catalog/{open,convert}` |
-| **`mirror`** | `mud library mirror {add, list, remove, sync, push, pull}` & `mud catalog {checkout, sync}` | `GET/POST /api/library/mirror`, `GET/POST /api/io/repos/sync`, `POST /api/catalog/sync` + SSE `/api/events` |
+| **`mirror`** | `mud library mirror {add, list, remove, sync, push, pull}` & `mud catalog {checkout, sync}` | `GET /api/io/repo/status`, `POST /api/io/repo/{sync,remotes}`, `DELETE /api/io/repo/remotes/:name`, `POST /api/catalog/sync` + SSE `/api/events` |
 | **`migrate`** | `mud library migrate --to <sqlite\|postgres\|checkout> [--rebind-prefix <from>=<to>] --dry-run` | `POST /api/library/migrate` (`dry_run` + apply) |
 | **`merge`** | `mud library merge <other...> --out <target> [--edit-conflict preserve-virtual-copy\|hlc-lww] --dry-run` | `POST /api/library/merge` (`dry_run` + apply) |
 | **`split`** | `mud library split --query "<DSL>" --out <target> --mode <checkout-slice\|archive-extract> --dry-run` | `POST /api/library/split` (`dry_run` + apply) |

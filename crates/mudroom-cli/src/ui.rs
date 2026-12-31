@@ -219,26 +219,32 @@ pub(crate) fn resolve_pwa_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     }
 
     let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("web"));
-        candidates.push(cwd.join("crates/mudroom-ui/pwa/dist"));
-    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        candidates.push(exe_dir.join("web"));
         candidates.push(exe_dir.join("../share/mudroom/web"));
-        candidates.push(exe_dir.join("pwa/dist"));
-        candidates.push(exe_dir.join("../share/mudroom/pwa"));
+        candidates.push(exe_dir.join("web"));
     }
     candidates.push(PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../web"
     )));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("web"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("../share/mudroom/pwa"));
+        candidates.push(exe_dir.join("pwa/dist"));
+    }
     candidates.push(PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../mudroom-ui/pwa/dist"
     )));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("crates/mudroom-ui/pwa/dist"));
+    }
 
     for cand in &candidates {
         if cand.is_dir() && validate_pwa_dir(cand, "default Web/PWA bundle directory").is_ok() {
@@ -378,10 +384,11 @@ pub(crate) struct ServerState {
     pub(crate) mudroom_config: Mutex<MudroomConfig>,
     pub(crate) config_path: Mutex<Option<PathBuf>>,
     pub(crate) config_source: Mutex<String>,
-    pub(crate) default_route: RouteBuilderState,
+    pub(crate) default_route: Mutex<RouteBuilderState>,
     pub(crate) default_catalog: Option<String>,
     pub(crate) active_catalog_ctx: Mutex<Option<(String, Option<String>)>>,
     pub(crate) active_library_path: Mutex<Option<PathBuf>>,
+    pub(crate) catalog_write_lock: Mutex<()>,
     pub(crate) cull_sessions: Mutex<HashMap<String, crate::ui_api::CullSessionState>>,
     pub(crate) auth_token: Option<Arc<str>>,
     pub(crate) auth_token_env: Option<String>,
@@ -424,10 +431,11 @@ impl WebUiServer {
             mudroom_config: Mutex::new(cfg.mudroom_config),
             config_path: Mutex::new(cfg.config_path),
             config_source: Mutex::new(cfg.config_source),
-            default_route: cfg.default_route,
+            default_route: Mutex::new(cfg.default_route),
             default_catalog: cfg.default_catalog,
             active_catalog_ctx: Mutex::new(None),
             active_library_path: Mutex::new(initial_lib_path),
+            catalog_write_lock: Mutex::new(()),
             cull_sessions: Mutex::new(HashMap::new()),
             auth_token: cfg.auth_token,
             auth_token_env: cfg.auth_token_env,
@@ -551,6 +559,80 @@ pub(crate) fn record_active_catalog_ctx(
     *guard = Some((clean_path.to_owned(), env_name));
 }
 
+pub(crate) fn validate_no_inline_uri_secrets(raw: &str) -> std::result::Result<(), String> {
+    if mudroom_core::uri_has_inline_password(raw)
+        || mudroom_ui_core::local_backend::scrub_uri_query_secrets(raw) != raw
+    {
+        return Err(
+            "URI must not contain inline passwords or secret query parameters; use *_env bindings instead"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_url_segment(raw: &str) -> String {
+    percent_decode_str(raw).decode_utf8_lossy().into_owned()
+}
+
+fn parse_and_validate_multi_sources(
+    raw_val: &mut serde_json::Value,
+) -> std::result::Result<Vec<EndpointUri>, String> {
+    let mut out = Vec::new();
+    let mut has_sources_field = false;
+    if let Some(val) = raw_val.get("sources")
+        && !val.is_null()
+    {
+        has_sources_field = true;
+        let raw_list: Vec<String> = serde_json::from_value(val.clone())
+            .map_err(|e| format!("invalid `sources` array: {e}"))?;
+        if raw_list.is_empty() {
+            return Err("`sources` array must not be empty when supplied".to_owned());
+        }
+        for raw_src in raw_list {
+            let trimmed = raw_src.trim();
+            validate_no_inline_uri_secrets(trimmed)?;
+            let ep = EndpointUri::parse(trimmed)
+                .map_err(|e| format!("invalid source URI in `sources`: {e}"))?;
+            out.push(ep);
+        }
+    }
+    if let Some(src_val) = raw_val.get("source")
+        && !src_val.is_null()
+    {
+        let raw_src = src_val
+            .as_str()
+            .ok_or_else(|| "invalid `source`: expected URI string".to_owned())?
+            .trim();
+        if !raw_src.is_empty() {
+            validate_no_inline_uri_secrets(raw_src)?;
+            let src_ep =
+                EndpointUri::parse(raw_src).map_err(|e| format!("invalid `source` URI: {e}"))?;
+            if has_sources_field && out.first() != Some(&src_ep) {
+                return Err(
+                    "`source` must match `sources[0]` when both `source` and `sources` are supplied"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if !out.is_empty()
+        && raw_val
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        && let Some(first) = out.first()
+        && let Some(obj) = raw_val.as_object_mut()
+    {
+        obj.insert(
+            "source".to_owned(),
+            serde_json::Value::String(first.as_str().to_owned()),
+        );
+    }
+    Ok(out)
+}
+
 pub(crate) fn build_catalog_redactor(
     state: &ServerState,
     pg_password_env: Option<&str>,
@@ -571,18 +653,47 @@ pub(crate) fn build_catalog_redactor(
     if let Some(env_name) = pg_password_env.map(str::trim).filter(|s| !s.is_empty()) {
         extra_envs.push(env_name.to_owned());
     }
-    if let Some(path) = catalog_path.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(co) = CatalogCheckout::open(path, None)
-        && let Some(m_env) = co.manifest().pg_password_env.as_deref()
-    {
-        extra_envs.push(m_env.to_owned());
+    if let Some(path) = catalog_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(co) = CatalogCheckout::open(path, None)
+            && let Some(m_env) = co.manifest().pg_password_env.as_deref()
+        {
+            extra_envs.push(m_env.to_owned());
+        }
+        if let Ok(lib) = mudroom_catalog::LibraryStore::open_existing(Path::new(path))
+            && let Ok(remotes) = lib.list_repo_remotes()
+        {
+            for r in remotes {
+                if let Some(ae) = r.remote.auth_env {
+                    extra_envs.push(ae);
+                }
+            }
+        }
     }
-    let extra_refs: Vec<&str> = extra_envs.iter().map(String::as_str).collect();
+    if let Some(lib_path) = state
+        .active_library_path
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        && let Ok(lib) = mudroom_catalog::LibraryStore::open_existing(&lib_path)
+        && let Ok(remotes) = lib.list_repo_remotes()
+    {
+        for r in remotes {
+            if let Some(ae) = r.remote.auth_env {
+                extra_envs.push(ae);
+            }
+        }
+    }
     let cfg = state
         .mudroom_config
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    for r in &cfg.library.repo_remotes {
+        if let Some(ref ae) = r.auth_env {
+            extra_envs.push(ae.clone());
+        }
+    }
+    let extra_refs: Vec<&str> = extra_envs.iter().map(String::as_str).collect();
     let lookup = |k: &str| std::env::var(k).ok();
     Redactor::from_parts(&cfg.cloud, &cfg.nas, None, &extra_refs, &lookup)
 }
@@ -807,10 +918,33 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
             let _ = req.respond(json_response(200, &serde_json::json!({ "ok": true })));
         }
         (Method::Get, "/api/config") => {
-            let _ = req.respond(json_response(200, &state.default_route));
+            let redactor = build_catalog_redactor(state, None, None);
+            let cfg = state
+                .mudroom_config
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let mut route = crate::ui_api::route_defaults_for_state(state, &cfg, &redactor);
+            let stored = state
+                .default_route
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if route.source_input.is_empty() && !stored.source_input.is_empty() {
+                route.source_input = stored.source_input;
+            }
+            if route.dest_inputs.is_empty() && !stored.dest_inputs.is_empty() {
+                route.dest_inputs = stored.dest_inputs;
+            }
+            let _ = req.respond(json_response(200, &route));
         }
         (Method::Get, "/api/doctor") => {
-            let doc_req = doctor_request_from_query(&raw_url, &state.default_route);
+            let route = state
+                .default_route
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let doc_req = doctor_request_from_query(&raw_url, &route);
             let resp = match validate_doctor_request(&doc_req) {
                 Ok(()) => json_response(200, &evaluate_scrubbed_doctor(state, &doc_req)),
                 Err(msg) => {
@@ -847,22 +981,8 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
         (Method::Post, "/api/plan") => {
             let base_redactor = build_redactor(state, None, None, None);
             let resp = match read_json_body::<serde_json::Value>(&mut req, MAX_JSON_BODY_BYTES) {
-                Ok(mut raw_val) => {
-                    let sources: Vec<EndpointUri> = raw_val
-                        .get("sources")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    if raw_val.get("source").is_none()
-                        && let Some(first) = sources.first()
-                        && let Some(obj) = raw_val.as_object_mut()
-                    {
-                        obj.insert(
-                            "source".to_owned(),
-                            serde_json::Value::String(first.as_str().to_owned()),
-                        );
-                    }
-                    match serde_json::from_value::<PlanBackendRequest>(raw_val) {
+                Ok(mut raw_val) => match parse_and_validate_multi_sources(&mut raw_val) {
+                    Ok(sources) => match serde_json::from_value::<PlanBackendRequest>(raw_val) {
                         Ok(plan_req) => {
                             let redactor = build_redactor(
                                 state,
@@ -900,8 +1020,9 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
                         Err(e) => {
                             error_json(400, base_redactor.scrub(&format!("invalid JSON: {e}")))
                         }
-                    }
-                }
+                    },
+                    Err(e) => error_json(400, base_redactor.scrub(&e)),
+                },
                 Err((code, msg)) => error_json(code, base_redactor.scrub(&msg)),
             };
             let _ = req.respond(resp);
@@ -909,61 +1030,53 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
         (Method::Post, "/api/transfers") => {
             let base_redactor = build_redactor(state, None, None, None);
             let resp = match read_json_body::<serde_json::Value>(&mut req, MAX_JSON_BODY_BYTES) {
-                Ok(mut raw_val) => {
-                    let sources: Vec<EndpointUri> = raw_val
-                        .get("sources")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    if raw_val.get("source").is_none()
-                        && let Some(first) = sources.first()
-                        && let Some(obj) = raw_val.as_object_mut()
-                    {
-                        obj.insert(
-                            "source".to_owned(),
-                            serde_json::Value::String(first.as_str().to_owned()),
-                        );
-                    }
-                    match serde_json::from_value::<TransferBackendRequest>(raw_val) {
-                        Ok(tx_req) => {
-                            let redactor = build_redactor(
-                                state,
-                                Some(&tx_req.cloud),
-                                Some(&tx_req.nas),
-                                tx_req.bearer_token_env.as_deref(),
-                            );
-                            if let Err(msg) = validate_endpoint_configs(
-                                &tx_req.cloud,
-                                &tx_req.nas,
-                                tx_req.bearer_token_env.as_deref(),
-                            ) {
-                                error_json(400, redactor.scrub(&msg))
-                            } else {
-                                let mut backend =
-                                    state.backend.lock().unwrap_or_else(|p| p.into_inner());
-                                let job_res = if sources.len() > 1 {
-                                    backend.start_transfer_multi(sources, tx_req)
+                Ok(mut raw_val) => match parse_and_validate_multi_sources(&mut raw_val) {
+                    Ok(sources) => {
+                        match serde_json::from_value::<TransferBackendRequest>(raw_val) {
+                            Ok(tx_req) => {
+                                let redactor = build_redactor(
+                                    state,
+                                    Some(&tx_req.cloud),
+                                    Some(&tx_req.nas),
+                                    tx_req.bearer_token_env.as_deref(),
+                                );
+                                if let Err(msg) = validate_endpoint_configs(
+                                    &tx_req.cloud,
+                                    &tx_req.nas,
+                                    tx_req.bearer_token_env.as_deref(),
+                                ) {
+                                    error_json(400, redactor.scrub(&msg))
                                 } else {
-                                    backend.start_transfer(tx_req)
-                                };
-                                match job_res {
-                                    Ok(job_id) => {
-                                        state
-                                            .job_redactors
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .insert(job_id, redactor);
-                                        json_response(202, &serde_json::json!({ "job_id": job_id }))
+                                    let mut backend =
+                                        state.backend.lock().unwrap_or_else(|p| p.into_inner());
+                                    let job_res = if sources.len() > 1 {
+                                        backend.start_transfer_multi(sources, tx_req)
+                                    } else {
+                                        backend.start_transfer(tx_req)
+                                    };
+                                    match job_res {
+                                        Ok(job_id) => {
+                                            state
+                                                .job_redactors
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .insert(job_id, redactor);
+                                            json_response(
+                                                202,
+                                                &serde_json::json!({ "job_id": job_id }),
+                                            )
+                                        }
+                                        Err(err) => error_json(400, redactor.scrub(&err)),
                                     }
-                                    Err(err) => error_json(400, redactor.scrub(&err)),
                                 }
                             }
-                        }
-                        Err(e) => {
-                            error_json(400, base_redactor.scrub(&format!("invalid JSON: {e}")))
+                            Err(e) => {
+                                error_json(400, base_redactor.scrub(&format!("invalid JSON: {e}")))
+                            }
                         }
                     }
-                }
+                    Err(e) => error_json(400, base_redactor.scrub(&e)),
+                },
                 Err((code, msg)) => error_json(code, base_redactor.scrub(&msg)),
             };
             let _ = req.respond(resp);

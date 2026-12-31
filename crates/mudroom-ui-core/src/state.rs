@@ -76,12 +76,8 @@ pub struct RouteBuilderState {
 impl Default for RouteBuilderState {
     fn default() -> Self {
         Self {
-            source_input: "file:///photos/card".to_owned(),
-            dest_inputs: vec![
-                "file:///photos/raw".to_owned(),
-                "smb://nas.local/photos".to_owned(),
-                "s3://mudroom-archive/2026".to_owned(),
-            ],
+            source_input: String::new(),
+            dest_inputs: Vec::new(),
             mode: TransferMode::Copy,
             preset: ResourcePreset::Balanced,
             max_mbps_input: String::new(),
@@ -137,6 +133,12 @@ fn switch_preset_preserving_overrides(
 
 impl RouteBuilderState {
     pub fn from_mudroom_config(cfg: &MudroomConfig) -> Self {
+        let db_path_input = cfg
+            .library
+            .library_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         Self {
             preset: cfg.transport.preset,
             max_mbps_input: cfg
@@ -152,11 +154,40 @@ impl RouteBuilderState {
             template_input: cfg.transform.template.clone(),
             collision: cfg.transform.collision,
             ignore_input: cfg.transform.ignore.join(", "),
+            db_path_input,
             cloud: cfg.cloud.clone(),
             nas: cfg.nas.clone(),
             transport: cfg.transport.clone(),
             ..Self::default()
         }
+    }
+
+    /// Populates empty `source_input` / `dest_inputs` from real persisted `Library` locations.
+    pub fn with_library_locations(mut self, locations: &[mudroom_core::LocationRecord]) -> Self {
+        if self.source_input.trim().is_empty()
+            && let Some(src) = locations
+                .iter()
+                .find(|l| l.role == mudroom_core::LocationUsageRole::SourceOnly)
+        {
+            self.source_input = src.redacted_uri.clone();
+        }
+        if self.dest_inputs.is_empty() {
+            let mut dests: Vec<String> = locations
+                .iter()
+                .filter(|l| {
+                    matches!(
+                        l.role,
+                        mudroom_core::LocationUsageRole::WorkingStore
+                            | mudroom_core::LocationUsageRole::Archive
+                            | mudroom_core::LocationUsageRole::Mirror
+                    )
+                })
+                .map(|l| l.redacted_uri.clone())
+                .collect();
+            dests.dedup();
+            self.dest_inputs = dests;
+        }
+        self
     }
 
     pub fn to_path_transform_config(&self) -> PathTransformConfig {

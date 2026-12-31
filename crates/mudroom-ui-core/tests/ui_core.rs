@@ -52,6 +52,10 @@ fn layout_breakpoint_switches_desktop_and_compact_mobile() {
 fn live_plan_preview_validates_all_11_schemes_and_updates_at_zero_ms() {
     let backend = PreviewBackend::new();
     let mut state = UiState::new(&backend);
+    assert!(state.route.source_input.is_empty());
+    assert!(state.route.dest_inputs.is_empty());
+    state.set_source("file:///tmp/test-card".to_owned());
+    state.add_destination("file:///tmp/test-raw".to_owned());
 
     assert!(state.validation.is_valid());
     assert_eq!(state.preview.planned_count, 3);
@@ -919,6 +923,7 @@ fn remote_http_backend_is_non_blocking_drops_stale_doctor_and_cancels_pre_ack_jo
     state.set_source("file:///slow".to_owned());
     state.refresh_doctor(&backend);
     state.set_source("file:///fast".to_owned());
+    state.add_destination("file:///tmp/test-dest".to_owned());
     state.refresh_doctor(&backend);
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {

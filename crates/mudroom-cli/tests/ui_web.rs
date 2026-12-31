@@ -1210,14 +1210,20 @@ fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
     }
 
     let installed_bin = bin_dir.join(if cfg!(windows) { "mud.exe" } else { "mud" });
-    fs::copy(env!("CARGO_BIN_EXE_mud"), &installed_bin).unwrap();
+    let tmp_copy = bin_dir.join(if cfg!(windows) {
+        "mud.tmp.exe"
+    } else {
+        "mud.tmp"
+    });
+    fs::copy(env!("CARGO_BIN_EXE_mud"), &tmp_copy).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&installed_bin).unwrap().permissions();
+        let mut perms = fs::metadata(&tmp_copy).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&installed_bin, perms).unwrap();
+        fs::set_permissions(&tmp_copy, perms).unwrap();
     }
+    fs::rename(&tmp_copy, &installed_bin).unwrap();
 
     let mut child = {
         let mut attempts = 0;
@@ -1225,15 +1231,16 @@ fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
             match Command::new(&installed_bin)
                 .current_dir(&empty_cwd)
                 .env_remove("MUDROOM_PWA_DIR")
+                .env_remove("MUDROOM_WEB_DIR")
                 .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
             {
                 Ok(c) => break c,
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
                     attempts += 1;
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => panic!("spawn installed_bin failed: {e}"),
             }
@@ -2357,4 +2364,733 @@ fn cli_ui_web_wave_3a_library_io_catalog_edit_people_and_settings_endpoints() {
             .unwrap()
             .contains("max_iops = 123")
     );
+}
+
+#[test]
+fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_coverage() {
+    use mudroom_catalog::LibraryStore;
+    use mudroom_ui_core::encode_rgba8_to_png_with_icc;
+
+    fn read_json_val(mut resp: ureq::http::Response<ureq::Body>) -> serde_json::Value {
+        let code = resp.status().as_u16();
+        let s = resp.body_mut().read_to_string().unwrap();
+        assert_eq!(code, 200, "unexpected status {code}: {s}");
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON ({e}): {s}"))
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+    let lib_path = tmp.path().join("lib.sqlite");
+    let lib_other = tmp.path().join("other.sqlite");
+    let lib_split = tmp.path().join("split.sqlite");
+    let media_dir = tmp.path().join("media");
+    let rebound_dir = tmp.path().join("rebound");
+    let dst_dir = tmp.path().join("dst");
+    let src2_dir = tmp.path().join("src2");
+    let publish_dir = tmp.path().join("publish");
+    let cfg_path = tmp.path().join("cfg.toml");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::create_dir_all(&rebound_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    fs::create_dir_all(&src2_dir).unwrap();
+    fs::create_dir_all(&publish_dir).unwrap();
+
+    let png_a =
+        encode_rgba8_to_png_with_icc(32, 24, &vec![180u8; 32 * 24 * 4], false, None).unwrap();
+    let png_b =
+        encode_rgba8_to_png_with_icc(32, 24, &vec![90u8; 32 * 24 * 4], false, None).unwrap();
+    let png_c =
+        encode_rgba8_to_png_with_icc(32, 24, &vec![40u8; 32 * 24 * 4], false, None).unwrap();
+    fs::write(media_dir.join("a.png"), &png_a).unwrap();
+    fs::write(media_dir.join("b.png"), &png_b).unwrap();
+    fs::write(rebound_dir.join("a.png"), &png_a).unwrap();
+    fs::write(rebound_dir.join("b.png"), &png_b).unwrap();
+    fs::write(src2_dir.join("extra.png"), &png_c).unwrap();
+
+    let _ = LibraryStore::init(&lib_path, mudroom_catalog::LibraryInitOptions::default()).unwrap();
+    let other_store =
+        LibraryStore::init(&lib_other, mudroom_catalog::LibraryInitOptions::default()).unwrap();
+    let mut other_state = other_store.load_state().unwrap();
+    let other_actor = other_store.actor_id().unwrap();
+    let (other_evs, _) = mudroom_catalog::ingest_paths_into_state(
+        &mut other_state,
+        &other_actor,
+        &[src2_dir.join("extra.png")],
+        &mudroom_catalog::IngestOptions::default(),
+    )
+    .unwrap();
+    other_store.append_events(&other_evs).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mud"))
+        .args([
+            "ui",
+            "--web",
+            "--json",
+            "--no-config",
+            "--port",
+            "0",
+            "--pwa-dir",
+        ])
+        .arg(&pwa_dir)
+        .arg("--catalog")
+        .arg(&lib_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let boot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let _guard = ChildGuard(child);
+    let base_url = boot["url"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches('/')
+        .to_owned();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    // 1. /api/library/open + /api/library/import (folder scan) + /api/library/merge + /api/library/split
+    let open_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/open"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "path": lib_path.display().to_string() }).to_string())
+            .unwrap(),
+    );
+    assert_eq!(
+        open_res["library_path"].as_str().unwrap(),
+        lib_path.display().to_string()
+    );
+
+    let import_dry = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": media_dir.display().to_string(),
+                    "dry_run": true,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(import_dry["dry_run"], true);
+    assert_eq!(import_dry["events_emitted"], 0);
+
+    let import_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": media_dir.display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert!(import_res["events_emitted"].as_u64().unwrap() >= 2);
+
+    let merge_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/merge"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "sources": [lib_other.display().to_string()],
+                    "policy": "preserve_vc",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(merge_res["assets_after"], 3);
+
+    let split_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/split"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "target_path": lib_split.display().to_string(),
+                    "mode": "checkout_slice",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(split_res["matched_assets"], 3);
+    assert!(lib_split.is_file());
+
+    let search = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/search"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "catalog_path": lib_path.display().to_string(),
+                    "query": "",
+                    "limit": 20
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let hits = search["hits"].as_array().unwrap();
+    let aid_a = hits[0]["asset_id"].as_str().unwrap().to_owned();
+    let aid_b = hits[1]["asset_id"].as_str().unwrap().to_owned();
+
+    // 2. Locations probe, scan, offline index, rebind (dry_run non-mutating + real), and DELETE
+    let locs = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/library/locations"))
+            .call()
+            .unwrap(),
+    );
+    let loc_id = locs["locations"][0]["id"].as_str().unwrap().to_owned();
+    let probed = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/probe"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "location_id": loc_id }).to_string())
+            .unwrap(),
+    );
+    assert!(probed["location"]["id"].as_str().is_some());
+
+    let idx = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/io/index?location_id={loc_id}"))
+            .call()
+            .unwrap(),
+    );
+    assert!(idx["total"].as_u64().unwrap() >= 2);
+
+    let rebind_dry = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/rebind"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "from_prefix": format!("file://{}", media_dir.display()),
+                    "to_prefix": "file:///nonexistent/dry-run-only",
+                    "dry_run": true,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(rebind_dry["dry_run"], true);
+    assert_eq!(rebind_dry["events_emitted"], 0);
+    // Dry-run must NOT mutate SQLite locations
+    let locs_after_dry = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/library/locations"))
+            .call()
+            .unwrap(),
+    );
+    assert!(
+        locs_after_dry["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| !l["redacted_uri"].as_str().unwrap().contains("dry-run-only"))
+    );
+
+    let rebind_real = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/library/locations/rebind"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "from_prefix": format!("file://{}", media_dir.display()),
+                    "to_prefix": format!("file://{}", rebound_dir.display()),
+                    "dry_run": false,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert!(rebind_real["events_emitted"].as_u64().unwrap() >= 2);
+
+    let del_loc_res = read_json_val(
+        agent
+            .delete(&format!("{base_url}/api/library/locations/{loc_id}"))
+            .header("Content-Type", "application/json")
+            .call()
+            .unwrap(),
+    );
+    assert_eq!(del_loc_res["removed"], true);
+
+    // 3. M -> N plan & transfers (valid + malformed sources rejection)
+    let bad_multi = agent
+        .post(&format!("{base_url}/api/transfers"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "source": format!("file://{}", rebound_dir.display()),
+                "sources": [format!("file://{}", rebound_dir.display()), "bad://invalid"],
+                "destinations": [format!("file://{}", dst_dir.display())],
+                "mode": "copy",
+                "template": "{stem}.{ext_lower}",
+            })
+            .to_string(),
+        );
+    assert_eq!(bad_multi.unwrap().status().as_u16(), 400);
+
+    let plan_req = mudroom_ui_core::PlanBackendRequest {
+        source: mudroom_core::EndpointUri::parse(&format!("file://{}", rebound_dir.display()))
+            .unwrap(),
+        destinations: vec![
+            mudroom_core::EndpointUri::parse(&format!("file://{}", dst_dir.display())).unwrap(),
+        ],
+        mode: mudroom_core::TransferMode::Copy,
+        transform: mudroom_core::PathTransformConfig::default(),
+        transport: mudroom_core::TransportConfig::default(),
+        cloud: mudroom_core::CloudConfig::default(),
+        nas: mudroom_core::NasConfig::default(),
+        bearer_token_env: None,
+        db_path: None,
+        resume: false,
+        probe_headers: false,
+    };
+    let mut plan_val = serde_json::to_value(&plan_req).unwrap();
+    plan_val.as_object_mut().unwrap().insert(
+        "sources".to_owned(),
+        serde_json::json!([
+            format!("file://{}", rebound_dir.display()),
+            format!("file://{}", src2_dir.display())
+        ]),
+    );
+    let ok_multi = agent
+        .post(&format!("{base_url}/api/plan"))
+        .header("Content-Type", "application/json")
+        .send(plan_val.to_string())
+        .unwrap();
+    assert_eq!(ok_multi.status().as_u16(), 202);
+
+    // 4. Cull secret rejection & persistence + Cache prune + Repo remote inline-secret rejection
+    let bad_cull = agent
+        .post(&format!("{base_url}/api/io/cull/decide"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "session_id": "s1",
+                "source_uri": "sftp://user:TOPSECRET@nas/photos",
+                "decisions": [],
+            })
+            .to_string(),
+        );
+    assert_eq!(bad_cull.unwrap().status().as_u16(), 400);
+
+    let bad_remote = agent
+        .post(&format!("{base_url}/api/io/repo/remotes"))
+        .header("Content-Type", "application/json")
+        .send(
+            serde_json::json!({
+                "name": "origin",
+                "kind": "postgres",
+                "uri": "postgres://user:SUPERSECRET@db/mud",
+                "auth_env": "MUDROOM_PG_PW",
+            })
+            .to_string(),
+        );
+    assert_eq!(bad_remote.unwrap().status().as_u16(), 400);
+
+    let cache_prune = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/io/cache/prune"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "target_bytes": 1024 }).to_string())
+            .unwrap(),
+    );
+    assert!(cache_prune["evicted_entries"].is_number());
+    assert!(cache_prune["freed_bytes"].is_number());
+
+    // 5. Tag CRUD + 409 CycleDetected + whitespace action + variants fork collision/delete + publish dry-run
+    for tag in ["Place|Japan|Kyoto", "Place|France"] {
+        let _ = read_json_val(
+            agent
+                .post(&format!("{base_url}/api/catalog/tags"))
+                .header("Content-Type", "application/json")
+                .send(
+                    serde_json::json!({
+                        "action": " add ",
+                        "asset_ids": [&aid_a],
+                        "tag": tag,
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+        );
+    }
+    let cycle_err = agent
+        .post(&format!("{base_url}/api/catalog/tags"))
+        .header("Content-Type", "application/json")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send(
+            serde_json::json!({
+                "action": "reparent",
+                "from_tag": "Place|Japan",
+                "new_parent": "Place|Japan|Kyoto",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(cycle_err.status().as_u16(), 409);
+
+    let rename_res = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/tags"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "action": "rename",
+                    "from_tag": "Place|France",
+                    "to_tag": "Italy",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert!(rename_res["events_emitted"].as_u64().unwrap() >= 1);
+
+    // Rate/flag/label + explicit null clears (Option<Option<T>>)
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/rate-flag-label"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_ids": [&aid_a],
+                    "rating": 4,
+                    "flag": "pick",
+                    "color_label": "red",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let clear_label = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/rate-flag-label"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_ids": [&aid_a],
+                    "color_label": null,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(clear_label["events_emitted"], 1);
+
+    // Metadata explicit null clear
+    let clear_meta = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/metadata"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_ids": [&aid_a],
+                    "title": null,
+                    "description": null,
+                    "rights": null,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(clear_meta["events_emitted"], 3);
+
+    // Variant fork auto-ID collision & DELETE
+    let f1 = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/variants/fork"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "asset_id": &aid_a }).to_string())
+            .unwrap(),
+    );
+    let f2 = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/variants/fork"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "asset_id": &aid_a }).to_string())
+            .unwrap(),
+    );
+    let v1 = f1["variant_id"].as_str().unwrap().to_owned();
+    let v2 = f2["variant_id"].as_str().unwrap().to_owned();
+    assert_ne!(v1, v2);
+    let _ = read_json_val(
+        agent
+            .delete(&format!("{base_url}/api/catalog/variants/{aid_a}/{v1}"))
+            .header("Content-Type", "application/json")
+            .call()
+            .unwrap(),
+    );
+    let f3 = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/variants/fork"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "asset_id": &aid_a }).to_string())
+            .unwrap(),
+    );
+    assert_ne!(f3["variant_id"].as_str().unwrap(), v2);
+
+    // Publish dry-run
+    let pub_dry = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/catalog/publish"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "destination_uri": format!("file://{}", publish_dir.display()),
+                    "asset_ids": [&aid_a],
+                    "dry_run": true,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(pub_dry["dry_run"], true);
+
+    // 6. Edit auto-level, match-look, crop + null clear, batches list
+    let auto_lvl = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/edit/auto-level"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "asset_ids": [&aid_a] }).to_string())
+            .unwrap(),
+    );
+    assert_eq!(auto_lvl["dry_run"], false);
+
+    let match_look = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/edit/match-look"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "hero_asset_id": &aid_a,
+                    "asset_ids": [&aid_b],
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(match_look["dry_run"], false);
+
+    let crop_set = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/edit/crop"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": &aid_a,
+                    "crop": { "left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.9 },
+                    "rotation_deg": 2.5,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(crop_set["dry_run"], false);
+    let crop_clear = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/edit/crop"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": &aid_a,
+                    "crop": null,
+                    "rotation_deg": null,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(crop_clear["dry_run"], false);
+    assert!(crop_clear["report"]["updated"].as_u64().unwrap() >= 1);
+
+    let batches = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/edit/batches"))
+            .call()
+            .unwrap(),
+    );
+    assert!(batches["batches"].as_array().unwrap().len() >= 3);
+
+    // 7. People confirm, reject, merge, split, clusters/name, clusters/dismiss, sync_xmp
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/regions"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": &aid_a,
+                    "region_id": "reg-1",
+                    "rect": { "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2 },
+                    "cluster_id": "cl-1",
+                    "sync_xmp": true,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert!(rebound_dir.join("a.png.xmp").is_file());
+
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/clusters/name"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "cluster_id": "cl-1",
+                    "person_id": "alice",
+                    "display_name": "Alice",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/regions"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": &aid_b,
+                    "region_id": "reg-2",
+                    "rect": { "x": 0.3, "y": 0.3, "w": 0.2, "h": 0.2 },
+                    "cluster_id": "cl-2",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/confirm"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": &aid_b,
+                    "region_id": "reg-2",
+                    "person_id": "bob",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/merge"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_person_id": "bob",
+                    "target_person_id": "alice",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/split"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_person_id": "alice",
+                    "target_person_id": "carol",
+                    "target_display_name": "Carol",
+                    "regions": [{ "asset_id": &aid_b, "region_id": "reg-2" }],
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/reject"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "asset_id": &aid_b,
+                    "region_id": "reg-2",
+                    "reason": "not-a-face",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    let _ = read_json_val(
+        agent
+            .post(&format!("{base_url}/api/people/clusters/dismiss"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({ "cluster_id": "cl-2" }).to_string())
+            .unwrap(),
+    );
+
+    // 8. Settings secret rejection (inline repo_remotes password, raw s3 key, invalid env) + /api/config sync
+    let settings_get = read_json_val(
+        agent
+            .get(&format!("{base_url}/api/settings"))
+            .call()
+            .unwrap(),
+    );
+    let mut bad_cfg = settings_get["config"].clone();
+    bad_cfg["library"]["repo_remotes"] = serde_json::json!([{
+        "name": "origin",
+        "catalog_id": "c1",
+        "kind": "postgres",
+        "redacted_uri": "postgres://u:INLINE_SECRET@db/mud",
+        "auth_env": "MUDROOM_PG_PW",
+        "role": "mirror",
+        "auto_sync": false,
+        "priority": 100
+    }]);
+    let bad_put = agent
+        .put(&format!("{base_url}/api/settings"))
+        .header("Content-Type", "application/json")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send(
+            serde_json::json!({
+                "config": bad_cfg,
+                "config_path": cfg_path.display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(bad_put.status().as_u16(), 400);
+    assert!(!cfg_path.exists());
+
+    // Valid settings save updates /api/config too
+    let mut good_cfg = settings_get["config"].clone();
+    good_cfg["io"]["max_iops"] = serde_json::json!(456);
+    let good_put = read_json_val(
+        agent
+            .put(&format!("{base_url}/api/settings/config"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "config": good_cfg,
+                    "config_path": cfg_path.display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(good_put["saved"], true);
+    let updated_route = read_json_val(agent.get(&format!("{base_url}/api/config")).call().unwrap());
+    assert_eq!(updated_route["max_iops_input"], "456");
 }

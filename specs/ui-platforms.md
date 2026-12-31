@@ -40,7 +40,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
   - `layout.rs`: Defines `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`, `LayoutMode`, `LayoutClass`, `SafeAreaInsets`, `KeyboardInset`, `PlatformCapabilities`, `WebView` (`Onboarding`, `Io`, `Catalog`, `Edit`, `People`, `Settings`), and `UiMode::{Io, Catalog}` (preserving transitional compatibility).
 - **`crates/mudroom-cli/src/ui.rs` + `crates/mudroom-cli/src/ui_api.rs`:**
   - `resolve_pwa_dir` serves the built Web/PWA dist directory (and Wave 3B switches packaging to `web/`).
-  - Exposes the complete mock-free REST + SSE `/api/*` surface (`library/*`, `io/*`, `plan`, `transfers`, `catalog/*`, `edit/*`, `people/*`, `settings/config`, `media/*`, `events`, `doctor`, `auth/*`) with `Redactor` scrubbing, `Host`/`Origin` CSRF parity, and `HttpOnly; SameSite=Strict` auth cookies.
+  - Exposes the complete mock-free REST + SSE `/api/*` surface (`library/*`, `io/*`, `plan`, `transfers`, `catalog/*`, `edit/*`, `people/*`, `settings` / `settings/config`, `media/*`, `events`, `doctor`, `auth/*`) with `Redactor` scrubbing, `Host`/`Origin` CSRF parity, and `HttpOnly; SameSite=Strict` auth cookies.
 - **`web/` (Unified Web/PWA/Tauri UI):**
   - Zero-`node_modules` ES2022 modules with strict `// @ts-check` + `web/tsconfig.json`, `web/src/bridge.js` (`TransportBridge`), darkroom theme tokens (`var(--bg)`, Display-P3 `color(display-p3 ...)`), `manifest.webmanifest`, and cache-busted `sw.js`.
 
@@ -80,14 +80,14 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 
 ### 2.2 Complete REST + SSE Contract & Capability Parity
 
-| Workspace View | CLI Counterpart | HTTP/SSE Endpoints (`crates/mudroom-cli/src/ui.rs`) |
+| Workspace View | CLI Counterpart | HTTP/SSE Endpoints (`crates/mudroom-cli/src/ui.rs` + `ui_api.rs`) |
 |---|---|---|
-| **Onboarding & Library** | `mud library {init, status, open, mirror, migrate, merge, split}` | `GET /api/library/status`, `POST /api/library/{init,open,mirror,migrate,merge,split,import}` |
-| **`I/O`** (`Locations`, `Watchers`, `Ingest`, `Cull`, `Repos & Sync`) | `mud io {locations, watcher, plan, copy, move, cache}`, `mud library mirror` | `GET/POST/DELETE /api/io/locations*`, `GET /api/io/index`, `GET/POST/DELETE /api/io/watchers*`, `GET/POST /api/io/repos/sync`, `GET/POST /api/io/cache`, `POST /api/io/cull/commit`, `POST /api/{plan,transfers}` (`M -> N`) |
-| **`Catalog`** | `mud catalog {search, tag, publish, convert, sync}` | `POST /api/catalog/{open,search,facets,convert,sync}`, `POST /api/catalog/assets/mutate`, `GET /api/catalog/tags`, `POST /api/catalog/tags/{rename,reparent,merge,delete}`, `GET/POST/DELETE /api/catalog/collections`, `GET/POST /api/catalog/links*`, `POST /api/catalog/publish` |
+| **Onboarding & Library** | `mud library {init, status, open, mirror, migrate, merge, split}` | `GET /api/capabilities`, `GET /api/library/status`, `POST /api/library/{init,open,migrate,merge,split,import}` |
+| **`I/O`** (`Locations`, `Watchers`, `Ingest`, `Cull`, `Repos & Sync`) | `mud io {locations, watcher, plan, copy, move, cache}`, `mud library mirror` | `GET /api/library/locations`, `POST /api/library/locations/{register,probe,rebind,scan}`, `DELETE /api/library/locations/:id`, `GET /api/io/index`, `GET/POST /api/io/watchers`, `POST /api/io/watchers/:id/{enable,disable,run-once}`, `DELETE /api/io/watchers/:id`, `GET /api/io/cull/sessions`, `POST /api/io/cull/{decide,commit}`, `GET /api/io/cache/status`, `POST /api/io/cache/prune`, `GET /api/io/repo/status`, `POST /api/io/repo/{sync,remotes}`, `DELETE /api/io/repo/remotes/:name`, `POST /api/{plan,transfers}` (`M -> N`) |
+| **`Catalog`** | `mud catalog {search, tag, publish, convert, sync}` | `POST /api/catalog/{open,search,facets,convert,sync}`, `POST /api/catalog/{rate-flag-label,metadata}`, `GET /api/catalog/tag-tree`, `POST /api/catalog/tags`, `GET/POST /api/catalog/collections`, `GET /api/library/link-suggestions`, `POST /api/library/link-suggestions/:id/{confirm,reject}`, `POST /api/catalog/publish`, `POST /api/catalog/variants/fork`, `DELETE /api/catalog/variants/:asset_id/:variant_id` |
 | **`Edit`** | `mud edit {apply, match-look, auto-level, crop, undo-batch}` | `GET /api/edit/batches`, `POST /api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}` (`preview` renders live `EditDelta` JPEG/WebP/PNG + Display-P3 ICC) |
-| **`People`** | `mud catalog` people/region flows | `GET /api/people/clusters`, `POST /api/people/{rename,merge,split,dismiss,region}` |
-| **`Settings` & `Doctor`** | `mud doctor`, `.mudroom.toml` | `GET/POST /api/settings/config` (secret-free TOML + `*_env` bindings), `GET/POST /api/doctor`, `GET /api/auth/status`, `POST /api/auth` |
+| **`People`** | `mud catalog people` | `GET /api/people`, `POST /api/people/{regions,confirm,reject,merge,split}`, `POST /api/people/clusters/{name,dismiss}` |
+| **`Settings` & `Doctor`** | `mud doctor`, `.mudroom.toml` | `GET /api/settings` (alias `/api/settings/config`), `PUT /api/settings` (aliases `POST`/`PUT /api/settings/config`, secret-free TOML + `*_env` bindings), `GET /api/config`, `GET/POST /api/doctor`, `GET /api/auth/status`, `POST /api/auth` |
 | **Media & Events** | `mud ui --web` | `GET /api/media/{detail,thumb,preview,full}/:id` (ETag/304 + Display-P3 + `frame_epoch`), `GET /api/events` (SSE `backend_event`) |
 
 ### 2.3 Typed Responsive & Lifecycle Primitives (`mudroom-ui-core/src/layout.rs`)
@@ -113,7 +113,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 
 ### 3.2 Security & Zero-Secret Rules
 
-- **Zero secrets in `/api/settings/config` & `/api/*`:** Never accept, persist, or echo raw bearer tokens, S3 keys, Postgres passwords, or SFTP/SMB passwords — only `*_env` binding names (`validate_env_name`). Every response and SSE payload passes through `Redactor::scrub` + `scrub_uri_query_secrets`.
+- **Zero secrets in `/api/settings` (`/api/settings/config`) & `/api/*`:** Never accept, persist, or echo raw bearer tokens, S3 keys, Postgres passwords, or SFTP/SMB passwords — only `*_env` binding names (`validate_env_name`). Every response and SSE payload passes through `Redactor::scrub` + `scrub_uri_query_secrets`.
 - **Same-origin & traversal jails:** Static asset serving canonicalizes paths inside `web_root` (`403` on traversal/symlink escapes); all `POST`/`PUT`/`PATCH`/`DELETE` `/api/*` requests enforce `Host`/`Origin`/`Sec-Fetch-Site` parity and `Content-Type: application/json`.
 - **Packaging & SW cache-busting:** Release archives and `install.sh` / `mud upgrade` ship `share/mudroom/web/` atomically alongside `bin/mud`; `web/sw.js` busts caches per build digest, bypasses `/api/*`, and sets `Cache-Control: no-cache` + `Service-Worker-Allowed: /`.
 
