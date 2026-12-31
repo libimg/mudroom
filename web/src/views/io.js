@@ -1,5 +1,5 @@
 // @ts-check
-import { beginWorking, el, formatBytes, toast } from '../dom.js';
+import { beginWorking, el, formatBytes, plural, toast } from '../dom.js';
 import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @param {any} r @returns {string} */
@@ -298,14 +298,14 @@ function renderLocationsSubtab(ctx) {
                   toast('No locations registered to probe', 'info');
                   return;
                 }
-                const w = beginWorking(`Probing ${locsToProbe.length} location(s)...`, /** @type {HTMLElement} */ (ev.currentTarget));
+                const work = beginWorking(`Probing ${plural(locsToProbe.length, 'location')}...`, /** @type {HTMLElement} */ (ev.currentTarget));
                 try {
                   await Promise.all(locsToProbe.map((/** @type {any} */ l) => bridge.probeLocations({ id: l.id })));
                   await refreshIo();
                   rerender();
-                  w.done(`Probed ${locsToProbe.length} location${locsToProbe.length === 1 ? '' : 's'}`, 'ok');
+                  work.done(`Probed ${plural(locsToProbe.length, 'location')}`, 'ok');
                 } catch (err) {
-                  w.fail(err);
+                  work.fail(err);
                 }
               },
             },
@@ -460,24 +460,25 @@ function renderWatchersSubtab(ctx) {
               type: 'button',
               class: 'btn btn-sm btn-primary',
               'data-testid': `watcher-run-${w.id}`,
-              onClick: async () => {
-              try {
-                const res = await bridge.runWatcher(w.id);
-                await refreshIo();
-                await refreshCatalog();
-                const queued = (res.queued_for_filter || res.queued_candidates || []).map((/** @type {any} */ c) => c.asset_id || c.key || c).filter(Boolean);
-                if (queued.length) {
-                  store.queuedCullIds = queued;
-                } else {
-                  store.queuedCullIds = (store.assets || []).map((/** @type {any} */ a) => a.asset_id);
+              onClick: async (/** @type {MouseEvent} */ ev) => {
+                const work = beginWorking(`Running watcher "${w.name}"...`, /** @type {HTMLElement} */ (ev.currentTarget));
+                try {
+                  const res = await bridge.runWatcher(w.id);
+                  await refreshIo();
+                  await refreshCatalog();
+                  const queued = (res.queued_for_filter || res.queued_candidates || []).map((/** @type {any} */ c) => c.asset_id || c.key || c).filter(Boolean);
+                  if (queued.length) {
+                    store.queuedCullIds = queued;
+                  } else {
+                    store.queuedCullIds = (store.assets || []).map((/** @type {any} */ a) => a.asset_id);
+                  }
+                  store.ioSubtab = 'cull';
+                  rerender();
+                  work.done(`Watcher "${w.name}" executed`, 'ok');
+                } catch (err) {
+                  work.fail(err);
                 }
-                store.ioSubtab = 'cull';
-                rerender();
-                toast(`Watcher "${w.name}" executed`, 'ok');
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
-            },
+              },
           },
           'Run Now'
         ),
@@ -838,6 +839,18 @@ function renderReposSubtab(ctx) {
   const { store, bridge, refreshIo, rerender } = ctx;
   const cache = store.cacheInfo?.cache || store.cacheInfo?.status;
 
+  const runRepoOp = async (/** @type {string} */ label, /** @type {string | undefined} */ remote, /** @type {'sync' | 'push' | 'pull'} */ direction, /** @type {HTMLElement | null} */ btn) => {
+    const work = beginWorking(`${label}...`, btn);
+    try {
+      await bridge.syncRepos(remote ? { remote, direction } : { direction });
+      await refreshIo();
+      rerender();
+      work.done(remote ? `${label} (${remote})` : 'Synced all remotes', 'ok');
+    } catch (err) {
+      work.fail(err);
+    }
+  };
+
   const repoRows = (store.repos || []).map((/** @type {any} */ r) =>
     el(
       'tr',
@@ -852,9 +865,9 @@ function renderReposSubtab(ctx) {
         el(
           'div',
           { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'sync' }); await refreshIo(); rerender(); toast(`Synced ${r.remote_name}`, 'ok'); } }, 'Sync'),
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'push' }); await refreshIo(); rerender(); toast(`Pushed ${r.remote_name}`, 'ok'); } }, 'Push'),
-          el('button', { type: 'button', class: 'btn btn-sm', onClick: async () => { await bridge.syncRepos({ remote: r.remote_name, direction: 'pull' }); await refreshIo(); rerender(); toast(`Pulled ${r.remote_name}`, 'ok'); } }, 'Pull')
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing remote', r.remote_name, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync'),
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pushing remote', r.remote_name, 'push', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Push'),
+          el('button', { type: 'button', class: 'btn btn-sm', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pulling remote', r.remote_name, 'pull', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Pull')
         )
       )
     )
@@ -870,7 +883,7 @@ function renderReposSubtab(ctx) {
         'div',
         { class: 'row-between' },
         el('strong', null, 'Git-Model Library Remotes & Sync'),
-        el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: async () => { await bridge.syncRepos({ direction: 'sync' }); await refreshIo(); toast('Synced all remotes', 'ok'); } }, 'Sync All')
+        el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing all remotes', undefined, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync All')
       ),
       el(
         'div',
@@ -879,7 +892,7 @@ function renderReposSubtab(ctx) {
           'table',
           { class: 'data-table' },
           el('thead', null, el('tr', null, el('th', null, 'Remote'), el('th', null, 'Role'), el('th', null, 'Ahead/Behind'), el('th', null, 'Health'), el('th', null, 'Actions'))),
-          el('tbody', null, ...(repoRows.length ? repoRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No remotes registered. Add one in Onboarding or Settings -> Library.'))]))
+          el('tbody', null, ...(repoRows.length ? repoRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No remotes registered. Add one in Library.'))]))
         )
       )
     ),
@@ -893,7 +906,22 @@ function renderReposSubtab(ctx) {
         el(
           'div',
           { class: 'row' },
-          el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'cache-prune-btn', onClick: async () => { await bridge.mutateCache({ action: 'prune' }); await refreshIo(); rerender(); toast('Cache pruned', 'ok'); } }, 'Prune Cache')
+          el('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            'data-testid': 'cache-prune-btn',
+            onClick: async (/** @type {MouseEvent} */ ev) => {
+              const work = beginWorking('Pruning read-through cache...', /** @type {HTMLElement} */ (ev.currentTarget));
+              try {
+                await bridge.mutateCache({ action: 'prune' });
+                await refreshIo();
+                rerender();
+                work.done('Cache pruned', 'ok');
+              } catch (err) {
+                work.fail(err);
+              }
+            },
+          }, 'Prune Cache')
         )
       ),
       cache

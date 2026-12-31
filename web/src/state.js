@@ -143,7 +143,7 @@ export class AppStore {
   }
 
   /**
-   * Apply a 0ms optimistic patch to matching assets in memory and return a rollback snapshot.
+   * Apply a 0ms optimistic patch to matching assets in memory and return a per-field rollback snapshot.
    * @param {string[]} assetIds
    * @param {{
    *   rating?: number,
@@ -152,40 +152,55 @@ export class AppStore {
    *   add_tags?: string[],
    *   remove_tags?: string[],
    * }} patch
-   * @returns {Array<{ asset_id: string, rating: any, flag: any, color_label: any, tags: string[] }>}
+   * @returns {Array<{ asset_id: string, rating?: any, flag?: any, color_label?: any, tags?: string[] }>}
    */
   applyOptimisticAssetPatch(assetIds, patch) {
     const idSet = new Set(assetIds);
-    /** @type {Array<{ asset_id: string, rating: any, flag: any, color_label: any, tags: string[] }>} */
+    const hasRating = 'rating' in patch && patch.rating !== undefined;
+    const hasFlag = 'flag' in patch && patch.flag !== undefined;
+    const hasColor = 'color_label' in patch && patch.color_label !== undefined;
+    const hasTags = (Array.isArray(patch.add_tags) && patch.add_tags.length > 0) ||
+      (Array.isArray(patch.remove_tags) && patch.remove_tags.length > 0);
+    /** @type {Array<{ asset_id: string, rating?: any, flag?: any, color_label?: any, tags?: string[] }>} */
     const snapshot = [];
     for (const a of this.assets || []) {
       if (!idSet.has(a.asset_id)) continue;
-      snapshot.push({
-        asset_id: a.asset_id,
-        rating: a.rating,
-        flag: a.flag,
-        color_label: a.color_label,
-        tags: Array.isArray(a.tags) ? [...a.tags] : [],
-      });
-      if (patch.rating !== undefined) a.rating = patch.rating;
-      if (patch.flag !== undefined) a.flag = patch.flag;
-      if (patch.color_label !== undefined) a.color_label = patch.color_label;
-      if (Array.isArray(patch.add_tags) && patch.add_tags.length) {
-        const next = new Set(Array.isArray(a.tags) ? a.tags : []);
-        for (const t of patch.add_tags) next.add(t);
-        a.tags = Array.from(next);
+      /** @type {{ asset_id: string, rating?: any, flag?: any, color_label?: any, tags?: string[] }} */
+      const entry = { asset_id: a.asset_id };
+      if (hasRating) {
+        entry.rating = a.rating;
+        a.rating = patch.rating;
       }
-      if (Array.isArray(patch.remove_tags) && patch.remove_tags.length) {
-        const rem = new Set(patch.remove_tags);
-        a.tags = (Array.isArray(a.tags) ? a.tags : []).filter((/** @type {string} */ t) => !rem.has(t));
+      if (hasFlag) {
+        entry.flag = a.flag;
+        a.flag = patch.flag;
       }
+      if (hasColor) {
+        entry.color_label = a.color_label;
+        a.color_label = patch.color_label;
+      }
+      if (hasTags) {
+        entry.tags = Array.isArray(a.tags) ? [...a.tags] : [];
+        let nextTags = Array.isArray(a.tags) ? [...a.tags] : [];
+        if (Array.isArray(patch.add_tags) && patch.add_tags.length) {
+          const next = new Set(nextTags);
+          for (const t of patch.add_tags) next.add(t);
+          nextTags = Array.from(next);
+        }
+        if (Array.isArray(patch.remove_tags) && patch.remove_tags.length) {
+          const rem = new Set(patch.remove_tags);
+          nextTags = nextTags.filter((/** @type {string} */ t) => !rem.has(t));
+        }
+        a.tags = nextTags;
+      }
+      snapshot.push(entry);
     }
     return snapshot;
   }
 
   /**
-   * Restore asset fields from an optimistic rollback snapshot.
-   * @param {Array<{ asset_id: string, rating: any, flag: any, color_label: any, tags: string[] }>} snapshot
+   * Restore only the patched asset fields from an optimistic rollback snapshot.
+   * @param {Array<{ asset_id: string, rating?: any, flag?: any, color_label?: any, tags?: string[] }>} snapshot
    */
   restoreAssetsSnapshot(snapshot) {
     if (!snapshot || !snapshot.length) return;
@@ -193,10 +208,10 @@ export class AppStore {
     for (const a of this.assets || []) {
       const prev = byId.get(a.asset_id);
       if (!prev) continue;
-      a.rating = prev.rating;
-      a.flag = prev.flag;
-      a.color_label = prev.color_label;
-      a.tags = prev.tags;
+      if ('rating' in prev) a.rating = prev.rating;
+      if ('flag' in prev) a.flag = prev.flag;
+      if ('color_label' in prev) a.color_label = prev.color_label;
+      if ('tags' in prev) a.tags = prev.tags;
     }
   }
 

@@ -9,6 +9,10 @@ let activePreviewAssetId = null;
 let activePreviewUrl = null;
 /** @type {number[] | null} */
 let activeServerHistogram = null;
+/** @type {{ ev_delta: number, contrast: number, saturation: number }} */
+let bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
+/** @type {{ ev_delta: number, contrast: number, saturation: number }} */
+let serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
 /** @type {string | null} */
 let heldSpeedKey = null;
 /** @type {string | null} */
@@ -40,6 +44,12 @@ export function renderEditView(ctx) {
     activeServerHistogram = null;
     const savedDelta = store.assetDetails[active.asset_id]?.variant_deltas?.[store.editVariant || 'master'];
     store.editDelta = { ...INITIAL_EDIT_DELTA, ...(savedDelta || {}) };
+    bakedCanvasDelta = {
+      ev_delta: Number(store.editDelta.ev_delta || 0),
+      contrast: Number(store.editDelta.contrast || 0),
+      saturation: Number(store.editDelta.saturation || 0),
+    };
+    serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
   }
 
   const histCanvas = /** @type {HTMLCanvasElement} */ (
@@ -48,6 +58,11 @@ export function renderEditView(ctx) {
 
   const fetchPreview = async (/** @type {boolean} */ showWorking = true) => {
     if (!active) return;
+    const reqDelta = {
+      ev_delta: Number(store.editDelta.ev_delta || 0),
+      contrast: Number(store.editDelta.contrast || 0),
+      saturation: Number(store.editDelta.saturation || 0),
+    };
     const w = showWorking ? beginWorking('Rendering Display-P3 preview...') : null;
     try {
       const res = await bridge.editPreviewJson({
@@ -58,6 +73,8 @@ export function renderEditView(ctx) {
       });
       if (res.data_b64 && res.content_type) {
         activePreviewUrl = `data:${res.content_type};base64,${res.data_b64}`;
+        serverPreviewDelta = reqDelta;
+        bakedCanvasDelta = reqDelta;
       }
       if (Array.isArray(res.histogram)) {
         activeServerHistogram = res.histogram;
@@ -72,9 +89,23 @@ export function renderEditView(ctx) {
   const previewClientFilter = () => {
     const canvas = /** @type {HTMLCanvasElement | null} */ (document.querySelector('[data-testid="loupe-canvas"]'));
     if (!canvas) return;
-    const bright = Math.max(0.2, Math.min(2.5, Math.pow(2, Number(store.editDelta.ev_delta || 0))));
-    const cont = Math.max(0.2, Math.min(2.5, 1 + Number(store.editDelta.contrast || 0) / 100));
-    const sat = Math.max(0, Math.min(2.5, 1 + Number(store.editDelta.saturation || 0) / 100));
+    if (store.editOverlays.beforeAfter) {
+      canvas.style.filter = '';
+      return;
+    }
+    const base = bakedCanvasDelta;
+    const relEv = Number(store.editDelta.ev_delta || 0) - base.ev_delta;
+    const bright = Math.max(0.2, Math.min(2.5, Math.pow(2, relEv)));
+    const bakedCont = Math.max(0.2, 1 + base.contrast / 100);
+    const curCont = Math.max(0.2, 1 + Number(store.editDelta.contrast || 0) / 100);
+    const cont = Math.max(0.2, Math.min(2.5, curCont / bakedCont));
+    const bakedSat = Math.max(0.05, 1 + base.saturation / 100);
+    const curSat = Math.max(0, 1 + Number(store.editDelta.saturation || 0) / 100);
+    const sat = Math.max(0, Math.min(2.5, curSat / bakedSat));
+    if (Math.abs(bright - 1) < 0.005 && Math.abs(cont - 1) < 0.005 && Math.abs(sat - 1) < 0.005) {
+      canvas.style.filter = '';
+      return;
+    }
     canvas.style.filter = `brightness(${bright.toFixed(2)}) contrast(${cont.toFixed(2)}) saturate(${sat.toFixed(2)})`;
   };
 
@@ -100,6 +131,7 @@ export function renderEditView(ctx) {
         },
         onDblClick: () => {
           store.editDelta[key] = defVal;
+          range.value = String(defVal);
           numSpan.textContent = String(defVal);
           previewClientFilter();
           fetchPreview(false);
@@ -341,6 +373,17 @@ export function renderEditView(ctx) {
           rerender();
         },
         onImagePainted: (_canvas, img) => {
+          if (store.editOverlays.beforeAfter) {
+            bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
+          } else if (activePreviewUrl) {
+            bakedCanvasDelta = { ...serverPreviewDelta };
+          } else {
+            bakedCanvasDelta = {
+              ev_delta: Number(store.editDelta.ev_delta || 0),
+              contrast: Number(store.editDelta.contrast || 0),
+              saturation: Number(store.editDelta.saturation || 0),
+            };
+          }
           drawRgbHistogram(histCanvas, img, activeServerHistogram);
         },
       })
@@ -394,6 +437,8 @@ export function renderEditView(ctx) {
         onClick: () => {
           store.editDelta = { ...INITIAL_EDIT_DELTA };
           activePreviewUrl = null;
+          serverPreviewDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
+          bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0 };
           rerender();
         },
       }, 'Reset')

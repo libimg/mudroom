@@ -1,5 +1,5 @@
 // @ts-check
-import { beginWorking, el, toast } from '../dom.js';
+import { beginWorking, el } from '../dom.js';
 
 /** @type {string} */
 let lastImportSummary = '';

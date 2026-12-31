@@ -90,11 +90,11 @@ function bumpActivityRail(delta) {
  * @param {'info' | 'ok' | 'warn' | 'err' | 'working'} [kind]
  * @param {number} [durationMs]
  */
-export function toast(msg, kind = 'info', durationMs = 2200) {
+export function toast(msg, kind = 'info', durationMs = 2200, allowDuplicate = false) {
   const root = document.getElementById('toast-root');
   if (!root) return null;
   const last = /** @type {HTMLElement | null} */ (root.lastElementChild);
-  if (last && last.dataset.msg === msg && last.classList.contains(kind)) {
+  if (!allowDuplicate && last && last.dataset.msg === msg && last.classList.contains(kind)) {
     return last;
   }
   while (root.children.length >= 2 && root.firstElementChild) {
@@ -121,7 +121,7 @@ export function beginWorking(workingMsg, triggerEl = null) {
     triggerEl.dataset.working = 'true';
     triggerEl.setAttribute('aria-busy', 'true');
   }
-  const item = toast(workingMsg, 'working', 0);
+  const item = toast(workingMsg, 'working', 0, true);
   let finished = false;
   const settle = () => {
     if (finished) return;
