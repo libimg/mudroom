@@ -170,12 +170,12 @@ export function renderContactSheetGrid(opts) {
 }
 
 /**
- * Draw an RGB + Luma histogram onto a <canvas> element from an HTMLImageElement or pixel source.
+ * Draw an RGB + Luma histogram onto a <canvas> element from an HTMLImageElement, canvas, or server payload.
  * @param {HTMLCanvasElement} canvas
  * @param {HTMLImageElement | HTMLCanvasElement | null} source
- * @param {number[] | null} [serverBins]
+ * @param {{ r?: number[], g?: number[], b?: number[], luma?: number[] } | number[] | null} [serverHist]
  */
-export function drawRgbHistogram(canvas, source, serverBins = null) {
+export function drawRgbHistogram(canvas, source, serverHist = null) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const w = canvas.width || 280;
@@ -187,8 +187,15 @@ export function drawRgbHistogram(canvas, source, serverBins = null) {
   const bBins = new Uint32Array(64);
   const lBins = new Uint32Array(64);
 
-  if (serverBins && serverBins.length >= 64) {
-    for (let i = 0; i < 64; i++) lBins[i] = serverBins[i] || 0;
+  if (serverHist && !Array.isArray(serverHist) && Array.isArray(serverHist.r) && serverHist.r.length >= 64) {
+    for (let i = 0; i < 64; i++) {
+      rBins[i] = serverHist.r[i] || 0;
+      gBins[i] = serverHist.g?.[i] || 0;
+      bBins[i] = serverHist.b?.[i] || 0;
+      lBins[i] = serverHist.luma?.[i] || 0;
+    }
+  } else if (Array.isArray(serverHist) && serverHist.length >= 64) {
+    for (let i = 0; i < 64; i++) lBins[i] = serverHist[i] || 0;
   } else if (source) {
     try {
       const tmp = document.createElement('canvas');

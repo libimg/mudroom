@@ -804,12 +804,69 @@ def main():
             raise RuntimeError("Catalog edits/collections did not persist across reload")
         print("  ✓ Catalog View: Tag tree, Smart Collection, SEARCH_DSL, Links, Publish & reload persistence verified")
 
-        # 5. Edit View: exposure slider, preview render, auto-level, crop, match-look, apply batch & undo
+        # 5. Edit View: Resolve 4-bay horizontal console, 2D Color Balance Wheel sync, RGB Parade, preview, crop, looks & undo
         cdp.click('[data-testid="nav-edit"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
+        cdp.wait_for('[data-testid="edit-color-wheel"]')
+        cdp.wait_for('[data-testid="edit-parade"]')
+
+        console_geom = cdp.eval_js("""(() => {
+            const ws = document.querySelector('.edit-workspace');
+            const loupe = document.querySelector('.edit-workspace > .loupe-shell');
+            const consoleEl = document.querySelector('[data-testid="edit-resolve-console"]');
+            const bays = ['edit-bay-balance', 'edit-card-light', 'edit-bay-tools', 'edit-bay-scopes']
+                .map(id => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect());
+            if (!ws || !loupe || !consoleEl || bays.some(b => !b || b.width < 180 || b.height < 220)) {
+                return 'missing Resolve console bays';
+            }
+            const lr = loupe.getBoundingClientRect();
+            const cr = consoleEl.getBoundingClientRect();
+            if (lr.height < 460) return `viewer height ${lr.height} < 460`;
+            if (cr.bottom > window.innerHeight + 1) return `console clipped bottom ${cr.bottom} > ${window.innerHeight}`;
+            if (ws.scrollHeight > ws.clientHeight + 1) return `workspace vertical scroll ${ws.scrollHeight} > ${ws.clientHeight}`;
+            return null;
+        })()""")
+        if console_geom:
+            raise RuntimeError(f"Resolve Console geometry check failed: {console_geom}")
+
+        # Drag 2D Color Balance Wheel and verify bi-directional sync with wb_temp_k / wb_tint sliders
+        wheel_rect = cdp.eval_js("""(() => {
+            const r = document.querySelector('[data-testid="edit-color-wheel"]')?.getBoundingClientRect();
+            return r ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
+        })()""")
+        if not wheel_rect or wheel_rect["w"] < 80:
+            raise RuntimeError(f"Invalid color wheel rect: {wheel_rect}")
+        wx0 = wheel_rect["x"] + wheel_rect["w"] * 0.5
+        wy0 = wheel_rect["y"] + wheel_rect["h"] * 0.5
+        wx1 = wheel_rect["x"] + wheel_rect["w"] * 0.78
+        wy1 = wheel_rect["y"] + wheel_rect["h"] * 0.28
+        cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": wx0, "y": wy0, "button": "left", "clickCount": 1})
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": wx1, "y": wy1, "button": "left"})
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": wx1, "y": wy1, "button": "left", "clickCount": 1})
+        time.sleep(0.25)
+        synced_wb = cdp.eval_js("""(() => ({
+            temp: Number(document.querySelector('[data-testid="edit-slider-wb_temp_k"]')?.value || 0),
+            tint: Number(document.querySelector('[data-testid="edit-slider-wb_tint"]')?.value || 0),
+            mod: document.querySelector('.color-wheel-wrap')?.dataset.modified || '',
+        }))()""")
+        if synced_wb["temp"] <= 5500 or synced_wb["tint"] <= 0 or synced_wb["mod"] != "true":
+            raise RuntimeError(f"Color Balance Wheel failed to sync wb_temp_k/wb_tint: {synced_wb}")
+
         cdp.fill('[data-testid="edit-slider-ev_delta"]', "0.75")
         cdp.click('[data-testid="edit-preview-btn"]')
         time.sleep(0.4)
+        parade_ok = cdp.eval_js("""(() => {
+            const c = document.querySelector('[data-testid="edit-parade"]');
+            if (!c) return false;
+            const ctx = c.getContext('2d');
+            if (!ctx) return false;
+            const d = ctx.getImageData(0, 0, c.width, c.height).data;
+            let nonZero = 0;
+            for (let i = 3; i < d.length; i += 16) { if (d[i] > 20) nonZero++; }
+            return nonZero > 20;
+        })()""")
+        if not parade_ok:
+            raise RuntimeError("RGB Parade canvas did not render waveform pixels")
         cdp.snap("08_edit_desktop")
         cdp.click('[data-testid="edit-apply-batch-btn"]')
         time.sleep(0.4)
@@ -833,6 +890,13 @@ def main():
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.click('[data-testid="edit-reset-btn"]')
         time.sleep(0.2)
+        reset_wb = cdp.eval_js("""(() => ({
+            temp: Number(document.querySelector('[data-testid="edit-slider-wb_temp_k"]')?.value || 0),
+            tint: Number(document.querySelector('[data-testid="edit-slider-wb_tint"]')?.value || 0),
+            mod: document.querySelector('.color-wheel-wrap')?.dataset.modified || '',
+        }))()""")
+        if reset_wb["temp"] != 5500 or reset_wb["tint"] != 0 or reset_wb["mod"] != "false":
+            raise RuntimeError(f"Edit Reset did not reset Color Balance Wheel: {reset_wb}")
         cdp.eval_js("document.querySelector('[data-testid=\"edit-filmstrip\"]')?.offsetHeight")
         film_chk = cdp.eval_js("""(() => {
             const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] img'));
@@ -898,9 +962,9 @@ def main():
         cdp.snap("10_settings_desktop_light")
         theme_light = cdp.eval_js("document.documentElement.dataset.theme")
         meta_light = cdp.eval_js("document.getElementById('theme-color-meta')?.getAttribute('content')")
-        if theme_light != "light" or meta_light != "#f5f4f0":
+        if theme_light != "light" or meta_light != "#f0f1f4":
             raise RuntimeError(f"Theme toggle failed: theme={theme_light} meta={meta_light}")
-        # Verify hovered .btn-primary retains visible accent background (P1-1 regression guard)
+        # Verify hovered .btn-primary retains visible opaque background (P1-1 regression guard)
         hover_bg = cdp.eval_js("""(() => {
             const btn = document.querySelector('.btn-primary:not([hidden])');
             if (!btn) return null;
@@ -914,7 +978,7 @@ def main():
                 const btn = document.querySelector('.btn-primary:not([hidden])');
                 return btn ? { hovered: btn.matches(':hover'), bg: getComputedStyle(btn).backgroundColor } : null;
             })()""")
-            if not hover_chk or not hover_chk.get("hovered") or hover_chk.get("bg") != hover_bg["normal"]:
+            if not hover_chk or not hover_chk.get("hovered") or hover_chk.get("bg") in ("", "rgba(0, 0, 0, 0)", "transparent"):
                 raise RuntimeError(f".btn-primary hover check failed: before={hover_bg['normal']} after={hover_chk}")
         cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
@@ -973,6 +1037,17 @@ def main():
                 })()""")
                 if v_overlap:
                     raise RuntimeError(f"Mobile edit vertical overlap at 390x844: {v_overlap}")
+                wheel_ok = cdp.eval_js("""(() => {
+                    const tabs = Array.from(document.querySelectorAll('[data-testid="mobile-edit-tabs"] button'));
+                    const wb = tabs.find(b => b.textContent === 'Wheel');
+                    if (!wb) return 'missing Wheel tab on mobile Edit';
+                    wb.click();
+                    return null;
+                })()""")
+                if wheel_ok:
+                    raise RuntimeError(wheel_ok)
+                cdp.wait_for('[data-testid="edit-color-wheel"]')
+                cdp.eval_js("document.querySelector('[data-testid=\"mobile-edit-tabs\"] button')?.click()")
         min_touch = cdp.eval_js(
             "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"
         )

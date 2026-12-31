@@ -3,14 +3,14 @@ import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
 import { INITIAL_EDIT_DELTA } from '../state.js';
 import { FieldRow, SegmentedBar, StatusBadge } from '../components/index.js';
-import { HardwareFader, ToolTabBar } from '../components/fader.js';
+import { ColorBalanceWheel, HardwareFader, ToolTabBar, drawRgbParade } from '../components/fader.js';
 import { drawRgbHistogram, renderLoupeDetailView } from '../loupe.js';
 
 /** @type {string | null} */
 let activePreviewAssetId = null;
 /** @type {string | null} */
 let activePreviewUrl = null;
-/** @type {number[] | null} */
+/** @type {{ r?: number[], g?: number[], b?: number[], luma?: number[] } | number[] | null} */
 let activeServerHistogram = null;
 /** @type {{ ev_delta: number, contrast: number, saturation: number, rotation_deg: number }} */
 let bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
@@ -21,7 +21,9 @@ let heldSpeedKey = null;
 /** @type {string | null} */
 let speedHudText = null;
 /** @type {string} */
-let desktopEditTool = 'light';
+let desktopEditTool = 'curve';
+/** @type {'split' | 'hist' | 'parade'} */
+let scopeMode = 'split';
 /** @type {string} */
 let mobileEditTab = 'adjust';
 /** @type {string} */
@@ -118,8 +120,15 @@ export function renderEditView(ctx) {
   }
 
   const histCanvas = /** @type {HTMLCanvasElement} */ (
-    el('canvas', { class: 'histogram-canvas', width: '290', height: '76', 'data-testid': 'edit-histogram' })
+    el('canvas', { class: 'histogram-canvas', width: '296', height: '84', 'data-testid': 'edit-histogram' })
   );
+  const paradeCanvas = /** @type {HTMLCanvasElement} */ (
+    el('canvas', { class: 'parade-canvas', width: '296', height: '96', 'data-testid': 'edit-parade' })
+  );
+  /** @type {HTMLImageElement | null} */
+  let lastPaintedImg = null;
+  /** @type {HTMLCanvasElement | null} */
+  let lastPaintedCanvas = null;
 
   const fetchPreview = async (/** @type {boolean} */ showWorking = true) => {
     if (!active) return;
@@ -142,7 +151,7 @@ export function renderEditView(ctx) {
         serverPreviewDelta = reqDelta;
         bakedCanvasDelta = reqDelta;
       }
-      if (Array.isArray(res.histogram)) {
+      if (res.histogram && (Array.isArray(res.histogram) || Array.isArray(res.histogram.r))) {
         activeServerHistogram = res.histogram;
       }
       if (w) w.done('Preview rendered', 'ok');
@@ -152,12 +161,24 @@ export function renderEditView(ctx) {
     }
   };
 
+  const syncMobilePill = (/** @type {string} */ key, /** @type {number} */ next, /** @type {ParamSpec | undefined} */ spec) => {
+    if (!spec) return;
+    const isMod = Math.abs(next - spec.defVal) > 1e-4;
+    const pill = document.querySelector(`.param-pill[data-param="${key}"]`);
+    if (pill) {
+      pill.classList.toggle('is-modified', isMod);
+      const pv = pill.querySelector('.param-pill-val');
+      if (pv) pv.textContent = isMod ? spec.fmt(next) : '';
+    }
+  };
+
   const previewClientFilter = () => {
     const canvas = /** @type {HTMLCanvasElement | null} */ (document.querySelector('[data-testid="loupe-canvas"]'));
     if (!canvas) return;
     if (store.editOverlays.beforeAfter) {
       canvas.style.filter = '';
       canvas.style.transform = '';
+      drawRgbParade(paradeCanvas, lastPaintedCanvas || canvas);
       return;
     }
     const base = bakedCanvasDelta;
@@ -176,12 +197,13 @@ export function renderEditView(ctx) {
     }
     const relRot = Number(store.editDelta.rotation_deg || 0) - base.rotation_deg;
     canvas.style.transform = Math.abs(relRot) > 0.05 ? `rotate(${relRot.toFixed(1)}deg)` : '';
+    drawRgbParade(paradeCanvas, lastPaintedImg || lastPaintedCanvas || canvas, canvas.style.filter);
   };
 
   /**
    * Milled hardware fader bound to store.editDelta.
    * @param {ParamSpec} spec
-   * @param {{ large?: boolean, showTicks?: boolean }} [opts]
+   * @param {{ large?: boolean, showTicks?: boolean, onAfterInput?: (next: number) => void }} [opts]
    */
   const makeProSlider = (spec, opts = {}) =>
     HardwareFader({
@@ -191,17 +213,15 @@ export function renderEditView(ctx) {
       showTicks: opts.showTicks,
       onInput: (next) => {
         store.editDelta[spec.key] = next;
-        const isMod = Math.abs(next - spec.defVal) > 1e-4;
-        const pill = document.querySelector(`.param-pill[data-param="${spec.key}"]`);
-        if (pill) {
-          pill.classList.toggle('is-modified', isMod);
-          const pv = pill.querySelector('.param-pill-val');
-          if (pv) pv.textContent = isMod ? spec.fmt(next) : '';
-        }
+        syncMobilePill(spec.key, next, spec);
+        if (opts.onAfterInput) opts.onAfterInput(next);
         previewClientFilter();
       },
       onChange: () => fetchPreview(false),
-      onReset: () => fetchPreview(false),
+      onReset: () => {
+        if (opts.onAfterInput) opts.onAfterInput(spec.defVal);
+        fetchPreview(false);
+      },
     });
 
   const targetIds = store.getSelectedAssetIds();
@@ -256,9 +276,19 @@ export function renderEditView(ctx) {
           const w = beginWorking('Computing Auto-Level & WB...', /** @type {HTMLElement} */ (e.currentTarget));
           try {
             await bridge.editAutoLevel({ asset_ids: targetIds, variant: store.editVariant || 'master', auto_wb: true });
-            const bRes = await bridge.listEditBatches();
+            const [bRes, det] = await Promise.all([
+              bridge.listEditBatches(),
+              active ? bridge.assetDetail(active.asset_id).catch(() => null) : Promise.resolve(null),
+            ]);
             store.editBatches = bRes.batches || [];
+            if (active && det) {
+              store.assetDetails[active.asset_id] = det;
+              const saved = det.variant_deltas?.[store.editVariant || 'master'];
+              if (saved) store.editDelta = { ...INITIAL_EDIT_DELTA, ...saved };
+            }
+            activePreviewUrl = null;
             await refreshCatalog();
+            rerender();
             w.done('Auto-Level & WB applied', 'ok');
           } catch (err) { w.fail(err); }
         },
@@ -267,20 +297,72 @@ export function renderEditView(ctx) {
       el('span', null, 'Auto')
     );
 
-  // Panel 1: Light & Color (WB, Tone, Presence)
-  const renderLightPanel = () => {
-    const wb = ADJUST_PARAMS.filter((p) => p.group === 'wb');
-    const tone = ADJUST_PARAMS.filter((p) => p.group === 'tone');
-    const pres = ADJUST_PARAMS.filter((p) => p.group === 'presence');
+  // Bay 1: Interactive 2D Color Balance Wheel + Synced Temp/Tint Faders
+  const makeWheelAndFaders = (/** @type {boolean} */ compact = false) => {
+    const wbTemp = ADJUST_PARAMS[0];
+    const wbTint = ADJUST_PARAMS[1];
+    /** @type {any} */
+    let wheelEl = null;
+    const tempFader = makeProSlider(wbTemp, {
+      onAfterInput: (k) => wheelEl?.sync?.(k, Number(store.editDelta.wb_tint ?? 0)),
+    });
+    const tintFader = makeProSlider(wbTint, {
+      onAfterInput: (t) => wheelEl?.sync?.(Number(store.editDelta.wb_temp_k ?? 5500), t),
+    });
+    wheelEl = ColorBalanceWheel({
+      compact,
+      tempK: Number(store.editDelta.wb_temp_k ?? 5500),
+      tint: Number(store.editDelta.wb_tint ?? 0),
+      onInput: (nextK, nextT) => {
+        store.editDelta.wb_temp_k = nextK;
+        store.editDelta.wb_tint = nextT;
+        /** @type {any} */ (tempFader).syncValue?.(nextK);
+        /** @type {any} */ (tintFader).syncValue?.(nextT);
+        syncMobilePill('wb_temp_k', nextK, wbTemp);
+        syncMobilePill('wb_tint', nextT, wbTint);
+        previewClientFilter();
+      },
+      onChange: () => fetchPreview(false),
+      onReset: () => fetchPreview(false),
+    });
+    return { wheelEl, tempFader, tintFader };
+  };
+
+  // Bay 2: 2-Column Primaries Console (Tone + Presence)
+  const renderPrimariesBay = () => {
+    const primaries = ADJUST_PARAMS.filter((p) => p.group === 'tone' || p.group === 'presence');
+    const modCount = primaries.filter((p) => Math.abs(Number(store.editDelta[p.key] ?? p.defVal) - p.defVal) > 1e-4).length;
     return el(
-      'div',
-      { class: 'tool-panel col', 'data-testid': 'edit-card-light' },
-      el('div', { class: 'tool-subhead' }, el('span', null, 'White Balance'), makeAutoBtn()),
-      ...wb.map((p) => makeProSlider(p)),
-      el('div', { class: 'tool-subhead', style: { marginTop: '6px' } }, el('span', null, 'Tone')),
-      ...tone.map((p) => makeProSlider(p, { showTicks: p.key === 'ev_delta' })),
-      el('div', { class: 'tool-subhead', style: { marginTop: '6px' } }, el('span', null, 'Presence')),
-      ...pres.map((p) => makeProSlider(p))
+      'section',
+      { class: 'resolve-bay', 'data-testid': 'edit-card-light' },
+      el(
+        'div',
+        { class: 'resolve-bay-head' },
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'resolve-bay-title resolve-bay-btn',
+            'data-testid': 'edit-tool-light',
+            title: 'Focus Primaries Exposure',
+            onClick: () => {
+              const evSlider = /** @type {HTMLElement | null} */ (document.querySelector('[data-testid="edit-slider-ev_delta"]'));
+              evSlider?.focus();
+            },
+          },
+          'Primaries'
+        ),
+        el('span', { class: 'muted mono', style: { fontSize: '10px' } }, modCount ? `${modCount} active` : 'Neutral')
+      ),
+      el(
+        'div',
+        { class: 'resolve-bay-body' },
+        el(
+          'div',
+          { class: 'primaries-grid' },
+          ...primaries.map((p) => makeProSlider(p))
+        )
+      )
     );
   };
 
@@ -289,17 +371,18 @@ export function renderEditView(ctx) {
     const pts = store.editDelta.tone_curve || INITIAL_EDIT_DELTA.tone_curve;
     const curveMidY = Number(pts[1]?.y ?? 0.25);
     const curveHiY = Number(pts[2]?.y ?? 0.75);
+    const H = 96;
 
     const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 220 132');
+    svg.setAttribute('viewBox', `0 0 220 ${H}`);
     svg.setAttribute('class', 'curve-svg');
     svg.setAttribute('aria-label', 'Tone curve');
 
     for (const frac of [0.25, 0.5, 0.75]) {
       const gx = (220 * frac).toFixed(1);
-      const gy = (132 * frac).toFixed(1);
+      const gy = (H * frac).toFixed(1);
       const vl = document.createElementNS(SVG_NS, 'line');
-      vl.setAttribute('x1', gx); vl.setAttribute('y1', '0'); vl.setAttribute('x2', gx); vl.setAttribute('y2', '132');
+      vl.setAttribute('x1', gx); vl.setAttribute('y1', '0'); vl.setAttribute('x2', gx); vl.setAttribute('y2', String(H));
       vl.setAttribute('class', 'curve-grid');
       const hl = document.createElementNS(SVG_NS, 'line');
       hl.setAttribute('x1', '0'); hl.setAttribute('y1', gy); hl.setAttribute('x2', '220'); hl.setAttribute('y2', gy);
@@ -309,7 +392,7 @@ export function renderEditView(ctx) {
     }
 
     const diag = document.createElementNS(SVG_NS, 'line');
-    diag.setAttribute('x1', '0'); diag.setAttribute('y1', '132'); diag.setAttribute('x2', '220'); diag.setAttribute('y2', '0');
+    diag.setAttribute('x1', '0'); diag.setAttribute('y1', String(H)); diag.setAttribute('x2', '220'); diag.setAttribute('y2', '0');
     diag.setAttribute('class', 'curve-diag');
     svg.appendChild(diag);
 
@@ -330,12 +413,12 @@ export function renderEditView(ctx) {
 
     const updateCurveSvg = (/** @type {number} */ sY, /** @type {number} */ hY) => {
       const k = /** @type {[number, number][]} */ ([
-        [0, 132],
-        [55, (1 - sY) * 132],
-        [165, (1 - hY) * 132],
+        [0, H],
+        [55, (1 - sY) * H],
+        [165, (1 - hY) * H],
         [220, 0],
       ]);
-      const clampY = (/** @type {number} */ y) => Math.max(0, Math.min(132, y));
+      const clampY = (/** @type {number} */ y) => Math.max(0, Math.min(H, y));
       let d = `M ${k[0][0]} ${k[0][1].toFixed(1)}`;
       for (let i = 0; i < k.length - 1; i++) {
         const p0 = i > 0 ? k[i - 1] : [2 * k[0][0] - k[1][0], 2 * k[0][1] - k[1][1]];
@@ -349,7 +432,7 @@ export function renderEditView(ctx) {
         d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2[0]} ${p2[1].toFixed(1)}`;
       }
       curvePath.setAttribute('d', d);
-      areaPath.setAttribute('d', `${d} L 220 132 Z`);
+      areaPath.setAttribute('d', `${d} L 220 ${H} Z`);
       dot1.setAttribute('cx', String(k[1][0])); dot1.setAttribute('cy', k[1][1].toFixed(1));
       dot2.setAttribute('cx', String(k[2][0])); dot2.setAttribute('cy', k[2][1].toFixed(1));
     };
@@ -545,9 +628,19 @@ export function renderEditView(ctx) {
                     const w = beginWorking(`Undoing batch ${b.batch_id}...`, /** @type {HTMLElement} */ (ev.currentTarget));
                     try {
                       await bridge.editUndoBatch({ batch_id: b.batch_id, conflict_policy: 'skip' });
-                      const bRes = await bridge.listEditBatches();
+                      const [bRes, det] = await Promise.all([
+                        bridge.listEditBatches(),
+                        active ? bridge.assetDetail(active.asset_id).catch(() => null) : Promise.resolve(null),
+                      ]);
                       store.editBatches = bRes.batches || [];
+                      if (active && det) {
+                        store.assetDetails[active.asset_id] = det;
+                        const saved = det.variant_deltas?.[store.editVariant || 'master'];
+                        store.editDelta = { ...INITIAL_EDIT_DELTA, ...(saved || {}) };
+                      }
+                      activePreviewUrl = null;
                       await refreshCatalog();
+                      rerender();
                       w.done(`Undid batch ${b.batch_id}`, 'ok');
                     } catch (err) { w.fail(err); }
                   },
@@ -579,6 +672,8 @@ export function renderEditView(ctx) {
           rerender();
         },
         onImagePainted: (_canvas, img) => {
+          lastPaintedImg = img;
+          lastPaintedCanvas = _canvas;
           if (store.editOverlays.beforeAfter) {
             bakedCanvasDelta = { ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0 };
           } else if (activePreviewUrl) {
@@ -591,7 +686,8 @@ export function renderEditView(ctx) {
               rotation_deg: Number(store.editDelta.rotation_deg || 0),
             };
           }
-          drawRgbHistogram(histCanvas, img, activeServerHistogram);
+          drawRgbHistogram(histCanvas, img, store.editOverlays.beforeAfter ? null : activeServerHistogram);
+          drawRgbParade(paradeCanvas, _canvas);
         },
       })
     : el('div', { class: 'empty-state muted' }, 'Open or import photos to edit.');
@@ -667,7 +763,31 @@ export function renderEditView(ctx) {
     ...filmstripItems
   );
 
-  // Mobile Lightroom / Darkroom iOS Deck
+  const renderScopesBody = (/** @type {boolean} */ forceBoth = false) => {
+    const mode = forceBoth ? 'split' : scopeMode;
+    return el(
+      'div',
+      { class: 'scopes-body' },
+      mode !== 'parade'
+        ? el(
+            'div',
+            { class: 'scope-card' },
+            el('div', { class: 'scope-label' }, el('span', null, 'RGB Histogram'), el('span', { class: 'mono' }, 'Display-P3')),
+            histCanvas
+          )
+        : null,
+      mode !== 'hist'
+        ? el(
+            'div',
+            { class: 'scope-card' },
+            el('div', { class: 'scope-label' }, el('span', null, 'RGB Parade'), el('span', { class: 'mono' }, 'IRE 0-100')),
+            paradeCanvas
+          )
+        : null
+    );
+  };
+
+  // Mobile Darkroom / Color-Page Deck
   if (store.breakpoint === 'mobile') {
     const mobileTabs = SegmentedBar({
       role: 'tablist',
@@ -677,6 +797,7 @@ export function renderEditView(ctx) {
       value: mobileEditTab,
       items: [
         { id: 'adjust', label: 'Adjust' },
+        { id: 'wheel', label: 'Wheel' },
         { id: 'curve', label: 'Curve' },
         { id: 'crop', label: 'Crop' },
         { id: 'looks', label: 'Looks' },
@@ -684,7 +805,14 @@ export function renderEditView(ctx) {
         { id: 'filmstrip', label: 'Film' },
         { id: 'history', label: 'History' },
       ],
-      onSelect: (id) => { mobileEditTab = id; rerender(); },
+      onSelect: (id) => {
+        mobileEditTab = id;
+        rerender();
+        if (id === 'scopes' && lastPaintedImg) {
+          drawRgbHistogram(histCanvas, lastPaintedImg, store.editOverlays.beforeAfter ? null : activeServerHistogram);
+          drawRgbParade(paradeCanvas, lastPaintedCanvas || lastPaintedImg);
+        }
+      },
     });
 
     const activeSpec = ADJUST_PARAMS.find((p) => p.key === mobileParamKey) || ADJUST_PARAMS[2];
@@ -716,20 +844,34 @@ export function renderEditView(ctx) {
       el('div', { class: 'mobile-deck-actions' }, makeAutoBtn(), makeActionButtons(true))
     );
 
+    const makeMobileWheelDeck = () => {
+      const { wheelEl, tempFader, tintFader } = makeWheelAndFaders(true);
+      return el(
+        'div',
+        { class: 'mobile-deck-body col', style: { gap: '6px' } },
+        wheelEl,
+        tempFader,
+        tintFader,
+        el('div', { class: 'mobile-deck-actions' }, makeAutoBtn(), makeActionButtons(true))
+      );
+    };
+
     const mobileDrawer =
-      mobileEditTab === 'scopes'
-        ? el('div', { class: 'mobile-deck-body' }, histCanvas)
-        : mobileEditTab === 'filmstrip'
-          ? el('div', { class: 'mobile-deck-body' }, filmstrip)
-          : mobileEditTab === 'curve'
-            ? el('div', { class: 'mobile-deck-body' }, renderCurvePanel())
-            : mobileEditTab === 'crop'
-              ? el('div', { class: 'mobile-deck-body' }, renderCropPanel())
-              : mobileEditTab === 'looks'
-                ? el('div', { class: 'mobile-deck-body' }, renderLooksPanel())
-                : mobileEditTab === 'history'
-                  ? el('div', { class: 'mobile-deck-body' }, renderHistoryPanel())
-                  : adjustDeck;
+      mobileEditTab === 'wheel'
+        ? makeMobileWheelDeck()
+        : mobileEditTab === 'scopes'
+          ? el('div', { class: 'mobile-deck-body col', style: { gap: '6px' } }, renderScopesBody(true))
+          : mobileEditTab === 'filmstrip'
+            ? el('div', { class: 'mobile-deck-body' }, filmstrip)
+            : mobileEditTab === 'curve'
+              ? el('div', { class: 'mobile-deck-body' }, renderCurvePanel())
+              : mobileEditTab === 'crop'
+                ? el('div', { class: 'mobile-deck-body' }, renderCropPanel())
+                : mobileEditTab === 'looks'
+                  ? el('div', { class: 'mobile-deck-body' }, renderLooksPanel())
+                  : mobileEditTab === 'history'
+                    ? el('div', { class: 'mobile-deck-body' }, renderHistoryPanel())
+                    : adjustDeck;
 
     return el(
       'div',
@@ -740,46 +882,107 @@ export function renderEditView(ctx) {
     );
   }
 
-  // Desktop Darkroom Tool Switcher
+  // Desktop DaVinci Resolve Horizontal Multi-Bay Grading Console
+  const isNarrowDesktop = (typeof window !== 'undefined' ? window.innerWidth : 1440) <= 1240;
   const DESKTOP_TOOLS = [
-    { id: 'light', label: 'Light', icon: 'edit', testId: 'edit-tool-light' },
     { id: 'curve', label: 'Curve', icon: 'curve', testId: 'edit-tool-curve' },
     { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
     { id: 'looks', label: 'Looks', icon: 'sparkles', testId: 'edit-tool-looks' },
     { id: 'history', label: 'History', icon: 'undo', count: batches.length, testId: 'edit-tool-history' },
+    ...(isNarrowDesktop ? [{ id: 'scopes', label: 'Scopes', icon: 'eye', testId: 'edit-tool-scopes' }] : []),
   ];
 
+  const { wheelEl, tempFader, tintFader } = makeWheelAndFaders(false);
+  const balanceBay = el(
+    'section',
+    { class: 'resolve-bay', 'data-testid': 'edit-bay-balance' },
+    el(
+      'div',
+      { class: 'resolve-bay-head' },
+      el('span', { class: 'resolve-bay-title' }, 'Balance'),
+      makeAutoBtn()
+    ),
+    el(
+      'div',
+      { class: 'resolve-bay-body' },
+      wheelEl,
+      el('div', { class: 'wheel-faders' }, tempFader, tintFader)
+    )
+  );
+
+  const primariesBay = renderPrimariesBay();
+
   const renderDesktopToolBody = () => {
-    if (desktopEditTool === 'curve') return renderCurvePanel();
     if (desktopEditTool === 'crop') return renderCropPanel();
     if (desktopEditTool === 'looks') return renderLooksPanel();
     if (desktopEditTool === 'history') return renderHistoryPanel();
-    return renderLightPanel();
+    if (desktopEditTool === 'scopes') return renderScopesBody(true);
+    return renderCurvePanel();
   };
 
-  const inspectorPanel = el(
-    'aside',
-    { class: 'edit-panel studio-rail studio-rail-end' },
-    el(
-      'div',
-      { class: 'rail-section col', style: { gap: '8px' } },
-      el('div', { class: 'rail-header' }, el('span', { class: 'rail-title' }, 'Histogram'), el('span', { class: 'muted mono', style: { fontSize: '10.5px' } }, 'Display-P3')),
-      histCanvas
-    ),
+  const toolsBay = el(
+    'section',
+    { class: 'resolve-bay', 'data-testid': 'edit-bay-tools' },
     ToolTabBar({
       items: DESKTOP_TOOLS,
       value: desktopEditTool,
-      ariaLabel: 'Darkroom tools',
-      onSelect: (id) => { desktopEditTool = id; rerender(); },
+      ariaLabel: 'Color-page tools',
+      onSelect: (id) => {
+        desktopEditTool = id;
+        rerender();
+        if (id === 'scopes' && lastPaintedImg) {
+          drawRgbHistogram(histCanvas, lastPaintedImg, store.editOverlays.beforeAfter ? null : activeServerHistogram);
+          drawRgbParade(paradeCanvas, lastPaintedCanvas || lastPaintedImg);
+        }
+      },
     }),
     el('div', { class: 'edit-tool-scroll' }, renderDesktopToolBody())
+  );
+
+  const scopesBay = el(
+    'section',
+    { class: 'resolve-bay resolve-bay-scopes', 'data-testid': 'edit-bay-scopes' },
+    el(
+      'div',
+      { class: 'resolve-bay-head' },
+      el('span', { class: 'resolve-bay-title' }, 'Scopes'),
+      SegmentedBar({
+        role: 'group',
+        ariaLabel: 'Scope mode',
+        value: scopeMode,
+        items: [
+          { id: 'split', label: 'Both' },
+          { id: 'hist', label: 'Hist' },
+          { id: 'parade', label: 'Parade' },
+        ],
+        onSelect: (id) => {
+          scopeMode = /** @type {any} */ (id);
+          rerender();
+          if (lastPaintedImg) {
+            drawRgbHistogram(histCanvas, lastPaintedImg, store.editOverlays.beforeAfter ? null : activeServerHistogram);
+            drawRgbParade(paradeCanvas, lastPaintedCanvas || lastPaintedImg);
+          }
+        },
+      })
+    ),
+    renderScopesBody(false)
+  );
+
+  const resolveConsole = el(
+    'div',
+    { class: 'resolve-console', 'data-testid': 'edit-resolve-console' },
+    balanceBay,
+    primariesBay,
+    toolsBay,
+    scopesBay
   );
 
   return el(
     'div',
     { class: 'edit-workspace', 'data-testid': 'view-edit' },
-    el('div', { class: 'edit-main' }, loupe, inspectorPanel),
-    filmstrip
+    loupe,
+    filmstrip,
+    resolveConsole
   );
 }
 

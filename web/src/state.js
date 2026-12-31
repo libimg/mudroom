@@ -107,7 +107,7 @@ export class AppStore {
     };
 
     // People
-    /** @type {{ people: any[], clusters: any[] }} */
+    /** @type {{ people: any[], clusters: any[], asset_regions?: Record<string, any[]> }} */
     this.peopleOverview = { people: [], clusters: [] };
 
     // Settings
@@ -129,7 +129,7 @@ export class AppStore {
   /** @param {'dark' | 'light'} theme */
   setTheme(theme) {
     this.theme = theme;
-    const hex = theme === 'dark' ? '#141414' : '#f5f4f0';
+    const hex = theme === 'dark' ? '#141416' : '#f0f1f4';
     document.documentElement.setAttribute('data-theme', theme);
     document.documentElement.style.background = hex;
     const meta = document.getElementById('theme-color-meta');
