@@ -75,7 +75,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --shard)
       [[ $# -lt 2 ]] && { echo "  ✗ --shard requires K/N" >&2; exit 2; }
-      EXTRA_MUTANT_ARGS+=(--shard "$2"); shift 2
+      EXTRA_MUTANT_ARGS+=(--shard "$2" --sharding round-robin); shift 2
       ;;
     -j|--jobs)
       [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]] && { echo "  ✗ $1 requires a positive integer" >&2; exit 2; }
@@ -292,11 +292,12 @@ for entry in outcomes:
     elif summary == "MissedMutant":
         missed += 1
         if len(missed_samples) < 20:
-            mut = scenario.get("Mutant", {}) if isinstance(scenario, dict) else {}
-            fn = mut.get("function", {}).get("function_name", "")
-            file_p = mut.get("file", "")
-            span = mut.get("span", {}).get("start", {}).get("line", "")
-            missed_samples.append(f"{file_p}:{span} {fn} ({mut.get('replacement', '')})".strip())
+            mut = (scenario.get("Mutant") or {}) if isinstance(scenario, dict) else {}
+            fn = (mut.get("function") or {}).get("function_name") or ""
+            file_p = mut.get("file") or ""
+            span = ((mut.get("span") or {}).get("start") or {}).get("line", "")
+            repl = mut.get("replacement") or ""
+            missed_samples.append(f"{file_p}:{span} {fn} ({repl})".strip())
     elif summary == "Timeout":
         timed_out += 1
     elif summary == "Unviable":

@@ -142,7 +142,9 @@ if [[ "${RUN_LIBFUZZER}" == "1" || "${RUN_LIBFUZZER_IF_AVAILABLE}" == "1" ]]; th
     trap 'rm -rf "${SCRATCH_CORPUS}"' EXIT
     for t in "${TARGETS[@]}"; do
       echo "  [libfuzzer] ${t} (${FUZZ_SECONDS}s)"
+      mkdir -p "${SCRATCH_CORPUS}/corpus_${t}"
       RUSTUP_TOOLCHAIN=nightly cargo fuzz run --fuzz-dir "${ROOT}/fuzz" "${t}" \
+        "${SCRATCH_CORPUS}/corpus_${t}" "${ROOT}/fuzz/corpus/${t}" \
         -- -max_total_time="${FUZZ_SECONDS}" -artifact_prefix="${SCRATCH_CORPUS}/"
     done
     LIBFUZZER_STATUS="passed"

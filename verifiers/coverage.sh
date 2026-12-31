@@ -247,7 +247,7 @@ if [[ "${RUN_UI}" -eq 1 ]]; then
   echo "=== [Coverage: UI] Measuring Chrome CDP V8 JS/CSS coverage ==="
   cd "${ROOT}"
   UI_E2E_STATUS="absent"
-  if [[ -x "${SCRIPT_DIR}/test_ui_e2e.sh" ]]; then
+  if [[ -f "${SCRIPT_DIR}/test_ui_e2e.sh" ]]; then
     echo "  [ui] Found verifiers/test_ui_e2e.sh; running UI E2E suite"
     if bash "${SCRIPT_DIR}/test_ui_e2e.sh"; then
       UI_E2E_STATUS="passed"
@@ -306,6 +306,9 @@ for cand in ("web/dist", "web", "crates/mudroom-ui/pwa/dist", "crates/mudroom-ui
         break
 
 if ui_dir is None:
+    if require_cdp:
+        print("error: no web or pwa index.html directory found and REQUIRE_UI_CDP=1", file=sys.stderr)
+        sys.exit(1)
     out_path.write_text(json.dumps({
         "status": "skipped",
         "reason": "no web or pwa index.html directory found",
@@ -680,11 +683,17 @@ if check_ratchet:
             failures.append(f"UI-core line coverage {ui_rust_pct:.2f}% < min {min_ui_pct:.2f}%")
     if cli_surface is not None and float(cli_surface["pct"]) + 1e-9 < min_cli_surf_pct:
         failures.append(f"CLI subcommand surface {cli_surface['pct']}% < min {min_cli_surf_pct:.2f}%")
-    if ui_cdp is not None and ui_cdp.get("status") == "passed":
-        if float(ui_cdp["v8_js_pct"]) + 1e-9 < min_v8_js_pct:
-            failures.append(f"UI V8 JS coverage {ui_cdp['v8_js_pct']}% < min {min_v8_js_pct:.2f}%")
-        if float(ui_cdp["css_pct"]) + 1e-9 < min_css_pct:
-            failures.append(f"UI CSS coverage {ui_cdp['css_pct']}% < min {min_css_pct:.2f}%")
+    if ui_cdp is not None:
+        if ui_cdp.get("status") == "passed":
+            if float(ui_cdp["v8_js_pct"]) + 1e-9 < min_v8_js_pct:
+                failures.append(f"UI V8 JS coverage {ui_cdp['v8_js_pct']}% < min {min_v8_js_pct:.2f}%")
+            if float(ui_cdp["css_pct"]) + 1e-9 < min_css_pct:
+                failures.append(f"UI CSS coverage {ui_cdp['css_pct']}% < min {min_css_pct:.2f}%")
+        elif min_v8_js_pct > 0.0 or min_css_pct > 0.0:
+            failures.append(
+                f"UI Chrome CDP coverage not run ({ui_cdp.get('status')}: {ui_cdp.get('reason', '')}) "
+                f"with min thresholds (v8_js={min_v8_js_pct:.2f}%, css={min_css_pct:.2f}%)"
+            )
 
 report = {
     "schema": "mudroom.coverage@v1",

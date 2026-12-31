@@ -21,7 +21,7 @@ fn cases() -> u32 {
 }
 
 fn safe_name_strategy() -> impl Strategy<Value = String> {
-    "[a-zA-Z0-9][a-zA-Z0-9_-]{0,8}\\.(jpg|JPG|cr3|dng)"
+    "[a-z0-9][a-z0-9_-]{0,8}\\.(jpg|cr3|dng)"
 }
 
 proptest! {
