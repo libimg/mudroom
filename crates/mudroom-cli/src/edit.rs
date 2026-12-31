@@ -1,4 +1,4 @@
-//! Bulk non-destructive editing CLI (`mud edit {apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage}`)
+//! Bulk non-destructive editing CLI (`mud edit {apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage, export}`)
 //! implementing `specs/edit.md` §5.
 
 use std::{
@@ -13,8 +13,8 @@ use libimg_core::ResourceBudget;
 use mudroom_catalog::{
     AutoOp, BATCH_PROGRESS_SCHEMA, BatchExecOptions, BatchId, BatchProgressEvent,
     CanonicalCatalogSnapshot, CatalogCheckout, CatalogEvent, CatalogOp, CatalogState,
-    ConflictPolicy, CropRect, EditPatch, EditPlan, EditSelector, HlcClock, LibraryStore,
-    PatchValue, ScalarOp, StyleProfileRef, Variant, VariantId, commit_edit_plan,
+    ConflictPolicy, CropRect, CurvePoint, EditPatch, EditPlan, EditSelector, HlcClock,
+    LibraryStore, PatchValue, ScalarOp, StyleProfileRef, Variant, VariantId, commit_edit_plan,
     decode_path_to_linear, extract_look_profile_from_path, fit_style_from_file_pairs,
     hash_blake3_hex, parse_cube_lut_str, parse_style_profile_str, plan_edit_patch, plan_match_look,
     render_contact_sheet_png, resolve_library_path, resolve_local_asset_path, select_edit_targets,
@@ -66,6 +66,8 @@ pub(crate) enum EditCmd {
     UndoBatch(UndoBatchArgs),
     /// Inspect outlier / clamped items recorded by a bulk edit batch.
     Triage(TriageArgs),
+    /// Render and export edited assets to JPEG, PNG, or TIFF using the catalog publish pipeline.
+    Export(Box<crate::catalog::PublishArgs>),
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -277,6 +279,9 @@ pub(crate) struct ApplyEditArgs {
     /// Relative rotation delta in degrees.
     #[arg(long, allow_hyphen_values = true)]
     pub rotate_rel: Option<f64>,
+    /// Parametric tone curve control points (`x0:y0,x1:y1,...` with normalized `0.0..=1.0` coordinates).
+    #[arg(long, value_name = "X:Y,...")]
+    pub tone_curve: Option<String>,
     /// Clear all edit adjustments back to neutral.
     #[arg(long)]
     pub reset_all: bool,
@@ -720,7 +725,45 @@ pub(crate) fn cmd_edit(args: EditArgs, json: bool) -> Result<()> {
         EditCmd::Variants(a) => cmd_edit_variants(a, json, ndjson),
         EditCmd::UndoBatch(a) => cmd_edit_undo_batch(a, json, ndjson),
         EditCmd::Triage(a) => cmd_edit_triage(a, json, ndjson),
+        EditCmd::Export(a) => crate::catalog::cmd_publish(*a, json),
     }
+}
+
+fn parse_tone_curve_arg(raw: &str) -> Result<Vec<CurvePoint>> {
+    let mut pts: Vec<CurvePoint> = Vec::new();
+    for seg in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (xs, ys) = seg
+            .split_once(':')
+            .ok_or_else(|| anyhow!("invalid --tone-curve point '{seg}' (expected 'x:y')"))?;
+        let x: f64 = xs
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid --tone-curve x '{xs}'"))?;
+        let y: f64 = ys
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid --tone-curve y '{ys}'"))?;
+        if !x.is_finite()
+            || !y.is_finite()
+            || !(0.0..=1.0).contains(&x)
+            || !(0.0..=1.0).contains(&y)
+        {
+            bail!("--tone-curve coordinates must be finite values in 0.0..=1.0 (got {x}:{y})");
+        }
+        if let Some(prev) = pts.last()
+            && x < prev.x
+        {
+            bail!(
+                "--tone-curve x coordinates must be non-decreasing ({x} < {})",
+                prev.x
+            );
+        }
+        pts.push(CurvePoint { x, y });
+    }
+    if pts.len() < 2 {
+        bail!("--tone-curve requires at least 2 points (e.g. '0:0,0.25:0.35,0.75:0.80,1:1')");
+    }
+    Ok(pts)
 }
 
 fn cmd_edit_apply(a: ApplyEditArgs, json: bool, ndjson: bool) -> Result<()> {
@@ -746,6 +789,12 @@ fn cmd_edit_apply(a: ApplyEditArgs, json: bool, ndjson: bool) -> Result<()> {
             ..Default::default()
         }
     } else {
+        let tone_curve = a
+            .tone_curve
+            .as_deref()
+            .map(parse_tone_curve_arg)
+            .transpose()?
+            .map(PatchValue::Set);
         EditPatch {
             ev: scalar_from_pair(a.ev, a.ev_rel, None)?,
             wb_temp_k: scalar_from_pair(a.wb_temp, a.wb_temp_rel, a.wb_temp_scale)?,
@@ -759,6 +808,7 @@ fn cmd_edit_apply(a: ApplyEditArgs, json: bool, ndjson: bool) -> Result<()> {
             vibrance: scalar_from_pair(a.vibrance, a.vibrance_rel, None)?,
             saturation: scalar_from_pair(a.saturation, a.saturation_rel, None)?,
             rotation_deg: scalar_from_pair(a.rotate, a.rotate_rel, None)?,
+            tone_curve,
             ..Default::default()
         }
     };
@@ -1305,4 +1355,19 @@ fn cmd_edit_triage(a: TriageArgs, json: bool, ndjson: bool) -> Result<()> {
             flagged.len()
         );
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tone_curve_arg;
+
+    #[test]
+    fn parse_tone_curve_arg_validates_points_and_bounds() {
+        let ok = parse_tone_curve_arg("0:0, 0.25:0.35, 0.75:0.80, 1:1").unwrap();
+        assert_eq!(ok.len(), 4);
+        assert!(parse_tone_curve_arg("0:0").is_err());
+        assert!(parse_tone_curve_arg("0:0,0.6:0.5,0.4:0.7").is_err());
+        assert!(parse_tone_curve_arg("0:0,NaN:0.5").is_err());
+        assert!(parse_tone_curve_arg("0:0,1.2:0.5").is_err());
+    }
 }

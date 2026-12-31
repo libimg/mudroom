@@ -1485,8 +1485,10 @@ fn cmd_persisted_watcher(a: PersistedWatcherArgs, j: bool) -> Result<()> {
             let mut dest_inputs = Vec::with_capacity(dest_uris.len());
             for (did, uri) in spec.dest_location_ids.iter().zip(&dest_uris) {
                 if spec.filter_mode == IngestFilterMode::Immediate {
+                    let path_avail = is_dest_path_available(uri);
                     let probed = lib.probe_location_presence(did, &cfg)?;
-                    let online = matches!(probed.reachability, ReachabilityState::Online { .. });
+                    let online = path_avail
+                        && matches!(probed.reachability, ReachabilityState::Online { .. });
                     let ep = if online {
                         open_dest_with(uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas).ok()
                     } else {

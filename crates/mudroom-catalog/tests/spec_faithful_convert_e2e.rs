@@ -144,8 +144,10 @@ fn spec_faithful_cross_ecosystem_convert_all_eight_formats() {
 
     // 1. Dry-run convert writes zero output files
     let dry_out = tmp.path().join("dry.mudroom.cat.json");
-    let mut dry_exp = ExportOptions::default();
-    dry_exp.dry_run = true;
+    let dry_exp = ExportOptions {
+        dry_run: true,
+        ..Default::default()
+    };
     let (_, dry_rep) = convert_catalog(
         CatalogFormat::Lightroom,
         &lrcat,
@@ -267,8 +269,10 @@ fn spec_faithful_cross_ecosystem_convert_all_eight_formats() {
     .unwrap_err();
     assert!(matches!(gated_err, CatalogError::Conflict(_)));
 
-    let mut db_exp = ExportOptions::default();
-    db_exp.allow_db_copy_write = true;
+    let mut db_exp = ExportOptions {
+        allow_db_copy_write: true,
+        ..Default::default()
+    };
     db_exp.policy.color_labels = ColorLabelPolicy::StrictFiveColor;
     db_exp.policy.folders_vs_collections = FolderCollectionPolicy::MirrorFoldersAsCollections;
     for (fmt, fname) in [

@@ -112,12 +112,14 @@ echo "=== [UI E2E] Chrome=$CHROME_BIN mud=$MUD_BIN ==="
 python3 - "$ROOT" "$MUD_BIN" "$CHROME_BIN" "$JSON_OUT" "${WEB_DIR_OVERRIDE:-$ROOT/web}" "$SCREENSHOT_DIR" <<'PY'
 import base64
 import binascii
+import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -589,7 +591,95 @@ def main():
             x.fillRect(0, 0, 240, 160);
             return c.toDataURL('image/jpeg', 0.92).split(',')[1];
         })()""")
-        (import_src / "IMG_006.jpg").write_bytes(base64.b64decode(jpg_b64))
+        jpg_bytes = base64.b64decode(jpg_b64)
+        (import_src / "IMG_006.jpg").write_bytes(jpg_bytes)
+
+        def make_rgb8_tiff(width: int, height: int) -> bytes:
+            raw_px = bytearray()
+            for y in range(height):
+                for x in range(width):
+                    raw_px.extend(((x * 9 + y * 5) % 240, (x * 4 + y * 11) % 240, 120))
+            ifd_offset = 8
+            n_entries = 9
+            bps_offset = ifd_offset + 2 + n_entries * 12 + 4
+            pixel_offset = bps_offset + 6
+            entries = [
+                (256, 4, 1, width),
+                (257, 4, 1, height),
+                (258, 3, 3, bps_offset),
+                (259, 3, 1, 1),
+                (262, 3, 1, 2),
+                (273, 4, 1, pixel_offset),
+                (277, 3, 1, 3),
+                (278, 4, 1, height),
+                (279, 4, 1, len(raw_px)),
+            ]
+            buf = bytearray(struct.pack("<2sHI", b"II", 42, ifd_offset))
+            buf.extend(struct.pack("<H", n_entries))
+            for tag, typ, cnt, val in entries:
+                buf.extend(struct.pack("<HHII", tag, typ, cnt, val))
+            buf.extend(struct.pack("<I", 0))
+            buf.extend(struct.pack("<HHH", 8, 8, 8))
+            buf.extend(raw_px)
+            return bytes(buf)
+
+        # Build realistic Lightroom .lrcat + Smart Previews.lrdata + Previews.lrdata fixture
+        lr_dir = tmp_root / "lr_fixture"
+        lr_shoot = lr_dir / "Shoot"
+        lr_sp = lr_dir / "Studio Smart Previews.lrdata"
+        lr_std = lr_dir / "Studio Previews.lrdata"
+        for d in (lr_shoot, lr_sp / "A", lr_std / "B"):
+            d.mkdir(parents=True, exist_ok=True)
+        lr_jpg_b64 = cdp.eval_js("""(() => {
+            const c = document.createElement('canvas');
+            c.width = 240; c.height = 160;
+            const x = c.getContext('2d');
+            const g = x.createLinearGradient(0, 160, 240, 0);
+            g.addColorStop(0, '#264653');
+            g.addColorStop(0.5, '#2a9d8f');
+            g.addColorStop(1, '#e9c46a');
+            x.fillStyle = g;
+            x.fillRect(0, 0, 240, 160);
+            return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+        })()""")
+        lr_jpg_bytes = base64.b64decode(lr_jpg_b64)
+        (lr_shoot / "LR_001.jpg").write_bytes(lr_jpg_bytes)
+        (lr_sp / "A" / "file-off-2.dng").write_bytes(make_rgb8_tiff(32, 24))
+        (lr_std / "B" / "img-off-2-deadbeef01234567.lrprev").write_bytes(b"AgHg\x00\x01\x00\x00" + jpg_bytes)
+        with sqlite3.connect(lr_sp / "root-pixels.db") as sp_conn:
+            sp_conn.executescript(
+                "CREATE TABLE RootPixels (uuid TEXT, digest TEXT);\n"
+                "INSERT INTO RootPixels VALUES ('file-off-2', '1234');\n"
+            )
+        with sqlite3.connect(lr_std / "previews.db") as std_conn:
+            std_conn.executescript(
+                "CREATE TABLE ImageCacheEntry (imageId INTEGER, uuid TEXT, digest TEXT);\n"
+                "INSERT INTO ImageCacheEntry VALUES (102, 'img-off-2', 'deadbeef01234567');\n"
+            )
+        lrcat_path = lr_dir / "Studio.lrcat"
+        with sqlite3.connect(lrcat_path) as lr_conn:
+            lr_conn.executescript(
+                """
+                CREATE TABLE AgLibraryRootFolder (id_local INTEGER PRIMARY KEY, absolutePath TEXT, relativePathFromCatalog TEXT, name TEXT);
+                CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, rootFolder INTEGER, pathFromRoot TEXT);
+                CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, folder INTEGER, baseName TEXT, extension TEXT, idx_filename TEXT, lc_idx_filename TEXT, id_global TEXT);
+                CREATE TABLE Adobe_images (id_local INTEGER PRIMARY KEY, rootFile INTEGER, id_global TEXT, masterImage INTEGER, copyName TEXT, captureTime TEXT, rating REAL, pick REAL, colorLabels TEXT, orientation TEXT);
+                CREATE TABLE AgLibraryCollection (id_local INTEGER PRIMARY KEY, name TEXT, parent INTEGER, creationId TEXT);
+                CREATE TABLE AgLibraryCollectionImage (id_local INTEGER PRIMARY KEY, collection INTEGER, image INTEGER, positionInCollection REAL);
+                INSERT INTO AgLibraryRootFolder VALUES (1, '', 'Shoot/', 'Shoot');
+                INSERT INTO AgLibraryRootFolder VALUES (2, '/offline/LrDrive', NULL, 'LrDrive');
+                INSERT INTO AgLibraryFolder VALUES (10, 1, '');
+                INSERT INTO AgLibraryFolder VALUES (20, 2, '2026/');
+                INSERT INTO AgLibraryFile VALUES (1, 10, 'LR_001', 'JPG', 'LR_001.jpg', 'lr_001.jpg', 'file-lr-1');
+                INSERT INTO AgLibraryFile VALUES (2, 20, 'OFF_002', 'ARW', 'OFF_002.ARW', 'off_002.arw', 'file-off-2');
+                INSERT INTO Adobe_images VALUES (101, 1, 'img-lr-1', NULL, NULL, '2026-07-04T09:15:00Z', 5, 1, 'Red', 'AB');
+                INSERT INTO Adobe_images VALUES (102, 2, 'img-off-2', NULL, NULL, '2026-07-05T10:00:00Z', 4, 0, 'Blue', 'AB');
+                INSERT INTO AgLibraryCollection VALUES (300, 'LrSelects', NULL, 'com.adobe.ag.library.collection');
+                INSERT INTO AgLibraryCollectionImage VALUES (1, 300, 101, 1.0);
+                """
+            )
+            lr_conn.execute("UPDATE AgLibraryRootFolder SET absolutePath = ? WHERE id_local = 1", (str(lr_shoot),))
+        offline_dst = tmp_root / "offline_dst"
 
         # 1. Verify PWA manifest, installability, SW, and initial transfer payload < 100 KB
         manifest = cdp.call("Page.getAppManifest")
@@ -648,10 +738,38 @@ def main():
             deadline_pill = time.time() + 6.0
             while time.time() < deadline_pill:
                 pill_txt = cdp.eval_js("document.getElementById('library-pill')?.textContent || ''")
-                if "4 assets" in pill_txt:
+                btn_idle = cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-import-btn\"]:not(:disabled)'))")
+                if "4 assets" in pill_txt and btn_idle:
                     break
                 time.sleep(0.1)
-            print(f"  ✓ Onboarding: {import_txt}")
+            time.sleep(0.15)
+            print(f"  ✓ Onboarding folder import: {import_txt}")
+
+            # Import .lrcat + Smart Previews.lrdata + Previews.lrdata via UI Library
+            cdp.fill('[data-testid="onboard-import-path"]', str(lrcat_path))
+            cdp.eval_js("""(() => {
+                const s = document.querySelector('[data-testid="onboard-import-format"]');
+                if (s) { s.value = 'lightroom'; s.dispatchEvent(new Event('change', { bubbles: true })); }
+            })()""")
+            cdp.click('[data-testid="onboard-import-btn"]')
+            deadline_lr = time.time() + 8.0
+            lr_txt = ""
+            while time.time() < deadline_lr:
+                lr_txt = cdp.eval_js("document.querySelector('[data-testid=\"onboard-import-result\"]')?.innerText || ''")
+                if ("lightroom" in lr_txt and "Imported" in lr_txt) or lr_txt.startswith("Error"):
+                    break
+                time.sleep(0.1)
+            if "Imported" not in lr_txt or "lightroom" not in lr_txt:
+                raise RuntimeError(f"Lightroom .lrcat UI import failed: {lr_txt!r}")
+            deadline_pill2 = time.time() + 6.0
+            while time.time() < deadline_pill2:
+                pill_txt = cdp.eval_js("document.getElementById('library-pill')?.textContent || ''")
+                if "6 assets" in pill_txt:
+                    break
+                time.sleep(0.1)
+            if "6 assets" not in (cdp.eval_js("document.getElementById('library-pill')?.textContent || ''") or ""):
+                raise RuntimeError("Library pill did not reflect imported .lrcat assets")
+            print(f"  ✓ Onboarding Lightroom (.lrcat + .lrdata) import: {lr_txt}")
         cdp.snap("01_onboarding_desktop")
 
         # 3. I/O View across all 5 subtabs
@@ -673,6 +791,14 @@ def main():
             if cdp.eval_js("document.body.innerText.includes('TestArchive') && document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= 2"):
                 break
             time.sleep(0.08)
+        cdp.fill('[data-testid="loc-name-input"]', "TestOfflineDest")
+        cdp.fill('[data-testid="loc-uri-input"]', f"file://{offline_dst}")
+        cdp.click('[data-testid="loc-add-btn"]')
+        deadline_loc2 = time.time() + 8.0
+        while time.time() < deadline_loc2:
+            if cdp.eval_js("document.body.innerText.includes('TestOfflineDest') && document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= 3"):
+                break
+            time.sleep(0.08)
         cdp.click('[data-testid="loc-probe-all-btn"]')
         time.sleep(0.3)
 
@@ -691,6 +817,62 @@ def main():
         cdp.snap("03_io_watchers_desktop")
         cdp.eval_js("document.querySelector('[data-testid^=\"watcher-run-\"]').click()")
         cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
+
+        # Offline -> Online destination sync via UI I/O -> Watchers
+        cdp.click('[data-testid="io-subtab-watchers"]')
+        cdp.wait_for('[data-testid="watcher-name-input"]')
+        cdp.fill('[data-testid="watcher-name-input"]', "OfflineDestSync")
+        cdp.eval_js("""(() => {
+            const pickByText = (sel, needle) => {
+                const el = document.querySelector(sel);
+                if (!el) return;
+                const opt = Array.from(el.options).find(o => o.textContent.includes(needle));
+                if (opt) { el.value = opt.value; el.dispatchEvent(new Event('change', { bubbles: true })); }
+            };
+            pickByText('[data-testid="watcher-src-select"]', 'TestCard');
+            pickByText('[data-testid="watcher-dst-select"]', 'TestOfflineDest');
+            const f = document.querySelector('[data-testid="watcher-filter-select"]');
+            if (f) { f.value = 'immediate'; f.dispatchEvent(new Event('change', { bubbles: true })); }
+        })()""")
+        cdp.click('[data-testid="watcher-add-btn"]')
+        deadline_w2 = time.time() + 6.0
+        while time.time() < deadline_w2:
+            if cdp.eval_js("document.body.innerText.includes('OfflineDestSync')"):
+                break
+            time.sleep(0.08)
+
+        def click_watcher_run(name: str):
+            ok = cdp.eval_js(f"""(() => {{
+                const rows = Array.from(document.querySelectorAll('tr[data-testid^="watcher-row-"]'));
+                const row = rows.find(r => r.innerText.includes({json.dumps(name)}));
+                const btn = row?.querySelector('[data-testid^="watcher-run-"]');
+                if (!btn) return false;
+                btn.click();
+                return true;
+            }})()""")
+            if not ok:
+                raise RuntimeError(f"Watcher run button not found for {name}")
+
+        # Run 1 while offline_dst does NOT exist: must NOT create premature directory
+        click_watcher_run("OfflineDestSync")
+        cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
+        if offline_dst.exists():
+            raise RuntimeError(f"UI Watchers created premature stub dir for offline dest: {offline_dst}")
+
+        # Mount offline_dst -> Run 2 -> files replicate with exact byte/SHA-256 parity
+        offline_dst.mkdir(parents=True, exist_ok=True)
+        cdp.click('[data-testid="io-subtab-watchers"]')
+        cdp.wait_for('[data-testid="watcher-name-input"]')
+        click_watcher_run("OfflineDestSync")
+        cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
+        for fname in ("IMG_001.png", "IMG_002.png"):
+            src_f = card_src / fname
+            dst_f = offline_dst / fname
+            if not dst_f.is_file():
+                raise RuntimeError(f"UI Watcher offline->online dest sync missed {dst_f}")
+            if hashlib.sha256(src_f.read_bytes()).digest() != hashlib.sha256(dst_f.read_bytes()).digest():
+                raise RuntimeError(f"UI Watcher dest sync content mismatch for {fname}")
+        print("  ✓ I/O Watchers: offline->online destination sync verified without premature stub dir")
 
         # Ingest subtab -> Plan + Start
         cdp.click('[data-testid="io-subtab-ingest"]')
@@ -733,7 +915,44 @@ def main():
         cdp.click('[data-testid="inspector-add-tag-btn"]')
         time.sleep(0.4)
 
-        # + Smart Collection 1-click button
+        # + Smart Collection 1-click button + Static Collection creation & assignment
+        if not cdp.eval_js("document.body.innerText.includes('LrSelects')"):
+            raise RuntimeError("Imported .lrcat collection 'LrSelects' missing in Catalog View")
+        cdp.click('[data-testid="collection-new-btn"]')
+        cdp.wait_for('[data-testid="collection-name-input"]')
+        cdp.fill('[data-testid="collection-name-input"]', "PrintAlbum")
+        cdp.click('[data-testid="collection-save-btn"]')
+        deadline_col = time.time() + 6.0
+        while time.time() < deadline_col:
+            if cdp.eval_js("document.body.innerText.includes('PrintAlbum')"):
+                break
+            time.sleep(0.08)
+        cdp.eval_js("""(() => {
+            const sel = document.querySelector('[data-testid="inspector-collection-select"]');
+            if (sel) {
+                const opt = Array.from(sel.options).find(o => o.textContent.includes('PrintAlbum'));
+                if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+            }
+        })()""")
+        cdp.click('[data-testid="inspector-add-col-btn"]')
+        time.sleep(0.4)
+        cdp.eval_js("""(() => {
+            const rows = Array.from(document.querySelectorAll('[data-testid^="collection-row-"]'));
+            const row = rows.find(r => r.innerText.includes('PrintAlbum'));
+            row?.click();
+        })()""")
+        time.sleep(0.35)
+        col_cards = cdp.eval_js("document.querySelectorAll('[data-testid$=\"-contact-grid\"] img').length")
+        if not col_cards or col_cards < 1:
+            raise RuntimeError(f"Static collection PrintAlbum assignment returned {col_cards} items")
+        # Toggle PrintAlbum filter back off before continuing
+        cdp.eval_js("""(() => {
+            const rows = Array.from(document.querySelectorAll('[data-testid^="collection-row-"]'));
+            const row = rows.find(r => r.innerText.includes('PrintAlbum'));
+            row?.click();
+        })()""")
+        time.sleep(0.3)
+
         cdp.fill('[data-testid="catalog-search-input"]', "rating:>=4")
         cdp.click('[data-testid="catalog-search-btn"]')
         time.sleep(0.3)
@@ -962,6 +1181,11 @@ def main():
         cdp.click('[data-testid="edit-tool-curve"]')
         cdp.wait_for('[data-testid="edit-card-curve"]')
         cdp.fill('[data-testid="edit-slider-curve_shadow"]', "0.45")
+        cdp.fill('[data-testid="edit-slider-curve_highlight"]', "0.88")
+        cdp.click('[data-testid="edit-preview-btn"]')
+        time.sleep(0.35)
+        cdp.click('[data-testid="edit-apply-batch-btn"]')
+        time.sleep(0.35)
         cdp.click('[data-testid="edit-tool-light"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.fill('[data-testid="edit-slider-ev_delta"]', "1.15")
@@ -1013,8 +1237,16 @@ def main():
         time.sleep(0.3)
         cdp.click('[data-testid="edit-tool-history"]')
         cdp.wait_for('[data-testid="edit-card-history"]')
-        cdp.eval_js("document.querySelector('[data-testid^=\"edit-undo-batch-\"]')?.click()")
-        time.sleep(0.4)
+        undo_tid = cdp.eval_js("document.querySelector('[data-testid^=\"edit-undo-batch-\"]')?.getAttribute('data-testid') || ''")
+        if not undo_tid:
+            raise RuntimeError("Missing edit-undo-batch button in History")
+        cdp.click(f'[data-testid="{undo_tid}"]')
+        deadline_undo = time.time() + 8.0
+        while time.time() < deadline_undo:
+            if not cdp.eval_js(f"Boolean(document.querySelector('[data-testid=\"{undo_tid}\"]'))"):
+                break
+            time.sleep(0.1)
+        time.sleep(0.15)
         cdp.click('[data-testid="edit-tool-light"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.click('[data-testid="edit-reset-btn"]')

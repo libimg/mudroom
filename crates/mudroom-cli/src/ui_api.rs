@@ -37,8 +37,9 @@ use mudroom_core::{
     WatcherTriggerMode, normalize_location_uri_prefix, parse_query, redact_uri_credentials,
 };
 use mudroom_io::{
-    BatchTransferRequest, HttpConfig, ListingResult, TransportEngine, WatcherSourceInput,
-    open_dest_with, open_source_with, run_watcher_spec_once,
+    BatchTransferRequest, HttpConfig, ListingResult, TransportEngine, WatcherDestInput,
+    WatcherSourceInput, is_dest_path_available, open_dest_with, open_source_with,
+    run_watcher_spec_with_dests,
 };
 use mudroom_ui_core::{
     BackendEvent, CatalogFormatUi, PlatformCapabilities, PreviewOutputFormat, RouteBuilderState,
@@ -1402,7 +1403,23 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                 let mut opts = ImportOptions::new(actor.clone(), cat_id);
                                 opts.ignore_locks = body.ignore_locks;
                                 match import_with_format(source_format, src_path, &opts) {
-                                    Ok(imported) => {
+                                    Ok(mut imported) => {
+                                        if !body.dry_run
+                                            && let Ok(cur) = lib.load_state()
+                                        {
+                                            for (aid, wm) in cur.actor_watermarks {
+                                                imported
+                                                    .state
+                                                    .actor_watermarks
+                                                    .entry(aid)
+                                                    .and_modify(|e| {
+                                                        if wm > *e {
+                                                            *e = wm.clone();
+                                                        }
+                                                    })
+                                                    .or_insert(wm);
+                                            }
+                                        }
                                         let events_emitted = if body.dry_run {
                                             0
                                         } else {
@@ -2328,19 +2345,39 @@ fn run_watcher_once_inner(
         });
     }
     let mut dest_uris: Vec<String> = Vec::new();
-    let mut dest_eps = Vec::new();
+    let mut dest_inputs: Vec<WatcherDestInput> = Vec::with_capacity(spec.dest_location_ids.len());
     for did in &spec.dest_location_ids {
         let loc = lib
             .get_location(did)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("destination location '{did}' not found"))?;
         dest_uris.push(scrub_catalog_str(redactor, &loc.redacted_uri));
+        let uri = EndpointUri::parse(&loc.redacted_uri).map_err(|e| e.to_string())?;
         if spec.filter_mode == IngestFilterMode::Immediate {
-            let uri = EndpointUri::parse(&loc.redacted_uri).map_err(|e| e.to_string())?;
-            dest_eps.push(
-                open_dest_with(&uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas)
-                    .map_err(|e| e.to_string())?,
-            );
+            let path_avail = is_dest_path_available(&uri);
+            let probed = lib
+                .probe_location_presence(did, &cfg)
+                .map_err(|e| e.to_string())?;
+            let online =
+                path_avail && matches!(probed.reachability, ReachabilityState::Online { .. });
+            let ep = if online {
+                open_dest_with(&uri, &HttpConfig::default(), &cfg.cloud, &cfg.nas).ok()
+            } else {
+                None
+            };
+            dest_inputs.push(WatcherDestInput {
+                location_id: did.clone(),
+                uri,
+                online: online && ep.is_some(),
+                endpoint: ep,
+            });
+        } else {
+            dest_inputs.push(WatcherDestInput {
+                location_id: did.clone(),
+                uri,
+                online: true,
+                endpoint: None,
+            });
         }
     }
     let mut tcfg = spec.resource_preset.config();
@@ -2356,8 +2393,15 @@ fn run_watcher_once_inner(
         ..Default::default()
     });
     eng.set_commit_observer(Some(obs.clone()));
-    let res = run_watcher_spec_once(&spec, &src_inputs, &dest_eps, &eng, lib.seen_store(), None)
-        .map_err(|e| e.to_string())?;
+    let res = run_watcher_spec_with_dests(
+        &spec,
+        &src_inputs,
+        &dest_inputs,
+        &eng,
+        lib.seen_store(),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
     refresh_catalog_from_library(state, lib_path, lib);
     let emitted = obs
         .reports()
@@ -7101,5 +7145,127 @@ mod tests {
             }),
         );
         assert_eq!(code, 403);
+    }
+
+    #[test]
+    fn ui_api_watcher_offline_to_online_dest_sync() {
+        let tmp = TempDir::new().unwrap();
+        let pwa = make_pwa_dir(tmp.path());
+        let lib_path = tmp.path().join("lib.sqlite");
+        let src_dir = tmp.path().join("card_src");
+        let dst_online = tmp.path().join("archive_online");
+        let dst_offline = tmp.path().join("archive_unmounted");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_online).unwrap();
+
+        let png = sample_p3_png(42);
+        let expected_hash = mudroom_io::hash_bytes(&png);
+        fs::write(src_dir.join("IMG_SYNC_01.png"), &png).unwrap();
+
+        let (_srv, base) = start_test_server(&pwa, None, false, None);
+        let agent = make_agent();
+
+        let (code, _) = post_json(
+            &agent,
+            &format!("{base}/api/library/init"),
+            serde_json::json!({
+                "path": lib_path.display().to_string(),
+                "catalog_id": "ui-sync-cat",
+            }),
+        );
+        assert_eq!(code, 200);
+
+        let (code, src_res) = post_json(
+            &agent,
+            &format!("{base}/api/library/locations/register"),
+            serde_json::json!({
+                "name": "CardSrc",
+                "uri": format!("file://{}", src_dir.display()),
+                "role": "source_only",
+                "scan": false,
+            }),
+        );
+        assert_eq!(code, 200);
+        let src_id = src_res["location"]["id"].as_str().unwrap().to_owned();
+
+        let (code, d1_res) = post_json(
+            &agent,
+            &format!("{base}/api/library/locations/register"),
+            serde_json::json!({
+                "name": "DestOnline",
+                "uri": format!("file://{}", dst_online.display()),
+                "role": "archive",
+                "scan": false,
+            }),
+        );
+        assert_eq!(code, 200);
+        let d1_id = d1_res["location"]["id"].as_str().unwrap().to_owned();
+
+        let (code, d2_res) = post_json(
+            &agent,
+            &format!("{base}/api/library/locations/register"),
+            serde_json::json!({
+                "name": "DestOffline",
+                "uri": format!("file://{}", dst_offline.display()),
+                "role": "mirror",
+                "scan": false,
+            }),
+        );
+        assert_eq!(code, 200);
+        let d2_id = d2_res["location"]["id"].as_str().unwrap().to_owned();
+
+        let (code, w_res) = post_json(
+            &agent,
+            &format!("{base}/api/io/watchers"),
+            serde_json::json!({
+                "name": "DestCatchupWatcher",
+                "sources": [{ "location_id": src_id }],
+                "dest_location_ids": [d1_id, d2_id],
+                "filter_mode": "immediate",
+                "trigger_mode": "continuous",
+                "template": "{stem}.{ext_lower}",
+            }),
+        );
+        assert_eq!(code, 200);
+        let wid = w_res["watcher"]["id"].as_str().unwrap().to_owned();
+
+        // Run 1: dst_offline does NOT exist -> dst_online gets file, dst_offline is NOT created
+        let (code, r1) = post_json(
+            &agent,
+            &format!("{base}/api/io/watchers/{wid}/run-once"),
+            serde_json::json!({}),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(r1["run_state"]["state"], "active");
+        assert_eq!(r1["transfer_report"]["files_succeeded"], 1);
+        assert!(dst_online.join("IMG_SYNC_01.png").is_file());
+        assert!(
+            !dst_offline.exists(),
+            "unmounted file:// destination must not be prematurely created"
+        );
+        assert_eq!(
+            mudroom_io::hash_file(&dst_online.join("IMG_SYNC_01.png"))
+                .unwrap()
+                .0,
+            expected_hash
+        );
+
+        // Mount dst_offline and Run 2 -> catch-up replication writes missing file with exact blake3
+        fs::create_dir_all(&dst_offline).unwrap();
+        let (code, r2) = post_json(
+            &agent,
+            &format!("{base}/api/io/watchers/{wid}/run-once"),
+            serde_json::json!({}),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(r2["run_state"]["state"], "active");
+        assert_eq!(r2["transfer_report"]["files_succeeded"], 1);
+        assert!(dst_offline.join("IMG_SYNC_01.png").is_file());
+        assert_eq!(
+            mudroom_io::hash_file(&dst_offline.join("IMG_SYNC_01.png"))
+                .unwrap()
+                .0,
+            expected_hash
+        );
     }
 }

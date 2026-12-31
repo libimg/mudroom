@@ -64,6 +64,8 @@ pub(crate) enum CatalogCmd {
     Search(SearchArgs),
     /// Inspect, set, confirm, reject, or remove typed tags and provenance on a checkout or canonical catalog.
     Tag(TagArgs),
+    /// List, create, and manage static or smart catalog collections.
+    Collection(CollectionArgs),
     /// Create a local online or offline field checkout from a Postgres or Transport hub (or local seed).
     Checkout(CheckoutArgs),
     /// Bidirectionally sync a local checkout with a Postgres or Transport hub using HLC/CRDT events.
@@ -962,6 +964,7 @@ pub(crate) fn cmd_catalog(args: CatalogArgs, json: bool) -> Result<()> {
         CatalogCmd::Verify(a) => cmd_verify(a, json),
         CatalogCmd::Search(a) => cmd_search(a, json),
         CatalogCmd::Tag(a) => cmd_tag(a, json),
+        CatalogCmd::Collection(a) => cmd_collection(a, json),
         CatalogCmd::Checkout(a) => cmd_checkout(a, json),
         CatalogCmd::Sync(a) => cmd_sync(a, json),
         CatalogCmd::Ingest(a) => cmd_ingest(a, json),
@@ -1420,70 +1423,29 @@ fn apply_op_to_writable_catalog(
     actor: &ActorId,
     op: CatalogOp,
 ) -> Result<(CatalogState, CatalogEvent)> {
-    let is_checkout = catalog_path.is_dir()
-        && catalog_path
-            .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
-            .is_file();
-    if is_checkout {
-        let checkout = CatalogCheckout::open(catalog_path, None)?;
-        let (mut state, _) = checkout.load_canonical_state()?;
-        let max_wall = state
-            .actor_watermarks
-            .values()
-            .map(|t| t.wall_ms)
-            .max()
-            .unwrap_or(0);
-        let mut clock = HlcClock::new(actor.clone(), max_wall);
-        let ts = clock.tick(now_wall_ms().max(max_wall.saturating_add(1)));
-        let ev = CatalogEvent::new(ts, op)?;
-        state.apply_events(std::slice::from_ref(&ev))?;
-        checkout.record_local_event(&ev)?;
-        return Ok((state, ev));
-    }
-    if catalog_path.is_file() {
-        let snap = CanonicalCatalogSnapshot::read_from_file(catalog_path)?;
-        let mut state = snap.state;
-        let max_wall = state
-            .actor_watermarks
-            .values()
-            .map(|t| t.wall_ms)
-            .max()
-            .unwrap_or(0);
-        let mut clock = HlcClock::new(actor.clone(), max_wall);
-        let ts = clock.tick(now_wall_ms().max(max_wall.saturating_add(1)));
-        let ev = CatalogEvent::new(ts, op)?;
-        state.apply_events(std::slice::from_ref(&ev))?;
-        let out_snap = CanonicalCatalogSnapshot::new(state.clone(), None)?;
-        out_snap.write_to_file(catalog_path)?;
-        return Ok((state, ev));
-    }
-    bail!(
-        "target '{}' is neither a Mudroom checkout directory nor a canonical .mudroom.cat.json file",
-        catalog_path.display()
-    );
+    let (mut target, _) = crate::edit::CatalogTarget::open_existing(Some(catalog_path))?;
+    let (mut state, _) = target.load_state_and_events()?;
+    let max_wall = state
+        .actor_watermarks
+        .values()
+        .map(|t| t.wall_ms)
+        .max()
+        .unwrap_or(0);
+    let mut clock = HlcClock::new(actor.clone(), max_wall);
+    let ts = clock.tick(now_wall_ms().max(max_wall.saturating_add(1)));
+    let ev = CatalogEvent::new(ts, op)?;
+    state.apply_events(std::slice::from_ref(&ev))?;
+    target.commit_events(std::slice::from_ref(&ev), &state)?;
+    Ok((state, ev))
 }
 
 fn load_state_from_writable_target(catalog_path: &Path) -> Result<CatalogState> {
-    if catalog_path.is_dir()
-        && catalog_path
-            .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
-            .is_file()
-    {
-        let checkout = CatalogCheckout::open(catalog_path, None)?;
-        return Ok(checkout.load_canonical_state()?.0);
-    }
-    if catalog_path.is_file() {
-        let snap = CanonicalCatalogSnapshot::read_from_file(catalog_path)?;
-        return Ok(snap.state);
-    }
-    bail!(
-        "target '{}' is neither a Mudroom checkout directory nor a canonical .mudroom.cat.json file",
-        catalog_path.display()
-    );
+    let (target, _) = crate::edit::CatalogTarget::open_existing(Some(catalog_path))?;
+    Ok(target.load_state_and_events()?.0)
 }
 
-fn slugify_collection_id(name: &str) -> Result<CollectionId> {
-    let mut slug = String::from("smart-");
+fn slugify_collection_id_with_prefix(prefix: &str, name: &str) -> Result<CollectionId> {
+    let mut slug = String::from(prefix);
     let mut prev_dash = true;
     for ch in name.trim().chars() {
         if ch.is_ascii_alphanumeric() {
@@ -1495,12 +1457,17 @@ fn slugify_collection_id(name: &str) -> Result<CollectionId> {
         }
     }
     let trimmed = slug.trim_end_matches('-');
-    let final_id = if trimmed == "smart" || trimmed.is_empty() {
-        format!("smart-{:08x}", now_wall_ms() as u32)
+    let base = prefix.trim_end_matches('-');
+    let final_id = if trimmed == base || trimmed.is_empty() {
+        format!("{prefix}{:08x}", now_wall_ms() as u32)
     } else {
         trimmed.to_owned()
     };
     CollectionId::parse(&final_id).map_err(Into::into)
+}
+
+fn slugify_collection_id(name: &str) -> Result<CollectionId> {
+    slugify_collection_id_with_prefix("smart-", name)
 }
 
 fn hit_best_paths(h: &mudroom_catalog::CatalogSearchHit) -> &[String] {
@@ -1633,6 +1600,19 @@ fn cmd_search(a: SearchArgs, json: bool) -> Result<()> {
                 None
             };
             ("sqlite_fts5".to_owned(), cid, hits, ex)
+        } else if a.from.is_none()
+            && cat_path.is_file()
+            && CatalogFormat::infer_from_path(cat_path).is_err()
+            && let Ok(lib) = mudroom_catalog::LibraryStore::open_existing(cat_path)
+        {
+            let cid = lib.catalog_id()?;
+            let hits = lib.catalog_store().search_with_predicate(&query)?;
+            let ex = if a.explain {
+                Some(sqlite_explain(parsed_ast, &query)?)
+            } else {
+                None
+            };
+            ("sqlite_library".to_owned(), cid, hits, ex)
         } else {
             let cat_id = a
                 .catalog_id
@@ -2391,33 +2371,13 @@ fn mutate_writable_catalog_batch<T>(
     dry_run: bool,
     f: impl FnOnce(&mut CatalogState) -> Result<(Vec<CatalogEvent>, T)>,
 ) -> Result<(CatalogState, T)> {
-    let is_checkout = catalog_path.is_dir()
-        && catalog_path
-            .join(mudroom_catalog::CATALOG_MANIFEST_NAME)
-            .is_file();
-    if is_checkout {
-        let checkout = CatalogCheckout::open(catalog_path, None)?;
-        let (mut state, _) = checkout.load_canonical_state()?;
-        let (events, value) = f(&mut state)?;
-        if !dry_run && !events.is_empty() {
-            checkout.record_local_events(&events)?;
-        }
-        return Ok((state, value));
+    let (mut target, _) = crate::edit::CatalogTarget::open_existing(Some(catalog_path))?;
+    let (mut state, _) = target.load_state_and_events()?;
+    let (events, value) = f(&mut state)?;
+    if !dry_run && !events.is_empty() {
+        target.commit_events(&events, &state)?;
     }
-    if catalog_path.is_file() {
-        let snap = CanonicalCatalogSnapshot::read_from_file(catalog_path)?;
-        let mut state = snap.state;
-        let (events, value) = f(&mut state)?;
-        if !dry_run && !events.is_empty() {
-            let out_snap = CanonicalCatalogSnapshot::new(state.clone(), None)?;
-            out_snap.write_to_file(catalog_path)?;
-        }
-        return Ok((state, value));
-    }
-    bail!(
-        "target '{}' is neither a Mudroom checkout directory nor a canonical .mudroom.cat.json file",
-        catalog_path.display()
-    );
+    Ok((state, value))
 }
 
 fn cmd_ingest(a: IngestArgs, json: bool) -> Result<()> {
@@ -3083,7 +3043,283 @@ impl mudroom_catalog::PublishDestination for MudroomIoPublishDest {
     }
 }
 
-fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
+#[derive(Args)]
+pub(crate) struct CollectionArgs {
+    #[command(subcommand)]
+    cmd: CollectionCmd,
+}
+
+#[derive(Subcommand)]
+enum CollectionCmd {
+    /// List active collections in a Library or catalog checkout.
+    List {
+        /// Target SQLite Library, catalog checkout dir, or .mudroom.cat.json.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
+    /// Create or update a static (or smart, with --query) collection.
+    Create {
+        /// Collection display name.
+        name: String,
+        /// Optional explicit collection ID (defaults to slugified name).
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional Search DSL query turning this into a smart collection.
+        #[arg(long)]
+        query: Option<String>,
+        /// Target SQLite Library, catalog checkout dir, or .mudroom.cat.json.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
+    /// Add one or more assets to a static collection by ID or name.
+    Add {
+        /// Collection ID or exact name.
+        collection: String,
+        /// Comma-separated asset IDs (full hex or unambiguous prefix).
+        #[arg(long, value_delimiter = ',', required = true)]
+        assets: Vec<String>,
+        /// Variant ID to attach (default: master).
+        #[arg(long, default_value = "master")]
+        variant: String,
+        /// Target SQLite Library, catalog checkout dir, or .mudroom.cat.json.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
+    /// Remove one or more assets from a static collection by ID or name.
+    Remove {
+        /// Collection ID or exact name.
+        collection: String,
+        /// Comma-separated asset IDs (full hex or unambiguous prefix).
+        #[arg(long, value_delimiter = ',', required = true)]
+        assets: Vec<String>,
+        /// Variant ID to remove (default: master).
+        #[arg(long, default_value = "master")]
+        variant: String,
+        /// Target SQLite Library, catalog checkout dir, or .mudroom.cat.json.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
+}
+
+#[derive(Serialize)]
+struct CollectionRowReport {
+    id: String,
+    name: String,
+    kind: String,
+    item_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query: Option<SmartPredicate>,
+}
+
+fn resolve_collection_id(state: &CatalogState, spec: &str) -> Result<CollectionId> {
+    let trimmed = spec.trim();
+    if let Ok(cid) = CollectionId::parse(trimmed)
+        && state.active_collections().iter().any(|c| c.id == cid)
+    {
+        return Ok(cid);
+    }
+    let matches: Vec<CollectionId> = state
+        .active_collections()
+        .into_iter()
+        .filter(|c| c.name == trimmed)
+        .map(|c| c.id)
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => bail!("collection '{spec}' not found"),
+        n => bail!("collection name '{spec}' is ambiguous across {n} collections; pass its ID"),
+    }
+}
+
+fn cmd_collection(a: CollectionArgs, json: bool) -> Result<()> {
+    match a.cmd {
+        CollectionCmd::List { catalog } => {
+            let (cat, _) = crate::edit::CatalogTarget::open_existing(catalog.as_deref())?;
+            let (state, _) = cat.load_state_and_events()?;
+            let rows: Vec<CollectionRowReport> = state
+                .active_collections()
+                .into_iter()
+                .map(|c| {
+                    let (kind, item_count, query) = match c.kind {
+                        mudroom_catalog::CollectionKind::Static { items } => {
+                            ("static".to_owned(), items.len(), None)
+                        }
+                        mudroom_catalog::CollectionKind::Smart { query } => {
+                            ("smart".to_owned(), 0, Some(query))
+                        }
+                        mudroom_catalog::CollectionKind::Container => {
+                            ("container".to_owned(), 0, None)
+                        }
+                    };
+                    CollectionRowReport {
+                        id: c.id.to_string(),
+                        name: c.name,
+                        kind,
+                        item_count,
+                        query,
+                    }
+                })
+                .collect();
+            emit(json, &rows, || {
+                println!("collections={}", rows.len());
+                for r in &rows {
+                    println!(
+                        "  {} ({}, items={}) \"{}\"",
+                        r.id, r.kind, r.item_count, r.name
+                    );
+                }
+            })
+        }
+        CollectionCmd::Create {
+            name,
+            id,
+            query,
+            catalog,
+        } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                bail!("collection name cannot be empty");
+            }
+            let (mut cat, _) = crate::edit::CatalogTarget::open_existing(catalog.as_deref())?;
+            let (mut state, _) = cat.load_state_and_events()?;
+            let smart_query = match query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => {
+                    let parsed =
+                        parse_query(q).map_err(|e| anyhow!("{}", e.format_with_input(q)))?;
+                    SmartPredicate::from_parsed_query(&parsed)?
+                }
+                None => None,
+            };
+            let col_id = match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => CollectionId::parse(raw)?,
+                None => slugify_collection_id_with_prefix(
+                    if smart_query.is_some() {
+                        "smart-"
+                    } else {
+                        "col-"
+                    },
+                    trimmed,
+                )?,
+            };
+            let role = if smart_query.is_some() {
+                CollectionRole::SmartAlbum
+            } else {
+                CollectionRole::Album
+            };
+            let now_ms = crate::edit::now_utc_ms();
+            let mut clock = cat.new_clock(&state, now_ms)?;
+            let ev = CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertCollection {
+                    id: col_id.clone(),
+                    name: trimmed.to_owned(),
+                    parent_id: None,
+                    role,
+                    sort_order: 0,
+                    smart_query,
+                },
+            )?;
+            state.apply_event(&ev)?;
+            cat.commit_events(&[ev], &state)?;
+            let out = serde_json::json!({
+                "collection_id": col_id,
+                "name": trimmed,
+            });
+            emit(json, &out, || {
+                println!("created collection {col_id} ({trimmed})");
+            })
+        }
+        CollectionCmd::Add {
+            collection,
+            assets,
+            variant,
+            catalog,
+        } => cmd_collection_items(
+            true,
+            &collection,
+            &assets,
+            &variant,
+            catalog.as_deref(),
+            json,
+        ),
+        CollectionCmd::Remove {
+            collection,
+            assets,
+            variant,
+            catalog,
+        } => cmd_collection_items(
+            false,
+            &collection,
+            &assets,
+            &variant,
+            catalog.as_deref(),
+            json,
+        ),
+    }
+}
+
+fn cmd_collection_items(
+    is_add: bool,
+    collection: &str,
+    assets: &[String],
+    variant: &str,
+    catalog: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let (mut cat, _) = crate::edit::CatalogTarget::open_existing(catalog)?;
+    let (mut state, _) = cat.load_state_and_events()?;
+    let col_id = resolve_collection_id(&state, collection)?;
+    let existing_len = match state
+        .active_collections()
+        .into_iter()
+        .find(|c| c.id == col_id)
+        .map(|c| c.kind)
+    {
+        Some(mudroom_catalog::CollectionKind::Static { items }) => items.len(),
+        _ => bail!("collection '{collection}' is not a static collection"),
+    };
+    let vid = mudroom_catalog::VariantId::parse(variant.trim())?;
+    let now_ms = crate::edit::now_utc_ms();
+    let mut clock = cat.new_clock(&state, now_ms)?;
+    let mut events = Vec::with_capacity(assets.len());
+    let mut resolved_ids = Vec::with_capacity(assets.len());
+    for (idx, raw) in assets.iter().enumerate() {
+        let aid = resolve_asset_by_prefix(&state, raw)?;
+        let item = mudroom_catalog::VariantRef {
+            asset_id: aid,
+            variant_id: vid.clone(),
+        };
+        let op = if is_add {
+            CatalogOp::AddCollectionItem {
+                collection_id: col_id.clone(),
+                item,
+                order_key: (existing_len + idx + 1) as f64,
+            }
+        } else {
+            CatalogOp::RemoveCollectionItem {
+                collection_id: col_id.clone(),
+                item,
+            }
+        };
+        let ev = CatalogEvent::new(clock.tick(now_ms), op)?;
+        state.apply_event(&ev)?;
+        events.push(ev);
+        resolved_ids.push(aid.to_hex());
+    }
+    cat.commit_events(&events, &state)?;
+    let action = if is_add { "added" } else { "removed" };
+    let out = serde_json::json!({
+        "collection_id": col_id,
+        "action": action,
+        "count": resolved_ids.len(),
+        "asset_ids": resolved_ids,
+    });
+    emit(json, &out, || {
+        println!("{action} {} item(s) on collection {col_id}", events.len());
+    })
+}
+
+pub(crate) fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
     let loaded_cfg = load_cfg(&a.cfg)?;
     let cfg = loaded_cfg.config;
     let (mut cat, root) = crate::edit::CatalogTarget::open_existing(a.catalog.as_deref())?;
@@ -3105,10 +3341,21 @@ fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
             },
         )
     } else {
-        let dest = a
+        let raw = a
             .destination
             .clone()
             .ok_or_else(|| anyhow!("must provide <DESTINATION> or --location <NAME>"))?;
+        let dest = if raw.contains("://") {
+            raw
+        } else {
+            let p = Path::new(&raw);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(p)
+            };
+            format!("file://{}", abs.display())
+        };
         let kind = mudroom_catalog::PublishTargetKind::infer_from_uri(&dest);
         (dest, kind)
     };
@@ -3140,7 +3387,7 @@ fn cmd_publish(a: PublishArgs, json: bool) -> Result<()> {
     } else if !a.assets.is_empty() {
         let mut ids = Vec::with_capacity(a.assets.len());
         for raw in &a.assets {
-            ids.push(AssetId::from_hex(raw.trim())?);
+            ids.push(resolve_asset_by_prefix(&state, raw)?);
         }
         mudroom_catalog::EditSelector::Assets(ids)
     } else {

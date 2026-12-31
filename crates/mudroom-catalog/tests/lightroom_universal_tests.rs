@@ -1593,8 +1593,10 @@ fn lrcat_converts_all_previews_iptc_develop_exif_faces_and_modes() {
 
     // 3. Mudroom -> Lrcat -> Mudroom roundtrip preserves IPTC + Develop + ColorLabel + Orientation
     let rt_lrcat = tmp.path().join("roundtrip.lrcat");
-    let mut exp_opts = ExportOptions::default();
-    exp_opts.allow_db_copy_write = true;
+    let exp_opts = ExportOptions {
+        allow_db_copy_write: true,
+        ..Default::default()
+    };
     LightroomAdapter
         .export(
             &out_all.state,
