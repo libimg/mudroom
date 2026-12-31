@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.25; defaults to v<major.minor>.<commit-count>)'
+        description: 'Release tag (e.g. v0.1.25; defaults to v0.1.<commit-count>)'
         type: string
         required: false
         default: ''
@@ -20,6 +20,11 @@ on:
         default: false
       prerelease:
         description: 'Mark the GitHub Release as a prerelease'
+        type: boolean
+        required: false
+        default: false
+      allow_major_minor:
+        description: 'Allow non-0.1.x release version (manual major/minor override)'
         type: boolean
         required: false
         default: false
@@ -62,18 +67,42 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_ALLOW_MAJOR_MINOR: ${{ inputs.allow_major_minor }}
         run: |
           set -euo pipefail
+          ws_version="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"].strip())')"
+          if [[ ! "${ws_version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([+-][0-9A-Za-z._-]+)?$ ]]; then
+            echo "Invalid Cargo.toml workspace.package.version '${ws_version}'" >&2
+            exit 1
+          fi
+          ws_maj_min="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+
+          allow_major_minor="false"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_ALLOW_MAJOR_MINOR:-false}" == "true" ]]; then
+            allow_major_minor="true"
+          fi
+
           raw_tag="${INPUT_TAG}"
+          is_manual_tag="false"
           if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
             raw_tag="${REF_NAME}"
-          elif [[ -z "${raw_tag}" ]]; then
-            maj_min="$(python3 -c 'import pathlib, tomllib; parts = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"].split("."); print(f"{parts[0]}.{parts[1]}")')"
+            is_manual_tag="true"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${raw_tag}" ]]; then
+            is_manual_tag="true"
+          else
+            if [[ "${allow_major_minor}" != "true" && "${ws_maj_min}" != "0.1" ]]; then
+              echo "Refusing automatic release: Cargo.toml workspace.package.version is '${ws_version}' (expected 0.1.x). Automatic releases bump patch only (v0.1.<commit-count>); use workflow_dispatch with allow_major_minor=true or an explicit manual tag to override." >&2
+              exit 1
+            fi
             rev_count="$(git rev-list --count HEAD)"
-            raw_tag="v${maj_min}.${rev_count}"
+            raw_tag="v${ws_maj_min}.${rev_count}"
           fi
           if [[ ! "${raw_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([._-][0-9A-Za-z._-]+)?$ ]] || [[ "${raw_tag}" == *..* ]]; then
             echo "Invalid release tag '${raw_tag}'" >&2
+            exit 1
+          fi
+          if [[ "${is_manual_tag}" != "true" && "${allow_major_minor}" != "true" && ! "${raw_tag}" =~ ^v0\.1\.[0-9]+$ ]]; then
+            echo "Refusing automatic non-0.1.x release tag '${raw_tag}' without allow_major_minor=true" >&2
             exit 1
           fi
 
