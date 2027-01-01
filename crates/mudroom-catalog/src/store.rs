@@ -2415,6 +2415,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     }
 
     if !ext_loaded
+        && !needs_ext
         && sparse.assets.values().any(|ac| !ac.face_regions.is_empty())
         && let Some(raw) = conn
             .query_row(

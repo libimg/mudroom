@@ -1489,7 +1489,7 @@ export function handleCatalogKeyDown(e, ctx) {
     renderApp();
   } else if ((e.key === ' ' || e.key === 'Enter' || lower === 'e') && store.activeAssetId) {
     const target = /** @type {HTMLElement | null} */ (e.target);
-    if ((e.key === ' ' || e.key === 'Enter') && target?.closest?.('button, a, summary, [role="button"], [role="tab"]')) {
+    if ((e.key === ' ' || e.key === 'Enter') && target?.closest?.('button, a, summary, input, [role="button"], [role="tab"]')) {
       return;
     }
     if ((e.key === ' ' || e.key === 'Enter') && (store.catalogSurface === 'people' || store.catalogSurface === 'conflicts' || store.catalogSurface === 'links')) {

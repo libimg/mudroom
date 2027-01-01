@@ -408,9 +408,7 @@ function bindGlobalEvents() {
   bridge.onEvent(({ data }) => {
     if (!data || typeof data !== 'object') return;
     const refreshIngestOpen = () => {
-      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store) && document.querySelector('[data-testid="ingest-log"]')) {
-        renderBackOffice();
-      }
+      if (store.backOfficeOpen) viewModules.io?.patchIngestLive?.(store);
     };
     if (data.Planned) {
       const plan = data.Planned.plan || {};
@@ -429,7 +427,8 @@ function bindGlobalEvents() {
     } else if (data.IoStateUpdated) {
       Promise.all([refreshIo(), refreshCatalog()]).then(() => renderApp());
     } else if (data.CatalogMutated || data.EditApplied || data.PeopleUpdated || data.LibraryUpdated) {
-      Promise.all([refreshCatalog(), data.PeopleUpdated ? refreshPeople() : Promise.resolve()]).then(() => renderApp());
+      const p = data.PeopleUpdated ? refreshPeople().then(() => refreshCatalog()) : refreshCatalog();
+      p.then(() => renderApp());
     }
   });
 
