@@ -17,7 +17,7 @@ clap.workspace = true
 libimg-codec.workspace = true
 libimg-core.workspace = true
 libimg-ops.workspace = true
-mudroom-agent = { path = "../mudroom-agent" }
+mudroom-ai = { path = "../mudroom-ai" }
 mudroom-api = { path = "../mudroom-api", default-features = false }
 mudroom-catalog.workspace = true
 mudroom-core.workspace = true

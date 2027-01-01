@@ -313,8 +313,8 @@ export function renderProposalBanner(ctx) {
                   if (ctx.onOpenAgent) {
                     await ctx.onOpenAgent({ proposal: top, viewCode: true });
                   } else {
-                    const mod = await import('./agent.js');
-                    await mod.openAgentSheet(ctx, { proposal: top, viewCode: true });
+                    const mod = await import('./ai.js');
+                    await mod.openAiSheet(ctx, { proposal: top, viewCode: true });
                   }
                 },
               }, 'View Code')

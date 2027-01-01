@@ -44,7 +44,7 @@ export function highlightCode(src, target) {
 let activeUnsub = null;
 
 /**
- * Open the lazy-loaded ⌘K Agent Command Sheet + View Code drawer.
+ * Open the lazy-loaded ⌘K AI Command Sheet + View Code drawer.
  * @param {{
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
@@ -54,7 +54,7 @@ let activeUnsub = null;
  * }} ctx
  * @param {{ workflowId?: string, proposal?: any, viewCode?: boolean }} [opts]
  */
-export async function openAgentSheet(ctx, opts = {}) {
+export async function openAiSheet(ctx, opts = {}) {
   if (activeUnsub) {
     activeUnsub();
     activeUnsub = null;
@@ -62,7 +62,7 @@ export async function openAgentSheet(ctx, opts = {}) {
 
   let workflows = [];
   try {
-    const res = await ctx.bridge.request('GET', '/api/agent/workflows');
+    const res = await ctx.bridge.request('GET', '/api/ai/workflows');
     workflows = res.workflows || [];
   } catch (err) {
     toast(/** @type {Error} */ (err).message || 'Failed to load workflows', 'err');
@@ -118,7 +118,7 @@ export async function openAgentSheet(ctx, opts = {}) {
     const wf = currentWf();
     const picker = el(
       'div',
-      { class: 'agent-wf-strip', role: 'tablist', 'aria-label': 'Agent workflows' },
+      { class: 'agent-wf-strip', role: 'tablist', 'aria-label': 'AI workflows' },
       ...workflows.map((w) =>
         el(
           'button',
@@ -196,11 +196,12 @@ export async function openAgentSheet(ctx, opts = {}) {
       };
       renderBody();
       try {
-        const res = await ctx.bridge.request('POST', '/api/agent/run', {
+        const res = await ctx.bridge.request('POST', '/api/ai/run', {
           workflow_id: wfId,
           source: overrideSource,
           params,
           capability: 'stage_only',
+          oracle: 'auto',
         });
         runState.runId = res.run_id;
         runState.maxCalls = res.max_oracle_calls || 16;
@@ -228,7 +229,7 @@ export async function openAgentSheet(ctx, opts = {}) {
       if (!wf) return;
       const work = beginWorking(`Saving & running ${wf.title || wf.id}\u2026`);
       try {
-        const res = await ctx.bridge.request('POST', '/api/agent/workflows/save', {
+        const res = await ctx.bridge.request('POST', '/api/ai/workflows/save', {
           id: wf.id,
           title: wf.title,
           description: wf.description,
@@ -471,7 +472,7 @@ export async function openAgentSheet(ctx, opts = {}) {
 
   renderBody();
   openModal({
-    title: 'Agent Workflows (⌘K)',
+    title: 'AI Workflows (⌘K)',
     testId: 'agent-command-sheet',
     body: bodyEl,
     onClose: () => {

@@ -797,7 +797,7 @@ export function renderCatalogView(ctx) {
     searchInput,
     searchClearBtn
   );
-  const agentBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-agent-btn', 'aria-label': 'Agent Workflows', title: 'Agent Workflows (⌘K)', onClick: () => onOpenAgent?.() }, icon('terminal', 14), isMobile ? null : el('span', null, 'Agent'));
+  const agentBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-agent-btn', 'aria-label': 'AI Workflows', title: 'AI Workflows (⌘K)', onClick: () => onOpenAgent?.() }, icon('terminal', 14), isMobile ? null : el('span', null, 'AI'));
   const smartBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 14), el('span', null, 'Smart'));
   const publishBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 14), el('span', null, 'Publish'));
   const inspectorToggleBtn = el('button', {

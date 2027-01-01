@@ -181,6 +181,10 @@ impl HandleRegistry {
         self.images.get(id).cloned()
     }
 
+    fn get_sheet(&self, id: &str) -> Option<Vec<u8>> {
+        self.sheets.get(id).cloned()
+    }
+
     fn insert_sheet(&mut self, png_bytes: Vec<u8>) -> String {
         self.next_seq = self.next_seq.saturating_add(1);
         let id = format!("sheet_{:06}", self.next_seq);
@@ -278,6 +282,85 @@ impl MudHostDispatcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Resolves a `SheetHandle` (`sheet_*`, PNG `<= 2 MiB`) or `ImageHandle` (`img_*`,
+    /// JPEG `<= 256 KiB` / `max_edge <= 1024`) from `HandleRegistry` into `(mime_type, bytes)`.
+    pub(crate) fn resolve_media(
+        &self,
+        handle_id: &str,
+    ) -> std::result::Result<(String, Vec<u8>), mudroom_ai::AskError> {
+        let id = handle_id.trim();
+        if id.is_empty() {
+            return Err(mudroom_ai::AskError::InvalidArgument(
+                "media handle must not be empty".to_string(),
+            ));
+        }
+
+        let (sheet_opt, image_opt) = {
+            let reg = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (reg.get_sheet(id), reg.get_image(id))
+        };
+
+        if let Some(png) = sheet_opt {
+            if png.len() > mudroom_ai::MAX_MEDIA_SHEET_BYTES {
+                return Err(mudroom_ai::AskError::BudgetExceeded(format!(
+                    "sheet handle '{id}' ({} B) exceeds {} B ceiling",
+                    png.len(),
+                    mudroom_ai::MAX_MEDIA_SHEET_BYTES
+                )));
+            }
+            return Ok(("image/png".to_string(), png));
+        }
+
+        let Some(entry) = image_opt else {
+            return Err(mudroom_ai::AskError::InvalidArgument(format!(
+                "media handle '{id}' not found"
+            )));
+        };
+
+        let budget = to_libimg_budget(None)
+            .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?;
+        let base_frame = if entry.frame.width.max(entry.frame.height) > 1024 {
+            resize_frame_to_max_edge((*entry.frame).clone(), 1024, &budget)
+                .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?
+        } else {
+            (*entry.frame).clone()
+        };
+
+        for (edge_limit, quality) in [
+            (1024_u32, 88_u8),
+            (1024, 72),
+            (1024, 56),
+            (768, 68),
+            (512, 52),
+        ] {
+            let frame_candidate = if base_frame.width.max(base_frame.height) > edge_limit {
+                resize_frame_to_max_edge(base_frame.clone(), edge_limit, &budget)
+                    .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?
+            } else {
+                base_frame.clone()
+            };
+            let jpeg = encode_linear_frame(
+                &frame_candidate,
+                ExportImageFormat::Jpeg { quality },
+                libimg_core::MetadataPolicy::StripAllExceptColor,
+                None,
+                &budget,
+            )
+            .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?;
+            if jpeg.len() <= mudroom_ai::MAX_MEDIA_IMAGE_BYTES {
+                return Ok(("image/jpeg".to_string(), jpeg));
+            }
+        }
+
+        Err(mudroom_ai::AskError::BudgetExceeded(format!(
+            "image handle '{id}' JPEG exceeds {} B ceiling even after downscale",
+            mudroom_ai::MAX_MEDIA_IMAGE_BYTES
+        )))
     }
 
     pub(crate) fn set_default_library_path(&self, path: Option<PathBuf>) {
@@ -2723,6 +2806,15 @@ impl HostTransport for MudHostDispatcher {
     }
 }
 
+impl mudroom_ai::MediaResolver for MudHostDispatcher {
+    fn resolve_media(
+        &self,
+        handle_id: &str,
+    ) -> std::result::Result<(String, Vec<u8>), mudroom_ai::AskError> {
+        Self::resolve_media(self, handle_id)
+    }
+}
+
 pub(crate) struct ArcHostTransport(pub(crate) Arc<MudHostDispatcher>);
 
 impl HostTransport for ArcHostTransport {
@@ -3336,7 +3428,7 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
 
-        // Discard flow on a second proposal works under StageOnly (aligned with mudroom-agent)
+        // Discard flow on a second proposal works under StageOnly (aligned with mudroom-ai)
         let staged2 = d
             .proposals_stage(StageProposalInput {
                 title: "Discardable".to_owned(),
@@ -3368,5 +3460,118 @@ mod tests {
             .unwrap();
         let disc = d.proposals_discard(staged2.proposal_id).unwrap();
         assert_eq!(disc.status, ApiProposalStatus::Discarded);
+    }
+
+    #[test]
+    fn resolve_media_returns_bounded_sheet_png_and_image_jpeg() {
+        let tmp = TempDir::new().unwrap();
+        let lib_path = tmp.path().join("lib.sqlite");
+        let media_dir = tmp.path().join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let img_path = media_dir.join("wide.png");
+
+        // Create a 1400x700 test frame (> 1024px) to verify downscale + <= 256 KiB JPEG bound.
+        let w = 1400_u32;
+        let h = 700_u32;
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let n = ((x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(2_246_822_519)) & 255)
+                    as f32
+                    / 255.0;
+                let r = (((x % 64) as f32) / 64.0) * 0.7 + n * 0.3;
+                let g = (((y % 64) as f32) / 64.0) * 0.7 + (1.0 - n) * 0.3;
+                px.push([r, g, 0.35, 1.0]);
+            }
+        }
+        let frame = DecodedLinearFrame::new(w, h, px).unwrap();
+        let png_bytes = encode_linear_frame(
+            &frame,
+            ExportImageFormat::Png,
+            libimg_core::MetadataPolicy::KeepAll,
+            None,
+            &LibimgBudget::default(),
+        )
+        .unwrap();
+        std::fs::write(&img_path, &png_bytes).unwrap();
+
+        let lib = LibraryStore::init(&lib_path, LibraryInitOptions::default()).unwrap();
+        let (mut clock, now_ms) = lib.next_clock().unwrap();
+        let aid = AssetId(blake3::hash(&png_bytes));
+        let ep = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+        lib.append_events(&[
+            CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertAsset {
+                    asset_id: aid,
+                    byte_len: Some(png_bytes.len() as u64),
+                    format: Some("PNG".to_owned()),
+                    pair_key: None,
+                },
+            )
+            .unwrap(),
+            CatalogEvent::new(
+                clock.tick(now_ms),
+                CatalogOp::UpsertLocation {
+                    asset_id: aid,
+                    binding: mudroom_catalog::model::LocationBinding {
+                        endpoint_uri: ep,
+                        rel_path: RelPath::parse("wide.png").unwrap(),
+                        role: mudroom_core::LocationRole::Original,
+                        present: true,
+                        byte_len: Some(png_bytes.len() as u64),
+                        mtime_ns: None,
+                        sidecar_path: None,
+                        sidecar_blake3: None,
+                    },
+                },
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+        let d = MudHostDispatcher::new(
+            Some(lib_path),
+            MudroomConfig::default(),
+            CapabilityLevel::StageOnly,
+        );
+        let api_aid = ApiAssetId::from(aid.to_hex().as_str());
+        let img_handle = d
+            .img_render_proxy(
+                api_aid.clone(),
+                Some(ProxyOptions {
+                    max_edge: Some(1400),
+                    format: None,
+                    quality: None,
+                }),
+            )
+            .unwrap();
+        let sheet_handle = d
+            .img_compose_contact_sheet(
+                vec![api_aid],
+                Some(ContactSheetOptions {
+                    cols: Some(1),
+                    cell_px: Some(128),
+                    labels: None,
+                }),
+            )
+            .unwrap();
+
+        let (img_mime, img_bytes) = d.resolve_media(img_handle.as_ref()).unwrap();
+        assert_eq!(img_mime, "image/jpeg");
+        assert!(img_bytes.starts_with(&[0xff, 0xd8, 0xff]));
+        assert!(img_bytes.len() <= mudroom_ai::MAX_MEDIA_IMAGE_BYTES);
+        let decoded =
+            decode_bytes_to_linear(&img_bytes, Some("jpg"), &LibimgBudget::default(), true)
+                .unwrap();
+        assert!(decoded.width.max(decoded.height) <= 1024);
+
+        let (sheet_mime, sheet_bytes) = d.resolve_media(sheet_handle.as_ref()).unwrap();
+        assert_eq!(sheet_mime, "image/png");
+        assert!(sheet_bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]));
+        assert!(sheet_bytes.len() <= mudroom_ai::MAX_MEDIA_SHEET_BYTES);
+
+        assert!(d.resolve_media("img_missing").is_err());
+        assert!(d.resolve_media("").is_err());
     }
 }

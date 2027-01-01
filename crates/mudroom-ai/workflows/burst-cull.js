@@ -89,33 +89,54 @@
     if (pool.length >= 2 && pool[0].score - pool[1].score <= tieDelta) {
       tiesAsked += 1;
       const topTwo = [pool[0], pool[1]];
-      const tieRes = await ask({
-        prompt:
-          "Compare these two burst frames and pick the sharper, better-composed winner_asset_id.",
-        media_blake3s: topTwo.map((c) => c.id),
-        context: {
-          burst_id: burst.burst_id,
-          candidates: topTwo.map((c) => ({
-            asset_id: c.id,
-            score: Number(c.score.toFixed(4)),
-            center_sharpness: c.tel.sharpness.center_laplacian_var,
-            clipped_highlight_pct: c.tel.exposure.clipped_highlight_any_pct,
-          })),
-        },
-        untrusted_metadata: {
-          filenames: topTwo.map((c) => assetById[c.id]?.filename ?? ""),
-        },
-        output_schema: {
-          type: "object",
-          required: ["winner_asset_id", "confidence"],
-          additionalProperties: false,
-          properties: {
-            winner_asset_id: { type: "string", enum: topTwo.map((c) => c.id) },
-            confidence: { type: "number", minimum: 0.0, maximum: 1.0 },
+      let sheetHandle = null;
+      let tieRes;
+      try {
+        try {
+          sheetHandle = await img.composeContactSheet(
+            topTwo.map((c) => c.id),
+            { cols: 2, cell_px: 256 }
+          );
+        } catch (_err) {
+          sheetHandle = null;
+        }
+        tieRes = await ask({
+          prompt:
+            "Compare these two burst frames and pick the sharper, better-composed winner_asset_id.",
+          media: sheetHandle ? [sheetHandle] : [],
+          media_blake3s: topTwo.map((c) => c.id),
+          context: {
+            burst_id: burst.burst_id,
+            candidates: topTwo.map((c) => ({
+              asset_id: c.id,
+              score: Number(c.score.toFixed(4)),
+              center_sharpness: c.tel.sharpness.center_laplacian_var,
+              clipped_highlight_pct: c.tel.exposure.clipped_highlight_any_pct,
+            })),
           },
-        },
-        fixture_key: `burst_tie:${burst.burst_id}`,
-      });
+          untrusted_metadata: {
+            filenames: topTwo.map((c) => assetById[c.id]?.filename ?? ""),
+          },
+          output_schema: {
+            type: "object",
+            required: ["winner_asset_id", "confidence"],
+            additionalProperties: false,
+            properties: {
+              winner_asset_id: { type: "string", enum: topTwo.map((c) => c.id) },
+              confidence: { type: "number", minimum: 0.0, maximum: 1.0 },
+            },
+          },
+          fixture_key: `burst_tie:${burst.burst_id}`,
+        });
+      } finally {
+        if (sheetHandle) {
+          try {
+            await img.releaseHandle(sheetHandle);
+          } catch (_err) {
+            // Ignore cleanup failure on session teardown.
+          }
+        }
+      }
 
       if (!tieRes.abstained && tieRes.value && typeof tieRes.value.winner_asset_id === "string") {
         winnerId = tieRes.value.winner_asset_id;

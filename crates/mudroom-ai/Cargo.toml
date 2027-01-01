@@ -1,0 +1,32 @@
+[package]
+name = "mudroom-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Isolated embedded JS AI workflow runtime, typed ask() oracle with Impromptu providers, and saved workflows for Mudroom"
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+boa_engine.workspace = true
+impromptu_core = { git = "https://github.com/danielsuo/impromptu", rev = "2d335b52da0914909ef01fb9eb7049e88c7f52f2" }
+impromptu_gemini = { git = "https://github.com/danielsuo/impromptu", rev = "2d335b52da0914909ef01fb9eb7049e88c7f52f2" }
+impromptu_grok = { git = "https://github.com/danielsuo/impromptu", rev = "2d335b52da0914909ef01fb9eb7049e88c7f52f2" }
+impromptu_models = { git = "https://github.com/danielsuo/impromptu", rev = "2d335b52da0914909ef01fb9eb7049e88c7f52f2" }
+mudroom-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+mudroom-api = { path = "../mudroom-api", features = ["parity"] }
+tempfile.workspace = true
+tiny_http.workspace = true
+
+[lints]
+workspace = true

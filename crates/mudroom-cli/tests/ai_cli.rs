@@ -40,7 +40,7 @@ fn write_pattern_png(path: &Path, seed: f32) {
 }
 
 #[test]
-fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
+fn cli_ai_burst_cull_proposal_accept_undo_and_workflow_trust() {
     let tmp = TempDir::new().unwrap();
     let lib_path = tmp.path().join("lib.sqlite");
     let media_dir = tmp.path().join("media");
@@ -113,10 +113,10 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
     ];
     lib.append_events(&evs).unwrap();
 
-    // 1. `mud agent workflow list` & `inspect`
+    // 1. `mud ai workflow list` & `inspect`
     let list_out = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "workflow",
             "list",
             "--lib",
@@ -137,7 +137,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
 
     let insp_out = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "workflow",
             "inspect",
             "burst-cull",
@@ -156,10 +156,19 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
             .contains("proposals.stage")
     );
 
-    // 2. `mud agent run burst-cull --lib ...` -> `mud proposal list` -> `accept` -> `undo-batch`
+    // 2. `mud ai run burst-cull --lib ...` (unconfigured `--oracle auto` abstains cleanly) -> `mud proposal list` -> `accept` -> `undo-batch`
     let run_out = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env_remove("IMP_CONFIG_PATH")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("XAI_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("MUDROOM_VLM_ENDPOINT")
+        .env_remove("MUDROOM_VLM_API_KEY")
         .args([
-            "agent",
+            "ai",
             "run",
             "burst-cull",
             "--lib",
@@ -168,6 +177,8 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
             "all",
             "--param",
             "burst_window_ms=5000",
+            "--oracle",
+            "auto",
             "--json",
         ])
         .output()
@@ -255,7 +266,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
 
     let save_out = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "workflow",
             "save",
             custom_js.to_str().unwrap(),
@@ -282,7 +293,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
     // Untrusted commit run MUST be denied
     let untrusted_run = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "run",
             "custom-check",
             "--cap",
@@ -299,7 +310,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
     // Trust and replay test
     let trust_out = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "workflow",
             "trust",
             "custom-check",
@@ -317,7 +328,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
 
     let test_out = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "workflow",
             "test",
             "custom-check",
@@ -343,7 +354,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
     let no_replay_test = Command::new(bin())
         .env("MUDROOM_VLM_ENDPOINT", "http://127.0.0.1:1/unreachable")
         .args([
-            "agent",
+            "ai",
             "workflow",
             "test",
             "custom-check",
@@ -363,7 +374,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
 
     let strict_no_replay = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "workflow",
             "test",
             "custom-check",
@@ -381,7 +392,7 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
     std::fs::write(&trust_path, "{corrupt json").unwrap();
     let corrupt_trust = Command::new(bin())
         .args([
-            "agent",
+            "ai",
             "workflow",
             "trust",
             "custom-check",
@@ -394,5 +405,193 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
     assert_eq!(
         std::fs::read_to_string(&trust_path).unwrap(),
         "{corrupt json"
+    );
+}
+
+#[test]
+fn cli_ai_run_burst_cull_with_model_gemini_and_vision_contact_sheet() {
+    let tmp = TempDir::new().unwrap();
+    let lib_path = tmp.path().join("lib.sqlite");
+    let media_dir = tmp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let p1 = media_dir.join("IMG_1.png");
+    let p2 = media_dir.join("IMG_2.png");
+    // Identical pattern so sharpness scores tie and burst-cull calls ask() with a contact sheet!
+    write_pattern_png(&p1, 0.85);
+    write_pattern_png(&p2, 0.85);
+
+    let lib = LibraryStore::init(&lib_path, LibraryInitOptions::default()).unwrap();
+    let (mut clock, now_ms) = lib.next_clock().unwrap();
+    let mut b1 = std::fs::read(&p1).unwrap();
+    // Append a distinct PNG tEXt-like trailing byte? Keep identical pixels or slight brightness diff.
+    let _ = &mut b1;
+    let p2_bytes = {
+        // Re-encode p2 with slightly shifted green channel so asset IDs differ while sharpness ties.
+        let w = 24_u32;
+        let h = 24_u32;
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let checker = if (x + y) % 2 == 0 { 0.75_f32 } else { 0.15_f32 };
+                px.push([
+                    (checker * 0.85_f32).clamp(0.05, 0.9),
+                    ((1.0_f32 - checker) * 0.6_f32).clamp(0.05, 0.9),
+                    0.5,
+                    1.0,
+                ]);
+            }
+        }
+        let frame = DecodedLinearFrame::new(w, h, px).unwrap();
+        let bytes = encode_linear_frame(
+            &frame,
+            ExportImageFormat::Png,
+            MetadataPolicy::KeepAll,
+            None,
+            &ResourceBudget::default(),
+        )
+        .unwrap();
+        std::fs::write(&p2, &bytes).unwrap();
+        bytes
+    };
+
+    let a_id = AssetId(blake3::hash(&std::fs::read(&p1).unwrap()));
+    let b_id = AssetId(blake3::hash(&p2_bytes));
+    let ep = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+    let evs = vec![
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertAsset {
+                asset_id: a_id,
+                byte_len: Some(std::fs::metadata(&p1).unwrap().len()),
+                format: Some("PNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertLocation {
+                asset_id: a_id,
+                binding: LocationBinding {
+                    endpoint_uri: ep.clone(),
+                    rel_path: RelPath::parse("IMG_1.png").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(std::fs::metadata(&p1).unwrap().len()),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertAsset {
+                asset_id: b_id,
+                byte_len: Some(std::fs::metadata(&p2).unwrap().len()),
+                format: Some("PNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertLocation {
+                asset_id: b_id,
+                binding: LocationBinding {
+                    endpoint_uri: ep,
+                    rel_path: RelPath::parse("IMG_2.png").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(std::fs::metadata(&p2).unwrap().len()),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    lib.append_events(&evs).unwrap();
+
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind mock gemini");
+    let addr = server.server_addr().to_ip().expect("ip");
+    let endpoint = format!("http://{addr}/v1beta");
+    let b_hex = b_id.to_hex();
+    let seen_inline_png = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let seen_inline_srv = std::sync::Arc::clone(&seen_inline_png);
+
+    let srv = std::thread::spawn(move || {
+        let mut req = server.recv().expect("recv gemini req");
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut req.as_reader(), &mut body).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let has_png = parsed["contents"][0]["parts"]
+            .as_array()
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p["inlineData"]["mimeType"] == "image/png"
+                        && p["inlineData"]["data"]
+                            .as_str()
+                            .is_some_and(|d| d.len() > 16)
+                })
+            });
+        *seen_inline_srv.lock().unwrap() = has_png;
+        let reply = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": serde_json::json!({
+                            "winner_asset_id": b_hex,
+                            "confidence": 0.94
+                        }).to_string()
+                    }]
+                }
+            }]
+        });
+        let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+    });
+
+    let out = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env_remove("IMP_CONFIG_PATH")
+        .env("MUDROOM_VLM_ENDPOINT", &endpoint)
+        .env("MUDROOM_VLM_API_KEY", "test-gemini-key-123456")
+        .args([
+            "ai",
+            "run",
+            "burst-cull",
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--query",
+            "all",
+            "--param",
+            "burst_window_ms=5000",
+            "--model",
+            "gemini/gemini-2.5-flash",
+            "--oracle",
+            "vlm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    srv.join().expect("join mock gemini");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        *seen_inline_png.lock().unwrap(),
+        "expected inlineData image/png contact sheet in Gemini payload"
+    );
+    let run_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(run_json["result"]["ties_asked"], 1);
+    assert_eq!(run_json["result"]["abstained_ties"], 0);
+    assert_eq!(
+        run_json["result"]["picks"],
+        serde_json::json!([b_id.to_hex()])
     );
 }

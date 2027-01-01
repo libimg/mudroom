@@ -5,6 +5,21 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STANDARD;
+use impromptu_core::agent::{ChunkSink, Message, Part, StreamChunk};
+use impromptu_core::pkg::runtime::is_loopback_host;
+use impromptu_core::redact::{
+    ScopedSecretEnv, ZeroizingSecret, redact_secrets, register_secret_literal,
+};
+use impromptu_gemini::{
+    DEFAULT_GEMINI_MODEL, GeminiConfig, GeminiModel, GeminiRuntime, plugin::is_gemini_model_spec,
+};
+use impromptu_grok::{
+    DEFAULT_GROK_MODEL, GrokConfig, GrokModel, GrokRuntime, is_grok_model_spec,
+    redact_grok_with_secret,
+};
+use impromptu_models::validate_model_id_syntax;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -109,7 +124,7 @@ pub enum AskError {
 pub struct AskRequest {
     pub prompt: String,
     pub output_schema: Value,
-    #[serde(default)]
+    #[serde(default, alias = "media")]
     pub media_handles: Vec<String>,
     #[serde(default)]
     pub media_blake3s: Vec<String>,
@@ -263,6 +278,17 @@ pub fn compute_ask_cache_key(provider: &str, model: &str, req: &AskRequest) -> S
                 .collect(),
         ),
     );
+    if req.media_blake3s.is_empty() && !req.media_handles.is_empty() {
+        payload.insert(
+            "media_handles".to_string(),
+            Value::Array(
+                req.media_handles
+                    .iter()
+                    .map(|h| Value::String(h.clone()))
+                    .collect(),
+            ),
+        );
+    }
     payload.insert(
         "context".to_string(),
         req.context.clone().unwrap_or(Value::Null),
@@ -814,93 +840,813 @@ impl AskBackend for HumanUiBackend {
     }
 }
 
-/// HTTP API dialect supported by [`VlmBackend`].
+/// Maximum encoded byte size for a resolved contact sheet (`SheetHandle`) attachment (2 MiB).
+pub const MAX_MEDIA_SHEET_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum encoded byte size for a resolved single proxy (`ImageHandle`) attachment (256 KiB).
+pub const MAX_MEDIA_IMAGE_BYTES: usize = 256 * 1024;
+
+/// Callback resolving a host media handle (`sheet_*` or `img_*`) to `(mime_type, encoded_bytes)`.
+pub trait MediaResolver: Send + Sync {
+    /// Resolves `handle_id` to `(mime_type, bytes)`.
+    fn resolve_media(&self, handle_id: &str) -> Result<(String, Vec<u8>), AskError>;
+}
+
+impl<F> MediaResolver for F
+where
+    F: Fn(&str) -> Result<(String, Vec<u8>), AskError> + Send + Sync,
+{
+    fn resolve_media(&self, handle_id: &str) -> Result<(String, Vec<u8>), AskError> {
+        (self)(handle_id)
+    }
+}
+
+/// Provider dialect routed by [`ImpromptuAskBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum VlmDialect {
+pub enum ImpromptuProvider {
+    Gemini,
+    Grok,
     OpenAiCompatible,
-    GeminiCompatible,
 }
 
-/// Configuration for [`VlmBackend`].
+impl ImpromptuProvider {
+    /// Canonical provider name included in the cache key.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Grok => "grok",
+            Self::OpenAiCompatible => "openai_compatible",
+        }
+    }
+}
+
+/// Configuration for [`ImpromptuAskBackend`].
 #[derive(Clone)]
-pub struct VlmConfig {
-    pub dialect: VlmDialect,
-    pub endpoint_url: Option<String>,
-    pub api_key: Option<String>,
-    pub model: String,
+pub struct ImpromptuAskConfig {
+    pub provider: Option<ImpromptuProvider>,
+    pub model: Option<String>,
+    pub gemini: GeminiConfig,
+    pub grok: GrokConfig,
     pub timeout: Duration,
     pub estimated_cost_per_call_usd: f64,
+    pub enable_keychain_lookup: bool,
 }
 
-impl std::fmt::Debug for VlmConfig {
+impl std::fmt::Debug for ImpromptuAskConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VlmConfig")
-            .field("dialect", &self.dialect)
-            .field("endpoint_url", &self.endpoint_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+        f.debug_struct("ImpromptuAskConfig")
+            .field("provider", &self.provider)
             .field("model", &self.model)
+            .field("gemini", &self.gemini)
+            .field("grok", &self.grok)
             .field("timeout", &self.timeout)
             .field(
                 "estimated_cost_per_call_usd",
                 &self.estimated_cost_per_call_usd,
             )
+            .field("enable_keychain_lookup", &self.enable_keychain_lookup)
             .finish()
     }
 }
 
-impl Default for VlmConfig {
+impl Default for ImpromptuAskConfig {
     fn default() -> Self {
         Self {
-            dialect: VlmDialect::OpenAiCompatible,
-            endpoint_url: None,
-            api_key: None,
-            model: "unconfigured".to_string(),
-            timeout: Duration::from_secs(30),
+            provider: None,
+            model: None,
+            gemini: GeminiConfig::default(),
+            grok: GrokConfig::default(),
+            timeout: Duration::from_secs(60),
             estimated_cost_per_call_usd: 0.005,
+            enable_keychain_lookup: false,
         }
     }
 }
 
-/// HTTP VLM backend supporting OpenAI- and Gemini-compatible endpoints via `ureq`,
-/// falling back cleanly to [`AskBackendReply::Abstain`] when unconfigured.
-#[derive(Debug)]
-pub struct VlmBackend {
-    config: VlmConfig,
-    agent: ureq::Agent,
+/// Oracle backend powered by `danielsuo/impromptu` (`impromptu_gemini`, `impromptu_grok`,
+/// `impromptu_models`, and `impromptu_core`) with multimodal `Part::InlineData` vision support.
+pub struct ImpromptuAskBackend {
+    config: ImpromptuAskConfig,
+    active_provider: Option<ImpromptuProvider>,
+    active_model: String,
+    gemini_secrets: Vec<ScopedSecretEnv>,
+    grok_secrets: Vec<ScopedSecretEnv>,
+    media_resolver: Option<Arc<dyn MediaResolver>>,
+    runtime: tokio::runtime::Runtime,
 }
 
-impl VlmBackend {
-    /// Creates a new [`VlmBackend`] with the given configuration.
-    #[must_use]
-    pub fn new(config: VlmConfig) -> Self {
-        let ureq_cfg = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(config.timeout))
-            .build();
-        Self {
+impl std::fmt::Debug for ImpromptuAskBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImpromptuAskBackend")
+            .field("active_provider", &self.active_provider)
+            .field("active_model", &self.active_model)
+            .field("config", &self.config)
+            .field("has_media_resolver", &self.media_resolver.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImpromptuAskBackend {
+    /// Creates an [`ImpromptuAskBackend`] from an explicit [`ImpromptuAskConfig`].
+    pub fn new(mut config: ImpromptuAskConfig) -> Result<Self, AskError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| AskError::BackendError(format!("init tokio runtime: {e}")))?;
+
+        let timeout_secs = config.timeout.as_secs().max(1);
+        if config.gemini.timeout_secs.is_none() {
+            config.gemini.timeout_secs = Some(timeout_secs);
+        }
+        if config.grok.timeout_secs.is_none() {
+            config.grok.timeout_secs = Some(timeout_secs);
+        }
+        config.gemini.stream = Some(false);
+        config.grok.stream = Some(false);
+
+        if let Some(k) = config
+            .gemini
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            register_secret_literal("mudroom/gemini/config", k);
+        }
+        if let Some(k) = config
+            .grok
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            register_secret_literal("mudroom/grok/config", k);
+        }
+
+        let resolved = resolve_active_provider_and_secrets(&mut config, false)?;
+
+        Ok(Self {
             config,
-            agent: ureq::Agent::new_with_config(ureq_cfg),
+            active_provider: resolved.active_provider,
+            active_model: resolved.active_model,
+            gemini_secrets: resolved.gemini_secrets,
+            grok_secrets: resolved.grok_secrets,
+            media_resolver: None,
+            runtime,
+        })
+    }
+
+    /// Creates an unconfigured [`ImpromptuAskBackend`] that cleanly abstains on every call.
+    pub fn unconfigured() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        Self {
+            config: ImpromptuAskConfig::default(),
+            active_provider: None,
+            active_model: "unconfigured".to_string(),
+            gemini_secrets: Vec::new(),
+            grok_secrets: Vec::new(),
+            media_resolver: None,
+            runtime,
         }
     }
 
-    /// Creates an unconfigured [`VlmBackend`] that cleanly abstains on every call.
+    /// Loads provider config and secrets from `~/.config/impromptu/`, `imp secret` keychain,
+    /// and `MUDROOM_VLM_*` / provider environment variables, with optional `--model <spec>` override.
+    pub fn from_env_and_impromptu(model_override: Option<&str>) -> Result<Self, AskError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| AskError::BackendError(format!("init tokio runtime: {e}")))?;
+
+        let gemini_rt = GeminiRuntime::from_config_path(None);
+        let grok_rt = GrokRuntime::from_config_path(None);
+
+        let mut config = ImpromptuAskConfig {
+            gemini: gemini_rt.cfg,
+            grok: grok_rt.cfg,
+            enable_keychain_lookup: true,
+            ..ImpromptuAskConfig::default()
+        };
+
+        let explicit_dialect = env_trimmed("MUDROOM_VLM_DIALECT");
+        let explicit_endpoint = env_trimmed("MUDROOM_VLM_ENDPOINT");
+        let explicit_vlm_model = env_trimmed("MUDROOM_VLM_MODEL");
+        let explicit_vlm_key = env_trimmed("MUDROOM_VLM_API_KEY");
+        let cli_model = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(ref spec) = cli_model {
+            validate_model_id_syntax(spec).map_err(|e| {
+                AskError::InvalidArgument(format!("invalid --model spec '{spec}': {e}"))
+            })?;
+        }
+
+        let dialect_provider = match explicit_dialect
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None => None,
+            Some("openai" | "openai_compatible") => Some(ImpromptuProvider::OpenAiCompatible),
+            Some("grok" | "xai") => Some(ImpromptuProvider::Grok),
+            Some("gemini" | "gemini_compatible") => Some(ImpromptuProvider::Gemini),
+            Some(other) => {
+                return Err(AskError::InvalidArgument(format!(
+                    "unsupported MUDROOM_VLM_DIALECT '{other}' (expected openai_compatible, grok, or gemini_compatible)"
+                )));
+            }
+        };
+
+        let effective_model = cli_model.or(explicit_vlm_model);
+        let model_provider = effective_model
+            .as_deref()
+            .and_then(infer_provider_from_model_spec);
+
+        config.provider = model_provider.or(dialect_provider);
+        config.model = effective_model;
+
+        if let Some(ref ep) = explicit_endpoint {
+            let target = config
+                .provider
+                .unwrap_or(ImpromptuProvider::OpenAiCompatible);
+            match target {
+                ImpromptuProvider::Gemini => {
+                    config.gemini.base_url = Some(normalize_gemini_base_url(ep));
+                }
+                ImpromptuProvider::Grok | ImpromptuProvider::OpenAiCompatible => {
+                    config.grok.base_url = Some(normalize_openai_base_url(ep));
+                }
+            }
+            if config.provider.is_none() {
+                config.provider = Some(ImpromptuProvider::OpenAiCompatible);
+            }
+        }
+
+        if let Some(ref key) = explicit_vlm_key {
+            register_secret_literal("mudroom/MUDROOM_VLM_API_KEY", key);
+            match config.provider {
+                Some(ImpromptuProvider::Gemini) => {
+                    config.gemini.api_key = Some(key.clone());
+                }
+                _ => {
+                    config.grok.api_key = Some(key.clone());
+                }
+            }
+        }
+
+        let timeout_secs = config.timeout.as_secs().max(1);
+        if config.gemini.timeout_secs.is_none() {
+            config.gemini.timeout_secs = Some(timeout_secs);
+        }
+        if config.grok.timeout_secs.is_none() {
+            config.grok.timeout_secs = Some(timeout_secs);
+        }
+        config.gemini.stream = Some(false);
+        config.grok.stream = Some(false);
+
+        let resolved = resolve_active_provider_and_secrets(&mut config, true)?;
+
+        Ok(Self {
+            config,
+            active_provider: resolved.active_provider,
+            active_model: resolved.active_model,
+            gemini_secrets: resolved.gemini_secrets,
+            grok_secrets: resolved.grok_secrets,
+            media_resolver: None,
+            runtime,
+        })
+    }
+
+    /// Attaches a host [`MediaResolver`] callback for resolving `req.media` handles.
     #[must_use]
-    pub fn unconfigured() -> Self {
-        Self::new(VlmConfig::default())
+    pub fn with_media_resolver(mut self, resolver: Arc<dyn MediaResolver>) -> Self {
+        self.media_resolver = Some(resolver);
+        self
+    }
+
+    /// Returns `true` when at least one provider endpoint/key is configured and ready.
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        self.active_provider.is_some()
+    }
+
+    /// Returns the resolved active provider, if configured.
+    #[must_use]
+    pub const fn active_provider(&self) -> Option<ImpromptuProvider> {
+        self.active_provider
     }
 }
 
-impl AskBackend for VlmBackend {
+fn env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn infer_provider_from_model_spec(spec: &str) -> Option<ImpromptuProvider> {
+    let trimmed = spec.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if is_gemini_model_spec(trimmed) || lower.starts_with("models/gemini") {
+        Some(ImpromptuProvider::Gemini)
+    } else if is_grok_model_spec(trimmed) {
+        Some(ImpromptuProvider::Grok)
+    } else if lower.starts_with("openai/") || lower.starts_with("openai:") {
+        Some(ImpromptuProvider::OpenAiCompatible)
+    } else {
+        None
+    }
+}
+
+fn strip_openai_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("openai/")
+        .or_else(|| trimmed.strip_prefix("openai:"))
+        .or_else(|| trimmed.strip_prefix("OPENAI/"))
+        .or_else(|| trimmed.strip_prefix("OPENAI:"))
+    {
+        rest.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_openai_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/chat/completions")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn normalize_gemini_base_url(raw: &str) -> String {
+    let no_query = raw
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or(raw)
+        .trim_end_matches('/');
+    if let Some(idx) = no_query.find("/models/") {
+        let suffix = &no_query[idx..];
+        if suffix.ends_with(":generateContent") || suffix.ends_with(":streamGenerateContent") {
+            return no_query[..idx].trim_end_matches('/').to_string();
+        }
+    }
+    no_query.to_string()
+}
+
+fn url_is_loopback(raw_url: &str) -> bool {
+    let Ok(parsed) = ureq::http::Uri::try_from(raw_url.trim()) else {
+        return false;
+    };
+    parsed.host().is_some_and(is_loopback_host)
+}
+
+fn lookup_keychain_secret(slots: &[&str]) -> Option<ZeroizingSecret> {
+    #[cfg(target_os = "macos")]
+    let tool = std::path::Path::new("/usr/bin/security");
+    #[cfg(target_os = "linux")]
+    let has_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+    #[cfg(target_os = "linux")]
+    if !has_dbus {
+        let _ = slots;
+        return None;
+    }
+
+    for slot in slots {
+        #[cfg(target_os = "macos")]
+        let cmd_res = run_keychain_lookup(
+            tool.as_os_str(),
+            &[
+                "find-generic-password",
+                "-s",
+                "dev.impromptu.secrets",
+                "-a",
+                slot,
+                "-w",
+            ],
+        );
+        #[cfg(target_os = "linux")]
+        let cmd_res = run_keychain_lookup(
+            std::ffi::OsStr::new("secret-tool"),
+            &[
+                "lookup",
+                "service",
+                "dev.impromptu.secrets",
+                "account",
+                slot,
+            ],
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let cmd_res: Option<ZeroizingSecret> = {
+            let _ = slot;
+            None
+        };
+
+        if let Some(secret) = cmd_res {
+            register_secret_literal(slot, secret.as_str());
+            return Some(secret);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_keychain_lookup(prog: &std::ffi::OsStr, args: &[&str]) -> Option<ZeroizingSecret> {
+    let mut child = std::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    use std::io::Read as _;
+                    let _ = out.read_to_string(&mut buf);
+                }
+                let trimmed = buf.trim();
+                return (!trimmed.is_empty()).then(|| ZeroizingSecret::new(trimmed));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn resolve_provider_secret(
+    configured_key: Option<&str>,
+    api_key_env: Option<&str>,
+    default_envs: &[&str],
+    keychain_slots: &[&str],
+    target_env_var: &str,
+    read_ambient_env: bool,
+    enable_keychain: bool,
+) -> Option<ScopedSecretEnv> {
+    if let Some(k) = configured_key.map(str::trim).filter(|s| !s.is_empty()) {
+        register_secret_literal(target_env_var, k);
+        return ScopedSecretEnv::new(
+            format!("mudroom/config/{target_env_var}"),
+            target_env_var,
+            k,
+        )
+        .ok();
+    }
+    if read_ambient_env {
+        if let Some(env_name) = api_key_env.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(val) = env_trimmed(env_name)
+        {
+            register_secret_literal(env_name, &val);
+            return ScopedSecretEnv::new(format!("mudroom/env/{env_name}"), target_env_var, val)
+                .ok();
+        }
+        for env_name in default_envs {
+            if let Some(val) = env_trimmed(env_name) {
+                register_secret_literal(env_name, &val);
+                return ScopedSecretEnv::new(
+                    format!("mudroom/env/{env_name}"),
+                    target_env_var,
+                    val,
+                )
+                .ok();
+            }
+        }
+    }
+    if enable_keychain && let Some(sec) = lookup_keychain_secret(keychain_slots) {
+        return ScopedSecretEnv::new(
+            format!("mudroom/keychain/{target_env_var}"),
+            target_env_var,
+            sec.as_str(),
+        )
+        .ok();
+    }
+    None
+}
+
+struct ResolvedProviderConfig {
+    active_provider: Option<ImpromptuProvider>,
+    active_model: String,
+    gemini_secrets: Vec<ScopedSecretEnv>,
+    grok_secrets: Vec<ScopedSecretEnv>,
+}
+
+fn resolve_active_provider_and_secrets(
+    config: &mut ImpromptuAskConfig,
+    read_ambient_env: bool,
+) -> Result<ResolvedProviderConfig, AskError> {
+    let mut gemini_secrets = Vec::new();
+    let mut grok_secrets = Vec::new();
+
+    if let Some(s) = resolve_provider_secret(
+        config.gemini.api_key.as_deref(),
+        config.gemini.api_key_env.as_deref(),
+        &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        &[
+            "plugin:gemini/GEMINI_API_KEY",
+            "global/GEMINI_API_KEY",
+            "plugin:gemini/GOOGLE_API_KEY",
+            "global/GOOGLE_API_KEY",
+        ],
+        "GEMINI_API_KEY",
+        read_ambient_env,
+        config.enable_keychain_lookup,
+    ) {
+        gemini_secrets.push(s);
+    }
+
+    let openai_mode = config.provider == Some(ImpromptuProvider::OpenAiCompatible);
+    let grok_default_envs: &[&str] = if openai_mode {
+        &["OPENAI_API_KEY", "XAI_API_KEY"]
+    } else {
+        &["XAI_API_KEY", "OPENAI_API_KEY"]
+    };
+    let grok_slots: &[&str] = if openai_mode {
+        &[
+            "global/OPENAI_API_KEY",
+            "plugin:grok/XAI_API_KEY",
+            "global/XAI_API_KEY",
+        ]
+    } else {
+        &[
+            "plugin:grok/XAI_API_KEY",
+            "global/XAI_API_KEY",
+            "global/OPENAI_API_KEY",
+        ]
+    };
+    if let Some(s) = resolve_provider_secret(
+        config.grok.api_key.as_deref(),
+        config.grok.api_key_env.as_deref(),
+        grok_default_envs,
+        grok_slots,
+        "XAI_API_KEY",
+        read_ambient_env,
+        config.enable_keychain_lookup,
+    ) {
+        grok_secrets.push(s);
+    }
+
+    if config
+        .gemini
+        .base_url
+        .as_deref()
+        .is_some_and(url_is_loopback)
+        && gemini_secrets.is_empty()
+    {
+        config.gemini.allow_unauthenticated = true;
+    }
+    if config.grok.base_url.as_deref().is_some_and(url_is_loopback) && grok_secrets.is_empty() {
+        config.grok.allow_unauthenticated = true;
+    }
+
+    let gemini_ready = !gemini_secrets.is_empty() || config.gemini.allow_unauthenticated;
+    let grok_ready = !grok_secrets.is_empty() || config.grok.allow_unauthenticated;
+
+    let selected = match config.provider {
+        Some(p) => match p {
+            ImpromptuProvider::Gemini if gemini_ready => Some(ImpromptuProvider::Gemini),
+            ImpromptuProvider::Grok if grok_ready => Some(ImpromptuProvider::Grok),
+            ImpromptuProvider::OpenAiCompatible if grok_ready => {
+                Some(ImpromptuProvider::OpenAiCompatible)
+            }
+            _ => None,
+        },
+        None => {
+            if gemini_ready {
+                Some(ImpromptuProvider::Gemini)
+            } else if grok_ready {
+                if config.grok.base_url.is_none()
+                    && read_ambient_env
+                    && env_trimmed("XAI_API_KEY").is_none()
+                    && env_trimmed("OPENAI_API_KEY").is_some()
+                {
+                    Some(ImpromptuProvider::OpenAiCompatible)
+                } else {
+                    Some(ImpromptuProvider::Grok)
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    if selected == Some(ImpromptuProvider::OpenAiCompatible) && config.grok.base_url.is_none() {
+        config.grok.base_url = Some("https://api.openai.com/v1".to_string());
+    }
+
+    let model_name = match selected {
+        Some(ImpromptuProvider::Gemini) => config
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| config.gemini.resolved_default_model()),
+        Some(ImpromptuProvider::Grok) => config
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| config.grok.resolved_default_model()),
+        Some(ImpromptuProvider::OpenAiCompatible) => config
+            .model
+            .as_deref()
+            .map(strip_openai_prefix)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .grok
+                    .default_model
+                    .clone()
+                    .or_else(|| config.grok.model.clone())
+            })
+            .unwrap_or_else(|| "gpt-4o-mini".to_string()),
+        None => config
+            .model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "unconfigured".to_string()),
+    };
+
+    let _ = DEFAULT_GEMINI_MODEL;
+    let _ = DEFAULT_GROK_MODEL;
+
+    Ok(ResolvedProviderConfig {
+        active_provider: selected,
+        active_model: model_name,
+        gemini_secrets,
+        grok_secrets,
+    })
+}
+
+fn strip_markdown_json_fence(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("```")?;
+    let after_lang = rest
+        .strip_prefix("json")
+        .or_else(|| rest.strip_prefix("JSON"))
+        .unwrap_or(rest);
+    let body = after_lang
+        .strip_prefix('\n')
+        .or_else(|| after_lang.strip_prefix("\r\n"))?;
+    let end = body.rfind("```")?;
+    Some(body[..end].trim())
+}
+
+fn parse_json_reply(raw_text: &str) -> Result<Value, AskError> {
+    let trimmed = raw_text.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(val);
+    }
+    if let Some(inner) = strip_markdown_json_fence(trimmed)
+        && let Ok(val) = serde_json::from_str::<Value>(inner)
+    {
+        return Ok(val);
+    }
+    Err(AskError::SchemaValidation(format!(
+        "VLM content is not valid JSON: {}",
+        redact_secrets(&trimmed.chars().take(200).collect::<String>())
+    )))
+}
+
+impl ImpromptuAskBackend {
+    fn build_messages(
+        &self,
+        req: &AskRequest,
+        ctx: &AskBackendContext,
+    ) -> Result<Vec<Message>, AskError> {
+        let mut parts = Vec::new();
+        if !req.media_handles.is_empty() {
+            let resolver = self.media_resolver.as_ref().ok_or_else(|| {
+                AskError::BackendError(
+                    "ask(req) passed media handles without a host MediaResolver".to_string(),
+                )
+            })?;
+            parts.push(Part::Text {
+                text: ctx.isolated_prompt.user_prompt.clone(),
+            });
+            for handle_id in &req.media_handles {
+                let (mime_type, bytes) = resolver.resolve_media(handle_id)?;
+                if !mime_type.starts_with("image/") {
+                    return Err(AskError::InvalidArgument(format!(
+                        "unsupported resolved media mime_type '{mime_type}' for handle '{handle_id}'"
+                    )));
+                }
+                if bytes.is_empty() {
+                    return Err(AskError::InvalidArgument(format!(
+                        "resolved media handle '{handle_id}' is empty"
+                    )));
+                }
+                let limit = if handle_id.starts_with("img_") {
+                    MAX_MEDIA_IMAGE_BYTES
+                } else {
+                    MAX_MEDIA_SHEET_BYTES
+                };
+                if bytes.len() > limit {
+                    return Err(AskError::BudgetExceeded(format!(
+                        "resolved media handle '{handle_id}' ({} B) exceeds {limit} B ceiling",
+                        bytes.len()
+                    )));
+                }
+                parts.push(Part::InlineData {
+                    mime_type,
+                    data_base64: B64_STANDARD.encode(&bytes),
+                });
+            }
+        }
+
+        let mut user_msg = Message::user(ctx.isolated_prompt.user_prompt.clone());
+        user_msg.parts = parts;
+        Ok(vec![
+            Message {
+                role: "system".to_string(),
+                content: ctx.isolated_prompt.system_instruction.clone(),
+                ..Default::default()
+            },
+            user_msg,
+        ])
+    }
+
+    fn resolve_call_target(
+        &self,
+        req: &AskRequest,
+    ) -> Result<(ImpromptuProvider, String), AskError> {
+        let req_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_provider = req
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let provider = if let Some(p) = req_provider {
+            match p.to_ascii_lowercase().as_str() {
+                "gemini" | "gemini_compatible" => ImpromptuProvider::Gemini,
+                "grok" | "xai" => ImpromptuProvider::Grok,
+                "openai" | "openai_compatible" => ImpromptuProvider::OpenAiCompatible,
+                other => {
+                    return Err(AskError::InvalidArgument(format!(
+                        "unsupported ask provider '{other}'"
+                    )));
+                }
+            }
+        } else if let Some(m) = req_model {
+            infer_provider_from_model_spec(m)
+                .or(self.active_provider)
+                .ok_or_else(|| {
+                    AskError::BackendError("ImpromptuAskBackend unconfigured".to_string())
+                })?
+        } else {
+            self.active_provider.ok_or_else(|| {
+                AskError::BackendError("ImpromptuAskBackend unconfigured".to_string())
+            })?
+        };
+
+        let model_spec = match req_model {
+            Some(m) => {
+                if provider == ImpromptuProvider::OpenAiCompatible {
+                    strip_openai_prefix(m)
+                } else {
+                    m.to_string()
+                }
+            }
+            None => self.active_model.clone(),
+        };
+        Ok((provider, model_spec))
+    }
+}
+
+impl AskBackend for ImpromptuAskBackend {
     fn provider_name(&self) -> &str {
-        match self.config.dialect {
-            VlmDialect::OpenAiCompatible => "vlm_openai",
-            VlmDialect::GeminiCompatible => "vlm_gemini",
+        match self.active_provider {
+            Some(p) => p.as_str(),
+            None => "impromptu_unconfigured",
         }
     }
 
     fn model_name(&self) -> &str {
-        &self.config.model
+        &self.active_model
     }
 
     fn invoke(
@@ -908,128 +1654,80 @@ impl AskBackend for VlmBackend {
         req: &AskRequest,
         ctx: &AskBackendContext,
     ) -> Result<AskBackendReply, AskError> {
-        let Some(endpoint) = self
-            .config
-            .endpoint_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        if self.active_provider.is_none() && req.provider.is_none() && req.model.is_none() {
             return Ok(AskBackendReply::Abstain {
-                reason: "VLM backend unconfigured (missing endpoint_url)".to_string(),
+                reason: "Impromptu VLM backend unconfigured (set ~/.config/impromptu/config.toml, imp secret, GEMINI_API_KEY/XAI_API_KEY, or MUDROOM_VLM_ENDPOINT)".to_string(),
             });
+        }
+
+        let (provider, model_spec) = match self.resolve_call_target(req) {
+            Ok(pair) => pair,
+            Err(_) if self.active_provider.is_none() => {
+                return Ok(AskBackendReply::Abstain {
+                    reason: "Impromptu VLM backend unconfigured".to_string(),
+                });
+            }
+            Err(e) => return Err(e),
         };
 
-        let wire_schema = normalize_schema_for_vlm(&req.output_schema);
-        let body = match self.config.dialect {
-            VlmDialect::OpenAiCompatible => serde_json::json!({
-                "model": self.config.model,
-                "messages": [
-                    { "role": "system", "content": ctx.isolated_prompt.system_instruction },
-                    { "role": "user", "content": ctx.isolated_prompt.user_prompt },
-                ],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "mudroom_ask_response",
-                        "strict": true,
-                        "schema": wire_schema,
+        let messages = self.build_messages(req, ctx)?;
+        let tools: Vec<Value> = Vec::new();
+        let mut sink_noop = |_chunk: StreamChunk| {};
+        let on_chunk: ChunkSink<'_> = &mut sink_noop;
+
+        let run_future = async {
+            match provider {
+                ImpromptuProvider::Gemini => {
+                    let mut gm = GeminiModel::new(self.config.gemini.clone())
+                        .map_err(|e| AskError::BackendError(redact_secrets(&e.to_string())))?;
+                    if !self.gemini_secrets.is_empty() {
+                        gm = gm.with_scoped_secrets(self.gemini_secrets.clone());
                     }
-                },
-                "temperature": 0.0,
-            }),
-            VlmDialect::GeminiCompatible => serde_json::json!({
-                "systemInstruction": {
-                    "parts": [{ "text": ctx.isolated_prompt.system_instruction }]
-                },
-                "contents": [{
-                    "role": "user",
-                    "parts": [{ "text": ctx.isolated_prompt.user_prompt }]
-                }],
-                "generationConfig": {
-                    "temperature": 0.0,
-                    "responseMimeType": "application/json",
-                    "responseSchema": wire_schema,
+                    gm.complete_model(&model_spec, &messages, &tools, on_chunk)
+                        .await
+                        .map_err(|e| {
+                            AskError::BackendError(redact_secrets(&e.to_model_error_string()))
+                        })
                 }
-            }),
-        };
-
-        let body_str = serde_json::to_string(&body)
-            .map_err(|err| AskError::BackendError(format!("failed serializing VLM body: {err}")))?;
-        let mut http_req = self
-            .agent
-            .post(endpoint)
-            .header("content-type", "application/json");
-        if let Some(key) = self
-            .config
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            match self.config.dialect {
-                VlmDialect::OpenAiCompatible => {
-                    http_req = http_req.header("authorization", &format!("Bearer {key}"));
-                }
-                VlmDialect::GeminiCompatible => {
-                    http_req = http_req.header("x-goog-api-key", key);
+                ImpromptuProvider::Grok | ImpromptuProvider::OpenAiCompatible => {
+                    let mut gm = GrokModel::new(self.config.grok.clone()).map_err(|e| {
+                        AskError::BackendError(redact_grok_with_secret(
+                            &redact_secrets(&e.to_string()),
+                            self.config.grok.api_key.as_deref(),
+                        ))
+                    })?;
+                    if !self.grok_secrets.is_empty() {
+                        gm = gm.with_scoped_secrets(self.grok_secrets.clone());
+                    }
+                    gm.complete_model_with_effort(&model_spec, &messages, &tools, None, on_chunk)
+                        .await
+                        .map_err(|e| {
+                            AskError::BackendError(redact_grok_with_secret(
+                                &redact_secrets(&e.to_string()),
+                                self.config.grok.api_key.as_deref(),
+                            ))
+                        })
                 }
             }
-        }
-
-        let mut resp = http_req
-            .send(body_str.as_str())
-            .map_err(|err| AskError::BackendError(format!("VLM HTTP request failed: {err}")))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|err| AskError::BackendError(format!("VLM HTTP read failed: {err}")))?;
-        if !(200..300).contains(&status) {
-            let preview: String = text.chars().take(200).collect();
-            return Err(AskError::BackendError(format!(
-                "VLM HTTP {status}: {preview}"
-            )));
-        }
-
-        let raw: Value = serde_json::from_str(&text)
-            .map_err(|err| AskError::BackendError(format!("VLM returned non-JSON: {err}")))?;
-        let content_str = match self.config.dialect {
-            VlmDialect::OpenAiCompatible => raw
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    AskError::BackendError(
-                        "OpenAI response missing choices[0].message.content".into(),
-                    )
-                })?,
-            VlmDialect::GeminiCompatible => raw
-                .get("candidates")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(|c| c.get("content"))
-                .and_then(|c| c.get("parts"))
-                .and_then(Value::as_array)
-                .and_then(|p| p.first())
-                .and_then(|p| p.get("text"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    AskError::BackendError(
-                        "Gemini response missing candidates[0].content.parts[0].text".into(),
-                    )
-                })?,
         };
 
-        let parsed_val: Value = serde_json::from_str(content_str).map_err(|err| {
-            AskError::SchemaValidation(format!("VLM content is not valid JSON: {err}"))
-        })?;
-        let cost = raw
-            .get("usage")
-            .and_then(|u| u.get("cost_usd"))
+        let reply_res = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| self.runtime.block_on(run_future))
+                    .join()
+                    .map_err(|_| {
+                        AskError::BackendError("impromptu worker thread panicked".into())
+                    })?
+            })?
+        } else {
+            self.runtime.block_on(run_future)?
+        };
+
+        let parsed_val = parse_json_reply(&reply_res.text)?;
+        let cost = reply_res
+            .meta
+            .get("cost_usd")
             .and_then(Value::as_f64)
             .unwrap_or(self.config.estimated_cost_per_call_usd);
         if !cost.is_finite() || cost < 0.0 {
@@ -1042,44 +1740,6 @@ impl AskBackend for VlmBackend {
             value: parsed_val,
             cost_usd: cost,
         })
-    }
-}
-
-fn normalize_schema_for_vlm(schema: &Value) -> Value {
-    match schema {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            let mut saw_deny = false;
-            for (k, v) in map {
-                if k == "deny_unknown_fields" {
-                    if v.as_bool() == Some(true) {
-                        saw_deny = true;
-                    }
-                    continue;
-                }
-                if k == "properties"
-                    && let Some(props) = v.as_object()
-                {
-                    let normalized_props = props
-                        .iter()
-                        .map(|(pk, pv)| (pk.clone(), normalize_schema_for_vlm(pv)))
-                        .collect();
-                    out.insert(k.clone(), Value::Object(normalized_props));
-                    continue;
-                }
-                if k == "items" || k == "additionalProperties" {
-                    out.insert(k.clone(), normalize_schema_for_vlm(v));
-                    continue;
-                }
-                out.insert(k.clone(), v.clone());
-            }
-            if saw_deny && !out.contains_key("additionalProperties") {
-                out.insert("additionalProperties".to_string(), Value::Bool(false));
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(normalize_schema_for_vlm).collect()),
-        other => other.clone(),
     }
 }
 

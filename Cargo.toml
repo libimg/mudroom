@@ -5,7 +5,7 @@ members = [
     "crates/mudroom-catalog",
     "crates/mudroom-io",
     "crates/mudroom-api",
-    "crates/mudroom-agent",
+    "crates/mudroom-ai",
     "crates/mudroom-cli",
     "crates/mudroom-ui-core",
     "crates/mudroom-ui",

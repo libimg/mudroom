@@ -158,33 +158,33 @@ l1_unit = ["crates/mudroom-api/tests/api_parity.rs"]
 l2_ui = "na"
 l3_e2e = ["verifiers/coverage.sh"]
 
-# --- Isolated Agentic Runtime (boa_engine JS Isolate, ask(), Saved Workflows) ---
+# --- Isolated AI Workflow Runtime (boa_engine JS Isolate, ask() via Impromptu, Saved Workflows) ---
 
 [[feature]]
-id = "crate.mudroom-agent"
-title = "Isolated embedded JS agent runtime, typed ask() oracle, TOFU workflows, and built-in burst-cull/target-look"
+id = "crate.mudroom-ai"
+title = "Isolated embedded JS AI workflow runtime, typed ask() oracle via Impromptu providers, TOFU workflows, and built-in burst-cull/target-look"
 surface = "sdk"
 category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = [
-  "crates/mudroom-agent",
-  "crates/mudroom-agent/Cargo.toml",
-  "crates/mudroom-agent/src/lib.rs",
-  "crates/mudroom-agent/src/host.rs",
-  "crates/mudroom-agent/src/ask.rs",
-  "crates/mudroom-agent/src/js_runner.rs",
-  "crates/mudroom-agent/src/workflow.rs",
-  "crates/mudroom-agent/workflows/burst-cull.js",
-  "crates/mudroom-agent/workflows/target-look.js",
+  "crates/mudroom-ai",
+  "crates/mudroom-ai/Cargo.toml",
+  "crates/mudroom-ai/src/lib.rs",
+  "crates/mudroom-ai/src/host.rs",
+  "crates/mudroom-ai/src/ask.rs",
+  "crates/mudroom-ai/src/js_runner.rs",
+  "crates/mudroom-ai/src/workflow.rs",
+  "crates/mudroom-ai/workflows/burst-cull.js",
+  "crates/mudroom-ai/workflows/target-look.js",
 ]
-owner_ref = "crates/mudroom-agent"
-notes = "Pure-Rust boa_engine hermetic JS isolate talking strictly via mudroom-api HostTransport (in-process + HTTP JSON-RPC), typed ask() oracle with schema/cache/budget/isolation guards, and mudroom.workflow@v1 with BLAKE3 TOFU trust."
+owner_ref = "crates/mudroom-ai"
+notes = "Pure-Rust boa_engine hermetic JS isolate talking strictly via mudroom-api HostTransport (in-process + HTTP JSON-RPC), typed ask() oracle backed by danielsuo/impromptu (impromptu_core, impromptu_models, impromptu_gemini, impromptu_grok) with Part::InlineData multimodal vision, schema/cache/budget/isolation guards, and mudroom.workflow@v1 with BLAKE3 TOFU trust."
 [feature.test_layers]
-l1_unit = ["crates/mudroom-agent/tests/agent_tests.rs"]
+l1_unit = ["crates/mudroom-ai/tests/ai_tests.rs"]
 l2_ui = "na"
-l3_e2e = ["crates/mudroom-agent/tests/agent_tests.rs"]
+l3_e2e = ["crates/mudroom-ai/tests/ai_tests.rs"]
 
 # --- I/O core & engine ---
 
@@ -1797,36 +1797,36 @@ l2_ui = ["verifiers/test_ui_e2e.sh"]
 l3_e2e = ["verifiers/test_ui_e2e.sh"]
 
 [[feature]]
-id = "cli.agent"
-title = "Isolated mud agent CLI (`run`, `workflow {list, inspect, save, trust, test}`) and /api/agent/* + /api/runs/* backend"
+id = "cli.ai"
+title = "Isolated mud ai CLI (`run`, `workflow {list, inspect, save, trust, test}`) and /api/ai/* + /api/runs/* backend"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = [
-  "crates/mudroom-cli/src/agent.rs",
+  "crates/mudroom-cli/src/ai.rs",
   "crates/mudroom-cli/src/main.rs",
   "crates/mudroom-cli/src/ui_api.rs",
   "crates/mudroom-cli/src/ui.rs",
 ]
 owner_ref = "crates/mudroom-cli"
-notes = "Isolated agentic CLI & HTTP/SSE run endpoints over MudHostDispatcher with StageOnly default and TOFU trust."
+notes = "Isolated AI workflow CLI & HTTP/SSE run endpoints over MudHostDispatcher with StageOnly default, TOFU trust, --model/--oracle auto|vlm|human, and host MediaResolver."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/ui_api.rs"]
 l2_ui = ["crates/mudroom-cli/src/ui_api.rs", "verifiers/test_ui_e2e.sh"]
-l3_e2e = ["crates/mudroom-cli/tests/agent_cli.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/ai_cli.rs"]
 
 [[feature]]
-id = "ui.agent_sheet"
-title = "Lazy-loaded ⌘K Command Sheet, ~1.5 KB textContent View Code editor + Save & Re-Run, and live HumanUiBackend prompt"
+id = "ui.ai_sheet"
+title = "Lazy-loaded ⌘K AI Workflows Sheet, ~1.5 KB textContent View Code editor + Save & Re-Run, and auto/HumanUiBackend prompt"
 surface = "web"
 category = "ui_surface"
 tier = "core_keep"
 status = "implemented"
 priority = 1
 paths = [
-  "web/src/views/agent.js",
+  "web/src/views/ai.js",
   "web/src/app.js",
   "web/src/views/catalog.js",
   "web/src/views/proposals.js",
@@ -1834,7 +1834,7 @@ paths = [
   "web/sw.js",
 ]
 owner_ref = "web"
-notes = "Strictly lazy-loaded on Mod+K / Agent button / [View Code] so cold Setup initial_payload_kb stays <= 90.0 KB."
+notes = "Strictly lazy-loaded on Mod+K / AI button / [View Code] so cold Setup initial_payload_kb stays <= 90.0 KB."
 [feature.test_layers]
 l1_unit = "na"
 l2_ui = ["verifiers/test_ui_e2e.sh"]

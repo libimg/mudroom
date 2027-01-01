@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mudroom_agent::{
+use mudroom_ai::{
     ActiveClock, AgentHostClient, AskBackend, AskBackendContext, AskBackendReply, AskConfig,
-    AskError, AskLruCache, AskOutcome, AskRequest, AskRuntime, HttpRpcConfig, HttpRpcTransport,
-    HumanEscalationRequest, HumanEscalationResponse, HumanPromptHandler, HumanUiBackend,
-    JsRunConfig, JsRunError, JsRunner, ReplayMockBackend, TofuTrustStore, VlmBackend, VlmConfig,
-    VlmDialect, WORKFLOW_BUNDLE_SCHEMA, WorkflowBundle, WorkflowError, WorkflowRunConfig,
+    AskError, AskLruCache, AskOutcome, AskRequest, AskRuntime, GeminiConfig, GrokConfig,
+    HttpRpcConfig, HttpRpcTransport, HumanEscalationRequest, HumanEscalationResponse,
+    HumanPromptHandler, HumanUiBackend, ImpromptuAskBackend, ImpromptuAskConfig, ImpromptuProvider,
+    JsRunConfig, JsRunError, JsRunner, MediaResolver, ReplayMockBackend, TofuTrustStore,
+    WORKFLOW_BUNDLE_SCHEMA, WorkflowBundle, WorkflowError, WorkflowRunConfig,
     build_isolated_prompt, builtin_burst_cull, builtin_target_look, compute_ask_cache_key,
     load_workflow, run_workflow, save_workflow, validate_json_schema,
 };
@@ -850,8 +851,9 @@ fn ask_human_ui_backend_escalation_and_timer_pause() {
 }
 
 #[test]
-fn ask_vlm_backend_http_and_unconfigured_abstain() {
-    let unconfigured = Arc::new(VlmBackend::unconfigured());
+fn ask_impromptu_backend_http_and_unconfigured_abstain() {
+    let unconfigured = Arc::new(ImpromptuAskBackend::unconfigured());
+    assert!(!unconfigured.is_configured());
     let rt_unconf = AskRuntime::new(unconfigured, AskConfig::default());
     let clock = ActiveClock::start();
     let req = AskRequest {
@@ -870,51 +872,100 @@ fn ask_vlm_backend_http_and_unconfigured_abstain() {
         .expect("unconfigured abstains cleanly");
     assert!(matches!(outcome, AskOutcome::Abstain { .. }));
 
-    // OpenAI-compatible HTTP VLM test server.
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind vlm server");
+    // OpenAI-compatible / Grok HTTP VLM test server with Part::InlineData image_url attachment.
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind grok server");
     let addr = server.server_addr().to_ip().expect("ip");
-    let url = format!("http://{addr}/v1/chat/completions");
+    let base_url = format!("http://{addr}/v1");
     let seen_auth = Arc::new(Mutex::new(None::<String>));
+    let seen_body = Arc::new(Mutex::new(None::<Value>));
     let seen_auth_srv = Arc::clone(&seen_auth);
+    let seen_body_srv = Arc::clone(&seen_body);
 
     let srv_thread = thread::spawn(move || {
-        let req = server.recv().expect("recv vlm");
+        let mut req = server.recv().expect("recv grok");
         let auth = req
             .headers()
             .iter()
             .find(|h| h.field.equiv("authorization"))
             .map(|h| h.value.as_str().to_string());
         *seen_auth_srv.lock().unwrap() = auth;
+        let mut raw_body = String::new();
+        req.as_reader().read_to_string(&mut raw_body).unwrap();
+        *seen_body_srv.lock().unwrap() = serde_json::from_str(&raw_body).ok();
+
         let resp_body = json!({
             "choices": [{
                 "message": {
                     "content": "{\"winner\":\"a\",\"score\":10}"
                 }
             }],
-            "usage": { "cost_usd": 0.012 }
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 12,
+                "cost_in_usd_ticks": 120_000_000
+            }
         });
         let resp = tiny_http::Response::from_string(resp_body.to_string()).with_status_code(200);
         let _ = req.respond(resp);
     });
 
-    let vlm_cfg = VlmConfig {
-        dialect: VlmDialect::OpenAiCompatible,
-        endpoint_url: Some(url),
-        api_key: Some("sk-test-token".into()),
-        model: "gpt-test".into(),
+    let secret = "xai-testsecret0123456789";
+    let cfg = ImpromptuAskConfig {
+        provider: Some(ImpromptuProvider::Grok),
+        model: Some("grok-test".into()),
+        grok: GrokConfig {
+            default_model: Some("grok-test".into()),
+            base_url: Some(base_url),
+            api_key: Some(secret.into()),
+            ..GrokConfig::default()
+        },
         timeout: Duration::from_secs(5),
         estimated_cost_per_call_usd: 0.005,
+        ..ImpromptuAskConfig::default()
     };
-    assert!(!format!("{vlm_cfg:?}").contains("sk-test-token"));
-    let vlm = Arc::new(VlmBackend::new(vlm_cfg));
-    let rt_vlm = AskRuntime::new(vlm, AskConfig::default());
-    let ans = rt_vlm.ask(&req, &clock).expect("vlm http ok");
-    srv_thread.join().expect("join vlm");
+    assert!(!format!("{cfg:?}").contains(secret));
+
+    let resolver: Arc<dyn MediaResolver> = Arc::new(|id: &str| match id {
+        "sheet_000001" => Ok(("image/png".to_string(), vec![0x89, 0x50, 0x4e, 0x47])),
+        "img_000002" => Ok(("image/jpeg".to_string(), vec![0xff, 0xd8, 0xff, 0xe0])),
+        other => Err(AskError::InvalidArgument(format!("unknown {other}"))),
+    });
+    let backend = Arc::new(
+        ImpromptuAskBackend::new(cfg)
+            .expect("init grok backend")
+            .with_media_resolver(resolver),
+    );
+    assert!(backend.is_configured());
+    let rt_vlm = AskRuntime::new(backend, AskConfig::default());
+
+    let mut vision_req = req.clone();
+    vision_req.media_handles = vec!["sheet_000001".into(), "img_000002".into()];
+    let ans = rt_vlm
+        .ask(&vision_req, &clock)
+        .expect("grok vision http ok");
+    srv_thread.join().expect("join grok");
 
     assert_eq!(
         seen_auth.lock().unwrap().as_deref(),
-        Some("Bearer sk-test-token")
+        Some("Bearer xai-testsecret0123456789")
     );
+    let captured = seen_body.lock().unwrap().clone().expect("captured body");
+    assert_eq!(captured["model"], "grok-test");
+    let parts = captured["messages"][1]["content"]
+        .as_array()
+        .expect("multimodal content parts");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        "data:image/png;base64,iVBORw=="
+    );
+    assert_eq!(parts[2]["type"], "image_url");
+    assert_eq!(
+        parts[2]["image_url"]["url"],
+        "data:image/jpeg;base64,/9j/4A=="
+    );
+
     match ans {
         AskOutcome::Ok {
             value, cost_usd, ..
@@ -1417,7 +1468,7 @@ fn builtin_burst_cull_e2e_tie_break_and_abstain_fallback() {
         CapabilityLevel::StageOnly,
     );
     let vlm_abs = Arc::new(AskRuntime::new(
-        Arc::new(VlmBackend::unconfigured()),
+        Arc::new(ImpromptuAskBackend::unconfigured()),
         AskConfig::default(),
     ));
     let abs_res = run_workflow(
@@ -1711,7 +1762,10 @@ fn builtin_target_look_e2e_outlier_refinement_and_abstain_fallback() {
     assert_eq!(res.output.value["target_count"], 2);
     assert_eq!(res.output.value["outliers_asked"], 1);
     assert_eq!(res.output.value["abstained_outliers"], 0);
-    assert_eq!(disp.released.lock().unwrap().as_slice(), &["img_ref_01"]);
+    assert_eq!(
+        disp.released.lock().unwrap().as_slice(),
+        &["img_ref_01", "sheet_2"]
+    );
     assert_eq!(disp.staged.lock().unwrap().len(), 1);
 
     // 2. Unconfigured VLM abstains cleanly on outlier and still clamps & stages.
@@ -1724,7 +1778,7 @@ fn builtin_target_look_e2e_outlier_refinement_and_abstain_fallback() {
         CapabilityLevel::StageOnly,
     );
     let vlm_abs = Arc::new(AskRuntime::new(
-        Arc::new(VlmBackend::unconfigured()),
+        Arc::new(ImpromptuAskBackend::unconfigured()),
         AskConfig::default(),
     ));
     let abs_res = run_workflow(
@@ -1837,16 +1891,19 @@ fn js_runner_active_wall_time_limit_enforced_and_gemini_vlm_plus_replay_json() {
         .expect_err("max_oracle_calls=2 enforced");
     assert!(matches!(call_err, AskError::BudgetExceeded(_)));
 
-    // Gemini-compatible HTTP VLM endpoint + x-goog-api-key header + schema rejection on bad VLM output.
+    // Gemini HTTP VLM endpoint + x-goog-api-key header + Part::InlineData + schema rejection + secret redaction.
     let server = tiny_http::Server::http("127.0.0.1:0").expect("bind gemini server");
     let addr = server.server_addr().to_ip().expect("ip");
-    let url = format!("http://{addr}/v1beta/models/gemini:generateContent");
+    let base_url = format!("http://{addr}/v1beta");
     let seen_key = Arc::new(Mutex::new(None::<String>));
+    let seen_gemini_body = Arc::new(Mutex::new(None::<Value>));
     let seen_key_srv = Arc::clone(&seen_key);
+    let seen_gemini_body_srv = Arc::clone(&seen_gemini_body);
+    let gem_secret = "AIzaSyTestSecretKey0123456789";
 
     let srv = thread::spawn(move || {
-        for idx in 0..2 {
-            let req = server.recv().expect("recv gemini");
+        for idx in 0..3 {
+            let mut req = server.recv().expect("recv gemini");
             if idx == 0 {
                 let key = req
                     .headers()
@@ -1854,13 +1911,16 @@ fn js_runner_active_wall_time_limit_enforced_and_gemini_vlm_plus_replay_json() {
                     .find(|h| h.field.equiv("x-goog-api-key"))
                     .map(|h| h.value.as_str().to_string());
                 *seen_key_srv.lock().unwrap() = key;
+                let mut body_raw = String::new();
+                req.as_reader().read_to_string(&mut body_raw).unwrap();
+                *seen_gemini_body_srv.lock().unwrap() = serde_json::from_str(&body_raw).ok();
                 let ok_body = json!({
                     "candidates": [{
                         "content": { "parts": [{ "text": "{\"winner\":\"b\",\"score\":7}" }] }
                     }]
                 });
                 let _ = req.respond(tiny_http::Response::from_string(ok_body.to_string()));
-            } else {
+            } else if idx == 1 {
                 let bad_schema_body = json!({
                     "candidates": [{
                         "content": { "parts": [{ "text": "{\"winner\":\"invalid\",\"score\":99}" }] }
@@ -1869,28 +1929,99 @@ fn js_runner_active_wall_time_limit_enforced_and_gemini_vlm_plus_replay_json() {
                 let _ = req.respond(tiny_http::Response::from_string(
                     bad_schema_body.to_string(),
                 ));
+            } else {
+                // Simulate upstream echoing secret in error body; verify redaction.
+                let err_body =
+                    "upstream auth error for key AIzaSyTestSecretKey0123456789".to_string();
+                let _ =
+                    req.respond(tiny_http::Response::from_string(err_body).with_status_code(401));
             }
         }
     });
 
-    let gem = Arc::new(VlmBackend::new(VlmConfig {
-        dialect: VlmDialect::GeminiCompatible,
-        endpoint_url: Some(url),
-        api_key: Some("gem-key".into()),
-        model: "gemini-2.5".into(),
-        timeout: Duration::from_secs(5),
-        estimated_cost_per_call_usd: 0.01,
-    }));
+    let resolver: Arc<dyn MediaResolver> = Arc::new(|id: &str| match id {
+        "sheet_gem" => Ok(("image/png".to_string(), vec![0x89, 0x50, 0x4e, 0x47])),
+        other => Err(AskError::InvalidArgument(format!("unknown {other}"))),
+    });
+    let gem = Arc::new(
+        ImpromptuAskBackend::new(ImpromptuAskConfig {
+            provider: Some(ImpromptuProvider::Gemini),
+            model: Some("gemini/gemini-2.5-flash".into()),
+            gemini: GeminiConfig {
+                default_model: Some("gemini-2.5-flash".into()),
+                base_url: Some(base_url),
+                api_key: Some(gem_secret.into()),
+                ..GeminiConfig::default()
+            },
+            timeout: Duration::from_secs(5),
+            estimated_cost_per_call_usd: 0.01,
+            ..ImpromptuAskConfig::default()
+        })
+        .expect("init gemini backend")
+        .with_media_resolver(resolver),
+    );
     let gem_rt = AskRuntime::new(gem, AskConfig::default());
-    let ok = gem_rt.ask(&seq_req, &clock).expect("gemini ok");
-    assert!(matches!(ok, AskOutcome::Ok { .. }));
-    assert_eq!(seen_key.lock().unwrap().as_deref(), Some("gem-key"));
 
-    let mut bad_req = seq_req;
+    let mut gem_vision_req = seq_req.clone();
+    gem_vision_req.media_handles = vec!["sheet_gem".into()];
+    let ok = gem_rt.ask(&gem_vision_req, &clock).expect("gemini ok");
+    assert!(matches!(ok, AskOutcome::Ok { .. }));
+    assert_eq!(seen_key.lock().unwrap().as_deref(), Some(gem_secret));
+
+    let gem_payload = seen_gemini_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured gemini body");
+    let gem_parts = gem_payload["contents"][0]["parts"]
+        .as_array()
+        .expect("gemini parts");
+    assert!(gem_parts[0]["text"].is_string());
+    assert_eq!(gem_parts[1]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(gem_parts[1]["inlineData"]["data"], "iVBORw==");
+
+    let mut bad_req = seq_req.clone();
     bad_req.prompt = "Different prompt for cache miss".into();
     let schema_err = gem_rt
         .ask(&bad_req, &clock)
         .expect_err("gemini invalid schema rejected");
     assert!(matches!(schema_err, AskError::SchemaValidation(_)));
+
+    let mut err_req = seq_req;
+    err_req.prompt = "Trigger redacted 401 error".into();
+    let auth_err = gem_rt
+        .ask(&err_req, &clock)
+        .expect_err("401 returns BackendError");
+    assert!(!auth_err.to_string().contains(gem_secret));
     srv.join().expect("join gemini server");
+}
+
+#[test]
+fn impromptu_backend_reads_impromptu_config_toml_and_normalizes_endpoints() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("impromptu.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[gemini]
+default_model = "gemini-2.5-pro"
+base_url = "http://127.0.0.1:41999/v1beta"
+allow_unauthenticated = true
+"#,
+    )
+    .unwrap();
+
+    // Use IMP_CONFIG_PATH only within this isolated test? Avoid mutating process env
+    // concurrently with other tests by testing explicit GeminiRuntime::from_config_path.
+    let rt = impromptu_gemini::GeminiRuntime::from_config_path(Some(&cfg_path));
+    assert!(rt.config_err.is_none());
+    let backend = ImpromptuAskBackend::new(ImpromptuAskConfig {
+        provider: Some(ImpromptuProvider::Gemini),
+        gemini: rt.cfg,
+        ..ImpromptuAskConfig::default()
+    })
+    .expect("construct backend from impromptu config");
+    assert!(backend.is_configured());
+    assert_eq!(backend.provider_name(), "gemini");
+    assert_eq!(backend.model_name(), "gemini/gemini-2.5-pro");
 }

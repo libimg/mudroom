@@ -29,7 +29,7 @@ const SHELL_ASSETS = [
   './src/views/edit.js',
   './src/views/people.js',
   './src/views/proposals.js',
-  './src/views/agent.js',
+  './src/views/ai.js',
   './src/views/settings.js',
 ];
 

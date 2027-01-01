@@ -68,30 +68,51 @@
 
     if (isOutlier) {
       outliersAsked += 1;
-      const refineRes = await ask({
-        prompt:
-          "Refine this outlier look-match delta with a conservative refine_scale (0.25..1.5) and optional exposure_bias_ev (-1.0..1.0).",
-        media_blake3s: [refAssetId, item.asset_id],
-        context: {
-          asset_id: item.asset_id,
-          residual_distance: item.residual_distance,
-          proposed_delta: delta,
-          target_profile_id: targetProfile.profile_id,
-        },
-        untrusted_metadata: {
-          filename: assetById[item.asset_id]?.filename ?? "",
-        },
-        output_schema: {
-          type: "object",
-          required: ["refine_scale", "exposure_bias_ev"],
-          additionalProperties: false,
-          properties: {
-            refine_scale: { type: "number", minimum: 0.25, maximum: 1.5 },
-            exposure_bias_ev: { type: "number", minimum: -1.0, maximum: 1.0 },
+      let sheetHandle = null;
+      let refineRes;
+      try {
+        try {
+          sheetHandle = await img.composeContactSheet([refAssetId, item.asset_id], {
+            cols: 2,
+            cell_px: 256,
+          });
+        } catch (_err) {
+          sheetHandle = null;
+        }
+        refineRes = await ask({
+          prompt:
+            "Refine this outlier look-match delta with a conservative refine_scale (0.25..1.5) and optional exposure_bias_ev (-1.0..1.0).",
+          media: sheetHandle ? [sheetHandle] : [],
+          media_blake3s: [refAssetId, item.asset_id],
+          context: {
+            asset_id: item.asset_id,
+            residual_distance: item.residual_distance,
+            proposed_delta: delta,
+            target_profile_id: targetProfile.profile_id,
           },
-        },
-        fixture_key: `target_look_outlier:${item.asset_id}`,
-      });
+          untrusted_metadata: {
+            filename: assetById[item.asset_id]?.filename ?? "",
+          },
+          output_schema: {
+            type: "object",
+            required: ["refine_scale", "exposure_bias_ev"],
+            additionalProperties: false,
+            properties: {
+              refine_scale: { type: "number", minimum: 0.25, maximum: 1.5 },
+              exposure_bias_ev: { type: "number", minimum: -1.0, maximum: 1.0 },
+            },
+          },
+          fixture_key: `target_look_outlier:${item.asset_id}`,
+        });
+      } finally {
+        if (sheetHandle) {
+          try {
+            await img.releaseHandle(sheetHandle);
+          } catch (_err) {
+            // Ignore cleanup failure on session teardown.
+          }
+        }
+      }
 
       if (!refineRes.abstained && refineRes.value) {
         const scale = refineRes.value.refine_scale;

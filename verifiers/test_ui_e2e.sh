@@ -714,8 +714,8 @@ def main():
         if init_kb > 90.0:
             raise RuntimeError(f"Initial app bundle payload {init_kb:.2f} KB exceeds 90.0 KB budget: {sw_and_perf.get('breakdown')}")
         boot_names = [b["name"] for b in sw_and_perf.get("breakdown", [])]
-        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n or "agent.js" in n for n in boot_names):
-            raise RuntimeError(f"Lazy photo/edit/proposals/agent assets leaked onto cold Setup boot: {boot_names}")
+        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n or "ai.js" in n for n in boot_names):
+            raise RuntimeError(f"Lazy photo/edit/proposals/ai assets leaked onto cold Setup boot: {boot_names}")
         print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.2f} KB (<= 90.0 KB)")
 
         # Verify cold narrow/mobile Setup boot does NOT prematurely load catalog.js / photo.css via updateBreakpoint()
@@ -2520,8 +2520,8 @@ def main():
         print("  ✓ Lazy-loaded Proposal Diff Bar, Host RPC, Diff Modal, 1-click Undo, and Discard verified")
 
         # 8c. Lazy ⌘K Command Sheet, ~1.5KB textContent View Code, & Playable Burst Cull -> Accept -> 1-click Undo
-        if cdp.eval_js("performance.getEntriesByType('resource').some(r => r.name.includes('agent.js'))"):
-            raise RuntimeError("agent.js was loaded before Mod+K or Agent click!")
+        if cdp.eval_js("performance.getEntriesByType('resource').some(r => r.name.includes('ai.js'))"):
+            raise RuntimeError("ai.js was loaded before Mod+K or AI click!")
 
         pre_cull_assets = cdp.eval_js("""(async () => {
             const r = await fetch('/api/rpc', {

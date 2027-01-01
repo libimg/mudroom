@@ -47,7 +47,7 @@ const VIEW_LOADERS = {
   catalog: () => import('./views/catalog.js'),
   edit: () => import('./views/edit.js'),
   people: () => import('./views/people.js'),
-  agent: () => import('./views/agent.js'),
+  ai: () => import('./views/ai.js'),
 };
 
 /** @param {string} id */
@@ -61,8 +61,8 @@ async function loadViewModule(id) {
 
 /** @param {any} [opts] */
 async function openAgentSheet(opts) {
-  const mod = await loadViewModule('agent');
-  await mod.openAgentSheet({ store, bridge, refreshCatalog, rerender: renderApp }, opts);
+  const mod = await loadViewModule('ai');
+  await mod.openAiSheet({ store, bridge, refreshCatalog, rerender: renderApp }, opts);
 }
 
 let lastEditWide = true;

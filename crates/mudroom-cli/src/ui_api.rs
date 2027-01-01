@@ -463,15 +463,15 @@ pub(crate) fn dispatch_extended_api(
             handle_proposal_get(req, state, p, raw_url);
             None
         }
-        (Method::Get, "/api/agent/workflows") => {
+        (Method::Get, "/api/ai/workflows") => {
             handle_agent_workflows_list(req, state, raw_url);
             None
         }
-        (Method::Post, "/api/agent/workflows/save") => {
+        (Method::Post, "/api/ai/workflows/save") => {
             handle_agent_workflow_save(req, state);
             None
         }
-        (Method::Post, "/api/agent/run") => {
+        (Method::Post, "/api/ai/run") => {
             handle_agent_run(req, state);
             None
         }
@@ -6607,7 +6607,7 @@ fn resolve_proposal_workflow_meta(
     lib: &LibraryStore,
     source: &mudroom_catalog::ProposalSource,
 ) -> serde_json::Value {
-    let trust = crate::agent::load_trust_store(Some(lib_path)).ok();
+    let trust = crate::ai::load_trust_store(Some(lib_path)).ok();
     match source {
         mudroom_catalog::ProposalSource::SavedWorkflow {
             workflow_id,
@@ -6615,7 +6615,7 @@ fn resolve_proposal_workflow_meta(
             script_blake3,
         } => {
             if let Ok((bundle, saved, is_builtin)) =
-                crate::agent::resolve_workflow_by_id(workflow_id, Some(lib))
+                crate::ai::resolve_workflow_by_id(workflow_id, Some(lib))
             {
                 serde_json::json!({
                     "id": bundle.id,
@@ -6652,7 +6652,7 @@ fn resolve_proposal_workflow_meta(
             script_blake3,
         } => {
             if let Some(ref trust_store) = trust
-                && let Ok(list) = crate::agent::list_workflows_with_library(Some(lib), trust_store)
+                && let Ok(list) = crate::ai::list_workflows_with_library(Some(lib), trust_store)
                 && let Some(matched) = list
                     .into_iter()
                     .find(|w| w.source_blake3 == *script_blake3 || w.id == *path_hint)
@@ -6960,7 +6960,7 @@ fn handle_proposal_discard(mut req: Request, state: &Arc<ServerState>, path: &st
 struct PendingOracleState {
     call_id: String,
     output_schema: serde_json::Value,
-    response: Option<mudroom_agent::HumanEscalationResponse>,
+    response: Option<mudroom_ai::HumanEscalationResponse>,
 }
 
 pub(crate) struct AgentRunHandle {
@@ -6987,11 +6987,11 @@ struct WebUiOracleHandler {
     next_call_seq: std::sync::atomic::AtomicU64,
 }
 
-impl mudroom_agent::HumanPromptHandler for WebUiOracleHandler {
+impl mudroom_ai::HumanPromptHandler for WebUiOracleHandler {
     fn prompt_human(
         &self,
-        request: mudroom_agent::HumanEscalationRequest,
-    ) -> std::result::Result<mudroom_agent::HumanEscalationResponse, mudroom_agent::AskError> {
+        request: mudroom_ai::HumanEscalationRequest,
+    ) -> std::result::Result<mudroom_ai::HumanEscalationResponse, mudroom_ai::AskError> {
         if self
             .handle
             .cancel
@@ -7001,7 +7001,7 @@ impl mudroom_agent::HumanPromptHandler for WebUiOracleHandler {
                 .shutdown
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(mudroom_agent::AskError::Cancelled(
+            return Err(mudroom_ai::AskError::Cancelled(
                 "agent run cancelled".to_string(),
             ));
         }
@@ -7051,7 +7051,7 @@ impl mudroom_agent::HumanPromptHandler for WebUiOracleHandler {
                     .load(std::sync::atomic::Ordering::Acquire)
             {
                 *guard = None;
-                return Ok(mudroom_agent::HumanEscalationResponse::Cancelled);
+                return Ok(mudroom_ai::HumanEscalationResponse::Cancelled);
             }
             if let Some(ref st) = *guard
                 && let Some(resp) = st.response.clone()
@@ -7094,14 +7094,14 @@ fn handle_agent_workflows_list(req: Request, state: &Arc<ServerState>, raw_url: 
     let opened = open_active_library(state, params.get("path").map(String::as_str)).ok();
     let lib_path_opt = opened.as_ref().map(|(p, _)| p.as_path());
     let lib_opt = opened.as_ref().map(|(_, l)| l);
-    let trust = match crate::agent::load_trust_store(lib_path_opt) {
+    let trust = match crate::ai::load_trust_store(lib_path_opt) {
         Ok(t) => t,
         Err(e) => {
             let _ = req.respond(api_error_response(ApiErr::from_anyhow(e), &redactor));
             return;
         }
     };
-    match crate::agent::list_workflows_with_library(lib_opt, &trust) {
+    match crate::ai::list_workflows_with_library(lib_opt, &trust) {
         Ok(workflows) => {
             let _ = req.respond(json_response(
                 200,
@@ -7145,7 +7145,7 @@ fn handle_agent_workflow_save(mut req: Request, state: &Arc<ServerState>) {
                     .rpc_dispatcher
                     .set_default_library_path(Some(lib_path.clone()));
                 let cap = parse_capability_level_str(body.capability.as_deref())?;
-                let host = mudroom_agent::AgentHostClient::new(
+                let host = mudroom_ai::AgentHostClient::new(
                     Arc::new(crate::host_rpc::ArcHostTransport(Arc::clone(
                         &state.rpc_dispatcher,
                     ))),
@@ -7160,24 +7160,24 @@ fn handle_agent_workflow_save(mut req: Request, state: &Arc<ServerState>) {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(trimmed_id);
                 let resolved_desc = body.description.as_deref().map(str::trim).unwrap_or("");
-                let bundle_in = mudroom_agent::WorkflowBundle::new(
+                let bundle_in = mudroom_ai::WorkflowBundle::new(
                     trimmed_id,
                     resolved_title,
                     resolved_desc,
                     &body.source,
                 )
                 .with_capability(cap);
-                let is_builtin = mudroom_agent::builtin_workflows()
+                let is_builtin = mudroom_ai::builtin_workflows()
                     .iter()
                     .any(|b| b.id == trimmed_id);
-                let (bundle, trust) = crate::agent::save_workflow_doc_and_trust(
+                let (bundle, trust) = crate::ai::save_workflow_doc_and_trust(
                     Some(&lib_path),
                     &host,
                     bundle_in,
                     pin_trust,
                 )
                 .map_err(ApiErr::from_anyhow)?;
-                let info = crate::agent::bundle_to_info(&bundle, &trust, true, is_builtin);
+                let info = crate::ai::bundle_to_info(&bundle, &trust, true, is_builtin);
                 Ok(serde_json::json!({ "workflow": info }))
             })();
             match res {
@@ -7206,6 +7206,8 @@ struct AgentRunHttpBody {
     max_oracle_calls: Option<usize>,
     #[serde(default)]
     oracle: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     replay: Option<serde_json::Value>,
 }
@@ -7267,12 +7269,12 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                     .set_default_library_path(Some(lib_path.clone()));
                 let requested_cap = parse_capability_level_str(body.capability.as_deref())?;
                 let trust =
-                    crate::agent::load_trust_store(Some(&lib_path)).map_err(ApiErr::from_anyhow)?;
+                    crate::ai::load_trust_store(Some(&lib_path)).map_err(ApiErr::from_anyhow)?;
                 let max_oracle_calls = body.max_oracle_calls.unwrap_or(16).clamp(1, 128);
 
                 enum RunTarget {
                     Bundle(
-                        mudroom_agent::WorkflowBundle,
+                        Box<mudroom_ai::WorkflowBundle>,
                         mudroom_api::generated::CapabilityLevel,
                     ),
                     Inline(String),
@@ -7284,9 +7286,8 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let (mut bundle, _, _) =
-                        crate::agent::resolve_workflow_by_id(wf_id, Some(&lib))
-                            .map_err(ApiErr::from_anyhow)?;
+                    let (mut bundle, _, _) = crate::ai::resolve_workflow_by_id(wf_id, Some(&lib))
+                        .map_err(ApiErr::from_anyhow)?;
                     if let Some(inline_src) = body
                         .source
                         .as_deref()
@@ -7298,7 +7299,7 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                                 "unsaved inline source edits cannot use commit_with_undo; Save & Re-Run first",
                             ));
                         }
-                        bundle = mudroom_agent::WorkflowBundle::new(
+                        bundle = mudroom_ai::WorkflowBundle::new(
                             &bundle.id,
                             &bundle.title,
                             &bundle.description,
@@ -7313,12 +7314,16 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                                 == mudroom_api::generated::CapabilityLevel::CommitWithUndo,
                         )
                         .map_err(|e| match e {
-                            mudroom_agent::WorkflowError::UntrustedWorkflow { .. } => {
+                            mudroom_ai::WorkflowError::UntrustedWorkflow { .. } => {
                                 ApiErr::forbidden(e.to_string())
                             }
                             other => ApiErr::bad(other.to_string()),
                         })?;
-                    (bundle.id.clone(), RunTarget::Bundle(bundle, eff), eff)
+                    (
+                        bundle.id.clone(),
+                        RunTarget::Bundle(Box::new(bundle), eff),
+                        eff,
+                    )
                 } else if let Some(src) = body.source.as_deref().filter(|s| !s.trim().is_empty()) {
                     if requested_cap == mudroom_api::generated::CapabilityLevel::CommitWithUndo {
                         return Err(ApiErr::forbidden(
@@ -7340,14 +7345,26 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                     return Err(ApiErr::bad("workflow_id or source is required"));
                 };
 
+                let mut per_run_dispatcher = crate::host_rpc::MudHostDispatcher::new(
+                    Some(lib_path.clone()),
+                    state.rpc_dispatcher.config_snapshot(),
+                    effective_cap,
+                );
+                if let Some(cb) = state.rpc_dispatcher.event_callback_clone() {
+                    per_run_dispatcher = per_run_dispatcher.with_event_callback(cb);
+                }
+                let per_run_dispatcher = Arc::new(per_run_dispatcher);
+                let media_resolver: Arc<dyn mudroom_ai::MediaResolver> =
+                    Arc::clone(&per_run_dispatcher) as Arc<dyn mudroom_ai::MediaResolver>;
+
                 // Validate oracle/replay configuration BEFORE inserting into state.agent_runs.
                 enum OracleSelection {
-                    Replay(Arc<dyn mudroom_agent::AskBackend>),
-                    Vlm(Arc<dyn mudroom_agent::AskBackend>),
+                    Replay(Arc<dyn mudroom_ai::AskBackend>),
+                    Vlm(Arc<dyn mudroom_ai::AskBackend>),
                     Human,
                 }
                 let oracle_sel = if let Some(ref replay_json) = body.replay {
-                    let rb = mudroom_agent::ReplayMockBackend::from_replay_json(replay_json)
+                    let rb = mudroom_ai::ReplayMockBackend::from_replay_json(replay_json)
                         .map_err(|e| ApiErr::bad(e.to_string()))?;
                     OracleSelection::Replay(Arc::new(rb))
                 } else {
@@ -7357,15 +7374,30 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        None | Some("human") => OracleSelection::Human,
+                        None | Some("auto") => {
+                            let vb = crate::ai::impromptu_backend_from_env(
+                                body.model.as_deref(),
+                                Some(media_resolver),
+                            )
+                            .map_err(ApiErr::from_anyhow)?;
+                            if vb.is_configured() {
+                                OracleSelection::Vlm(Arc::new(vb))
+                            } else {
+                                OracleSelection::Human
+                            }
+                        }
+                        Some("human") => OracleSelection::Human,
                         Some("vlm") => {
-                            let vb = crate::agent::vlm_backend_from_env()
-                                .map_err(ApiErr::from_anyhow)?;
-                            OracleSelection::Vlm(vb)
+                            let vb = crate::ai::impromptu_backend_from_env(
+                                body.model.as_deref(),
+                                Some(media_resolver),
+                            )
+                            .map_err(ApiErr::from_anyhow)?;
+                            OracleSelection::Vlm(Arc::new(vb))
                         }
                         Some(other) => {
                             return Err(ApiErr::bad(format!(
-                                "unknown oracle backend '{other}' (expected 'human' or 'vlm')"
+                                "unknown oracle backend '{other}' (expected 'auto', 'vlm', or 'human')"
                             )));
                         }
                     }
@@ -7391,39 +7423,31 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                     runs.insert(run_id.clone(), Arc::clone(&handle));
                 }
 
-                let mut per_run_dispatcher = crate::host_rpc::MudHostDispatcher::new(
-                    Some(lib_path.clone()),
-                    state.rpc_dispatcher.config_snapshot(),
-                    effective_cap,
-                );
-                if let Some(cb) = state.rpc_dispatcher.event_callback_clone() {
-                    per_run_dispatcher = per_run_dispatcher.with_event_callback(cb);
-                }
-                let host = mudroom_agent::AgentHostClient::new(
+                let host = mudroom_ai::AgentHostClient::new(
                     Arc::new(LockedAgentHostTransport {
-                        dispatcher: Arc::new(per_run_dispatcher),
+                        dispatcher: per_run_dispatcher,
                         state: Arc::clone(state),
                     }),
                     effective_cap,
                 );
 
-                let backend: Arc<dyn mudroom_agent::AskBackend> = match oracle_sel {
+                let backend: Arc<dyn mudroom_ai::AskBackend> = match oracle_sel {
                     OracleSelection::Replay(b) | OracleSelection::Vlm(b) => b,
-                    OracleSelection::Human => Arc::new(mudroom_agent::HumanUiBackend::new(
-                        Arc::new(WebUiOracleHandler {
+                    OracleSelection::Human => Arc::new(mudroom_ai::HumanUiBackend::new(Arc::new(
+                        WebUiOracleHandler {
                             run_id: run_id.clone(),
                             handle: Arc::clone(&handle),
                             state: Arc::clone(state),
                             redactor: redactor.clone(),
                             next_call_seq: std::sync::atomic::AtomicU64::new(1),
-                        }),
-                    )),
+                        },
+                    ))),
                 };
-                let ask_rt = Arc::new(mudroom_agent::AskRuntime::new(
+                let ask_rt = Arc::new(mudroom_ai::AskRuntime::new(
                     backend,
-                    mudroom_agent::AskConfig {
+                    mudroom_ai::AskConfig {
                         max_oracle_calls,
-                        ..mudroom_agent::AskConfig::default()
+                        ..mudroom_ai::AskConfig::default()
                     },
                 ));
 
@@ -7462,18 +7486,18 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                         }),
                         &bg_redactor,
                     );
-                    let js_cfg = mudroom_agent::JsRunConfig {
+                    let js_cfg = mudroom_ai::JsRunConfig {
                         input: bg_params,
                         cancel: Some(Arc::clone(&bg_handle.cancel)),
-                        ..mudroom_agent::JsRunConfig::default()
+                        ..mudroom_ai::JsRunConfig::default()
                     };
                     let exec_res = match target {
-                        RunTarget::Bundle(bundle, eff) => mudroom_agent::run_workflow(
+                        RunTarget::Bundle(bundle, eff) => mudroom_ai::run_workflow(
                             &host,
                             Some(ask_rt),
                             &trust,
-                            &bundle,
-                            mudroom_agent::WorkflowRunConfig {
+                            bundle.as_ref(),
+                            mudroom_ai::WorkflowRunConfig {
                                 requested_capability: Some(eff),
                                 require_commit_trust: eff
                                     == mudroom_api::generated::CapabilityLevel::CommitWithUndo,
@@ -7482,7 +7506,7 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                         )
                         .map(|r| r.output)
                         .map_err(|e| e.to_string()),
-                        RunTarget::Inline(src) => mudroom_agent::JsRunner::new(host, Some(ask_rt))
+                        RunTarget::Inline(src) => mudroom_ai::JsRunner::new(host, Some(ask_rt))
                             .run(&src, js_cfg)
                             .map_err(|e| e.to_string()),
                     };
@@ -7603,7 +7627,7 @@ fn handle_agent_run_oracle(mut req: Request, state: &Arc<ServerState>, path: &st
                 return;
             }
             if body.abstain {
-                pending.response = Some(mudroom_agent::HumanEscalationResponse::Abstain(
+                pending.response = Some(mudroom_ai::HumanEscalationResponse::Abstain(
                     body.reason
                         .unwrap_or_else(|| "abstained by user in UI".to_string()),
                 ));
@@ -7611,12 +7635,11 @@ fn handle_agent_run_oracle(mut req: Request, state: &Arc<ServerState>, path: &st
                 json_response(200, &serde_json::json!({ "ok": true, "abstained": true }))
             } else {
                 let answer = body.answer.unwrap_or(serde_json::Value::Null);
-                if let Err(err) =
-                    mudroom_agent::validate_json_schema(&pending.output_schema, &answer)
+                if let Err(err) = mudroom_ai::validate_json_schema(&pending.output_schema, &answer)
                 {
                     error_json(400, format!("invalid oracle answer: {err}"))
                 } else {
-                    pending.response = Some(mudroom_agent::HumanEscalationResponse::Answer(answer));
+                    pending.response = Some(mudroom_ai::HumanEscalationResponse::Answer(answer));
                     handle.oracle_cv.notify_all();
                     json_response(200, &serde_json::json!({ "ok": true, "abstained": false }))
                 }
@@ -9452,10 +9475,10 @@ mod tests {
             lib.append_events(&evs).unwrap();
         }
 
-        // 1. GET /api/agent/workflows
+        // 1. GET /api/ai/workflows
         let (code, wf_res) = read_json(
             agent
-                .get(&format!("{base}/api/agent/workflows"))
+                .get(&format!("{base}/api/ai/workflows"))
                 .call()
                 .unwrap(),
         );
@@ -9467,9 +9490,10 @@ mod tests {
         // 2. Run burst-cull asynchronously & wait for staged proposal
         let (code, run_res) = post_json(
             &agent,
-            &format!("{base}/api/agent/run"),
+            &format!("{base}/api/ai/run"),
             serde_json::json!({
                 "workflow_id": "burst-cull",
+                "oracle": "human",
                 "params": { "query": "all" }
             }),
         );
@@ -9520,7 +9544,7 @@ mod tests {
         // 4. Save workflow + HumanUiBackend escalation + cancel
         let (code, saved_wf) = post_json(
             &agent,
-            &format!("{base}/api/agent/workflows/save"),
+            &format!("{base}/api/ai/workflows/save"),
             serde_json::json!({
                 "id": "human-tie",
                 "title": "Human Tie",
@@ -9539,9 +9563,10 @@ mod tests {
 
         let (code, run2) = post_json(
             &agent,
-            &format!("{base}/api/agent/run"),
+            &format!("{base}/api/ai/run"),
             serde_json::json!({
                 "workflow_id": "human-tie",
+                "oracle": "human",
             }),
         );
         assert_eq!(code, 200);
@@ -9566,8 +9591,8 @@ mod tests {
         // 5. Cancel endpoint works
         let (code, run3) = post_json(
             &agent,
-            &format!("{base}/api/agent/run"),
-            serde_json::json!({ "workflow_id": "human-tie" }),
+            &format!("{base}/api/ai/run"),
+            serde_json::json!({ "workflow_id": "human-tie", "oracle": "human" }),
         );
         assert_eq!(code, 200);
         let run3_id = run3["run_id"].as_str().unwrap().to_owned();
@@ -9608,16 +9633,16 @@ mod tests {
 
         let (code, sec_run) = post_json(
             &agent,
-            &format!("{base}/api/agent/run"),
+            &format!("{base}/api/ai/run"),
             serde_json::json!({ "workflow_id": secret_file.display().to_string() }),
         );
         assert_ne!(code, 200);
         assert!(!sec_run.to_string().contains("TOP_SECRET_TOKEN"));
 
-        // P2-3: /api/agent/workflows/save defaults trust=false when omitted.
+        // P2-3: /api/ai/workflows/save defaults trust=false when omitted.
         let (code, untrusted_wf) = post_json(
             &agent,
-            &format!("{base}/api/agent/workflows/save"),
+            &format!("{base}/api/ai/workflows/save"),
             serde_json::json!({
                 "id": "untrusted-default",
                 "source": "(async () => ({ ok: true }))();",
@@ -9630,7 +9655,7 @@ mod tests {
         // P3-4 & P2-1: reject unknown oracle and invalid replay JSON with 400.
         let (code, bad_oracle) = post_json(
             &agent,
-            &format!("{base}/api/agent/run"),
+            &format!("{base}/api/ai/run"),
             serde_json::json!({ "workflow_id": "burst-cull", "oracle": "bogus" }),
         );
         assert_eq!(
@@ -9639,7 +9664,7 @@ mod tests {
         );
         let (code, bad_replay) = post_json(
             &agent,
-            &format!("{base}/api/agent/run"),
+            &format!("{base}/api/ai/run"),
             serde_json::json!({ "workflow_id": "burst-cull", "replay": { "entries": [{ "value": 1 }] } }),
         );
         assert_eq!(code, 400, "unexpected status for bad replay: {bad_replay}");

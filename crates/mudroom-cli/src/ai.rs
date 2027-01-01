@@ -1,4 +1,4 @@
-//! Isolated agentic runtime CLI (`mud agent {run, workflow ...}`) and shared workflow/TOFU helpers.
+//! Isolated AI workflow runtime CLI (`mud ai {run, workflow ...}`) and shared workflow/TOFU helpers.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use mudroom_agent::{
+use mudroom_ai::{
     AgentHostClient, AskBackend, AskBackendContext, AskBackendReply, AskConfig, AskError,
     AskRequest, AskRuntime, HumanEscalationRequest, HumanEscalationResponse, HumanPromptHandler,
-    HumanUiBackend, JsRunConfig, JsRunner, ReplayMockBackend, TofuTrustStore, VlmBackend,
-    VlmConfig, VlmDialect, WORKFLOW_DOCS_NAMESPACE, WorkflowBundle, WorkflowRunConfig, blake3_hex,
+    HumanUiBackend, ImpromptuAskBackend, JsRunConfig, JsRunner, MediaResolver, ReplayMockBackend,
+    TofuTrustStore, WORKFLOW_DOCS_NAMESPACE, WorkflowBundle, WorkflowRunConfig, blake3_hex,
     builtin_workflows, run_workflow, save_workflow,
 };
 use mudroom_api::generated::CapabilityLevel;
@@ -23,18 +23,19 @@ use crate::config::load_cfg;
 use crate::emit;
 use crate::host_rpc::{ArcHostTransport, MudHostDispatcher};
 
-const AGENT_EXAMPLES: &str = "\
+const AI_EXAMPLES: &str = "\
 Examples:
-  mud agent workflow list
-  mud agent workflow inspect burst-cull
-  mud agent run burst-cull --lib ./library.sqlite --query \"all\"
-  mud agent workflow save ./my_cull.js --id my-cull --title \"My Cull\"
-  mud agent workflow trust my-cull --cap commit
-  mud agent workflow test burst-cull --lib ./library.sqlite --replay fixtures.json";
+  mud ai workflow list
+  mud ai workflow inspect burst-cull
+  mud ai run burst-cull --lib ./library.sqlite --query \"all\"
+  mud ai run burst-cull --lib ./library.sqlite --model gemini/gemini-2.5-flash --oracle auto
+  mud ai workflow save ./my_cull.js --id my-cull --title \"My Cull\"
+  mud ai workflow trust my-cull --cap commit
+  mud ai workflow test burst-cull --lib ./library.sqlite --replay fixtures.json";
 
 #[derive(Args)]
-#[command(after_help = AGENT_EXAMPLES)]
-pub(crate) struct AgentArgs {
+#[command(after_help = AI_EXAMPLES)]
+pub(crate) struct AiArgs {
     /// Target SQLite Library (.sqlite/.db) (defaults to local SQLite Library).
     #[arg(
         long = "library",
@@ -45,11 +46,11 @@ pub(crate) struct AgentArgs {
     )]
     pub library: Option<PathBuf>,
     #[command(subcommand)]
-    pub cmd: AgentCmd,
+    pub cmd: AiCmd,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
-pub(crate) enum AgentCapArg {
+pub(crate) enum AiCapArg {
     ReadOnly,
     #[default]
     StageOnly,
@@ -57,18 +58,26 @@ pub(crate) enum AgentCapArg {
     Commit,
 }
 
-impl From<AgentCapArg> for CapabilityLevel {
-    fn from(value: AgentCapArg) -> Self {
+impl From<AiCapArg> for CapabilityLevel {
+    fn from(value: AiCapArg) -> Self {
         match value {
-            AgentCapArg::ReadOnly => Self::ReadOnly,
-            AgentCapArg::StageOnly => Self::StageOnly,
-            AgentCapArg::Commit => Self::CommitWithUndo,
+            AiCapArg::ReadOnly => Self::ReadOnly,
+            AiCapArg::StageOnly => Self::StageOnly,
+            AiCapArg::Commit => Self::CommitWithUndo,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum OracleModeArg {
+    #[default]
+    Auto,
+    Vlm,
+    Human,
+}
+
 #[derive(Subcommand)]
-pub(crate) enum AgentCmd {
+pub(crate) enum AiCmd {
     /// Execute a built-in workflow, saved `workflow.saved` doc, or local `.js`/`.toml` script.
     Run {
         /// Built-in workflow ID (`burst-cull`, `target-look`), saved ID, or `.js`/`.toml` file path.
@@ -81,10 +90,16 @@ pub(crate) enum AgentCmd {
         params: Vec<String>,
         /// Execution capability tier (default: stage-only).
         #[arg(long, value_enum, default_value = "stage-only")]
-        cap: AgentCapArg,
+        cap: AiCapArg,
         /// Optional replay fixture JSON file for deterministic `ask(...)` responses.
         #[arg(long, value_name = "PATH")]
         replay: Option<PathBuf>,
+        /// Model spec override (e.g. `gemini/gemini-2.5-flash`, `grok/grok-4`, `openai/gpt-4o-mini`).
+        #[arg(long, value_name = "SPEC")]
+        model: Option<String>,
+        /// Oracle backend mode (`auto`, `vlm`, or `human`).
+        #[arg(long, value_enum, default_value = "auto")]
+        oracle: OracleModeArg,
         /// Escalate `ask(...)` calls interactively on stdin/stderr.
         #[arg(long)]
         interactive: bool,
@@ -126,7 +141,7 @@ pub(crate) enum WorkflowSubcmd {
         description: Option<String>,
         /// Bundle capability annotation (default: stage-only).
         #[arg(long, value_enum, default_value = "stage-only")]
-        cap: AgentCapArg,
+        cap: AiCapArg,
         /// Immediately pin TOFU trust for this saved workflow hash.
         #[arg(long)]
         trust: bool,
@@ -137,7 +152,7 @@ pub(crate) enum WorkflowSubcmd {
         id: String,
         /// Maximum capability tier to trust (default: commit).
         #[arg(long, value_enum, default_value = "commit")]
-        cap: AgentCapArg,
+        cap: AiCapArg,
         /// Revoke local TOFU trust instead of trusting.
         #[arg(long)]
         revoke: bool,
@@ -512,7 +527,7 @@ impl HumanPromptHandler for CliInteractivePrompt {
         request: HumanEscalationRequest,
     ) -> std::result::Result<HumanEscalationResponse, AskError> {
         let mut err = std::io::stderr();
-        let _ = writeln!(err, "\n[agent ask] {}", request.prompt);
+        let _ = writeln!(err, "\n[ai ask] {}", request.prompt);
         let _ = writeln!(err, "[schema] {}", request.output_schema);
         let _ = write!(err, "Enter JSON answer (or empty line to abstain): ");
         let _ = err.flush();
@@ -534,38 +549,16 @@ impl HumanPromptHandler for CliInteractivePrompt {
     }
 }
 
-pub(crate) fn vlm_backend_from_env() -> Result<Arc<dyn AskBackend>> {
-    let endpoint = std::env::var("MUDROOM_VLM_ENDPOINT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(ep) = endpoint else {
-        return Ok(Arc::new(VlmBackend::unconfigured()));
-    };
-    let raw_dialect = std::env::var("MUDROOM_VLM_DIALECT").unwrap_or_default();
-    let dialect = match raw_dialect.trim().to_ascii_lowercase().as_str() {
-        "" | "openai" | "openai_compatible" => VlmDialect::OpenAiCompatible,
-        "gemini" | "gemini_compatible" => VlmDialect::GeminiCompatible,
-        other => bail!(
-            "unsupported MUDROOM_VLM_DIALECT '{other}' (expected openai_compatible or gemini_compatible)"
-        ),
-    };
-    let model = std::env::var("MUDROOM_VLM_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "gpt-4o-mini".to_string());
-    let api_key = std::env::var("MUDROOM_VLM_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    Ok(Arc::new(VlmBackend::new(VlmConfig {
-        dialect,
-        endpoint_url: Some(ep),
-        api_key,
-        model,
-        ..VlmConfig::default()
-    })))
+pub(crate) fn impromptu_backend_from_env(
+    model_override: Option<&str>,
+    media_resolver: Option<Arc<dyn MediaResolver>>,
+) -> Result<ImpromptuAskBackend> {
+    let mut backend =
+        ImpromptuAskBackend::from_env_and_impromptu(model_override).map_err(|e| anyhow!("{e}"))?;
+    if let Some(resolver) = media_resolver {
+        backend = backend.with_media_resolver(resolver);
+    }
+    Ok(backend)
 }
 
 fn resolve_cli_lib_path(explicit: Option<&PathBuf>) -> Result<PathBuf> {
@@ -615,15 +608,20 @@ fn parse_param_pairs(pairs: &[String], query_opt: Option<&str>) -> Result<Value>
     Ok(Value::Object(map))
 }
 
-fn build_cli_ask_runtime(
-    replay_path: Option<&PathBuf>,
-    embedded_fixture: Option<&Value>,
+struct CliAskRuntimeOptions<'a> {
+    replay_path: Option<&'a PathBuf>,
+    embedded_fixture: Option<&'a Value>,
+    model_override: Option<&'a str>,
+    oracle: OracleModeArg,
     interactive: bool,
     strict_oracle: bool,
     replay_only: bool,
     max_oracle_calls: usize,
-) -> Result<Arc<AskRuntime>> {
-    let mut backend: Arc<dyn AskBackend> = if let Some(rp) = replay_path {
+    media_resolver: Option<Arc<dyn MediaResolver>>,
+}
+
+fn build_cli_ask_runtime(opts: CliAskRuntimeOptions<'_>) -> Result<Arc<AskRuntime>> {
+    let mut backend: Arc<dyn AskBackend> = if let Some(rp) = opts.replay_path {
         let raw = std::fs::read_to_string(rp)
             .with_context(|| format!("read replay fixture {}", rp.display()))?;
         let val: Value = serde_json::from_str(&raw)
@@ -632,40 +630,47 @@ fn build_cli_ask_runtime(
             ReplayMockBackend::from_replay_json(&val)
                 .map_err(|e| anyhow!("invalid replay fixture {}: {e}", rp.display()))?,
         )
-    } else if let Some(fix) = embedded_fixture {
+    } else if let Some(fix) = opts.embedded_fixture {
         Arc::new(
             ReplayMockBackend::from_replay_json(fix)
                 .map_err(|e| anyhow!("invalid embedded replay fixture: {e}"))?,
         )
-    } else if interactive {
-        Arc::new(HumanUiBackend::new(Arc::new(CliInteractivePrompt)))
-    } else if replay_only {
+    } else if opts.replay_only {
         Arc::new(ReplayMockBackend::new())
     } else {
-        vlm_backend_from_env()?
+        match (opts.oracle, opts.interactive) {
+            (OracleModeArg::Human, _) | (OracleModeArg::Auto, true) => {
+                Arc::new(HumanUiBackend::new(Arc::new(CliInteractivePrompt)))
+            }
+            (OracleModeArg::Vlm, _) | (OracleModeArg::Auto, false) => Arc::new(
+                impromptu_backend_from_env(opts.model_override, opts.media_resolver)?,
+            ),
+        }
     };
 
-    if strict_oracle {
+    if opts.strict_oracle {
         backend = Arc::new(StrictOracleBackend { inner: backend });
     }
 
     Ok(Arc::new(AskRuntime::new(
         backend,
         AskConfig {
-            max_oracle_calls,
+            max_oracle_calls: opts.max_oracle_calls,
             ..AskConfig::default()
         },
     )))
 }
 
-pub(crate) fn cmd_agent(args: AgentArgs, json: bool) -> Result<()> {
+pub(crate) fn cmd_ai(args: AiArgs, json: bool) -> Result<()> {
     match args.cmd {
-        AgentCmd::Run {
+        AiCmd::Run {
             workflow_or_script,
             query,
             params,
             cap,
             replay,
+            model,
+            oracle,
             interactive,
             strict_oracle,
             max_oracle_calls,
@@ -683,16 +688,21 @@ pub(crate) fn cmd_agent(args: AgentArgs, json: bool) -> Result<()> {
                 cfg,
                 requested_cap,
             ));
+            let media_resolver: Arc<dyn MediaResolver> =
+                Arc::clone(&dispatcher) as Arc<dyn MediaResolver>;
             let host = AgentHostClient::new(Arc::new(ArcHostTransport(dispatcher)), requested_cap);
             let input_val = parse_param_pairs(&params, query.as_deref())?;
-            let ask_rt = build_cli_ask_runtime(
-                replay.as_ref(),
-                None,
+            let ask_rt = build_cli_ask_runtime(CliAskRuntimeOptions {
+                replay_path: replay.as_ref(),
+                embedded_fixture: None,
+                model_override: model.as_deref(),
+                oracle,
                 interactive,
                 strict_oracle,
-                false,
+                replay_only: false,
                 max_oracle_calls,
-            )?;
+                media_resolver: Some(media_resolver),
+            })?;
 
             let mut js_cfg = JsRunConfig::default();
             if !input_val.as_object().is_none_or(serde_json::Map::is_empty) {
@@ -760,7 +770,7 @@ pub(crate) fn cmd_agent(args: AgentArgs, json: bool) -> Result<()> {
                 );
             })
         }
-        AgentCmd::Workflow { cmd } => cmd_workflow(args.library.as_ref(), cmd, json),
+        AiCmd::Workflow { cmd } => cmd_workflow(args.library.as_ref(), cmd, json),
     }
 }
 
@@ -898,14 +908,17 @@ fn cmd_workflow(lib_arg: Option<&PathBuf>, cmd: WorkflowSubcmd, json: bool) -> R
                 Arc::new(ArcHostTransport(dispatcher)),
                 CapabilityLevel::StageOnly,
             );
-            let ask_rt = build_cli_ask_runtime(
-                replay.as_ref(),
-                bundle.replay_fixture.as_ref(),
-                false,
+            let ask_rt = build_cli_ask_runtime(CliAskRuntimeOptions {
+                replay_path: replay.as_ref(),
+                embedded_fixture: bundle.replay_fixture.as_ref(),
+                model_override: None,
+                oracle: OracleModeArg::Auto,
+                interactive: false,
                 strict_oracle,
-                true,
-                32,
-            )?;
+                replay_only: true,
+                max_oracle_calls: 32,
+                media_resolver: None,
+            })?;
             let res = run_workflow(
                 &host,
                 Some(ask_rt),
