@@ -1416,3 +1416,217 @@ fn compute_proposal_diff_is_pure_and_coalesces_same_register_ops() {
     assert_eq!(diff.counts.rejects, 1);
     assert_eq!(diff.entries[0].after, serde_json::json!("reject"));
 }
+
+#[test]
+fn r1_p2_regressions_reconcile_applied_to_reverted_validation_force_keep_auto_and_skipped_collection()
+ {
+    let tmp = TempDir::new().unwrap();
+    let lib_path = tmp.path().join("library_p2.sqlite");
+    let pid_ext_undo = ProposalId::from_seed("p2-2-ext-undo");
+    let a1 = test_asset_id("p2-a1");
+    let long_col_name = "c".repeat(600);
+    let col_long = CollectionId::parse("col_long_name").unwrap();
+
+    // P2-2 + P2-3: existing empty title `Some("")`, >512 byte collection name, and external undo_batch
+    // leaving local.sqlite at Applied until LibraryStore::open reconciles Applied -> Reverted.
+    let undo_id: BatchId;
+    {
+        let actor = ActorId::parse("p2-actor").unwrap();
+        let lib = LibraryStore::init(
+            &lib_path,
+            LibraryInitOptions {
+                actor_id: Some(actor.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut clock = HlcClock::new(actor.clone(), 80_000);
+        seed_asset(&lib, &mut clock, 80_000, a1, Some(""));
+        lib.append_events(&[CatalogEvent::new(
+            clock.tick(80_100),
+            CatalogOp::UpsertCollection {
+                id: col_long.clone(),
+                name: long_col_name.clone(),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: 1,
+                smart_query: None,
+            },
+        )
+        .unwrap()])
+            .unwrap();
+
+        lib.stage_proposal(StagedProposal {
+            proposal_id: pid_ext_undo.clone(),
+            title: "Empty prior title + long collection name".to_owned(),
+            actor_id: actor,
+            created_wall_ms: 80_200,
+            status: ProposalStatus::Staged,
+            source: sample_source(),
+            base_revs: BTreeMap::new(),
+            ops: vec![
+                ProposedOp::SetTitle {
+                    asset_id: a1,
+                    title: Some("Updated Title".to_owned()),
+                },
+                ProposedOp::UpsertCollection {
+                    id: col_long.clone(),
+                    name: "Short Name".to_owned(),
+                    parent_id: None,
+                    role: CollectionRole::Album,
+                    sort_order: 2,
+                    smart_query: None,
+                },
+            ],
+            notes: Vec::new(),
+        })
+        .unwrap();
+        let rep = lib
+            .accept_proposal(&pid_ext_undo, ConflictPolicy::Abort, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(rep.applied_ops, 2);
+
+        // Simulate external undo_batch on library.sqlite (without updating local.sqlite).
+        let mut st = lib.load_state().unwrap();
+        let log = lib.pull_events_since(&BTreeMap::new()).unwrap();
+        let (mut undo_clock, undo_ms) = lib.next_clock().unwrap();
+        let (undo_evs, undo_rep) = undo_batch(
+            &mut st,
+            &log,
+            &mut undo_clock,
+            undo_ms,
+            &rep.batch_id,
+            ConflictPolicy::Abort,
+        )
+        .unwrap();
+        undo_id = undo_rep.undo_batch_id;
+        lib.append_events(&undo_evs).unwrap();
+        assert_eq!(st.get_collection(&col_long).unwrap().name, long_col_name);
+        assert!(matches!(
+            lib.get_proposal(&pid_ext_undo).unwrap().unwrap().status,
+            ProposalStatus::Applied { .. }
+        ));
+    }
+    let reopened = LibraryStore::open(&lib_path).unwrap();
+    assert!(matches!(
+        reopened.get_proposal(&pid_ext_undo).unwrap().unwrap().status,
+        ProposalStatus::Reverted { undo_batch_id: ref ubid, .. } if ubid == &undo_id
+    ));
+
+    // P2-4(a): Force undo of `keep_auto: true` SetTypedTag after user wrote a Human override.
+    let lib = LibraryStore::open_in_memory().unwrap();
+    let actor = lib.actor_id().unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 90_000);
+    seed_asset(&lib, &mut clock, 90_000, a1, None);
+    let k_auto = TagKey::new("pass", "aesthetic").unwrap();
+    let pid_auto = ProposalId::from_seed("p2-4a-force-auto");
+    lib.stage_proposal(StagedProposal {
+        proposal_id: pid_auto.clone(),
+        title: "Keep auto tag".to_owned(),
+        actor_id: actor.clone(),
+        created_wall_ms: 90_100,
+        status: ProposalStatus::Staged,
+        source: sample_source(),
+        base_revs: BTreeMap::new(),
+        ops: vec![ProposedOp::SetTypedTag {
+            asset_id: a1,
+            key: k_auto.clone(),
+            value: Some(TagValue::Number {
+                value: 0.88,
+                unit: None,
+            }),
+            provenance: TagProvenance::Auto {
+                model: "vlm".to_owned(),
+                model_version: "1".to_owned(),
+                confidence: 0.88,
+            },
+            keep_auto: true,
+        }],
+        notes: Vec::new(),
+    })
+    .unwrap();
+    let rep_auto = lib
+        .accept_proposal(&pid_auto, ConflictPolicy::Abort, &BTreeMap::new())
+        .unwrap();
+    // User writes a Human tag on the same key later.
+    let (mut post_clock, post_ms) = lib.next_clock().unwrap();
+    lib.append_events(&[CatalogEvent::new(
+        post_clock.tick(post_ms + 1),
+        CatalogOp::SetTypedTag {
+            asset_id: a1,
+            key: k_auto.clone(),
+            value: Some(TagValue::Number {
+                value: 0.10,
+                unit: None,
+            }),
+            provenance: TagProvenance::Human { actor_id: actor },
+        },
+    )
+    .unwrap()])
+        .unwrap();
+    lib.undo_edit_batch(post_ms + 2, &rep_auto.batch_id, ConflictPolicy::Force)
+        .unwrap();
+    assert!(
+        !lib.load_state()
+            .unwrap()
+            .get_asset(a1)
+            .unwrap()
+            .metadata
+            .typed_tags
+            .contains_key(&k_auto)
+    );
+
+    // P2-4(b): Skipped UpsertCollection prevents sibling AddCollectionItem from creating collection.
+    let col_skip = CollectionId::parse("col_skipped").unwrap();
+    let pid_col_skip = ProposalId::from_seed("p2-4b-col-skip");
+    let mut base_revs = BTreeMap::new();
+    // Inject a stale BaseRev for `col_skip` so `Skip` skips `UpsertCollection`.
+    let stale_ts = mudroom_catalog::HlcTimestamp::new(1, 0, ActorId::parse("stale").unwrap());
+    base_revs.insert(
+        TargetRegisterKey::Collection {
+            collection_id: col_skip.clone(),
+        },
+        BaseRev::Lww(stale_ts),
+    );
+    lib.stage_proposal(StagedProposal {
+        proposal_id: pid_col_skip.clone(),
+        title: "Skip collection + stale item".to_owned(),
+        actor_id: lib.actor_id().unwrap(),
+        created_wall_ms: 91_000,
+        status: ProposalStatus::Staged,
+        source: sample_source(),
+        base_revs,
+        ops: vec![
+            ProposedOp::UpsertCollection {
+                id: col_skip.clone(),
+                name: "Should Skip".to_owned(),
+                parent_id: None,
+                role: CollectionRole::Album,
+                sort_order: 1,
+                smart_query: None,
+            },
+            ProposedOp::AddCollectionItem {
+                collection_id: col_skip.clone(),
+                item: VariantRef {
+                    asset_id: a1,
+                    variant_id: VariantId::master(),
+                },
+                order_key: 1.0,
+            },
+        ],
+        notes: Vec::new(),
+    })
+    .unwrap();
+    let rep_skip = lib
+        .accept_proposal(&pid_col_skip, ConflictPolicy::Skip, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(rep_skip.applied_ops, 0);
+    assert_eq!(rep_skip.skipped_conflicts.len(), 1);
+    assert_eq!(rep_skip.stale_targets.len(), 1);
+    assert!(
+        lib.load_state()
+            .unwrap()
+            .get_collection(&col_skip)
+            .is_none()
+    );
+}

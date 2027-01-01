@@ -3712,8 +3712,10 @@ impl ProposalId {
     pub fn generate(actor_id: &ActorId, wall_ms: i64, nonce: &str) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(b"mudroom-proposal-id-v1:");
+        h.update(&(actor_id.as_str().len() as u64).to_le_bytes());
         h.update(actor_id.as_str().as_bytes());
         h.update(&wall_ms.to_le_bytes());
+        h.update(&(nonce.len() as u64).to_le_bytes());
         h.update(nonce.as_bytes());
         let hex = h.finalize().to_hex();
         Self(format!("prop_{}", &hex.as_str()[..16]))
@@ -3816,19 +3818,9 @@ pub enum PriorAssetFieldValue {
 }
 
 impl PriorAssetFieldValue {
-    /// Validates nested values.
+    /// Validates nested values (matching `CatalogOp::validate` bounds).
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Title { prior: Some(t) } => check_clean_text("prior.title", t, 4096),
-            Self::Description { prior: Some(d) } => {
-                if d.len() > 65536 || d.contains('\0') {
-                    return Err(CatalogError::invalid_field(
-                        "prior.description",
-                        "exceeds 65536 bytes or contains NUL",
-                    ));
-                }
-                Ok(())
-            }
             Self::TypedTag {
                 prior_active,
                 prior_rejected,
@@ -3888,7 +3880,12 @@ pub struct PriorCollectionState {
 
 impl PriorCollectionState {
     pub fn validate(&self) -> Result<()> {
-        check_clean_text("prior_collection.name", &self.name, 512)?;
+        if self.name.trim().is_empty() || self.name.chars().any(char::is_control) {
+            return Err(CatalogError::invalid_field(
+                "prior_collection.name",
+                "must be non-empty without control characters",
+            ));
+        }
         if let Some(q) = &self.smart_query {
             q.validate()?;
         }

@@ -622,10 +622,10 @@ impl ProposedOp {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::SetTitle { title: Some(t), .. } => {
-                if t.is_empty() || t.len() > 4096 || t.chars().any(char::is_control) {
+                if t.len() > 4096 || t.contains('\0') {
                     return Err(CatalogError::invalid_field(
                         "proposed_op.title",
-                        "must be 1..=4096 bytes without control characters",
+                        "exceeds 4096 bytes or contains NUL",
                     ));
                 }
                 Ok(())
@@ -926,7 +926,6 @@ pub struct ProposalDiffCounts {
     pub variants_created: usize,
     pub variants_updated: usize,
     pub variants_removed: usize,
-    pub books_updated: usize,
     pub stale_targets: usize,
     pub conflicts: usize,
 }
@@ -1402,7 +1401,6 @@ pub fn plan_accept_proposal(
     let mut stale_targets: Vec<StaleProposalTarget> = Vec::new();
 
     struct PlannedItem {
-        canon_key: TargetRegisterKey,
         op: ProposedOp,
         was_forced: bool,
     }
@@ -1444,7 +1442,6 @@ pub fn plan_accept_proposal(
                 }
                 Some(ProposalConflictOverride::TakeProposal) => {
                     to_apply.push(PlannedItem {
-                        canon_key,
                         op,
                         was_forced: true,
                     });
@@ -1458,7 +1455,6 @@ pub fn plan_accept_proposal(
                     }
                     ConflictPolicy::Force => {
                         to_apply.push(PlannedItem {
-                            canon_key,
                             op,
                             was_forced: true,
                         });
@@ -1467,7 +1463,6 @@ pub fn plan_accept_proposal(
             }
         } else {
             to_apply.push(PlannedItem {
-                canon_key,
                 op,
                 was_forced: false,
             });
@@ -1486,6 +1481,29 @@ pub fn plan_accept_proposal(
             key_list.join(", ")
         )));
     }
+
+    let applied_collections: BTreeSet<CollectionId> = to_apply
+        .iter()
+        .filter_map(|item| match &item.op {
+            ProposedOp::UpsertCollection { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    to_apply.retain(|item| {
+        if let ProposedOp::AddCollectionItem { collection_id, .. } = &item.op
+            && state.get_collection(collection_id).is_none()
+            && !applied_collections.contains(collection_id)
+        {
+            stale_targets.push(StaleProposalTarget {
+                target_key: item.op.resolved_target_key(state),
+                reason: format!(
+                    "collection '{collection_id}' is missing or its UpsertCollection was skipped"
+                ),
+            });
+            return false;
+        }
+        true
+    });
 
     let first_ts = clock.tick(now_ms);
     let actor_id = first_ts.actor_id.clone();
@@ -1944,7 +1962,6 @@ pub fn plan_accept_proposal(
                 applied_ops += 1;
             }
         }
-        let _ = item.canon_key;
     }
 
     let meta_ts = clock.tick(now_ms);

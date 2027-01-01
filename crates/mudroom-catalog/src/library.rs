@@ -251,6 +251,7 @@ pub struct LibraryStore {
     seen: SeenStore,
     conn: Arc<Mutex<Connection>>,
     reconcile_lock: Arc<Mutex<()>>,
+    proposal_lock: Arc<Mutex<()>>,
 }
 
 fn open_local_sqlite(path: Option<&Path>) -> Result<Arc<Mutex<Connection>>> {
@@ -749,6 +750,7 @@ impl LibraryStore {
             seen,
             conn: local_conn,
             reconcile_lock: Arc::new(Mutex::new(())),
+            proposal_lock: Arc::new(Mutex::new(())),
         };
         store.reconcile_staged_proposals()?;
         Ok(store)
@@ -2104,6 +2106,16 @@ impl LibraryStore {
     /// Lists proposals stored in `local.sqlite`, optionally filtered by status kind
     /// (`"staged"`, `"applied"`, `"discarded"`, `"reverted"`), ordered newest-first.
     pub fn list_proposals(&self, status_kind: Option<&str>) -> Result<Vec<StagedProposal>> {
+        if let Some(kind) = status_kind
+            && !matches!(kind, "staged" | "applied" | "discarded" | "reverted")
+        {
+            return Err(CatalogError::invalid_field(
+                "proposal.status_kind",
+                format!(
+                    "unknown proposal status '{kind}' (expected staged|applied|discarded|reverted)"
+                ),
+            ));
+        }
         let guard = self
             .conn
             .lock()
@@ -2180,6 +2192,10 @@ impl LibraryStore {
 
     /// Marks a `Staged` proposal as `Discarded` in `local.sqlite` without modifying `library.sqlite`.
     pub fn discard_proposal(&self, id: &ProposalId) -> Result<StagedProposal> {
+        let _prop_guard = self
+            .proposal_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_ms = now_unix_ms();
         let mut proposal = self
             .get_proposal(id)?
@@ -2201,7 +2217,23 @@ impl LibraryStore {
         let next_status = ProposalStatus::Discarded {
             discarded_at_ms: now_ms,
         };
-        self.update_proposal_status(id, &next_status)?;
+        let status_json = serde_json::to_string(&next_status)?;
+        let changed = {
+            let guard = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.execute(
+                "UPDATE staged_proposals SET status_kind = ?1, status_json = ?2 \
+                 WHERE proposal_id = ?3 AND status_kind = 'staged'",
+                params![next_status.status_kind(), status_json, id.as_str()],
+            )?
+        };
+        if changed == 0 {
+            return Err(CatalogError::Conflict(format!(
+                "proposal '{id}' is no longer in 'staged' state"
+            )));
+        }
         proposal.status = next_status;
         Ok(proposal)
     }
@@ -2214,6 +2246,10 @@ impl LibraryStore {
         policy: ConflictPolicy,
         overrides: &BTreeMap<TargetRegisterKey, ProposalConflictOverride>,
     ) -> Result<AcceptProposalReport> {
+        let _prop_guard = self
+            .proposal_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let proposal = self
             .get_proposal(id)?
             .ok_or_else(|| CatalogError::NotFound(format!("proposal '{id}'")))?;
@@ -2267,17 +2303,21 @@ impl LibraryStore {
         match outcome {
             AcceptOutcome::AlreadyCommitted(existing) => {
                 let batches = self.catalog.load_batches_ext()?;
-                let status = if let Some(undo) = find_undo_batch_for(&batches, &existing.batch_id) {
-                    ProposalStatus::Reverted {
-                        batch_id: existing.batch_id.clone(),
-                        undo_batch_id: undo.batch_id,
+                if let Some(undo) = find_undo_batch_for(&batches, &existing.batch_id) {
+                    let status = ProposalStatus::Reverted {
+                        batch_id: existing.batch_id,
+                        undo_batch_id: undo.batch_id.clone(),
                         reverted_at_ms: undo.created_wall_ms,
-                    }
-                } else {
-                    ProposalStatus::Applied {
-                        batch_id: existing.batch_id.clone(),
-                        applied_at_ms: existing.created_wall_ms,
-                    }
+                    };
+                    self.update_proposal_status(id, &status)?;
+                    return Err(CatalogError::Conflict(format!(
+                        "proposal '{id}' was already reverted by '{}'",
+                        undo.batch_id
+                    )));
+                }
+                let status = ProposalStatus::Applied {
+                    batch_id: existing.batch_id.clone(),
+                    applied_at_ms: existing.created_wall_ms,
                 };
                 self.update_proposal_status(id, &status)?;
                 Ok(AcceptProposalReport {
@@ -2302,7 +2342,8 @@ impl LibraryStore {
         }
     }
 
-    pub(crate) fn mark_proposal_reverted(
+    /// Marks an `Applied` proposal as `Reverted` in `local.sqlite` after `undo_batch` commits.
+    pub fn mark_proposal_reverted(
         &self,
         id: &ProposalId,
         batch_id: &BatchId,
@@ -2330,52 +2371,55 @@ impl LibraryStore {
         Ok(())
     }
 
-    /// Reconciles any `Staged` proposal in `local.sqlite` whose `proposal_id` already exists in
-    /// `library.sqlite` `BatchMeta` (crash recovery after step 1 before step 2).
+    /// Reconciles `Staged` and `Applied` proposals in `local.sqlite` against `library.sqlite`
+    /// `BatchMeta` (crash recovery after step 1 of `accept_proposal` or `undo_batch` before step 2).
     pub fn reconcile_staged_proposals(&self) -> Result<usize> {
-        let staged_ids: Vec<ProposalId> = {
+        let candidate_ids: Vec<(ProposalId, String)> = {
             let guard = self
                 .conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut stmt = guard
-                .prepare("SELECT proposal_id FROM staged_proposals WHERE status_kind = 'staged'")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut stmt = guard.prepare(
+                "SELECT proposal_id, status_kind FROM staged_proposals WHERE status_kind IN ('staged', 'applied')",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut ids = Vec::new();
             for r in rows {
-                if let Ok(pid) = ProposalId::parse(&r?) {
-                    ids.push(pid);
+                let (raw_id, kind) = r?;
+                if let Ok(pid) = ProposalId::parse(&raw_id) {
+                    ids.push((pid, kind));
                 }
             }
             ids
         };
-        if staged_ids.is_empty() {
+        if candidate_ids.is_empty() {
             return Ok(0);
         }
         let batches = self.catalog.load_batches_ext()?;
         let mut reconciled = 0usize;
-        for pid in staged_ids {
+        for (pid, cur_kind) in candidate_ids {
             if let Some(applied_meta) = batches
                 .values()
                 .map(|reg| &reg.value)
                 .find(|meta| meta.proposal_id.as_ref() == Some(&pid))
             {
-                let next_status = if let Some(undo_meta) =
-                    find_undo_batch_for(&batches, &applied_meta.batch_id)
-                {
-                    ProposalStatus::Reverted {
+                if let Some(undo_meta) = find_undo_batch_for(&batches, &applied_meta.batch_id) {
+                    let next_status = ProposalStatus::Reverted {
                         batch_id: applied_meta.batch_id.clone(),
                         undo_batch_id: undo_meta.batch_id,
                         reverted_at_ms: undo_meta.created_wall_ms,
-                    }
-                } else {
-                    ProposalStatus::Applied {
+                    };
+                    self.update_proposal_status(&pid, &next_status)?;
+                    reconciled += 1;
+                } else if cur_kind == "staged" {
+                    let next_status = ProposalStatus::Applied {
                         batch_id: applied_meta.batch_id.clone(),
                         applied_at_ms: applied_meta.created_wall_ms,
-                    }
-                };
-                self.update_proposal_status(&pid, &next_status)?;
-                reconciled += 1;
+                    };
+                    self.update_proposal_status(&pid, &next_status)?;
+                    reconciled += 1;
+                }
             }
         }
         Ok(reconciled)

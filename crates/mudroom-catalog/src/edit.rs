@@ -2935,7 +2935,13 @@ pub fn undo_batch(
                             )?);
                         }
                         TagProvenance::Auto { .. } => {
-                            if *touched_human {
+                            let need_remove = *touched_human
+                                || (conflict_policy == ConflictPolicy::Force
+                                    && (cur_rejected.is_some()
+                                        || cur_active.as_ref().is_some_and(|e| {
+                                            matches!(e.provenance, TagProvenance::Human { .. })
+                                        })));
+                            if need_remove {
                                 let ts_rm = clock.tick(now_ms);
                                 undo_touched_human = true;
                                 op_events.push(CatalogEvent::with_batch(
@@ -2979,7 +2985,13 @@ pub fn undo_batch(
                         },
                     )?);
                 } else {
-                    if *touched_human {
+                    let need_remove = *touched_human
+                        || (conflict_policy == ConflictPolicy::Force
+                            && (cur_rejected.is_some()
+                                || cur_active.as_ref().is_some_and(|e| {
+                                    matches!(e.provenance, TagProvenance::Human { .. })
+                                })));
+                    if need_remove {
                         let ts = clock.tick(now_ms);
                         last_ts = Some(ts.clone());
                         undo_touched_human = true;
