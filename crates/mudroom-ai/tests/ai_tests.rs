@@ -882,7 +882,10 @@ fn ask_impromptu_backend_http_and_unconfigured_abstain() {
     let seen_body_srv = Arc::clone(&seen_body);
 
     let srv_thread = thread::spawn(move || {
-        let mut req = server.recv().expect("recv grok");
+        let mut req = server
+            .recv_timeout(Duration::from_secs(15))
+            .expect("recv grok err")
+            .expect("grok request within 15s");
         let auth = req
             .headers()
             .iter()
@@ -1903,7 +1906,10 @@ fn js_runner_active_wall_time_limit_enforced_and_gemini_vlm_plus_replay_json() {
 
     let srv = thread::spawn(move || {
         for idx in 0..3 {
-            let mut req = server.recv().expect("recv gemini");
+            let mut req = server
+                .recv_timeout(Duration::from_secs(15))
+                .expect("recv gemini err")
+                .expect("gemini request within 15s");
             if idx == 0 {
                 let key = req
                     .headers()
@@ -2024,4 +2030,199 @@ allow_unauthenticated = true
     assert!(backend.is_configured());
     assert_eq!(backend.provider_name(), "gemini");
     assert_eq!(backend.model_name(), "gemini/gemini-2.5-pro");
+}
+
+#[test]
+fn impromptu_backend_unconfigured_abstains_even_with_provider_or_model_override() {
+    let backend = Arc::new(ImpromptuAskBackend::unconfigured());
+    assert!(!backend.is_configured());
+    let rt = AskRuntime::new(backend, AskConfig::default());
+    let clock = ActiveClock::start();
+    let req = AskRequest {
+        prompt: "Evaluate".into(),
+        output_schema: sample_schema(),
+        media_handles: vec![],
+        media_blake3s: vec![],
+        context: None,
+        untrusted_metadata: None,
+        provider: Some("gemini".into()),
+        model: Some("gemini/gemini-2.5-flash".into()),
+        fixture_key: None,
+    };
+    let outcome = rt.ask(&req, &clock).expect("unconfigured abstains cleanly");
+    assert!(matches!(outcome, AskOutcome::Abstain { .. }));
+}
+
+#[test]
+fn impromptu_backend_isolates_grok_and_openai_secrets_and_validates_req_model() {
+    let clock = ActiveClock::start();
+    // OpenAI configured without Grok -> provider="grok" must fail as unconfigured (never leak OpenAI key).
+    let openai_only = Arc::new(
+        ImpromptuAskBackend::new(ImpromptuAskConfig {
+            provider: Some(ImpromptuProvider::OpenAiCompatible),
+            openai: GrokConfig {
+                api_key: Some("sk-openai-only-secret-012345".into()),
+                default_model: Some("gpt-4o-mini".into()),
+                ..GrokConfig::default()
+            },
+            ..ImpromptuAskConfig::default()
+        })
+        .expect("init openai backend"),
+    );
+    assert_eq!(
+        openai_only.active_provider(),
+        Some(ImpromptuProvider::OpenAiCompatible)
+    );
+    let rt_openai = AskRuntime::new(openai_only, AskConfig::default());
+    let cross_grok = rt_openai
+        .ask(
+            &AskRequest {
+                prompt: "Evaluate".into(),
+                output_schema: sample_schema(),
+                media_handles: vec![],
+                media_blake3s: vec![],
+                context: None,
+                untrusted_metadata: None,
+                provider: Some("grok".into()),
+                model: None,
+                fixture_key: None,
+            },
+            &clock,
+        )
+        .expect_err("grok must not borrow openai key");
+    assert!(cross_grok.to_string().contains("not configured"));
+
+    // Grok configured without OpenAI -> provider="openai" must fail as unconfigured.
+    let grok_only = Arc::new(
+        ImpromptuAskBackend::new(ImpromptuAskConfig {
+            provider: Some(ImpromptuProvider::Grok),
+            grok: GrokConfig {
+                api_key: Some("xai-grok-only-secret-012345".into()),
+                default_model: Some("grok-4".into()),
+                ..GrokConfig::default()
+            },
+            ..ImpromptuAskConfig::default()
+        })
+        .expect("init grok backend"),
+    );
+    let rt_grok = AskRuntime::new(grok_only, AskConfig::default());
+    let cross_openai = rt_grok
+        .ask(
+            &AskRequest {
+                prompt: "Evaluate".into(),
+                output_schema: sample_schema(),
+                media_handles: vec![],
+                media_blake3s: vec![],
+                context: None,
+                untrusted_metadata: None,
+                provider: Some("openai".into()),
+                model: None,
+                fixture_key: None,
+            },
+            &clock,
+        )
+        .expect_err("openai must not borrow grok key");
+    assert!(cross_openai.to_string().contains("not configured"));
+
+    // Invalid req.model syntax fails before dispatch.
+    let bad_model = rt_grok
+        .ask(
+            &AskRequest {
+                prompt: "Evaluate".into(),
+                output_schema: sample_schema(),
+                media_handles: vec![],
+                media_blake3s: vec![],
+                context: None,
+                untrusted_metadata: None,
+                provider: None,
+                model: Some("../bad-model".into()),
+                fixture_key: None,
+            },
+            &clock,
+        )
+        .expect_err("invalid model syntax rejected");
+    assert!(matches!(bad_model, AskError::InvalidArgument(_)));
+}
+
+#[test]
+fn impromptu_backend_enforces_media_handle_count_and_cumulative_byte_caps() {
+    let clock = ActiveClock::start();
+    let resolver: Arc<dyn MediaResolver> = Arc::new(|id: &str| {
+        if id.trim().starts_with("img_") {
+            Ok(("image/jpeg".to_string(), vec![0xff; 300 * 1024]))
+        } else {
+            Ok(("image/png".to_string(), vec![0x89; 1024 * 1024]))
+        }
+    });
+    let backend = Arc::new(
+        ImpromptuAskBackend::new(ImpromptuAskConfig {
+            provider: Some(ImpromptuProvider::Gemini),
+            gemini: GeminiConfig {
+                base_url: Some("http://127.0.0.1:1/v1beta".into()),
+                allow_unauthenticated: true,
+                ..GeminiConfig::default()
+            },
+            ..ImpromptuAskConfig::default()
+        })
+        .expect("init")
+        .with_media_resolver(resolver),
+    );
+    let rt = AskRuntime::new(backend, AskConfig::default());
+
+    // 1. > MAX_MEDIA_HANDLES (16) rejected
+    let too_many = rt
+        .ask(
+            &AskRequest {
+                prompt: "Many".into(),
+                output_schema: sample_schema(),
+                media_handles: (0..17).map(|i| format!("sheet_{i}")).collect(),
+                media_blake3s: vec![],
+                context: None,
+                untrusted_metadata: None,
+                provider: None,
+                model: None,
+                fixture_key: None,
+            },
+            &clock,
+        )
+        .expect_err("too many handles rejected");
+    assert!(matches!(too_many, AskError::BudgetExceeded(_)));
+
+    // 2. Leading whitespace on " img_01" still hits 256 KiB image cap
+    let padded_img = rt
+        .ask(
+            &AskRequest {
+                prompt: "ImgCap".into(),
+                output_schema: sample_schema(),
+                media_handles: vec![" img_01".into()],
+                media_blake3s: vec![],
+                context: None,
+                untrusted_metadata: None,
+                provider: None,
+                model: None,
+                fixture_key: None,
+            },
+            &clock,
+        )
+        .expect_err("whitespace img_ handle still enforces 256 KiB cap");
+    assert!(matches!(padded_img, AskError::BudgetExceeded(_)));
+
+    // 3. > 8 MiB cumulative media bytes rejected (9 x 1 MiB sheets)
+    let too_big = rt
+        .ask(
+            &AskRequest {
+                prompt: "TooBig".into(),
+                output_schema: sample_schema(),
+                media_handles: (0..9).map(|i| format!("sheet_{i}")).collect(),
+                media_blake3s: vec![],
+                context: None,
+                untrusted_metadata: None,
+                provider: None,
+                model: None,
+                fixture_key: None,
+            },
+            &clock,
+        )
+        .expect_err("cumulative > 8 MiB rejected");
+    assert!(matches!(too_big, AskError::BudgetExceeded(_)));
 }

@@ -639,10 +639,13 @@ fn build_cli_ask_runtime(opts: CliAskRuntimeOptions<'_>) -> Result<Arc<AskRuntim
         Arc::new(ReplayMockBackend::new())
     } else {
         match (opts.oracle, opts.interactive) {
+            (OracleModeArg::Vlm, true) => {
+                bail!("--oracle vlm cannot be combined with --interactive");
+            }
             (OracleModeArg::Human, _) | (OracleModeArg::Auto, true) => {
                 Arc::new(HumanUiBackend::new(Arc::new(CliInteractivePrompt)))
             }
-            (OracleModeArg::Vlm, _) | (OracleModeArg::Auto, false) => Arc::new(
+            (OracleModeArg::Vlm, false) | (OracleModeArg::Auto, false) => Arc::new(
                 impromptu_backend_from_env(opts.model_override, opts.media_resolver)?,
             ),
         }

@@ -324,12 +324,15 @@ impl MudHostDispatcher {
 
         let budget = to_libimg_budget(None)
             .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?;
-        let base_frame = if entry.frame.width.max(entry.frame.height) > 1024 {
-            resize_frame_to_max_edge((*entry.frame).clone(), 1024, &budget)
-                .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?
-        } else {
-            (*entry.frame).clone()
-        };
+        let base_frame: std::borrow::Cow<'_, DecodedLinearFrame> =
+            if entry.frame.width.max(entry.frame.height) > 1024 {
+                std::borrow::Cow::Owned(
+                    resize_frame_to_max_edge((*entry.frame).clone(), 1024, &budget)
+                        .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?,
+                )
+            } else {
+                std::borrow::Cow::Borrowed(entry.frame.as_ref())
+            };
 
         for (edge_limit, quality) in [
             (1024_u32, 88_u8),
@@ -338,14 +341,17 @@ impl MudHostDispatcher {
             (768, 68),
             (512, 52),
         ] {
-            let frame_candidate = if base_frame.width.max(base_frame.height) > edge_limit {
-                resize_frame_to_max_edge(base_frame.clone(), edge_limit, &budget)
-                    .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?
-            } else {
-                base_frame.clone()
-            };
+            let frame_candidate: std::borrow::Cow<'_, DecodedLinearFrame> =
+                if base_frame.width.max(base_frame.height) > edge_limit {
+                    std::borrow::Cow::Owned(
+                        resize_frame_to_max_edge(base_frame.as_ref().clone(), edge_limit, &budget)
+                            .map_err(|e| mudroom_ai::AskError::BackendError(e.to_string()))?,
+                    )
+                } else {
+                    std::borrow::Cow::Borrowed(base_frame.as_ref())
+                };
             let jpeg = encode_linear_frame(
-                &frame_candidate,
+                frame_candidate.as_ref(),
                 ExportImageFormat::Jpeg { quality },
                 libimg_core::MetadataPolicy::StripAllExceptColor,
                 None,

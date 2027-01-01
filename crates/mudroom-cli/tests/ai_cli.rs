@@ -160,13 +160,18 @@ fn cli_ai_burst_cull_proposal_accept_undo_and_workflow_trust() {
     let run_out = Command::new(bin())
         .env("HOME", tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
         .env_remove("IMP_CONFIG_PATH")
+        .env_remove("IMP_SECRET_BACKEND")
         .env_remove("GEMINI_API_KEY")
         .env_remove("GOOGLE_API_KEY")
         .env_remove("XAI_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("MUDROOM_VLM_ENDPOINT")
         .env_remove("MUDROOM_VLM_API_KEY")
+        .env_remove("MUDROOM_VLM_DIALECT")
+        .env_remove("MUDROOM_VLM_MODEL")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .args([
             "ai",
             "run",
@@ -422,9 +427,6 @@ fn cli_ai_run_burst_cull_with_model_gemini_and_vision_contact_sheet() {
 
     let lib = LibraryStore::init(&lib_path, LibraryInitOptions::default()).unwrap();
     let (mut clock, now_ms) = lib.next_clock().unwrap();
-    let mut b1 = std::fs::read(&p1).unwrap();
-    // Append a distinct PNG tEXt-like trailing byte? Keep identical pixels or slight brightness diff.
-    let _ = &mut b1;
     let p2_bytes = {
         // Re-encode p2 with slightly shifted green channel so asset IDs differ while sharpness ties.
         let w = 24_u32;
@@ -523,7 +525,10 @@ fn cli_ai_run_burst_cull_with_model_gemini_and_vision_contact_sheet() {
     let seen_inline_srv = std::sync::Arc::clone(&seen_inline_png);
 
     let srv = std::thread::spawn(move || {
-        let mut req = server.recv().expect("recv gemini req");
+        let mut req = server
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("recv gemini err")
+            .expect("expected gemini req within 15s");
         let mut body = String::new();
         std::io::Read::read_to_string(&mut req.as_reader(), &mut body).unwrap();
         let parsed: Value = serde_json::from_str(&body).unwrap();
@@ -556,7 +561,12 @@ fn cli_ai_run_burst_cull_with_model_gemini_and_vision_contact_sheet() {
     let out = Command::new(bin())
         .env("HOME", tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
         .env_remove("IMP_CONFIG_PATH")
+        .env_remove("IMP_SECRET_BACKEND")
+        .env_remove("MUDROOM_VLM_DIALECT")
+        .env_remove("MUDROOM_VLM_MODEL")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("MUDROOM_VLM_ENDPOINT", &endpoint)
         .env("MUDROOM_VLM_API_KEY", "test-gemini-key-123456")
         .args([
@@ -594,4 +604,319 @@ fn cli_ai_run_burst_cull_with_model_gemini_and_vision_contact_sheet() {
         run_json["result"]["picks"],
         serde_json::json!([b_id.to_hex()])
     );
+}
+
+#[test]
+fn cli_ai_cross_provider_isolation_endpoint_normalization_and_custom_api_key_env() {
+    let tmp = TempDir::new().unwrap();
+    let lib_path = tmp.path().join("lib.sqlite");
+    let media_dir = tmp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let p1 = media_dir.join("IMG_1.png");
+    write_pattern_png(&p1, 0.85);
+    let lib = LibraryStore::init(&lib_path, LibraryInitOptions::default()).unwrap();
+    let (mut clock, now_ms) = lib.next_clock().unwrap();
+    let p1_bytes = std::fs::read(&p1).unwrap();
+    let a_id = AssetId(blake3::hash(&p1_bytes));
+    let ep = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+    lib.append_events(&[
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertAsset {
+                asset_id: a_id,
+                byte_len: Some(p1_bytes.len() as u64),
+                format: Some("PNG".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertLocation {
+                asset_id: a_id,
+                binding: LocationBinding {
+                    endpoint_uri: ep,
+                    rel_path: RelPath::parse("IMG_1.png").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: Some(p1_bytes.len() as u64),
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+
+    let ask_js = tmp.path().join("ask_once.js");
+    std::fs::write(
+        &ask_js,
+        r#"
+(async () => {
+  return await ask({
+    prompt: "Pick ok",
+    output_schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: { ok: { type: "boolean" } },
+      required: ["ok"]
+    }
+  });
+})();
+"#,
+    )
+    .unwrap();
+
+    // 1. OPENAI_API_KEY must NOT be sent to Grok (--model grok/grok-4 -> abstains as unconfigured).
+    let out_no_leak_grok = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
+        .env_remove("IMP_CONFIG_PATH")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("MUDROOM_VLM_ENDPOINT")
+        .env_remove("MUDROOM_VLM_API_KEY")
+        .env_remove("MUDROOM_VLM_DIALECT")
+        .env_remove("MUDROOM_VLM_MODEL")
+        .env("OPENAI_API_KEY", "sk-openai-never-send-to-xai")
+        .args([
+            "ai",
+            "run",
+            ask_js.to_str().unwrap(),
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--model",
+            "grok/grok-4",
+            "--oracle",
+            "vlm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_no_leak_grok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_no_leak_grok.stderr)
+    );
+    let j1: Value = serde_json::from_slice(&out_no_leak_grok.stdout).unwrap();
+    assert_eq!(j1["result"]["abstained"], true);
+
+    // 2. XAI_API_KEY must NOT be sent to OpenAI (--model openai/gpt-4o-mini -> abstains as unconfigured).
+    let out_no_leak_openai = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
+        .env_remove("IMP_CONFIG_PATH")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("MUDROOM_VLM_ENDPOINT")
+        .env_remove("MUDROOM_VLM_API_KEY")
+        .env_remove("MUDROOM_VLM_DIALECT")
+        .env_remove("MUDROOM_VLM_MODEL")
+        .env("XAI_API_KEY", "xai-never-send-to-openai")
+        .args([
+            "ai",
+            "run",
+            ask_js.to_str().unwrap(),
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--model",
+            "openai/gpt-4o-mini",
+            "--oracle",
+            "vlm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_no_leak_openai.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_no_leak_openai.stderr)
+    );
+    let j2: Value = serde_json::from_slice(&out_no_leak_openai.stdout).unwrap();
+    assert_eq!(j2["result"]["abstained"], true);
+
+    // 3. Loopback MUDROOM_VLM_ENDPOINT without MUDROOM_VLM_API_KEY stays keyless (never leaks OPENAI_API_KEY)
+    //    AND normalizes full `/v1/chat/completions` URL.
+    let oai_srv = tiny_http::Server::http("127.0.0.1:0").expect("bind loopback openai");
+    let oai_addr = oai_srv.server_addr().to_ip().unwrap();
+    let oai_ep = format!("http://{oai_addr}/v1/chat/completions");
+    let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_auth_srv = std::sync::Arc::clone(&seen_auth);
+    let t_oai = std::thread::spawn(move || {
+        let req = oai_srv
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("recv oai")
+            .expect("expected oai req");
+        let auth = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("authorization"))
+            .map(|h| h.value.as_str().to_string());
+        *seen_auth_srv.lock().unwrap() = auth;
+        let reply = serde_json::json!({
+            "choices": [{ "message": { "content": "{\"ok\":true}" } }]
+        });
+        let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+    });
+    let out_loopback = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
+        .env_remove("IMP_CONFIG_PATH")
+        .env_remove("MUDROOM_VLM_API_KEY")
+        .env("OPENAI_API_KEY", "sk-ambient-must-not-leak-to-loopback")
+        .env("MUDROOM_VLM_ENDPOINT", &oai_ep)
+        .env("MUDROOM_VLM_DIALECT", "openai_compatible")
+        .args([
+            "ai",
+            "run",
+            ask_js.to_str().unwrap(),
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--oracle",
+            "vlm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    t_oai.join().unwrap();
+    assert!(
+        out_loopback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_loopback.stderr)
+    );
+    assert!(
+        seen_auth.lock().unwrap().is_none(),
+        "loopback MUDROOM_VLM_ENDPOINT must not inherit ambient OPENAI_API_KEY"
+    );
+
+    // 4. Custom `[gemini].api_key_env` in IMP_CONFIG_PATH + full `/v1beta/models/...:generateContent?key=old`
+    let gem_srv = tiny_http::Server::http("127.0.0.1:0").expect("bind gemini custom env");
+    let gem_addr = gem_srv.server_addr().to_ip().unwrap();
+    let seen_gem_key = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_gem_key_srv = std::sync::Arc::clone(&seen_gem_key);
+    let t_gem = std::thread::spawn(move || {
+        let req = gem_srv
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("recv gem")
+            .expect("expected gem req");
+        let key = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("x-goog-api-key"))
+            .map(|h| h.value.as_str().to_string());
+        *seen_gem_key_srv.lock().unwrap() = key;
+        let reply = serde_json::json!({
+            "candidates": [{ "content": { "parts": [{ "text": "{\"ok\":true}" }] } }]
+        });
+        let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+    });
+    let imp_cfg = tmp.path().join("impromptu_custom.toml");
+    std::fs::write(
+        &imp_cfg,
+        format!(
+            r#"
+[gemini]
+default_model = "gemini-2.5-flash"
+base_url = "http://{gem_addr}/v1beta"
+api_key_env = "MUDROOM_TEST_CUSTOM_GEM_KEY"
+"#
+        ),
+    )
+    .unwrap();
+    let out_custom_env = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
+        .env("IMP_CONFIG_PATH", &imp_cfg)
+        .env("MUDROOM_TEST_CUSTOM_GEM_KEY", "AIzaCustomEnvKey987654")
+        .env_remove("MUDROOM_VLM_ENDPOINT")
+        .env_remove("MUDROOM_VLM_API_KEY")
+        .env_remove("MUDROOM_VLM_DIALECT")
+        .env_remove("MUDROOM_VLM_MODEL")
+        .args([
+            "ai",
+            "run",
+            ask_js.to_str().unwrap(),
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--oracle",
+            "vlm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    t_gem.join().unwrap();
+    assert!(
+        out_custom_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_custom_env.stderr)
+    );
+    assert_eq!(
+        seen_gem_key.lock().unwrap().as_deref(),
+        Some("AIzaCustomEnvKey987654")
+    );
+
+    // 5. Malformed IMP_CONFIG_PATH fails closed, bare MUDROOM_VLM_API_KEY fails closed, and
+    //    `--oracle vlm --interactive` fails closed.
+    let bad_cfg = tmp.path().join("bad_impromptu.toml");
+    std::fs::write(&bad_cfg, "[gemini\nbroken =").unwrap();
+    let bad_cfg_out = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
+        .env("IMP_CONFIG_PATH", &bad_cfg)
+        .args([
+            "ai",
+            "run",
+            ask_js.to_str().unwrap(),
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--oracle",
+            "vlm",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_cfg_out.status.success());
+
+    let bare_key_out = Command::new(bin())
+        .env("HOME", tmp.path())
+        .env("MUDROOM_DISABLE_KEYCHAIN", "1")
+        .env_remove("IMP_CONFIG_PATH")
+        .env_remove("MUDROOM_VLM_ENDPOINT")
+        .env_remove("MUDROOM_VLM_DIALECT")
+        .env_remove("MUDROOM_VLM_MODEL")
+        .env("MUDROOM_VLM_API_KEY", "bare-secret-without-provider")
+        .args([
+            "ai",
+            "run",
+            ask_js.to_str().unwrap(),
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--oracle",
+            "vlm",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bare_key_out.status.success());
+
+    let conflict_flags = Command::new(bin())
+        .args([
+            "ai",
+            "run",
+            ask_js.to_str().unwrap(),
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--oracle",
+            "vlm",
+            "--interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict_flags.status.success());
 }

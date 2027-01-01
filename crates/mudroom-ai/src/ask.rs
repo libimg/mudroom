@@ -12,12 +12,9 @@ use impromptu_core::pkg::runtime::is_loopback_host;
 use impromptu_core::redact::{
     ScopedSecretEnv, ZeroizingSecret, redact_secrets, register_secret_literal,
 };
-use impromptu_gemini::{
-    DEFAULT_GEMINI_MODEL, GeminiConfig, GeminiModel, GeminiRuntime, plugin::is_gemini_model_spec,
-};
+use impromptu_gemini::{GeminiConfig, GeminiModel, GeminiRuntime, plugin::is_gemini_model_spec};
 use impromptu_grok::{
-    DEFAULT_GROK_MODEL, GrokConfig, GrokModel, GrokRuntime, is_grok_model_spec,
-    redact_grok_with_secret,
+    GrokConfig, GrokModel, GrokRuntime, is_grok_model_spec, redact_grok_with_secret,
 };
 use impromptu_models::validate_model_id_syntax;
 use serde::{Deserialize, Serialize};
@@ -844,6 +841,10 @@ impl AskBackend for HumanUiBackend {
 pub const MAX_MEDIA_SHEET_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum encoded byte size for a resolved single proxy (`ImageHandle`) attachment (256 KiB).
 pub const MAX_MEDIA_IMAGE_BYTES: usize = 256 * 1024;
+/// Maximum number of `media` handles allowed in a single `ask(...)` call.
+pub const MAX_MEDIA_HANDLES: usize = 16;
+/// Maximum cumulative raw byte size across all `media` handles in a single `ask(...)` call (8 MiB).
+pub const MAX_MEDIA_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Callback resolving a host media handle (`sheet_*` or `img_*`) to `(mime_type, encoded_bytes)`.
 pub trait MediaResolver: Send + Sync {
@@ -888,6 +889,7 @@ pub struct ImpromptuAskConfig {
     pub model: Option<String>,
     pub gemini: GeminiConfig,
     pub grok: GrokConfig,
+    pub openai: GrokConfig,
     pub timeout: Duration,
     pub estimated_cost_per_call_usd: f64,
     pub enable_keychain_lookup: bool,
@@ -900,6 +902,7 @@ impl std::fmt::Debug for ImpromptuAskConfig {
             .field("model", &self.model)
             .field("gemini", &self.gemini)
             .field("grok", &self.grok)
+            .field("openai", &self.openai)
             .field("timeout", &self.timeout)
             .field(
                 "estimated_cost_per_call_usd",
@@ -917,6 +920,10 @@ impl Default for ImpromptuAskConfig {
             model: None,
             gemini: GeminiConfig::default(),
             grok: GrokConfig::default(),
+            openai: GrokConfig {
+                base_url: Some("https://api.openai.com/v1".to_string()),
+                ..GrokConfig::default()
+            },
             timeout: Duration::from_secs(60),
             estimated_cost_per_call_usd: 0.005,
             enable_keychain_lookup: false,
@@ -932,8 +939,12 @@ pub struct ImpromptuAskBackend {
     active_model: String,
     gemini_secrets: Vec<ScopedSecretEnv>,
     grok_secrets: Vec<ScopedSecretEnv>,
+    openai_secrets: Vec<ScopedSecretEnv>,
+    gemini_ready: bool,
+    grok_ready: bool,
+    openai_ready: bool,
     media_resolver: Option<Arc<dyn MediaResolver>>,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl std::fmt::Debug for ImpromptuAskBackend {
@@ -947,6 +958,30 @@ impl std::fmt::Debug for ImpromptuAskBackend {
     }
 }
 
+fn prepare_provider_defaults(config: &mut ImpromptuAskConfig) {
+    let timeout_secs = config.timeout.as_secs().max(1);
+    if config.gemini.timeout_secs.is_none() {
+        config.gemini.timeout_secs = Some(timeout_secs);
+    }
+    if config.grok.timeout_secs.is_none() {
+        config.grok.timeout_secs = Some(timeout_secs);
+    }
+    if config.openai.timeout_secs.is_none() {
+        config.openai.timeout_secs = Some(timeout_secs);
+    }
+    if config.openai.base_url.is_none() {
+        config.openai.base_url = Some("https://api.openai.com/v1".to_string());
+    }
+    config.gemini.stream = Some(false);
+    config.grok.stream = Some(false);
+    config.openai.stream = Some(false);
+    // Keep Gemini built-in server tools disabled on structured ask() calls so untrusted metadata
+    // can never trigger web search, URL fetches, or computer-use actions.
+    config.gemini.google_search = false;
+    config.gemini.url_context = false;
+    config.gemini.computer_use = false;
+}
+
 impl ImpromptuAskBackend {
     /// Creates an [`ImpromptuAskBackend`] from an explicit [`ImpromptuAskConfig`].
     pub fn new(mut config: ImpromptuAskConfig) -> Result<Self, AskError> {
@@ -955,15 +990,7 @@ impl ImpromptuAskBackend {
             .build()
             .map_err(|e| AskError::BackendError(format!("init tokio runtime: {e}")))?;
 
-        let timeout_secs = config.timeout.as_secs().max(1);
-        if config.gemini.timeout_secs.is_none() {
-            config.gemini.timeout_secs = Some(timeout_secs);
-        }
-        if config.grok.timeout_secs.is_none() {
-            config.grok.timeout_secs = Some(timeout_secs);
-        }
-        config.gemini.stream = Some(false);
-        config.grok.stream = Some(false);
+        prepare_provider_defaults(&mut config);
 
         if let Some(k) = config
             .gemini
@@ -983,8 +1010,17 @@ impl ImpromptuAskBackend {
         {
             register_secret_literal("mudroom/grok/config", k);
         }
+        if let Some(k) = config
+            .openai
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            register_secret_literal("mudroom/openai/config", k);
+        }
 
-        let resolved = resolve_active_provider_and_secrets(&mut config, false)?;
+        let resolved = resolve_active_provider_and_secrets(&mut config, false, None)?;
 
         Ok(Self {
             config,
@@ -992,30 +1028,37 @@ impl ImpromptuAskBackend {
             active_model: resolved.active_model,
             gemini_secrets: resolved.gemini_secrets,
             grok_secrets: resolved.grok_secrets,
+            openai_secrets: resolved.openai_secrets,
+            gemini_ready: resolved.gemini_ready,
+            grok_ready: resolved.grok_ready,
+            openai_ready: resolved.openai_ready,
             media_resolver: None,
-            runtime,
+            runtime: Some(runtime),
         })
     }
 
     /// Creates an unconfigured [`ImpromptuAskBackend`] that cleanly abstains on every call.
+    #[must_use]
     pub fn unconfigured() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
         Self {
             config: ImpromptuAskConfig::default(),
             active_provider: None,
             active_model: "unconfigured".to_string(),
             gemini_secrets: Vec::new(),
             grok_secrets: Vec::new(),
+            openai_secrets: Vec::new(),
+            gemini_ready: false,
+            grok_ready: false,
+            openai_ready: false,
             media_resolver: None,
-            runtime,
+            runtime: None,
         }
     }
 
-    /// Loads provider config and secrets from `~/.config/impromptu/`, `imp secret` keychain,
-    /// and `MUDROOM_VLM_*` / provider environment variables, with optional `--model <spec>` override.
+    /// Loads provider config and secrets from `~/.config/impromptu/`, OS keychain entries stored
+    /// by `imp secret` (not the `0600` vault backend in `impromptu_services`; disabled when
+    /// `MUDROOM_DISABLE_KEYCHAIN=1` or `IMP_SECRET_BACKEND=vault|none`), and
+    /// `MUDROOM_VLM_*` / provider environment variables, with optional `--model <spec>` override.
     pub fn from_env_and_impromptu(model_override: Option<&str>) -> Result<Self, AskError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1023,12 +1066,24 @@ impl ImpromptuAskBackend {
             .map_err(|e| AskError::BackendError(format!("init tokio runtime: {e}")))?;
 
         let gemini_rt = GeminiRuntime::from_config_path(None);
+        if let Some(ref err) = gemini_rt.config_err {
+            return Err(AskError::InvalidArgument(format!(
+                "invalid impromptu gemini config: {}",
+                redact_secrets(err)
+            )));
+        }
         let grok_rt = GrokRuntime::from_config_path(None);
+        if let Some(ref err) = grok_rt.config_err {
+            return Err(AskError::InvalidArgument(format!(
+                "invalid impromptu grok config: {}",
+                redact_secrets(err)
+            )));
+        }
 
         let mut config = ImpromptuAskConfig {
             gemini: gemini_rt.cfg,
             grok: grok_rt.cfg,
-            enable_keychain_lookup: true,
+            enable_keychain_lookup: !keychain_disabled_by_env(),
             ..ImpromptuAskConfig::default()
         };
 
@@ -1041,9 +1096,10 @@ impl ImpromptuAskBackend {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        if let Some(ref spec) = cli_model {
+        let effective_model = cli_model.or(explicit_vlm_model);
+        if let Some(ref spec) = effective_model {
             validate_model_id_syntax(spec).map_err(|e| {
-                AskError::InvalidArgument(format!("invalid --model spec '{spec}': {e}"))
+                AskError::InvalidArgument(format!("invalid model spec '{spec}': {e}"))
             })?;
         }
 
@@ -1063,7 +1119,6 @@ impl ImpromptuAskBackend {
             }
         };
 
-        let effective_model = cli_model.or(explicit_vlm_model);
         let model_provider = effective_model
             .as_deref()
             .and_then(infer_provider_from_model_spec);
@@ -1071,6 +1126,7 @@ impl ImpromptuAskBackend {
         config.provider = model_provider.or(dialect_provider);
         config.model = effective_model;
 
+        let mut endpoint_overridden = None;
         if let Some(ref ep) = explicit_endpoint {
             let target = config
                 .provider
@@ -1078,39 +1134,46 @@ impl ImpromptuAskBackend {
             match target {
                 ImpromptuProvider::Gemini => {
                     config.gemini.base_url = Some(normalize_gemini_base_url(ep));
+                    config.gemini.api_key = None;
+                    config.gemini.api_key_env = None;
+                    config.gemini.headers.clear();
                 }
-                ImpromptuProvider::Grok | ImpromptuProvider::OpenAiCompatible => {
+                ImpromptuProvider::Grok => {
                     config.grok.base_url = Some(normalize_openai_base_url(ep));
+                    config.grok.api_key = None;
+                    config.grok.api_key_env = None;
+                    config.grok.headers.clear();
+                }
+                ImpromptuProvider::OpenAiCompatible => {
+                    config.openai.base_url = Some(normalize_openai_base_url(ep));
+                    config.openai.api_key = None;
+                    config.openai.api_key_env = None;
+                    config.openai.headers.clear();
                 }
             }
             if config.provider.is_none() {
-                config.provider = Some(ImpromptuProvider::OpenAiCompatible);
+                config.provider = Some(target);
             }
+            endpoint_overridden = Some(target);
         }
 
         if let Some(ref key) = explicit_vlm_key {
+            let target = config.provider.ok_or_else(|| {
+                AskError::InvalidArgument(
+                    "MUDROOM_VLM_API_KEY requires an explicit provider (--model, MUDROOM_VLM_DIALECT, or MUDROOM_VLM_ENDPOINT)".to_string(),
+                )
+            })?;
             register_secret_literal("mudroom/MUDROOM_VLM_API_KEY", key);
-            match config.provider {
-                Some(ImpromptuProvider::Gemini) => {
-                    config.gemini.api_key = Some(key.clone());
-                }
-                _ => {
-                    config.grok.api_key = Some(key.clone());
-                }
+            match target {
+                ImpromptuProvider::Gemini => config.gemini.api_key = Some(key.clone()),
+                ImpromptuProvider::Grok => config.grok.api_key = Some(key.clone()),
+                ImpromptuProvider::OpenAiCompatible => config.openai.api_key = Some(key.clone()),
             }
         }
 
-        let timeout_secs = config.timeout.as_secs().max(1);
-        if config.gemini.timeout_secs.is_none() {
-            config.gemini.timeout_secs = Some(timeout_secs);
-        }
-        if config.grok.timeout_secs.is_none() {
-            config.grok.timeout_secs = Some(timeout_secs);
-        }
-        config.gemini.stream = Some(false);
-        config.grok.stream = Some(false);
+        prepare_provider_defaults(&mut config);
 
-        let resolved = resolve_active_provider_and_secrets(&mut config, true)?;
+        let resolved = resolve_active_provider_and_secrets(&mut config, true, endpoint_overridden)?;
 
         Ok(Self {
             config,
@@ -1118,8 +1181,12 @@ impl ImpromptuAskBackend {
             active_model: resolved.active_model,
             gemini_secrets: resolved.gemini_secrets,
             grok_secrets: resolved.grok_secrets,
+            openai_secrets: resolved.openai_secrets,
+            gemini_ready: resolved.gemini_ready,
+            grok_ready: resolved.grok_ready,
+            openai_ready: resolved.openai_ready,
             media_resolver: None,
-            runtime,
+            runtime: Some(runtime),
         })
     }
 
@@ -1141,6 +1208,23 @@ impl ImpromptuAskBackend {
     pub const fn active_provider(&self) -> Option<ImpromptuProvider> {
         self.active_provider
     }
+}
+
+fn keychain_disabled_by_env() -> bool {
+    if let Some(v) = env_trimmed("MUDROOM_DISABLE_KEYCHAIN")
+        && matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    {
+        return true;
+    }
+    if let Some(v) = env_trimmed("IMP_SECRET_BACKEND")
+        && matches!(
+            v.to_ascii_lowercase().as_str(),
+            "vault" | "none" | "disabled"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 fn env_trimmed(name: &str) -> Option<String> {
@@ -1166,16 +1250,13 @@ fn infer_provider_from_model_spec(spec: &str) -> Option<ImpromptuProvider> {
 
 fn strip_openai_prefix(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("openai/")
-        .or_else(|| trimmed.strip_prefix("openai:"))
-        .or_else(|| trimmed.strip_prefix("OPENAI/"))
-        .or_else(|| trimmed.strip_prefix("OPENAI:"))
-    {
-        rest.trim().to_string()
-    } else {
-        trimmed.to_string()
+    if trimmed.len() >= 7 {
+        let (head, tail) = trimmed.split_at(7);
+        if head.eq_ignore_ascii_case("openai/") || head.eq_ignore_ascii_case("openai:") {
+            return tail.trim().to_string();
+        }
     }
+    trimmed.to_string()
 }
 
 fn normalize_openai_base_url(raw: &str) -> String {
@@ -1208,6 +1289,12 @@ fn url_is_loopback(raw_url: &str) -> bool {
         return false;
     };
     parsed.host().is_some_and(is_loopback_host)
+}
+
+enum KeychainProbeResult {
+    Found(ZeroizingSecret),
+    MissingEntry,
+    ToolUnavailable,
 }
 
 fn lookup_keychain_secret(slots: &[&str]) -> Option<ZeroizingSecret> {
@@ -1246,34 +1333,44 @@ fn lookup_keychain_secret(slots: &[&str]) -> Option<ZeroizingSecret> {
             ],
         );
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let cmd_res: Option<ZeroizingSecret> = {
+        let cmd_res: KeychainProbeResult = {
             let _ = slot;
-            None
+            KeychainProbeResult::ToolUnavailable
         };
 
-        if let Some(secret) = cmd_res {
-            register_secret_literal(slot, secret.as_str());
-            return Some(secret);
+        match cmd_res {
+            KeychainProbeResult::Found(secret) => {
+                register_secret_literal(slot, secret.as_str());
+                return Some(secret);
+            }
+            KeychainProbeResult::MissingEntry => {}
+            KeychainProbeResult::ToolUnavailable => return None,
         }
     }
     None
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn run_keychain_lookup(prog: &std::ffi::OsStr, args: &[&str]) -> Option<ZeroizingSecret> {
-    let mut child = std::process::Command::new(prog)
+fn run_keychain_lookup(prog: &std::ffi::OsStr, args: &[&str]) -> KeychainProbeResult {
+    let mut child = match std::process::Command::new(prog)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .ok()?;
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return KeychainProbeResult::ToolUnavailable;
+        }
+        Err(_) => return KeychainProbeResult::ToolUnavailable,
+    };
     let deadline = Instant::now() + Duration::from_millis(800);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    return None;
+                    return KeychainProbeResult::MissingEntry;
                 }
                 let mut buf = String::new();
                 if let Some(mut out) = child.stdout.take() {
@@ -1281,24 +1378,28 @@ fn run_keychain_lookup(prog: &std::ffi::OsStr, args: &[&str]) -> Option<Zeroizin
                     let _ = out.read_to_string(&mut buf);
                 }
                 let trimmed = buf.trim();
-                return (!trimmed.is_empty()).then(|| ZeroizingSecret::new(trimmed));
+                return if trimmed.is_empty() {
+                    KeychainProbeResult::MissingEntry
+                } else {
+                    KeychainProbeResult::Found(ZeroizingSecret::new(trimmed))
+                };
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return KeychainProbeResult::ToolUnavailable;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => return None,
+            Err(_) => return KeychainProbeResult::ToolUnavailable,
         }
     }
 }
 
 fn resolve_provider_secret(
     configured_key: Option<&str>,
-    api_key_env: Option<&str>,
+    api_key_env: &mut Option<String>,
     default_envs: &[&str],
     keychain_slots: &[&str],
     target_env_var: &str,
@@ -1307,6 +1408,7 @@ fn resolve_provider_secret(
 ) -> Option<ScopedSecretEnv> {
     if let Some(k) = configured_key.map(str::trim).filter(|s| !s.is_empty()) {
         register_secret_literal(target_env_var, k);
+        *api_key_env = None;
         return ScopedSecretEnv::new(
             format!("mudroom/config/{target_env_var}"),
             target_env_var,
@@ -1315,12 +1417,21 @@ fn resolve_provider_secret(
         .ok();
     }
     if read_ambient_env {
-        if let Some(env_name) = api_key_env.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(val) = env_trimmed(env_name)
+        if let Some(env_name) = api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            register_secret_literal(env_name, &val);
-            return ScopedSecretEnv::new(format!("mudroom/env/{env_name}"), target_env_var, val)
-                .ok();
+            let resolved = env_trimmed(env_name).and_then(|val| {
+                register_secret_literal(env_name, &val);
+                ScopedSecretEnv::new(format!("mudroom/env/{env_name}"), target_env_var, val).ok()
+            });
+            if resolved.is_some() {
+                *api_key_env = None;
+            }
+            // Match impromptu_gemini / impromptu_grok: explicit api_key_env does not fall through
+            // to default ambient env names.
+            return resolved;
         }
         for env_name in default_envs {
             if let Some(val) = env_trimmed(env_name) {
@@ -1335,6 +1446,7 @@ fn resolve_provider_secret(
         }
     }
     if enable_keychain && let Some(sec) = lookup_keychain_secret(keychain_slots) {
+        *api_key_env = None;
         return ScopedSecretEnv::new(
             format!("mudroom/keychain/{target_env_var}"),
             target_env_var,
@@ -1350,61 +1462,73 @@ struct ResolvedProviderConfig {
     active_model: String,
     gemini_secrets: Vec<ScopedSecretEnv>,
     grok_secrets: Vec<ScopedSecretEnv>,
+    openai_secrets: Vec<ScopedSecretEnv>,
+    gemini_ready: bool,
+    grok_ready: bool,
+    openai_ready: bool,
 }
 
 fn resolve_active_provider_and_secrets(
     config: &mut ImpromptuAskConfig,
     read_ambient_env: bool,
+    endpoint_overridden: Option<ImpromptuProvider>,
 ) -> Result<ResolvedProviderConfig, AskError> {
     let mut gemini_secrets = Vec::new();
     let mut grok_secrets = Vec::new();
+    let mut openai_secrets = Vec::new();
 
+    let gemini_slots = &[
+        "plugin:gemini/GEMINI_API_KEY",
+        "global/GEMINI_API_KEY",
+        "plugin:gemini/GOOGLE_API_KEY",
+        "global/GOOGLE_API_KEY",
+    ];
+    let grok_slots = &["plugin:grok/XAI_API_KEY", "global/XAI_API_KEY"];
+    let openai_slots = &["global/OPENAI_API_KEY"];
+
+    let allow_ambient_for =
+        |p: ImpromptuProvider| -> bool { read_ambient_env && endpoint_overridden != Some(p) };
+
+    // Pass 1: resolve explicit config + ambient env first without spawning keychain subprocesses.
+    let gem_api_key = config.gemini.api_key.clone();
     if let Some(s) = resolve_provider_secret(
-        config.gemini.api_key.as_deref(),
-        config.gemini.api_key_env.as_deref(),
+        gem_api_key.as_deref(),
+        &mut config.gemini.api_key_env,
         &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        &[
-            "plugin:gemini/GEMINI_API_KEY",
-            "global/GEMINI_API_KEY",
-            "plugin:gemini/GOOGLE_API_KEY",
-            "global/GOOGLE_API_KEY",
-        ],
+        gemini_slots,
         "GEMINI_API_KEY",
-        read_ambient_env,
-        config.enable_keychain_lookup,
+        allow_ambient_for(ImpromptuProvider::Gemini),
+        false,
     ) {
         gemini_secrets.push(s);
     }
 
-    let openai_mode = config.provider == Some(ImpromptuProvider::OpenAiCompatible);
-    let grok_default_envs: &[&str] = if openai_mode {
-        &["OPENAI_API_KEY", "XAI_API_KEY"]
-    } else {
-        &["XAI_API_KEY", "OPENAI_API_KEY"]
-    };
-    let grok_slots: &[&str] = if openai_mode {
-        &[
-            "global/OPENAI_API_KEY",
-            "plugin:grok/XAI_API_KEY",
-            "global/XAI_API_KEY",
-        ]
-    } else {
-        &[
-            "plugin:grok/XAI_API_KEY",
-            "global/XAI_API_KEY",
-            "global/OPENAI_API_KEY",
-        ]
-    };
+    let grok_api_key = config.grok.api_key.clone();
     if let Some(s) = resolve_provider_secret(
-        config.grok.api_key.as_deref(),
-        config.grok.api_key_env.as_deref(),
-        grok_default_envs,
+        grok_api_key.as_deref(),
+        &mut config.grok.api_key_env,
+        &["XAI_API_KEY"],
         grok_slots,
         "XAI_API_KEY",
-        read_ambient_env,
-        config.enable_keychain_lookup,
+        allow_ambient_for(ImpromptuProvider::Grok),
+        false,
     ) {
         grok_secrets.push(s);
+    }
+
+    let openai_api_key = config.openai.api_key.clone();
+    if let Some(s) = resolve_provider_secret(
+        openai_api_key.as_deref(),
+        &mut config.openai.api_key_env,
+        &["OPENAI_API_KEY"],
+        openai_slots,
+        // GrokModel::with_scoped_secrets filters strictly to DEFAULT_API_KEY_ENV ("XAI_API_KEY")
+        // for Bearer header injection; openai_secrets is never shared with Grok.
+        "XAI_API_KEY",
+        allow_ambient_for(ImpromptuProvider::OpenAiCompatible),
+        false,
+    ) {
+        openai_secrets.push(s);
     }
 
     if config
@@ -1419,41 +1543,98 @@ fn resolve_active_provider_and_secrets(
     if config.grok.base_url.as_deref().is_some_and(url_is_loopback) && grok_secrets.is_empty() {
         config.grok.allow_unauthenticated = true;
     }
+    if config
+        .openai
+        .base_url
+        .as_deref()
+        .is_some_and(url_is_loopback)
+        && openai_secrets.is_empty()
+    {
+        config.openai.allow_unauthenticated = true;
+    }
+
+    // Pass 2: lazy keychain probes only when needed and enabled.
+    if config.enable_keychain_lookup {
+        let should_probe = |p: ImpromptuProvider, already_ready: bool| -> bool {
+            !already_ready
+                && endpoint_overridden != Some(p)
+                && (config.provider.is_none() || config.provider == Some(p))
+        };
+
+        let mut gemini_ready_now =
+            !gemini_secrets.is_empty() || config.gemini.allow_unauthenticated;
+        let mut grok_ready_now = !grok_secrets.is_empty() || config.grok.allow_unauthenticated;
+        let openai_ready_now = !openai_secrets.is_empty() || config.openai.allow_unauthenticated;
+
+        if should_probe(ImpromptuProvider::Gemini, gemini_ready_now)
+            && !(config.provider.is_none() && (grok_ready_now || openai_ready_now))
+            && let Some(s) = resolve_provider_secret(
+                None,
+                &mut config.gemini.api_key_env,
+                &[],
+                gemini_slots,
+                "GEMINI_API_KEY",
+                false,
+                true,
+            )
+        {
+            gemini_secrets.push(s);
+            gemini_ready_now = true;
+        }
+        if should_probe(ImpromptuProvider::Grok, grok_ready_now)
+            && !(config.provider.is_none() && (gemini_ready_now || openai_ready_now))
+            && let Some(s) = resolve_provider_secret(
+                None,
+                &mut config.grok.api_key_env,
+                &[],
+                grok_slots,
+                "XAI_API_KEY",
+                false,
+                true,
+            )
+        {
+            grok_secrets.push(s);
+            grok_ready_now = true;
+        }
+        if should_probe(ImpromptuProvider::OpenAiCompatible, openai_ready_now)
+            && !(config.provider.is_none() && (gemini_ready_now || grok_ready_now))
+            && let Some(s) = resolve_provider_secret(
+                None,
+                &mut config.openai.api_key_env,
+                &[],
+                openai_slots,
+                "XAI_API_KEY",
+                false,
+                true,
+            )
+        {
+            openai_secrets.push(s);
+        }
+    }
 
     let gemini_ready = !gemini_secrets.is_empty() || config.gemini.allow_unauthenticated;
     let grok_ready = !grok_secrets.is_empty() || config.grok.allow_unauthenticated;
+    let openai_ready = !openai_secrets.is_empty() || config.openai.allow_unauthenticated;
 
     let selected = match config.provider {
-        Some(p) => match p {
-            ImpromptuProvider::Gemini if gemini_ready => Some(ImpromptuProvider::Gemini),
-            ImpromptuProvider::Grok if grok_ready => Some(ImpromptuProvider::Grok),
-            ImpromptuProvider::OpenAiCompatible if grok_ready => {
-                Some(ImpromptuProvider::OpenAiCompatible)
-            }
-            _ => None,
-        },
+        Some(ImpromptuProvider::Gemini) if gemini_ready => Some(ImpromptuProvider::Gemini),
+        Some(ImpromptuProvider::Grok) if grok_ready => Some(ImpromptuProvider::Grok),
+        Some(ImpromptuProvider::OpenAiCompatible) if openai_ready => {
+            Some(ImpromptuProvider::OpenAiCompatible)
+        }
+        Some(_) => None,
         None => {
             if gemini_ready {
                 Some(ImpromptuProvider::Gemini)
             } else if grok_ready {
-                if config.grok.base_url.is_none()
-                    && read_ambient_env
-                    && env_trimmed("XAI_API_KEY").is_none()
-                    && env_trimmed("OPENAI_API_KEY").is_some()
-                {
-                    Some(ImpromptuProvider::OpenAiCompatible)
-                } else {
-                    Some(ImpromptuProvider::Grok)
-                }
+                Some(ImpromptuProvider::Grok)
+            } else if openai_ready {
+                Some(ImpromptuProvider::OpenAiCompatible)
             } else {
                 None
             }
         }
     };
-
-    if selected == Some(ImpromptuProvider::OpenAiCompatible) && config.grok.base_url.is_none() {
-        config.grok.base_url = Some("https://api.openai.com/v1".to_string());
-    }
 
     let model_name = match selected {
         Some(ImpromptuProvider::Gemini) => config
@@ -1473,10 +1654,10 @@ fn resolve_active_provider_and_secrets(
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 config
-                    .grok
+                    .openai
                     .default_model
                     .clone()
-                    .or_else(|| config.grok.model.clone())
+                    .or_else(|| config.openai.model.clone())
             })
             .unwrap_or_else(|| "gpt-4o-mini".to_string()),
         None => config
@@ -1486,14 +1667,15 @@ fn resolve_active_provider_and_secrets(
             .unwrap_or_else(|| "unconfigured".to_string()),
     };
 
-    let _ = DEFAULT_GEMINI_MODEL;
-    let _ = DEFAULT_GROK_MODEL;
-
     Ok(ResolvedProviderConfig {
         active_provider: selected,
         active_model: model_name,
         gemini_secrets,
         grok_secrets,
+        openai_secrets,
+        gemini_ready,
+        grok_ready,
+        openai_ready,
     })
 }
 
@@ -1523,11 +1705,36 @@ fn parse_json_reply(raw_text: &str) -> Result<Value, AskError> {
     }
     Err(AskError::SchemaValidation(format!(
         "VLM content is not valid JSON: {}",
-        redact_secrets(&trimmed.chars().take(200).collect::<String>())
+        redact_secrets(trimmed)
+            .chars()
+            .take(200)
+            .collect::<String>()
     )))
 }
 
 impl ImpromptuAskBackend {
+    fn provider_is_ready(&self, provider: ImpromptuProvider) -> bool {
+        match provider {
+            ImpromptuProvider::Gemini => self.gemini_ready,
+            ImpromptuProvider::Grok => self.grok_ready,
+            ImpromptuProvider::OpenAiCompatible => self.openai_ready,
+        }
+    }
+
+    fn default_model_for(&self, provider: ImpromptuProvider) -> String {
+        match provider {
+            ImpromptuProvider::Gemini => self.config.gemini.resolved_default_model(),
+            ImpromptuProvider::Grok => self.config.grok.resolved_default_model(),
+            ImpromptuProvider::OpenAiCompatible => self
+                .config
+                .openai
+                .default_model
+                .clone()
+                .or_else(|| self.config.openai.model.clone())
+                .unwrap_or_else(|| "gpt-4o-mini".to_string()),
+        }
+    }
+
     fn build_messages(
         &self,
         req: &AskRequest,
@@ -1535,6 +1742,12 @@ impl ImpromptuAskBackend {
     ) -> Result<Vec<Message>, AskError> {
         let mut parts = Vec::new();
         if !req.media_handles.is_empty() {
+            if req.media_handles.len() > MAX_MEDIA_HANDLES {
+                return Err(AskError::BudgetExceeded(format!(
+                    "ask(req) passed {} media handles (max {MAX_MEDIA_HANDLES})",
+                    req.media_handles.len()
+                )));
+            }
             let resolver = self.media_resolver.as_ref().ok_or_else(|| {
                 AskError::BackendError(
                     "ask(req) passed media handles without a host MediaResolver".to_string(),
@@ -1543,6 +1756,7 @@ impl ImpromptuAskBackend {
             parts.push(Part::Text {
                 text: ctx.isolated_prompt.user_prompt.clone(),
             });
+            let mut total_bytes = 0_usize;
             for handle_id in &req.media_handles {
                 let (mime_type, bytes) = resolver.resolve_media(handle_id)?;
                 if !mime_type.starts_with("image/") {
@@ -1555,7 +1769,7 @@ impl ImpromptuAskBackend {
                         "resolved media handle '{handle_id}' is empty"
                     )));
                 }
-                let limit = if handle_id.starts_with("img_") {
+                let limit = if handle_id.trim().starts_with("img_") {
                     MAX_MEDIA_IMAGE_BYTES
                 } else {
                     MAX_MEDIA_SHEET_BYTES
@@ -1564,6 +1778,12 @@ impl ImpromptuAskBackend {
                     return Err(AskError::BudgetExceeded(format!(
                         "resolved media handle '{handle_id}' ({} B) exceeds {limit} B ceiling",
                         bytes.len()
+                    )));
+                }
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > MAX_MEDIA_TOTAL_BYTES {
+                    return Err(AskError::BudgetExceeded(format!(
+                        "cumulative media bytes ({total_bytes} B) exceed {MAX_MEDIA_TOTAL_BYTES} B ceiling"
                     )));
                 }
                 parts.push(Part::InlineData {
@@ -1600,6 +1820,11 @@ impl ImpromptuAskBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        if let Some(m) = req_model {
+            validate_model_id_syntax(m)
+                .map_err(|e| AskError::InvalidArgument(format!("invalid model spec '{m}': {e}")))?;
+        }
+
         let provider = if let Some(p) = req_provider {
             match p.to_ascii_lowercase().as_str() {
                 "gemini" | "gemini_compatible" => ImpromptuProvider::Gemini,
@@ -1623,6 +1848,13 @@ impl ImpromptuAskBackend {
             })?
         };
 
+        if !self.provider_is_ready(provider) {
+            return Err(AskError::BackendError(format!(
+                "provider '{}' is not configured",
+                provider.as_str()
+            )));
+        }
+
         let model_spec = match req_model {
             Some(m) => {
                 if provider == ImpromptuProvider::OpenAiCompatible {
@@ -1631,7 +1863,8 @@ impl ImpromptuAskBackend {
                     m.to_string()
                 }
             }
-            None => self.active_model.clone(),
+            None if Some(provider) == self.active_provider => self.active_model.clone(),
+            None => self.default_model_for(provider),
         };
         Ok((provider, model_spec))
     }
@@ -1654,21 +1887,18 @@ impl AskBackend for ImpromptuAskBackend {
         req: &AskRequest,
         ctx: &AskBackendContext,
     ) -> Result<AskBackendReply, AskError> {
-        if self.active_provider.is_none() && req.provider.is_none() && req.model.is_none() {
+        let Some(runtime) = self.runtime.as_ref() else {
             return Ok(AskBackendReply::Abstain {
-                reason: "Impromptu VLM backend unconfigured (set ~/.config/impromptu/config.toml, imp secret, GEMINI_API_KEY/XAI_API_KEY, or MUDROOM_VLM_ENDPOINT)".to_string(),
+                reason: "Impromptu VLM backend unconfigured (set ~/.config/impromptu/config.toml, imp secret, GEMINI_API_KEY/XAI_API_KEY/OPENAI_API_KEY, or MUDROOM_VLM_ENDPOINT)".to_string(),
+            });
+        };
+        if self.active_provider.is_none() {
+            return Ok(AskBackendReply::Abstain {
+                reason: "Impromptu VLM backend unconfigured (set ~/.config/impromptu/config.toml, imp secret, GEMINI_API_KEY/XAI_API_KEY/OPENAI_API_KEY, or MUDROOM_VLM_ENDPOINT)".to_string(),
             });
         }
 
-        let (provider, model_spec) = match self.resolve_call_target(req) {
-            Ok(pair) => pair,
-            Err(_) if self.active_provider.is_none() => {
-                return Ok(AskBackendReply::Abstain {
-                    reason: "Impromptu VLM backend unconfigured".to_string(),
-                });
-            }
-            Err(e) => return Err(e),
-        };
+        let (provider, model_spec) = self.resolve_call_target(req)?;
 
         let messages = self.build_messages(req, ctx)?;
         let tools: Vec<Value> = Vec::new();
@@ -1678,27 +1908,24 @@ impl AskBackend for ImpromptuAskBackend {
         let run_future = async {
             match provider {
                 ImpromptuProvider::Gemini => {
-                    let mut gm = GeminiModel::new(self.config.gemini.clone())
-                        .map_err(|e| AskError::BackendError(redact_secrets(&e.to_string())))?;
-                    if !self.gemini_secrets.is_empty() {
-                        gm = gm.with_scoped_secrets(self.gemini_secrets.clone());
-                    }
+                    let gm = GeminiModel::new(self.config.gemini.clone())
+                        .map_err(|e| AskError::BackendError(redact_secrets(&e.to_string())))?
+                        .with_scoped_secrets(self.gemini_secrets.clone());
                     gm.complete_model(&model_spec, &messages, &tools, on_chunk)
                         .await
                         .map_err(|e| {
                             AskError::BackendError(redact_secrets(&e.to_model_error_string()))
                         })
                 }
-                ImpromptuProvider::Grok | ImpromptuProvider::OpenAiCompatible => {
-                    let mut gm = GrokModel::new(self.config.grok.clone()).map_err(|e| {
-                        AskError::BackendError(redact_grok_with_secret(
-                            &redact_secrets(&e.to_string()),
-                            self.config.grok.api_key.as_deref(),
-                        ))
-                    })?;
-                    if !self.grok_secrets.is_empty() {
-                        gm = gm.with_scoped_secrets(self.grok_secrets.clone());
-                    }
+                ImpromptuProvider::Grok => {
+                    let gm = GrokModel::new(self.config.grok.clone())
+                        .map_err(|e| {
+                            AskError::BackendError(redact_grok_with_secret(
+                                &redact_secrets(&e.to_string()),
+                                self.config.grok.api_key.as_deref(),
+                            ))
+                        })?
+                        .with_scoped_secrets(self.grok_secrets.clone());
                     gm.complete_model_with_effort(&model_spec, &messages, &tools, None, on_chunk)
                         .await
                         .map_err(|e| {
@@ -1708,20 +1935,38 @@ impl AskBackend for ImpromptuAskBackend {
                             ))
                         })
                 }
+                ImpromptuProvider::OpenAiCompatible => {
+                    let gm = GrokModel::new(self.config.openai.clone())
+                        .map_err(|e| {
+                            AskError::BackendError(redact_grok_with_secret(
+                                &redact_secrets(&e.to_string()),
+                                self.config.openai.api_key.as_deref(),
+                            ))
+                        })?
+                        .with_scoped_secrets(self.openai_secrets.clone());
+                    gm.complete_model_with_effort(&model_spec, &messages, &tools, None, on_chunk)
+                        .await
+                        .map_err(|e| {
+                            AskError::BackendError(redact_grok_with_secret(
+                                &redact_secrets(&e.to_string()),
+                                self.config.openai.api_key.as_deref(),
+                            ))
+                        })
+                }
             }
         };
 
         let reply_res = if tokio::runtime::Handle::try_current().is_ok() {
             std::thread::scope(|scope| {
                 scope
-                    .spawn(|| self.runtime.block_on(run_future))
+                    .spawn(|| runtime.block_on(run_future))
                     .join()
                     .map_err(|_| {
                         AskError::BackendError("impromptu worker thread panicked".into())
                     })?
             })?
         } else {
-            self.runtime.block_on(run_future)?
+            runtime.block_on(run_future)?
         };
 
         let parsed_val = parse_json_reply(&reply_res.text)?;
@@ -1967,5 +2212,49 @@ impl AskRuntime {
                 Ok(AskOutcome::Abstain { reason, cache_key })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_normalization_and_mixed_case_openai_prefix() {
+        assert_eq!(
+            normalize_openai_base_url("http://127.0.0.1:11434/v1/chat/completions/"),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            normalize_openai_base_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_gemini_base_url(
+                "http://127.0.0.1:41999/v1beta/models/gemini-2.5-flash:generateContent?key=secret"
+            ),
+            "http://127.0.0.1:41999/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(strip_openai_prefix("OpenAI/gpt-4o-mini"), "gpt-4o-mini");
+        assert_eq!(strip_openai_prefix("OPENAI:gpt-4.1"), "gpt-4.1");
+        assert_eq!(strip_openai_prefix("gpt-4o"), "gpt-4o");
+    }
+
+    #[test]
+    fn parse_json_reply_redacts_secrets_straddling_truncation_boundary() {
+        let prefix = "x".repeat(190);
+        let secret = "AIzaSyBoundarySecretKey9876543210";
+        register_secret_literal("mudroom/test/boundary", secret);
+        let err = parse_json_reply(&format!("{prefix}{secret} trailing"))
+            .expect_err("non-json text fails");
+        let msg = err.to_string();
+        assert!(!msg.contains("AIzaSy"));
+        assert!(!msg.contains(secret));
     }
 }

@@ -9604,6 +9604,61 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(can_res["cancelled"], true);
 
+        // 5b. `oracle: "auto"` + `model` falls back cleanly to HumanUiBackend when VLM is unconfigured,
+        //     and invalid oracle / model values are rejected with 400.
+        let (bad_oracle_code, _) = post_json(
+            &agent,
+            &format!("{base}/api/ai/run"),
+            serde_json::json!({
+                "workflow_id": "human-tie",
+                "oracle": "bogus",
+            }),
+        );
+        assert_eq!(bad_oracle_code, 400);
+        let (bad_model_code, _) = post_json(
+            &agent,
+            &format!("{base}/api/ai/run"),
+            serde_json::json!({
+                "workflow_id": "human-tie",
+                "oracle": "auto",
+                "model": "../bad-model",
+            }),
+        );
+        assert_eq!(bad_model_code, 400);
+
+        if !mudroom_ai::ImpromptuAskBackend::from_env_and_impromptu(None)
+            .is_ok_and(|b| b.is_configured())
+        {
+            let (code, run_auto) = post_json(
+                &agent,
+                &format!("{base}/api/ai/run"),
+                serde_json::json!({
+                    "workflow_id": "human-tie",
+                    "oracle": "auto",
+                    "model": "gemini/gemini-2.5-flash",
+                }),
+            );
+            assert_eq!(code, 200);
+            let run_auto_id = run_auto["run_id"].as_str().unwrap().to_owned();
+            let mut auto_answered = false;
+            for _ in 0..60 {
+                let (oc, o_res) = post_json(
+                    &agent,
+                    &format!("{base}/api/runs/{run_auto_id}/oracle/call_0001"),
+                    serde_json::json!({ "answer": { "ok": true } }),
+                );
+                if oc == 200 && o_res["ok"] == true {
+                    auto_answered = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(
+                auto_answered,
+                "oracle=auto did not fall back to HumanUiBackend when VLM unconfigured"
+            );
+        }
+
         // 6. Security & validation regressions:
         // P0-1: HTTP endpoints must never read/execute arbitrary local files via workflow_id/source_workflow.
         let secret_file = tmp.path().join("secret_note.txt");

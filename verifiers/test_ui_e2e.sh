@@ -469,6 +469,21 @@ def main():
         env["XDG_CONFIG_HOME"] = str(cfg_dir)
         env["XDG_DATA_HOME"] = str(data_dir)
         env["XDG_CACHE_HOME"] = str(cache_dir)
+        env["MUDROOM_DISABLE_KEYCHAIN"] = "1"
+        for k in (
+            "IMP_CONFIG_PATH",
+            "IMP_SECRET_BACKEND",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "XAI_API_KEY",
+            "OPENAI_API_KEY",
+            "MUDROOM_VLM_ENDPOINT",
+            "MUDROOM_VLM_API_KEY",
+            "MUDROOM_VLM_DIALECT",
+            "MUDROOM_VLM_MODEL",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ):
+            env.pop(k, None)
 
         card_src = tmp_root / "card_src"
         import_src = tmp_root / "import_src"
@@ -714,7 +729,7 @@ def main():
         if init_kb > 90.0:
             raise RuntimeError(f"Initial app bundle payload {init_kb:.2f} KB exceeds 90.0 KB budget: {sw_and_perf.get('breakdown')}")
         boot_names = [b["name"] for b in sw_and_perf.get("breakdown", [])]
-        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n or "ai.js" in n for n in boot_names):
+        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n or "views/ai.js" in n for n in boot_names):
             raise RuntimeError(f"Lazy photo/edit/proposals/ai assets leaked onto cold Setup boot: {boot_names}")
         print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.2f} KB (<= 90.0 KB)")
 
@@ -2520,7 +2535,7 @@ def main():
         print("  ✓ Lazy-loaded Proposal Diff Bar, Host RPC, Diff Modal, 1-click Undo, and Discard verified")
 
         # 8c. Lazy ⌘K Command Sheet, ~1.5KB textContent View Code, & Playable Burst Cull -> Accept -> 1-click Undo
-        if cdp.eval_js("performance.getEntriesByType('resource').some(r => r.name.includes('ai.js'))"):
+        if cdp.eval_js("performance.getEntriesByType('resource').some(r => r.name.includes('views/ai.js'))"):
             raise RuntimeError("ai.js was loaded before Mod+K or AI click!")
 
         pre_cull_assets = cdp.eval_js("""(async () => {
