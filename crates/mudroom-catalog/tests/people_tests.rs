@@ -665,3 +665,219 @@ fn r1_regressions_region_commutativity_wrong_person_and_retract_publish_order() 
         Some("Clara")
     );
 }
+
+#[test]
+fn sqlite_person_rename_merge_and_non_ext_ops_preserve_person_search() {
+    use mudroom_catalog::Rating;
+
+    let actor = ActorId::parse("people-sqlite-tester").unwrap();
+    let mut clock = HlcClock::new(actor.clone(), 40_000);
+    let store = SqliteCatalogStore::open_in_memory().unwrap();
+
+    let a1 = AssetId(blake3::hash(b"sqlite-person-a1"));
+    let a2 = AssetId(blake3::hash(b"sqlite-person-a2"));
+    let a3 = AssetId(blake3::hash(b"sqlite-person-a3"));
+    let p_alice = PersonId::parse("alice").unwrap();
+    let p_bob = PersonId::parse("bob").unwrap();
+    let r1 = RegionId::parse("reg-1").unwrap();
+    let r2 = RegionId::parse("reg-2").unwrap();
+    let r3 = RegionId::parse("reg-3").unwrap();
+    let rect = RegionRect {
+        x: 0.2,
+        y: 0.2,
+        w: 0.3,
+        h: 0.3,
+    };
+
+    let ev = |op: CatalogOp, c: &mut HlcClock| CatalogEvent::new(c.tick(40_000), op).unwrap();
+
+    // Seed 3 assets, people Alice & Bob, and assign r1 -> Bob, r3 -> Alice.
+    store
+        .append_events(&[
+            ev(
+                CatalogOp::UpsertAsset {
+                    asset_id: a1,
+                    byte_len: None,
+                    format: None,
+                    pair_key: None,
+                },
+                &mut clock,
+            ),
+            ev(
+                CatalogOp::UpsertAsset {
+                    asset_id: a2,
+                    byte_len: None,
+                    format: None,
+                    pair_key: None,
+                },
+                &mut clock,
+            ),
+            ev(
+                CatalogOp::UpsertAsset {
+                    asset_id: a3,
+                    byte_len: None,
+                    format: None,
+                    pair_key: None,
+                },
+                &mut clock,
+            ),
+            ev(
+                CatalogOp::UpsertPerson {
+                    person_id: p_alice.clone(),
+                    display_name: Some("Alice".into()),
+                    cover_region: None,
+                    hidden: None,
+                },
+                &mut clock,
+            ),
+            ev(
+                CatalogOp::UpsertPerson {
+                    person_id: p_bob.clone(),
+                    display_name: Some("Bob".into()),
+                    cover_region: None,
+                    hidden: None,
+                },
+                &mut clock,
+            ),
+            ev(
+                CatalogOp::UpsertFaceRegion {
+                    asset_id: a1,
+                    region: FaceRegion {
+                        id: r1.clone(),
+                        rect,
+                        kind: RegionKind::Face,
+                        subject: RegionSubject::Named(p_bob.clone()),
+                        display_name: Some("Bob".into()),
+                        provenance: TagProvenance::Human {
+                            actor_id: actor.clone(),
+                        },
+                        detector_landmarks: None,
+                    },
+                },
+                &mut clock,
+            ),
+            ev(
+                CatalogOp::UpsertFaceRegion {
+                    asset_id: a2,
+                    region: FaceRegion {
+                        id: r2.clone(),
+                        rect,
+                        kind: RegionKind::Face,
+                        subject: RegionSubject::Unassigned,
+                        display_name: None,
+                        provenance: TagProvenance::Human {
+                            actor_id: actor.clone(),
+                        },
+                        detector_landmarks: None,
+                    },
+                },
+                &mut clock,
+            ),
+            ev(
+                CatalogOp::UpsertFaceRegion {
+                    asset_id: a3,
+                    region: FaceRegion {
+                        id: r3.clone(),
+                        rect,
+                        kind: RegionKind::Face,
+                        subject: RegionSubject::Named(p_alice.clone()),
+                        display_name: Some("Alice".into()),
+                        provenance: TagProvenance::Human {
+                            actor_id: actor.clone(),
+                        },
+                        detector_landmarks: None,
+                    },
+                },
+                &mut clock,
+            ),
+        ])
+        .unwrap();
+
+    let query_person = |st: &SqliteCatalogStore, name: &str| -> Vec<String> {
+        let pred = SmartPredicate::parse_dsl(&format!("person:\"{name}\"")).unwrap();
+        let mut hits: Vec<String> = st
+            .search_with_predicate(&mudroom_catalog::CatalogPredicateQuery {
+                predicate: pred,
+                sort: SearchSort::Id,
+                desc: false,
+                limit: 50,
+                offset: 0,
+            })
+            .unwrap()
+            .into_iter()
+            .map(|h| h.asset_id.to_hex())
+            .collect();
+        hits.sort();
+        hits
+    };
+    let mut exp_a1 = vec![a1.to_hex()];
+    exp_a1.sort();
+    let mut exp_2 = vec![a1.to_hex(), a2.to_hex()];
+    exp_2.sort();
+    let mut exp_3 = vec![a1.to_hex(), a2.to_hex(), a3.to_hex()];
+    exp_3.sort();
+
+    // 1. Rename Bob -> Bob Renamed, then verify person:"Bob Renamed" matches a1.
+    store
+        .append_events(&[ev(
+            CatalogOp::UpsertPerson {
+                person_id: p_bob.clone(),
+                display_name: Some("Bob Renamed".into()),
+                cover_region: None,
+                hidden: None,
+            },
+            &mut clock,
+        )])
+        .unwrap();
+    assert_eq!(query_person(&store, "Bob Renamed"), exp_a1);
+    assert!(query_person(&store, "Bob").is_empty());
+
+    // 2. Non-ext op (SetRating) on a1 MUST NOT wipe enriched person:"Bob Renamed".
+    store
+        .append_events(&[ev(
+            CatalogOp::SetRating {
+                asset_id: a1,
+                rating: Rating::new(5).unwrap(),
+            },
+            &mut clock,
+        )])
+        .unwrap();
+    assert_eq!(query_person(&store, "Bob Renamed"), exp_a1);
+
+    // 3. AssignRegionPerson on a2 to renamed person p_bob (without inline display_name) MUST match "Bob Renamed".
+    store
+        .append_events(&[ev(
+            CatalogOp::AssignRegionPerson {
+                asset_id: a2,
+                region_id: r2,
+                person_id: p_bob.clone(),
+            },
+            &mut clock,
+        )])
+        .unwrap();
+    assert_eq!(query_person(&store, "Bob Renamed"), exp_2);
+
+    // 4. MergePersons(alice -> bob) then rename bob -> "Robert" MUST re-project a3 (holding alice) too!
+    store
+        .append_events(&[ev(
+            CatalogOp::MergePersons {
+                source_id: p_alice,
+                target_id: p_bob.clone(),
+            },
+            &mut clock,
+        )])
+        .unwrap();
+    store
+        .append_events(&[ev(
+            CatalogOp::UpsertPerson {
+                person_id: p_bob,
+                display_name: Some("Robert".into()),
+                cover_region: None,
+                hidden: None,
+            },
+            &mut clock,
+        )])
+        .unwrap();
+    assert_eq!(query_person(&store, "Robert"), exp_3);
+    assert!(query_person(&store, "Bob Renamed").is_empty());
+}

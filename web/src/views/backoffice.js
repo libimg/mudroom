@@ -1,5 +1,5 @@
 // @ts-check
-import { el } from '../dom.js';
+import { el, plural } from '../dom.js';
 import { icon } from '../icons.js';
 import { SETTINGS_SHORTCUTS } from './settings.js';
 
@@ -95,7 +95,7 @@ function buildSections(ctx) {
       id: 'ingest',
       testId: 'settings-section-ingest',
       title: 'Transfer & Ingest',
-      meta: store.ingestMode || 'copy',
+      meta: store.ingestMode === 'move' ? 'Move' : 'Copy',
       keywords: 'transfer ingest copy move plan template speed preset dry run',
       render: () =>
         ioMod
@@ -106,7 +106,7 @@ function buildSections(ctx) {
       id: 'repos',
       testId: 'settings-section-repos',
       title: 'Sync & Cache',
-      meta: `${(store.repos || []).length} remotes`,
+      meta: plural((store.repos || []).length, 'remote'),
       keywords: `sync remotes push pull cache prune replica ${repoNames}`,
       render: () =>
         ioMod

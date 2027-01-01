@@ -2,6 +2,7 @@
 import { beginWorking, closeModal, colorLabelHex, el, openModal, plural, toast } from '../dom.js';
 import { icon } from '../icons.js';
 import { openContextMenu } from '../menu.js';
+import { buildCatalogQuery } from '../state.js';
 import { SegmentedBar, StatusBadge } from '../components/index.js';
 import { renderCompareView, renderConflictCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
@@ -22,18 +23,6 @@ export function getCatalogHeaderContext(store) {
   if (store.selectedCollection) return `${store.selectedCollection} \u00b7 ${plural(viewAssets.length, 'photo')}`;
   if (store.selectedTag) return `${store.selectedTag.split('|').pop() || store.selectedTag} \u00b7 ${plural(viewAssets.length, 'photo')}`;
   return plural(viewAssets.length, 'photo');
-}
-
-/** @param {import('../state.js').AppStore} store */
-export function buildCatalogQuery(store) {
-  const parts = [];
-  if (store.searchQuery && store.searchQuery.trim()) parts.push(store.searchQuery.trim());
-  if (store.selectedPersonId) {
-    const pHit = (store.peopleOverview?.people || []).find((p) => p.person?.id === store.selectedPersonId);
-    const personTerm = String(pHit?.person?.display_name || store.selectedPersonId).replace(/"/g, '');
-    parts.push(`person:"${personTerm}"`);
-  }
-  return parts.join(' ');
 }
 
 /**
@@ -580,6 +569,7 @@ export function renderCatalogView(ctx) {
                   query: store.searchQuery || '',
                   tag: store.selectedTag || '',
                   collection: store.selectedCollection || '',
+                  person_id: store.selectedPersonId || '',
                   surface: store.catalogSurface || 'grid',
                 },
               });
@@ -1169,29 +1159,7 @@ export function renderCatalogView(ctx) {
   );
 
   // --- RIGHT PANE: Batch Asset Inspector ---
-  const mutateSelection = async (/** @type {Record<string, any>} */ body) => {
-    const targetIds = store.getSelectedAssetIds();
-    if (!targetIds.length) return;
-    const snap = store.applyOptimisticAssetPatch(targetIds, body);
-    rerender();
-    try {
-      if (body.add_tags?.length) {
-        for (const tag of body.add_tags) await bridge.catalogAddTag({ asset_ids: targetIds, tag });
-      } else if (body.remove_tags?.length) {
-        for (const tag of body.remove_tags) await bridge.catalogRemoveTag({ asset_ids: targetIds, tag });
-      } else if (body.add_collections?.length) {
-        for (const id of body.add_collections) await bridge.mutateCollectionItems({ action: 'add_items', id, asset_ids: targetIds });
-      } else {
-        await bridge.catalogRateFlagLabel({ asset_ids: targetIds, ...body });
-      }
-      await refreshCatalog();
-      rerender();
-    } catch (err) {
-      store.restoreAssetsSnapshot(snap);
-      rerender();
-      toast(/** @type {Error} */ (err).message, 'err');
-    }
-  };
+  const mutateSelection = createCatalogMutator({ store, bridge, refreshCatalog, rerender });
 
   const buildInspectorBody = () =>
     renderAssetInspectorBody({
@@ -1258,22 +1226,17 @@ export function renderCatalogView(ctx) {
 }
 
 /**
- * Shared Batch/Single Asset Inspector body (Rating, Flag, Color Label, Tags, Collections, Replica Status).
- * Used in Contact View Info inspector/sheet and Detail/Edit View Info tab.
+ * Shared batch/single catalog mutation helper (ratings, flags, labels, tags, collections).
  * @param {{
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
- *   active: any,
  *   refreshCatalog: () => Promise<void>,
  *   rerender: () => void,
- *   mutateSelection?: (body: Record<string, any>) => Promise<void>,
- *   onOpenConflict?: (assetId: string) => void,
  * }} ctx
- * @returns {HTMLElement}
  */
-export function renderAssetInspectorBody(ctx) {
-  const { store, bridge, active, refreshCatalog, rerender, onOpenConflict } = ctx;
-  const mutateSelection = ctx.mutateSelection || (async (/** @type {Record<string, any>} */ body) => {
+export function createCatalogMutator(ctx) {
+  const { store, bridge, refreshCatalog, rerender } = ctx;
+  return async (/** @type {Record<string, any>} */ body) => {
     const targetIds = store.getSelectedAssetIds();
     if (!targetIds.length) return;
     const snap = store.applyOptimisticAssetPatch(targetIds, body);
@@ -1295,7 +1258,26 @@ export function renderAssetInspectorBody(ctx) {
       rerender();
       toast(/** @type {Error} */ (err).message, 'err');
     }
-  });
+  };
+}
+
+/**
+ * Shared Batch/Single Asset Inspector body (Rating, Flag, Color Label, Tags, Collections, Replica Status).
+ * Used in Contact View Info inspector/sheet and Detail/Edit View Info tab.
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   active: any,
+ *   refreshCatalog: () => Promise<void>,
+ *   rerender: () => void,
+ *   mutateSelection?: (body: Record<string, any>) => Promise<void>,
+ *   onOpenConflict?: (assetId: string) => void,
+ * }} ctx
+ * @returns {HTMLElement}
+ */
+export function renderAssetInspectorBody(ctx) {
+  const { store, bridge, active, refreshCatalog, rerender, onOpenConflict } = ctx;
+  const mutateSelection = ctx.mutateSelection || createCatalogMutator({ store, bridge, refreshCatalog, rerender });
 
   const addTagInput = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Add tag\u2026', title: 'Add tag (e.g. Place|Kyoto)', 'data-testid': 'inspector-tag-input' }));
   const colAssignSel = /** @type {HTMLSelectElement} */ (
@@ -1506,6 +1488,13 @@ export function handleCatalogKeyDown(e, ctx) {
     else store.catalogSurface = 'grid';
     renderApp();
   } else if ((e.key === ' ' || e.key === 'Enter' || lower === 'e') && store.activeAssetId) {
+    const target = /** @type {HTMLElement | null} */ (e.target);
+    if ((e.key === ' ' || e.key === 'Enter') && target?.closest?.('button, a, summary, [role="button"], [role="tab"]')) {
+      return;
+    }
+    if ((e.key === ' ' || e.key === 'Enter') && (store.catalogSurface === 'people' || store.catalogSurface === 'conflicts' || store.catalogSurface === 'links')) {
+      return;
+    }
     e.preventDefault();
     if (isCull && e.key === ' ') {
       store.cullSurface = 'loupe';

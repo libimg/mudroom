@@ -2,7 +2,7 @@
 import { TransportBridge } from './bridge.js';
 import { el, mount, toast } from './dom.js';
 import { icon } from './icons.js';
-import { AppStore } from './state.js';
+import { AppStore, buildCatalogQuery } from './state.js';
 
 const bridge = new TransportBridge('');
 const store = new AppStore();
@@ -150,18 +150,14 @@ async function refreshIo() {
 
 async function refreshCatalog() {
   if (!store.libraryInitialized) return;
+  if (store.selectedPersonId && !store.peopleOverview) await refreshPeople();
   const epoch = store.mutationEpoch;
-  const queryParts = [];
-  if (store.searchQuery && store.searchQuery.trim()) queryParts.push(store.searchQuery.trim());
-  if (store.selectedPersonId) {
-    queryParts.push(`person:"${String(store.selectedPersonId).replace(/"/g, '')}"`);
-  }
   try {
     const [searchRes, tagsRes, colsRes, linksRes, confRes, docsRes] = await Promise.all([
       bridge
         .catalogSearch({
           catalog_path: store.libraryPath || '',
-          query: queryParts.join(' '),
+          query: buildCatalogQuery(store),
           tag: store.selectedTag || undefined,
           collection: store.selectedCollection || undefined,
           limit: 200,
@@ -250,6 +246,18 @@ async function openBackOffice(tab) {
   await mod.openBackOffice(boCtx(), tab);
 }
 
+let peopleOpening = false;
+async function openPeoplePanel() {
+  if (peopleOpening) return;
+  peopleOpening = true;
+  try {
+    await Promise.all([loadViewModule('people'), refreshPeople()]);
+    renderApp();
+  } finally {
+    peopleOpening = false;
+  }
+}
+
 function renderBackOffice() {
   viewModules.backoffice?.renderBackOffice?.(boCtx());
 }
@@ -270,7 +278,10 @@ async function navigateTo(nextView) {
   store.loupePan = { x: 0, y: 0 };
   await loadViewModule(nextView);
   renderApp();
-  if (nextView === 'catalog') await Promise.all([refreshCatalog(), refreshPeople()]);
+  if (nextView === 'catalog') {
+    await refreshPeople();
+    await refreshCatalog();
+  }
   else if (nextView === 'edit') await Promise.all([refreshEdit(), refreshPeople()]);
   else if (nextView === 'onboarding') await refreshLibrary();
   renderApp();
@@ -356,10 +367,7 @@ function renderApp() {
       refreshCatalog,
       refreshPeople,
       peopleModule: viewModules.people,
-      onOpenPeople: async () => {
-        await Promise.all([loadViewModule('people'), refreshPeople()]);
-        renderApp();
-      },
+      onOpenPeople: openPeoplePanel,
       rerender: renderApp,
       onOpenEdit: openEdit,
     });
@@ -399,6 +407,11 @@ function bindGlobalEvents() {
 
   bridge.onEvent(({ data }) => {
     if (!data || typeof data !== 'object') return;
+    const refreshIngestOpen = () => {
+      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store) && document.querySelector('[data-testid="ingest-log"]')) {
+        renderBackOffice();
+      }
+    };
     if (data.Planned) {
       const plan = data.Planned.plan || {};
       store.latestPlan = {
@@ -406,19 +419,13 @@ function bindGlobalEvents() {
         skipped: plan.skipped || [],
         is_sample: data.Planned.is_sample,
       };
-      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store)) {
-        renderBackOffice();
-      }
+      refreshIngestOpen();
     } else if (data.Progress) {
       store.latestTransfer = data.Progress;
-      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store)) {
-        renderBackOffice();
-      }
+      refreshIngestOpen();
     } else if (data.Finished) {
       store.latestTransfer = data.Finished.snapshot;
-      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store)) {
-        renderBackOffice();
-      }
+      refreshIngestOpen();
     } else if (data.IoStateUpdated) {
       Promise.all([refreshIo(), refreshCatalog()]).then(() => renderApp());
     } else if (data.CatalogMutated || data.EditApplied || data.PeopleUpdated || data.LibraryUpdated) {
@@ -432,7 +439,14 @@ function bindGlobalEvents() {
     if (e.isComposing) return;
     const modalOpen = !document.getElementById('modal-root')?.hidden;
     const target = /** @type {HTMLElement | null} */ (e.target);
-    const inTextInput = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
+    const inTextInput = Boolean(
+      target && (
+        target.isContentEditable ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        (target.tagName === 'INPUT' && !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file'].includes((/** @type {HTMLInputElement} */ (target).type || 'text').toLowerCase()))
+      )
+    );
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === ',') {
       if (inTextInput && target?.dataset?.testid !== 'settings-search-input') return;
       if (modalOpen) return;

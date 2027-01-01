@@ -1822,13 +1822,41 @@ def main():
                 toasts = cdp.eval_js("Array.from(document.querySelectorAll('.toast')).map(e => e.textContent)")
                 raise RuntimeError(f"Person rename did not update UI (toasts={toasts!r}, net={cdp.network_failures!r})")
         cdp.snap("09_people_desktop")
-        # Verify sidebar person filter -> All Photos return + Detail/Edit Faces & Info tabs
+        # Verify sidebar person filter (count=1 + Detail/Edit <- Library + mutation preservation) -> All Photos -> Detail/Edit Faces & Info tabs
         cdp.wait_for('[data-testid^="person-sidebar-row-"]')
         cdp.eval_js("Array.from(document.querySelectorAll('[data-testid^=\"person-sidebar-row-\"]')).find((el) => (el.textContent || '').includes('Bob Renamed'))?.click()")
         cdp.wait_for('[data-testid="catalog-contact-grid"]')
-        time.sleep(0.25)
-        if not cdp.eval_js("(document.querySelector('[data-testid=\"header-context\"]')?.textContent || '').includes('Bob Renamed')"):
-            raise RuntimeError("Sidebar person filter did not update Contact View context")
+        time.sleep(0.3)
+        pf1 = cdp.eval_js("""(() => {
+            const tiles = Array.from(document.querySelectorAll('[data-testid="catalog-contact-grid"] .tile'));
+            return {
+                ctx: document.querySelector('[data-testid="header-context"]')?.textContent || '',
+                n: tiles.length,
+                first: tiles[0]?.textContent || '',
+            };
+        })()""")
+        if 'Bob Renamed' not in pf1['ctx'] or pf1['n'] != 1 or 'IMG_005.png' not in pf1['first']:
+            raise RuntimeError(f"Sidebar person filter mismatch: {pf1}")
+        # Roundtrip Detail/Edit -> <- Library must preserve person filter
+        open_view("edit")
+        cdp.click('[data-testid="detail-back-btn"]')
+        cdp.wait_for('[data-testid="catalog-contact-grid"]')
+        time.sleep(0.3)
+        pf2 = cdp.eval_js("""(() => ({
+            ctx: document.querySelector('[data-testid="header-context"]')?.textContent || '',
+            n: document.querySelectorAll('[data-testid="catalog-contact-grid"] .tile').length,
+        }))()""")
+        if 'Bob Renamed' not in pf2['ctx'] or pf2['n'] != 1:
+            raise RuntimeError(f"<- Library lost Bob Renamed filter: {pf2}")
+        # Mutating rating while person-filtered must preserve person:"Bob Renamed"
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "4", "code": "Digit4", "windowsVirtualKeyCode": 52})
+        time.sleep(0.4)
+        pf3 = cdp.eval_js("""(() => ({
+            ctx: document.querySelector('[data-testid="header-context"]')?.textContent || '',
+            n: document.querySelectorAll('[data-testid="catalog-contact-grid"] .tile').length,
+        }))()""")
+        if 'Bob Renamed' not in pf3['ctx'] or pf3['n'] != 1:
+            raise RuntimeError(f"Rating mutation lost Bob Renamed filter: {pf3}")
         cdp.click('[data-testid="catalog-all-photos-btn"]')
         time.sleep(0.25)
         open_view("edit")
@@ -1866,6 +1894,15 @@ def main():
         }))()""")
         if not kb_chk.get("kbOpen") or kb_chk.get("appPresent") or not kb_chk.get("hasModShortcut"):
             raise RuntimeError(f"Settings search for 'shortcut' failed: {kb_chk}")
+        for q_term, sec_id in (("location", "settings-section-locations"), ("sync", "settings-section-repos")):
+            cdp.fill('[data-testid="settings-search-input"]', q_term)
+            time.sleep(0.12)
+            if not cdp.eval_js(f"Boolean(document.querySelector('[data-testid=\"{sec_id}\"]')?.open)"):
+                raise RuntimeError(f"Settings search for {q_term!r} did not auto-expand {sec_id}")
+        # Verify Meta+, (Cmd+,) also opens Settings cleanly
+        close_backoffice()
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": ",", "code": "Comma", "windowsVirtualKeyCode": 188, "modifiers": 4})
+        cdp.wait_for('[data-testid="backoffice-sheet"]')
         cdp.fill('[data-testid="settings-search-input"]', "daylight")
         time.sleep(0.15)
         cdp.wait_for('[data-testid="settings-theme-btn"]')

@@ -678,31 +678,6 @@ export function renderEditView(ctx) {
   };
 
   const activeConflicts = (store.conflicts || []).filter((c) => active && c.asset_id === active.asset_id);
-  const variantList = active?.variants?.length ? active.variants : [{ variant_id: 'master', name: 'Master', is_master: true }];
-  const variantSel = (variantList.length > 1 || activeConflicts.length > 0)
-    ? el(
-        'select',
-        {
-          class: 'loupe-variant-select',
-          style: { maxWidth: '170px', marginLeft: '6px' },
-          'aria-label': 'Edit variant',
-          'data-testid': 'edit-variant-select',
-          onChange: (/** @type {Event} */ e) => {
-            store.editVariant = /** @type {HTMLSelectElement} */ (e.target).value || 'master';
-            probedAssetId = null;
-            activePreviewUrl = null;
-            rerender();
-          },
-        },
-        ...variantList.map((/** @type {any} */ v) => {
-          const baseLbl = v.name || v.variant_id;
-          const lbl = v.variant_id === 'master' && activeConflicts.length > 0
-            ? `${baseLbl} · ${plural(activeConflicts.length, 'alternate')}`
-            : baseLbl;
-          return el('option', { value: v.variant_id, selected: (store.editVariant || 'master') === v.variant_id }, lbl);
-        })
-      )
-    : null;
 
   // Panel 5: History, Variant Conflicts & Batch Undo
   const batches = store.editBatches || [];
@@ -794,7 +769,7 @@ export function renderEditView(ctx) {
         showClipping: store.editOverlays.clipping,
         showCrop: store.editOverlays.crop,
         cropAspect: selectedAspect,
-        showFaces: store.editOverlays.faces,
+        showFaces: store.editOverlays.faces || addFaceMode,
         addFaceMode,
         speedHudText,
         faceRegions,
@@ -1050,6 +1025,7 @@ export function renderEditView(ctx) {
                 'data-testid': t.testId,
                 onClick: () => {
                   mobileEditTab = t.id;
+                  if (t.id === 'faces') store.editOverlays.faces = true;
                   closeModal();
                   rerender();
                 },
@@ -1283,6 +1259,7 @@ export function renderEditView(ctx) {
       ariaLabel: 'Edit inspector tools',
       onSelect: (id) => {
         desktopEditTool = id;
+        if (id === 'faces') store.editOverlays.faces = true;
         rerender();
       },
     }),

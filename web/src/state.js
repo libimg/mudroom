@@ -36,8 +36,6 @@ export class AppStore {
     this.view = 'catalog';
     /** @type {boolean} */
     this.backOfficeOpen = false;
-    /** @type {BackOfficeTab} */
-    this.backOfficeTab = 'settings';
     /** @type {IoSubtab} */
     this.ioSubtab = 'locations';
     /** @type {'dark' | 'light'} */
@@ -330,4 +328,16 @@ export class AppStore {
     }
     this.notify('selection');
   }
+}
+
+/** @param {AppStore} store */
+export function buildCatalogQuery(store) {
+  const parts = [];
+  if (store.searchQuery && store.searchQuery.trim()) parts.push(store.searchQuery.trim());
+  if (store.selectedPersonId) {
+    const pHit = (store.peopleOverview?.people || []).find((p) => p.person?.id === store.selectedPersonId);
+    const term = String(pHit?.person?.display_name || store.selectedPersonId).replace(/"/g, '');
+    parts.push(`person:"${term}"`);
+  }
+  return parts.join(' ');
 }

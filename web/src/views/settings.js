@@ -253,32 +253,3 @@ export function renderAdvancedSection(ctx) {
     )
   );
 }
-
-/**
- * Render the standalone Settings View (used if rendered directly).
- * @param {{
- *   store: import('../state.js').AppStore,
- *   bridge: import('../bridge.js').TransportBridge,
- *   refreshAll: () => Promise<void>,
- *   rerender: () => void,
- * }} ctx
- * @returns {HTMLElement}
- */
-export function renderSettingsView(ctx) {
-  return el(
-    'div',
-    { class: 'editorial-scroll', 'data-testid': 'view-settings' },
-    el(
-      'div',
-      { class: 'editorial-col' },
-      el('section', { class: 'col', style: { paddingBottom: '16px' } }, renderAppearanceSection(ctx)),
-      el('section', { class: 'ed-section' }, renderKeyboardSection()),
-      el(
-        'details',
-        { class: 'ed-details', 'data-testid': 'settings-advanced-details' },
-        el('summary', null, 'Advanced \u00b7 Configuration & Library Tools'),
-        renderAdvancedSection(ctx)
-      )
-    )
-  );
-}

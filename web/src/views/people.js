@@ -7,6 +7,8 @@ import { renderLoupeDetailView } from '../loupe.js';
 let addFaceMode = false;
 /** @type {string | null} */
 let selectedPersonId = null;
+/** @type {string} */
+let lastSyncedFilterPersonId = '';
 /** @type {string | null} */
 let selectedRegionId = null;
 let assignPersonIdDraft = '';
@@ -25,12 +27,17 @@ export function getPeopleLoupeState(store, active) {
   const overview = store.peopleOverview || { people: [], clusters: [] };
   const people = overview.people || [];
   const clusters = (overview.clusters || []).filter((/** @type {any} */ c) => !c.hidden);
+  const filterPid = store.selectedPersonId || '';
+  if (filterPid !== lastSyncedFilterPersonId) {
+    lastSyncedFilterPersonId = filterPid;
+    if (filterPid && people.some((/** @type {any} */ p) => p.person.id === filterPid)) {
+      selectedPersonId = filterPid;
+    }
+  }
   if (!people.length) {
     selectedPersonId = null;
-  } else if (store.selectedPersonId && people.some((/** @type {any} */ p) => p.person.id === store.selectedPersonId)) {
-    selectedPersonId = store.selectedPersonId;
   } else if (!selectedPersonId || !people.some((/** @type {any} */ p) => p.person.id === selectedPersonId)) {
-    selectedPersonId = people[0].person.id;
+    selectedPersonId = (filterPid && people.some((/** @type {any} */ p) => p.person.id === filterPid)) ? filterPid : people[0].person.id;
   }
   const selectedPerson = people.find((/** @type {any} */ p) => p.person.id === selectedPersonId) || null;
   const activeDetail = active ? store.assetDetails[active.asset_id] : null;
@@ -421,6 +428,7 @@ export function buildPeopleSections(ctx) {
     addFaceLabelSpan
   );
 
+  const directorySections = buildDirectorySections();
   return {
     people,
     clusters,
@@ -439,9 +447,10 @@ export function buildPeopleSections(ctx) {
             el('span', { class: 'rail-title' }, `Face Regions (${faceRegions.length})`),
             el('div', { class: 'inline-action-row' }, assignPersonIn, addFaceBtn)
           ),
-          ...buildDirectorySections(),
+          ...directorySections,
         ]
-      : buildDirectorySections(),
+      : directorySections,
+    directorySections,
     buildDirectorySections,
   };
 }
@@ -479,12 +488,12 @@ export function renderFacesInspector(ctx) {
  */
 export function renderPeopleView(ctx) {
   const { store, bridge, refreshPeople, rerender, onClose } = ctx;
-  const { people, clusters, faceRegions, activeRegionId, active, assignPersonIn, addFaceBtn, buildDirectorySections } = buildPeopleSections(ctx);
+  const { people, clusters, faceRegions, activeRegionId, active, assignPersonIn, addFaceBtn, directorySections, buildDirectorySections } = buildPeopleSections(ctx);
   const isMobile = store.breakpoint === 'mobile';
 
   const livePeopleSheet = isMobile ? document.querySelector('[data-testid="people-sheet-body"]') : null;
   if (livePeopleSheet) {
-    livePeopleSheet.replaceChildren(.../** @type {Node[]} */ (buildDirectorySections()));
+    livePeopleSheet.replaceChildren(.../** @type {Node[]} */ (directorySections));
   }
 
   const openPeopleSheet = () => {
@@ -540,13 +549,24 @@ export function renderPeopleView(ctx) {
           onClose,
         })
       )
-    : el('section', { class: 'people-stage studio-stage' }, el('div', { class: 'empty-state muted' }, 'Open or import photos to label faces.'));
+    : el(
+        'section',
+        { class: 'people-stage studio-stage' },
+        el(
+          'div',
+          { class: 'empty-state col', style: { alignItems: 'center', gap: '10px' } },
+          el('div', { class: 'muted' }, 'Open or import photos to label faces.'),
+          onClose
+            ? el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'people-back-library-btn', onClick: onClose }, '\u2190 Library')
+            : null
+        )
+      );
 
   const directoryRail = !isMobile
     ? el(
         'aside',
         { class: 'people-rail studio-rail studio-rail-start' },
-        .../** @type {Node[]} */ (buildDirectorySections())
+        .../** @type {Node[]} */ (directorySections)
       )
     : null;
 

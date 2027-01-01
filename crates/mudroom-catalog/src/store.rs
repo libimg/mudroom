@@ -1585,6 +1585,57 @@ fn upsert_workspace_doc_tx(
     Ok(())
 }
 
+fn collect_person_dirty_assets_tx(
+    conn: &Connection,
+    state: &CatalogState,
+    dirty_person_ids: &BTreeSet<PersonId>,
+    dirty_cluster_ids: &BTreeSet<ClusterId>,
+    out_assets: &mut BTreeSet<AssetKey>,
+) -> Result<()> {
+    if dirty_person_ids.is_empty() && dirty_cluster_ids.is_empty() {
+        return Ok(());
+    }
+    let dirty_canon: BTreeSet<PersonId> = dirty_person_ids
+        .iter()
+        .map(|pid| state.resolve_person_id(pid))
+        .collect();
+    let mut search_terms: BTreeSet<String> = dirty_person_ids
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    for pid in &dirty_canon {
+        search_terms.insert(pid.as_str().to_owned());
+    }
+    for pid in state.people.keys() {
+        if dirty_canon.contains(&state.resolve_person_id(pid)) {
+            search_terms.insert(pid.as_str().to_owned());
+        }
+    }
+    for (cid, binding) in &state.cluster_bindings {
+        if dirty_cluster_ids.contains(cid)
+            || binding
+                .value
+                .as_ref()
+                .is_some_and(|pid| dirty_canon.contains(&state.resolve_person_id(pid)))
+        {
+            search_terms.insert(cid.as_str().to_owned());
+        }
+    }
+    let mut p_asset_stmt = conn
+        .prepare_cached("SELECT asset_id FROM assets WHERE asset_crdt_json LIKE ?1 ESCAPE '\\'")?;
+    for term in &search_terms {
+        let escaped = term
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pat = format!("%\"{escaped}\"%");
+        for r in p_asset_stmt.query_map([pat.as_str()], |r| r.get::<_, String>(0))? {
+            out_assets.insert(AssetKey::from_hex(&r?)?);
+        }
+    }
+    Ok(())
+}
+
 fn upsert_single_asset_tx(
     conn: &Connection,
     state: &CatalogState,
@@ -2224,6 +2275,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
         }
     }
 
+    let mut ext_loaded = false;
     if (needs_ext || has_upsert_variant)
         && let Some(raw) = conn
             .query_row(
@@ -2235,6 +2287,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     {
         let ext: CatalogStateExt = serde_json::from_str(&raw)?;
         ext.apply_to(&mut sparse);
+        ext_loaded = true;
     }
 
     // Apply all events using the canonical CRDT engine.
@@ -2282,22 +2335,13 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
             }
         }
     }
-    if !dirty_person_ids.is_empty() {
-        let mut p_asset_stmt = conn.prepare_cached(
-            "SELECT asset_id FROM assets WHERE asset_crdt_json LIKE ?1 ESCAPE '\\'",
-        )?;
-        for pid in &dirty_person_ids {
-            let escaped = pid
-                .as_str()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let pat = format!("%\"{escaped}\"%");
-            for r in p_asset_stmt.query_map([pat.as_str()], |r| r.get::<_, String>(0))? {
-                dirty_member_assets.insert(AssetKey::from_hex(&r?)?);
-            }
-        }
-    }
+    collect_person_dirty_assets_tx(
+        conn,
+        &sparse,
+        &dirty_person_ids,
+        &BTreeSet::new(),
+        &mut dirty_member_assets,
+    )?;
 
     for (cid, cc) in &sparse.collections {
         upsert_single_collection_tx(conn, cid, cc)?;
@@ -2370,6 +2414,20 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
         }
     }
 
+    if !ext_loaded
+        && sparse.assets.values().any(|ac| !ac.face_regions.is_empty())
+        && let Some(raw) = conn
+            .query_row(
+                "SELECT value FROM catalog_meta WHERE key = 'state_ext_v1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        let ext: CatalogStateExt = serde_json::from_str(&raw)?;
+        ext.apply_to(&mut sparse);
+    }
+
     let loc_defs = load_location_defs_tx(conn)?;
     for (key, ac) in &sparse.assets {
         let aid_hex = key.as_asset_id().to_hex();
@@ -2411,19 +2469,35 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
         let ext: CatalogStateExt = serde_json::from_str(&raw)?;
         ext.apply_to(&mut ext_state);
     }
+    let mut merge_dirty_person_ids: BTreeSet<PersonId> = BTreeSet::new();
+    let mut merge_dirty_cluster_ids: BTreeSet<ClusterId> = BTreeSet::new();
     for (pid, op) in &incoming.people {
         match ext_state.people.get_mut(pid) {
-            Some(cur) => cur.merge(op),
+            Some(cur) => {
+                let prev = cur.clone();
+                cur.merge(op);
+                if *cur != prev {
+                    merge_dirty_person_ids.insert(pid.clone());
+                }
+            }
             None => {
                 ext_state.people.insert(pid.clone(), op.clone());
+                merge_dirty_person_ids.insert(pid.clone());
             }
         }
     }
     for (cid, reg) in &incoming.cluster_bindings {
         match ext_state.cluster_bindings.get_mut(cid) {
-            Some(cur) => cur.merge(reg.clone()),
+            Some(cur) => {
+                let prev = cur.clone();
+                cur.merge(reg.clone());
+                if *cur != prev {
+                    merge_dirty_cluster_ids.insert(cid.clone());
+                }
+            }
             None => {
                 ext_state.cluster_bindings.insert(cid.clone(), reg.clone());
+                merge_dirty_cluster_ids.insert(cid.clone());
             }
         }
     }
@@ -2524,6 +2598,13 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
     }
 
     let mut dirty_assets: BTreeSet<AssetKey> = incoming.assets.keys().copied().collect();
+    collect_person_dirty_assets_tx(
+        conn,
+        &ext_state,
+        &merge_dirty_person_ids,
+        &merge_dirty_cluster_ids,
+        &mut dirty_assets,
+    )?;
     if !incoming.locations.is_empty() {
         let mut loc_stmt = conn.prepare_cached(
             "SELECT location_crdt_json FROM location_defs WHERE location_id = ?1",
