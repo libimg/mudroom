@@ -304,7 +304,7 @@ export function renderProposalBanner(ctx) {
             'data-testid': 'proposal-review-diff-btn',
             onClick: () => openProposalDiffModal(ctx, top),
           }, 'Review Diff'),
-          top.source
+          top.source?.workflow_id
             ? el('button', {
                 type: 'button',
                 class: 'btn btn-xs btn-ghost',

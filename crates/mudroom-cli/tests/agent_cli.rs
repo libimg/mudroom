@@ -338,4 +338,61 @@ fn cli_agent_burst_cull_proposal_accept_undo_and_workflow_trust() {
     let test_json: Value = serde_json::from_slice(&test_out.stdout).unwrap();
     assert_eq!(test_json["result"]["count"], 2);
     assert_eq!(test_json["result"]["ans"]["value"]["ok"], true);
+
+    // P2-4: `workflow test` without --replay or embedded fixture uses empty replay (never live VLM)
+    let no_replay_test = Command::new(bin())
+        .env("MUDROOM_VLM_ENDPOINT", "http://127.0.0.1:1/unreachable")
+        .args([
+            "agent",
+            "workflow",
+            "test",
+            "custom-check",
+            "--lib",
+            lib_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        no_replay_test.status.success(),
+        "{}",
+        String::from_utf8_lossy(&no_replay_test.stderr)
+    );
+    let no_replay_json: Value = serde_json::from_slice(&no_replay_test.stdout).unwrap();
+    assert_eq!(no_replay_json["result"]["ans"]["abstained"], true);
+
+    let strict_no_replay = Command::new(bin())
+        .args([
+            "agent",
+            "workflow",
+            "test",
+            "custom-check",
+            "--strict-oracle",
+            "--lib",
+            lib_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!strict_no_replay.status.success());
+
+    // P1-1: corrupt workflow_trust.json must fail loudly and NOT be silently overwritten
+    let trust_path = tmp.path().join("workflow_trust.json");
+    assert!(trust_path.is_file());
+    std::fs::write(&trust_path, "{corrupt json").unwrap();
+    let corrupt_trust = Command::new(bin())
+        .args([
+            "agent",
+            "workflow",
+            "trust",
+            "custom-check",
+            "--lib",
+            lib_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!corrupt_trust.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&trust_path).unwrap(),
+        "{corrupt json"
+    );
 }

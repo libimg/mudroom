@@ -2589,8 +2589,8 @@ def main():
             return r.json();
         })()""")
         post_cull_flags = {a["id"]: a.get("flag") for a in (post_cull_assets.get("result") or [])}
-        if not any(post_cull_flags.get(aid) in ("pick", "reject") for aid in post_cull_flags):
-            raise RuntimeError(f"Burst Cull Accept did not update asset flags: {post_cull_flags}")
+        if post_cull_flags == pre_cull_flags or not any(post_cull_flags.get(aid) in ("pick", "reject") for aid in post_cull_flags):
+            raise RuntimeError(f"Burst Cull Accept did not update asset flags: pre={pre_cull_flags}, post={post_cull_flags}")
 
         cdp.click('[data-testid="proposal-undo-btn"]')
         deadline = time.time() + 8.0

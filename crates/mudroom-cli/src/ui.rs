@@ -857,13 +857,33 @@ pub(crate) fn broadcast_sse_event(state: &ServerState, mut ev: BackendEvent, red
     }
 }
 
+pub(crate) fn scrub_json_value(redactor: &Redactor, value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = scrub_catalog_str(redactor, s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_json_value(redactor, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                scrub_json_value(redactor, v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 pub(crate) fn broadcast_raw_sse_json(
     state: &ServerState,
     payload: &serde_json::Value,
     redactor: &Redactor,
 ) {
-    if let Ok(raw) = serde_json::to_string(payload) {
-        let clean = scrub_catalog_str(redactor, &raw);
+    let mut scrubbed = payload.clone();
+    scrub_json_value(redactor, &mut scrubbed);
+    if let Ok(clean) = serde_json::to_string(&scrubbed) {
         let mut sse = state.sse.lock().unwrap_or_else(|p| p.into_inner());
         sse.broadcast(&clean, true);
     }

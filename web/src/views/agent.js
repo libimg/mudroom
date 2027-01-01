@@ -86,6 +86,7 @@ export async function openAgentSheet(ctx, opts = {}) {
   let selectedId = workflows.some((w) => w.id === initialWfId) ? initialWfId : (workflows[0]?.id || '');
   let codeOpen = Boolean(opts.viewCode || opts.proposal);
   let editingCode = false;
+  let modalClosed = false;
   let editedSource = propWorkflowMeta?.source || '';
   /** @type {Record<string, any>} */
   const paramValues = {};
@@ -202,8 +203,14 @@ export async function openAgentSheet(ctx, opts = {}) {
           capability: 'stage_only',
         });
         runState.runId = res.run_id;
-        runState.status = 'running';
         runState.maxCalls = res.max_oracle_calls || 16;
+        if (modalClosed && res.run_id) {
+          ctx.bridge.request('POST', `/api/runs/${encodeURIComponent(res.run_id)}/cancel`, {}).catch(() => {});
+          return;
+        }
+        if (runState.status === 'starting') {
+          runState.status = 'running';
+        }
         renderBody();
         work.done('Run started', 'ok');
       } catch (err) {
@@ -274,7 +281,6 @@ export async function openAgentSheet(ctx, opts = {}) {
           'data-testid': 'agent-code-editor',
           onInput: (/** @type {Event} */ e) => {
             editedSource = /** @type {HTMLTextAreaElement} */ (e.target).value;
-            highlightCode(editedSource, preEl);
           },
         })
       );
@@ -286,7 +292,7 @@ export async function openAgentSheet(ctx, opts = {}) {
         el(
           'div',
           { class: 'row-between', style: { gap: '8px', flexWrap: 'wrap' } },
-          el('span', { class: 'muted', style: { fontSize: '11px' } }, 'Text-safe DOM highlight · edits save to workflow.saved'),
+          el('span', { class: 'muted', style: { fontSize: '11px' } }, 'Syntax-highlighted · edits save to this workspace'),
           el(
             'div',
             { class: 'row', style: { gap: '6px' } },
@@ -333,7 +339,7 @@ export async function openAgentSheet(ctx, opts = {}) {
             if (runState) {
               runState.escalation = null;
               runState.callsUsed += 1;
-              runState.status = 'running';
+              if (runState.status === 'escalated') runState.status = 'running';
             }
             renderBody();
           } catch (err) {
@@ -403,7 +409,11 @@ export async function openAgentSheet(ctx, opts = {}) {
                   class: 'btn btn-xs btn-danger',
                   'data-testid': 'agent-cancel-btn',
                   onClick: async () => {
-                    await ctx.bridge.request('POST', `/api/runs/${encodeURIComponent(runState.runId)}/cancel`, {});
+                    try {
+                      await ctx.bridge.request('POST', `/api/runs/${encodeURIComponent(runState.runId)}/cancel`, {});
+                    } catch (err) {
+                      toast(/** @type {Error} */ (err).message || 'Cancel failed', 'err');
+                    }
                   },
                 }, 'Cancel')
               : null
@@ -462,9 +472,16 @@ export async function openAgentSheet(ctx, opts = {}) {
     testId: 'agent-command-sheet',
     body: bodyEl,
     onClose: () => {
+      modalClosed = true;
       if (activeUnsub) {
         activeUnsub();
         activeUnsub = null;
+      }
+      if (
+        runState?.runId &&
+        (runState.status === 'starting' || runState.status === 'running' || runState.status === 'escalated')
+      ) {
+        ctx.bridge.request('POST', `/api/runs/${encodeURIComponent(runState.runId)}/cancel`, {}).catch(() => {});
       }
     },
   });

@@ -299,12 +299,14 @@ pub(crate) fn workflow_trust_path(lib_path: Option<&Path>) -> PathBuf {
     PathBuf::from("workflow_trust.json")
 }
 
-pub(crate) fn load_trust_store(lib_path: Option<&Path>) -> TofuTrustStore {
+pub(crate) fn load_trust_store(lib_path: Option<&Path>) -> Result<TofuTrustStore> {
     let path = workflow_trust_path(lib_path);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return TofuTrustStore::new();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse TOFU trust store {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TofuTrustStore::new()),
+        Err(err) => Err(err).with_context(|| format!("read TOFU trust store {}", path.display())),
+    }
 }
 
 pub(crate) fn save_trust_store(lib_path: Option<&Path>, trust: &TofuTrustStore) -> Result<()> {
@@ -384,21 +386,26 @@ pub(crate) fn list_workflows_with_library(
     Ok(out)
 }
 
-pub(crate) fn resolve_workflow_bundle(
-    id_or_path: &str,
+/// Resolves a workflow strictly by registered ID (`workflow.saved` WorkspaceDoc or built-in).
+/// Never accesses the local filesystem so HTTP callers cannot read or execute arbitrary paths.
+pub(crate) fn resolve_workflow_by_id(
+    id: &str,
     lib_opt: Option<&LibraryStore>,
 ) -> Result<(WorkflowBundle, bool, bool)> {
-    let trimmed = id_or_path.trim();
+    let trimmed = id.trim();
     if trimmed.is_empty() {
-        bail!("workflow ID or script path must not be empty");
+        bail!("workflow ID must not be empty");
     }
 
     let is_builtin = builtin_workflows().iter().any(|b| b.id == trimmed);
 
     if let Some(lib) = lib_opt
-        && let Ok(Some((doc, _))) = lib.get_workspace_doc(WORKFLOW_DOCS_NAMESPACE, trimmed)
-        && let Ok(bundle) = serde_json::from_str::<WorkflowBundle>(&doc.payload_json)
+        && let Some((doc, _)) = lib
+            .get_workspace_doc(WORKFLOW_DOCS_NAMESPACE, trimmed)
+            .with_context(|| format!("read saved workflow '{trimmed}'"))?
     {
+        let bundle: WorkflowBundle = serde_json::from_str(&doc.payload_json)
+            .with_context(|| format!("parse saved workflow '{trimmed}'"))?;
         bundle
             .verify_integrity()
             .map_err(|e| anyhow!("saved workflow '{trimmed}' failed integrity check: {e}"))?;
@@ -415,29 +422,43 @@ pub(crate) fn resolve_workflow_bundle(
         return Ok((b, false, true));
     }
 
+    bail!("workflow '{trimmed}' not found")
+}
+
+/// Resolves a workflow by ID (`workflow.saved` / built-in) or local `.js`/`.toml` file (CLI only).
+pub(crate) fn resolve_workflow_bundle_or_path(
+    id_or_path: &str,
+    lib_opt: Option<&LibraryStore>,
+) -> Result<(WorkflowBundle, bool, bool)> {
+    let trimmed = id_or_path.trim();
+    if trimmed.is_empty() {
+        bail!("workflow ID or script path must not be empty");
+    }
     let path = Path::new(trimmed);
-    if path.is_file() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read workflow file {}", path.display()))?;
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-        {
-            let bundle = WorkflowBundle::from_toml(&raw)
-                .map_err(|e| anyhow!("parse workflow TOML {}: {e}", path.display()))?;
-            return Ok((bundle, false, false));
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("local-script");
-        let bundle =
-            WorkflowBundle::new(stem, stem, format!("Local script {}", path.display()), raw);
-        return Ok((bundle, false, false));
+    if !path.is_file() {
+        return resolve_workflow_by_id(trimmed, lib_opt);
+    }
+    if let Ok(found) = resolve_workflow_by_id(trimmed, lib_opt) {
+        return Ok(found);
     }
 
-    bail!("workflow or script '{trimmed}' not found")
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read workflow file {}", path.display()))?;
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    {
+        let bundle = WorkflowBundle::from_toml(&raw)
+            .map_err(|e| anyhow!("parse workflow TOML {}: {e}", path.display()))?;
+        return Ok((bundle, false, false));
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("local-script");
+    let bundle = WorkflowBundle::new(stem, stem, format!("Local script {}", path.display()), raw);
+    Ok((bundle, false, false))
 }
 
 pub(crate) fn save_workflow_doc_and_trust(
@@ -446,9 +467,9 @@ pub(crate) fn save_workflow_doc_and_trust(
     bundle: WorkflowBundle,
     pin_trust: bool,
 ) -> Result<(WorkflowBundle, TofuTrustStore)> {
+    let mut trust = load_trust_store(lib_path)?;
     save_workflow(host, &bundle).map_err(|e| anyhow!("save workflow '{}': {e}", bundle.id))?;
 
-    let mut trust = load_trust_store(lib_path);
     if pin_trust {
         trust.trust_hash_with_capability(&bundle.id, &bundle.source_blake3, bundle.capability);
         save_trust_store(lib_path, &trust)?;
@@ -513,22 +534,21 @@ impl HumanPromptHandler for CliInteractivePrompt {
     }
 }
 
-pub(crate) fn vlm_backend_from_env() -> Arc<dyn AskBackend> {
+pub(crate) fn vlm_backend_from_env() -> Result<Arc<dyn AskBackend>> {
     let endpoint = std::env::var("MUDROOM_VLM_ENDPOINT")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let Some(ep) = endpoint else {
-        return Arc::new(VlmBackend::unconfigured());
+        return Ok(Arc::new(VlmBackend::unconfigured()));
     };
-    let dialect = match std::env::var("MUDROOM_VLM_DIALECT")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let raw_dialect = std::env::var("MUDROOM_VLM_DIALECT").unwrap_or_default();
+    let dialect = match raw_dialect.trim().to_ascii_lowercase().as_str() {
+        "" | "openai" | "openai_compatible" => VlmDialect::OpenAiCompatible,
         "gemini" | "gemini_compatible" => VlmDialect::GeminiCompatible,
-        _ => VlmDialect::OpenAiCompatible,
+        other => bail!(
+            "unsupported MUDROOM_VLM_DIALECT '{other}' (expected openai_compatible or gemini_compatible)"
+        ),
     };
     let model = std::env::var("MUDROOM_VLM_MODEL")
         .ok()
@@ -537,16 +557,15 @@ pub(crate) fn vlm_backend_from_env() -> Arc<dyn AskBackend> {
         .unwrap_or_else(|| "gpt-4o-mini".to_string());
     let api_key = std::env::var("MUDROOM_VLM_API_KEY")
         .ok()
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    Arc::new(VlmBackend::new(VlmConfig {
+    Ok(Arc::new(VlmBackend::new(VlmConfig {
         dialect,
         endpoint_url: Some(ep),
         api_key,
         model,
         ..VlmConfig::default()
-    }))
+    })))
 }
 
 fn resolve_cli_lib_path(explicit: Option<&PathBuf>) -> Result<PathBuf> {
@@ -601,6 +620,7 @@ fn build_cli_ask_runtime(
     embedded_fixture: Option<&Value>,
     interactive: bool,
     strict_oracle: bool,
+    replay_only: bool,
     max_oracle_calls: usize,
 ) -> Result<Arc<AskRuntime>> {
     let mut backend: Arc<dyn AskBackend> = if let Some(rp) = replay_path {
@@ -619,8 +639,10 @@ fn build_cli_ask_runtime(
         )
     } else if interactive {
         Arc::new(HumanUiBackend::new(Arc::new(CliInteractivePrompt)))
+    } else if replay_only {
+        Arc::new(ReplayMockBackend::new())
     } else {
-        vlm_backend_from_env()
+        vlm_backend_from_env()?
     };
 
     if strict_oracle {
@@ -651,10 +673,10 @@ pub(crate) fn cmd_agent(args: AgentArgs, json: bool) -> Result<()> {
             let cfg = load_cfg(&crate::config::ConfigArgs::default())?.config;
             let (lib_path, lib_opt) = try_open_cli_lib(args.library.as_ref())?;
             let (bundle, saved, is_builtin) =
-                resolve_workflow_bundle(&workflow_or_script, lib_opt.as_ref())?;
+                resolve_workflow_bundle_or_path(&workflow_or_script, lib_opt.as_ref())?;
             let requested_cap: CapabilityLevel = cap.into();
-            let trust = load_trust_store(Some(&lib_path));
-            let is_local_file = !saved && !is_builtin && Path::new(&workflow_or_script).is_file();
+            let trust = load_trust_store(Some(&lib_path))?;
+            let is_local_file = !saved && !is_builtin;
 
             let dispatcher = Arc::new(MudHostDispatcher::new(
                 Some(lib_path.clone()),
@@ -668,6 +690,7 @@ pub(crate) fn cmd_agent(args: AgentArgs, json: bool) -> Result<()> {
                 None,
                 interactive,
                 strict_oracle,
+                false,
                 max_oracle_calls,
             )?;
 
@@ -745,7 +768,7 @@ fn cmd_workflow(lib_arg: Option<&PathBuf>, cmd: WorkflowSubcmd, json: bool) -> R
     match cmd {
         WorkflowSubcmd::List => {
             let (lib_path, lib_opt) = try_open_cli_lib(lib_arg)?;
-            let trust = load_trust_store(Some(&lib_path));
+            let trust = load_trust_store(Some(&lib_path))?;
             let items = list_workflows_with_library(lib_opt.as_ref(), &trust)?;
             emit(json, &serde_json::json!({ "workflows": items }), || {
                 for w in &items {
@@ -764,8 +787,8 @@ fn cmd_workflow(lib_arg: Option<&PathBuf>, cmd: WorkflowSubcmd, json: bool) -> R
         }
         WorkflowSubcmd::Inspect { id } => {
             let (lib_path, lib_opt) = try_open_cli_lib(lib_arg)?;
-            let trust = load_trust_store(Some(&lib_path));
-            let (bundle, saved, is_builtin) = resolve_workflow_bundle(&id, lib_opt.as_ref())?;
+            let trust = load_trust_store(Some(&lib_path))?;
+            let (bundle, saved, is_builtin) = resolve_workflow_by_id(&id, lib_opt.as_ref())?;
             let info = bundle_to_info(&bundle, &trust, saved, is_builtin);
             emit(json, &info, || {
                 println!(
@@ -838,8 +861,8 @@ fn cmd_workflow(lib_arg: Option<&PathBuf>, cmd: WorkflowSubcmd, json: bool) -> R
         }
         WorkflowSubcmd::Trust { id, cap, revoke } => {
             let (lib_path, lib_opt) = try_open_cli_lib(lib_arg)?;
-            let mut trust = load_trust_store(Some(&lib_path));
-            let (bundle, saved, is_builtin) = resolve_workflow_bundle(&id, lib_opt.as_ref())?;
+            let mut trust = load_trust_store(Some(&lib_path))?;
+            let (bundle, saved, is_builtin) = resolve_workflow_by_id(&id, lib_opt.as_ref())?;
             if revoke {
                 trust.revoke(&bundle.id);
             } else {
@@ -864,8 +887,8 @@ fn cmd_workflow(lib_arg: Option<&PathBuf>, cmd: WorkflowSubcmd, json: bool) -> R
         } => {
             let cfg = load_cfg(&crate::config::ConfigArgs::default())?.config;
             let (lib_path, lib_opt) = try_open_cli_lib(lib_arg)?;
-            let (bundle, _, _) = resolve_workflow_bundle(&id, lib_opt.as_ref())?;
-            let trust = load_trust_store(Some(&lib_path));
+            let (bundle, _, _) = resolve_workflow_bundle_or_path(&id, lib_opt.as_ref())?;
+            let trust = load_trust_store(Some(&lib_path))?;
             let dispatcher = Arc::new(MudHostDispatcher::new(
                 Some(lib_path),
                 cfg,
@@ -880,6 +903,7 @@ fn cmd_workflow(lib_arg: Option<&PathBuf>, cmd: WorkflowSubcmd, json: bool) -> R
                 bundle.replay_fixture.as_ref(),
                 false,
                 strict_oracle,
+                true,
                 32,
             )?;
             let res = run_workflow(
