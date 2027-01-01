@@ -394,6 +394,7 @@ pub(crate) struct ServerState {
     pub(crate) auth_token_env: Option<String>,
     pub(crate) job_redactors: Mutex<HashMap<u64, Redactor>>,
     pub(crate) sse: Mutex<SseHub>,
+    pub(crate) rpc_dispatcher: Arc<crate::host_rpc::MudHostDispatcher>,
     pub(crate) shutdown: Arc<AtomicBool>,
 }
 
@@ -423,25 +424,60 @@ impl WebUiServer {
                     && p.extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
             });
-        let state = Arc::new(ServerState {
-            bound_addr: addr,
-            allow_remote: cfg.allow_remote || !addr.ip().is_loopback(),
-            pwa_root,
-            backend: Mutex::new(backend),
-            mudroom_config: Mutex::new(cfg.mudroom_config),
-            config_path: Mutex::new(cfg.config_path),
-            config_source: Mutex::new(cfg.config_source),
-            default_route: Mutex::new(cfg.default_route),
-            default_catalog: cfg.default_catalog,
-            active_catalog_ctx: Mutex::new(None),
-            active_library_path: Mutex::new(initial_lib_path),
-            catalog_write_lock: Mutex::new(()),
-            cull_sessions: Mutex::new(HashMap::new()),
-            auth_token: cfg.auth_token,
-            auth_token_env: cfg.auth_token_env,
-            job_redactors: Mutex::new(HashMap::new()),
-            sse: Mutex::new(SseHub::new()),
-            shutdown: Arc::clone(&shutdown),
+        let rpc_cfg = cfg.mudroom_config.clone();
+        let rpc_lib_init = initial_lib_path.clone();
+        let state = Arc::new_cyclic(|weak_state: &std::sync::Weak<ServerState>| {
+            let weak_for_rpc = weak_state.clone();
+            let dispatcher = Arc::new(
+                crate::host_rpc::MudHostDispatcher::new(
+                    rpc_lib_init,
+                    rpc_cfg,
+                    mudroom_api::generated::CapabilityLevel::StageOnly,
+                )
+                .with_event_callback(Arc::new(move |kind, payload| {
+                    if let Some(st) = weak_for_rpc.upgrade() {
+                        if kind == "ProposalApplied" || kind == "CatalogMutated" {
+                            let lib_path_opt = st
+                                .active_library_path
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            if let Some(lp) = lib_path_opt
+                                && let Ok(lib) = mudroom_catalog::LibraryStore::open_existing(&lp)
+                            {
+                                let handle = {
+                                    let b = st.backend.lock().unwrap_or_else(|p| p.into_inner());
+                                    b.catalog_handle()
+                                };
+                                let _ = handle.refresh_from_library(&lp, &lib);
+                            }
+                        }
+                        let redactor = build_catalog_redactor(&st, None, None);
+                        broadcast_raw_sse_json(&st, &payload, &redactor);
+                    }
+                })),
+            );
+            ServerState {
+                bound_addr: addr,
+                allow_remote: cfg.allow_remote || !addr.ip().is_loopback(),
+                pwa_root,
+                backend: Mutex::new(backend),
+                mudroom_config: Mutex::new(cfg.mudroom_config),
+                config_path: Mutex::new(cfg.config_path),
+                config_source: Mutex::new(cfg.config_source),
+                default_route: Mutex::new(cfg.default_route),
+                default_catalog: cfg.default_catalog,
+                active_catalog_ctx: Mutex::new(None),
+                active_library_path: Mutex::new(initial_lib_path),
+                catalog_write_lock: Mutex::new(()),
+                cull_sessions: Mutex::new(HashMap::new()),
+                auth_token: cfg.auth_token,
+                auth_token_env: cfg.auth_token_env,
+                job_redactors: Mutex::new(HashMap::new()),
+                sse: Mutex::new(SseHub::new()),
+                rpc_dispatcher: dispatcher,
+                shutdown: Arc::clone(&shutdown),
+            }
         });
         if let Some(default_cat) = default_catalog_for_ctx.as_deref() {
             record_active_catalog_ctx(&state, default_cat);
@@ -533,6 +569,18 @@ pub(crate) fn record_active_catalog_ctx(state: &ServerState, catalog_path: &str)
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     *guard = Some(clean_path.to_owned());
+    let pb = PathBuf::from(clean_path);
+    if pb.is_file()
+        && pb
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
+    {
+        *state
+            .active_library_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(pb.clone());
+        state.rpc_dispatcher.set_default_library_path(Some(pb));
+    }
 }
 
 pub(crate) fn validate_no_inline_uri_secrets(raw: &str) -> std::result::Result<(), String> {
@@ -804,6 +852,18 @@ pub(crate) fn broadcast_sse_event(state: &ServerState, mut ev: BackendEvent, red
     if let Ok(json) = serde_json::to_string(&ev) {
         let mut sse = state.sse.lock().unwrap_or_else(|p| p.into_inner());
         sse.broadcast(&json, true);
+    }
+}
+
+pub(crate) fn broadcast_raw_sse_json(
+    state: &ServerState,
+    payload: &serde_json::Value,
+    redactor: &Redactor,
+) {
+    if let Ok(raw) = serde_json::to_string(payload) {
+        let clean = scrub_catalog_str(redactor, &raw);
+        let mut sse = state.sse.lock().unwrap_or_else(|p| p.into_inner());
+        sse.broadcast(&clean, true);
     }
 }
 
@@ -3138,6 +3198,11 @@ mod tests {
             auth_token_env: None,
             job_redactors: Mutex::new(HashMap::new()),
             sse: Mutex::new(SseHub::new()),
+            rpc_dispatcher: Arc::new(crate::host_rpc::MudHostDispatcher::new(
+                None,
+                MudroomConfig::default(),
+                mudroom_api::generated::CapabilityLevel::StageOnly,
+            )),
             shutdown: Arc::new(AtomicBool::new(false)),
         };
 

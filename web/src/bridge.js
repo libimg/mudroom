@@ -61,11 +61,9 @@ export class TransportBridge {
       const msg =
         (isJson && payload && typeof payload.error === 'string' && payload.error) ||
         `HTTP ${resp.status}`;
-      const err = /** @type {Error & { status?: number, code?: string }} */ (new Error(msg));
+      const err = /** @type {Error & { status?: number, code?: string, payload?: any }} */ (new Error(msg));
       err.status = resp.status;
-      if (isJson && payload && typeof payload.code === 'string') {
-        err.code = payload.code;
-      }
+      if (isJson && payload) { err.payload = payload; if (typeof payload.code === 'string') err.code = payload.code; }
       throw err;
     }
     return payload;

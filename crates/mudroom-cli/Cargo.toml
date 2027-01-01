@@ -17,6 +17,8 @@ clap.workspace = true
 libimg-codec.workspace = true
 libimg-core.workspace = true
 libimg-ops.workspace = true
+libimg-raw.workspace = true
+mudroom-api = { path = "../mudroom-api", default-features = false }
 mudroom-catalog.workspace = true
 mudroom-core.workspace = true
 mudroom-io = { workspace = true, features = ["bench"] }

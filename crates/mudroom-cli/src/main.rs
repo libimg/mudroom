@@ -3,8 +3,10 @@
 mod config;
 mod doctor;
 mod edit;
+mod host_rpc;
 mod io;
 mod library;
+mod proposal;
 mod style;
 mod ui;
 mod ui_api;
@@ -68,6 +70,12 @@ enum Cmd {
     /// Non-destructive bulk image editing (apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage).
     #[command(display_order = 20)]
     Edit(Box<edit::EditArgs>),
+    /// Inspect, diff, accept, or discard locally staged proposals.
+    #[command(display_order = 25)]
+    Proposal(Box<proposal::ProposalArgs>),
+    /// Run the minimal Foundation Host JSON-RPC 2.0 server over stdio.
+    #[command(display_order = 26)]
+    Rpc(Box<host_rpc::RpcArgs>),
     /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
     #[command(display_order = 30)]
     Ui(ui::UiArgs),
@@ -378,6 +386,8 @@ fn main() -> ExitCode {
         Cmd::Io(a) => io::cmd_io(*a, json),
         Cmd::Lib(a) => library::cmd_library(*a, json),
         Cmd::Edit(a) => edit::cmd_edit(*a, json),
+        Cmd::Proposal(a) => proposal::cmd_proposal(*a, json),
+        Cmd::Rpc(a) => host_rpc::cmd_rpc(*a, json),
         Cmd::Ui(a) => ui::cmd_ui(a, json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, json),
         Cmd::Upgrade(a) => upgrade::cmd_upgrade(a, json),

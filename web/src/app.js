@@ -187,9 +187,7 @@ async function refreshCatalog() {
         })
         .catch(() => {});
     }
-  } catch {
-    // Ignore transient errors.
-  }
+  } catch {}
 }
 
 async function refreshPeople() {
@@ -215,17 +213,13 @@ async function refreshEdit() {
       const det = await bridge.assetDetail(targetId).catch(() => null);
       if (det) store.assetDetails[targetId] = det;
     }
-  } catch {
-    // Ignore.
-  }
+  } catch {}
 }
 
 async function refreshSettings() {
   try {
     store.settings = await bridge.settingsGet();
-  } catch {
-    // Ignore.
-  }
+  } catch {}
 }
 
 async function refreshAll() {
@@ -426,6 +420,9 @@ function bindGlobalEvents() {
       refreshIngestOpen();
     } else if (data.IoStateUpdated) {
       Promise.all([refreshIo(), refreshCatalog()]).then(() => renderApp());
+    } else if (Object.keys(data).some((k) => k.startsWith('Proposal'))) {
+      store._proposalsDirty = true;
+      refreshCatalog().then(() => renderApp());
     } else if (data.CatalogMutated || data.EditApplied || data.PeopleUpdated || data.LibraryUpdated) {
       const p = data.PeopleUpdated ? refreshPeople().then(() => refreshCatalog()) : refreshCatalog();
       p.then(() => renderApp());

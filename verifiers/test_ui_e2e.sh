@@ -714,8 +714,8 @@ def main():
         if init_kb > 90.0:
             raise RuntimeError(f"Initial app bundle payload {init_kb:.2f} KB exceeds 90.0 KB budget: {sw_and_perf.get('breakdown')}")
         boot_names = [b["name"] for b in sw_and_perf.get("breakdown", [])]
-        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n for n in boot_names):
-            raise RuntimeError(f"Lazy photo/edit assets leaked onto cold Setup boot: {boot_names}")
+        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n for n in boot_names):
+            raise RuntimeError(f"Lazy photo/edit/proposals assets leaked onto cold Setup boot: {boot_names}")
         print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.2f} KB (<= 90.0 KB)")
 
         # Verify cold narrow/mobile Setup boot does NOT prematurely load catalog.js / photo.css via updateBreakpoint()
@@ -2089,7 +2089,8 @@ def main():
                         const ibtn = sr?.querySelector('[data-testid="catalog-info-btn"]')?.getBoundingClientRect();
                         if (!inp || !fbtn || !ibtn || Math.abs(inp.top - fbtn.top) > 10 || Math.abs(inp.top - ibtn.top) > 10) return 'mobile catalog search + Browse/Info not on 1 row';
                         const firstTile = document.querySelector('[data-testid$="-contact-grid"] .tile')?.getBoundingClientRect();
-                        if (!firstTile || firstTile.top > 120) return `mobile catalog first tile too low (top=${{firstTile?.top}} > 120)`;
+                        const hasPropBar = Boolean(document.querySelector('[data-testid="proposal-diff-bar"], [data-testid="proposal-undo-banner"]'));
+                        if (!firstTile || firstTile.top > (hasPropBar ? 240 : 120)) return `mobile catalog first tile too low (top=${{firstTile?.top}} > ${{hasPropBar ? 240 : 120}})`;
                         const tabs = Array.from(document.querySelectorAll('.cat-tr .seg-btn'));
                         if (tabs.length >= 3) {{
                             const y0 = tabs[0].getBoundingClientRect().top;
@@ -2388,6 +2389,110 @@ def main():
         if hdr_overlap:
             raise RuntimeError(f"Mobile header overlap at 390x844: {hdr_overlap}")
         print("  ✓ Mobile 390x844: zero bottom bar, zero horizontal overflow, zero half-empty rows across all views")
+
+        # 8b. Lazy-loaded Proposal Diff Bar + Host RPC + Diff Modal + 1-click Undo (Mobile + Desktop Dark + Desktop Light)
+        if cdp.eval_js("performance.getEntriesByType('resource').some(r => r.name.includes('proposals.js'))"):
+            raise RuntimeError("proposals.js was loaded before any proposal was staged!")
+        rpc_probe = cdp.eval_js("""(async () => {
+            const rpc = async (method, params) => {
+                const res = await fetch('/api/rpc', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+                });
+                return res.json();
+            };
+            const conn = await rpc('mud.connect', {});
+            const q = await rpc('mud.query', { query: '*', options: { limit: 10 } });
+            const assets = Array.isArray(q?.result) ? q.result : [];
+            if (assets.length < 2) return { err: 'need >= 2 assets', q };
+            const online = assets.filter(a => a.filename && a.filename.startsWith('IMG_') && a.flag === 'none');
+            const aid0 = (online[0] || assets[0]).id;
+            const aid1 = (online[1] || assets[1]).id;
+            const proxy = await rpc('img.render_proxy', { asset_id: aid0, options: { max_edge: 128 } });
+            const cull = await rpc('img.cull_telemetry_batch', { asset_ids: [aid0] });
+            const st = await rpc('proposals.stage', {
+                input: {
+                    title: 'E2E Proposal 1',
+                    ops: [
+                        { asset_id: aid0, op_kind: 'set_flag', value: 'pick' },
+                        { asset_id: aid1, op_kind: 'set_rating', value: 4 }
+                    ]
+                }
+            });
+            return { conn, proxy, cull, st, aid0, aid1 };
+        })()""")
+        if rpc_probe.get("err") or not rpc_probe.get("conn", {}).get("result", {}).get("protocol_version"):
+            raise RuntimeError(f"POST /api/rpc mud.connect/mud.query failed: {rpc_probe}")
+        if not isinstance(rpc_probe.get("proxy", {}).get("result"), str) or rpc_probe["aid0"] not in (rpc_probe.get("cull", {}).get("result") or {}):
+            raise RuntimeError(f"POST /api/rpc img.render_proxy/cull_telemetry_batch failed: {rpc_probe}")
+        prop_id = rpc_probe.get("st", {}).get("result", {}).get("proposal_id")
+        if not prop_id:
+            raise RuntimeError(f"POST /api/rpc proposals.stage failed: {rpc_probe}")
+
+        cdp.wait_for('[data-testid="proposal-diff-bar"]', timeout=8.0)
+        bar_txt = cdp.eval_js("document.querySelector('[data-testid=\"proposal-diff-summary\"]')?.textContent || ''")
+        if "E2E Proposal 1" not in bar_txt or "+1 picks" not in bar_txt or "1 ratings" not in bar_txt:
+            raise RuntimeError(f"Proposal diff summary mismatch: {bar_txt!r}")
+        assert_layout_invariants("catalog", "mobile", 390, True)
+        cdp.snap("13_mobile_proposal_bar")
+
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.25)
+        assert_layout_invariants("catalog", "desktop", 1440, False)
+        cdp.snap("13_desktop_dark_proposal_bar")
+        # Toggle Daylight theme briefly to verify Proposal Diff Bar contrast in light theme
+        cdp.eval_js("document.documentElement.dataset.theme = 'light'")
+        time.sleep(0.15)
+        cdp.snap("13_desktop_light_proposal_bar")
+        cdp.eval_js("document.documentElement.dataset.theme = 'dark'")
+        time.sleep(0.1)
+
+        cdp.click('[data-testid="proposal-review-diff-btn"]')
+        cdp.wait_for('[data-testid="proposal-diff-modal"]')
+        cdp.click('[data-testid="proposal-modal-accept-btn"]')
+        cdp.wait_for('[data-testid="proposal-undo-banner"]', timeout=8.0)
+        # Verify 1-click Undo reverts the batch and syncs ProposalStatus::Reverted
+        cdp.click('[data-testid="proposal-undo-btn"]')
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"proposal-undo-banner\"]'))"):
+                break
+            time.sleep(0.1)
+        rev_chk = cdp.eval_js("""(async () => {
+            const r = await fetch('/api/proposals?status=reverted');
+            return r.json();
+        })()""")
+        if not any(p.get("proposal_id") == prop_id for p in rev_chk.get("proposals", [])):
+            raise RuntimeError(f"1-click Undo did not sync reverted status: {rev_chk}")
+
+        # Stage a second proposal and Discard it via banner button
+        prop2_id = cdp.eval_js(f"""(async () => {{
+            const res = await fetch('/api/proposals', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{
+                    title: 'E2E Proposal Discard',
+                    ops: [{{ asset_id: '{rpc_probe["aid0"]}', op_kind: 'set_flag', value: 'reject' }}]
+                }})
+            }});
+            const j = await res.json();
+            return j.summary?.proposal_id || j.proposal_id;
+        }})()""")
+        cdp.wait_for('[data-testid="proposal-diff-bar"]', timeout=8.0)
+        cdp.click('[data-testid="proposal-discard-btn"]')
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"proposal-diff-bar\"]'))"):
+                break
+            time.sleep(0.1)
+        disc_chk = cdp.eval_js("""(async () => {
+            const r = await fetch('/api/proposals?status=discarded');
+            return r.json();
+        })()""")
+        if not any(p.get("proposal_id") == prop2_id for p in disc_chk.get("proposals", [])):
+            raise RuntimeError(f"Discard button did not mark proposal discarded: {disc_chk}")
+        print("  ✓ Lazy-loaded Proposal Diff Bar, Host RPC, Diff Modal, 1-click Undo, and Discard verified")
 
         # 9. Check zero console/runtime/network errors & collect V8 JS + CSS coverage
         cdp.drain()

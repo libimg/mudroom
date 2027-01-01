@@ -1272,20 +1272,28 @@ fn cmd_edit_variants(a: VariantsArgs, json: bool, ndjson: bool) -> Result<()> {
 fn cmd_edit_undo_batch(a: UndoBatchArgs, json: bool, ndjson: bool) -> Result<()> {
     let bid = BatchId::parse(&a.batch_id)?;
     let (mut catalog, _) = CatalogTarget::open_existing(a.catalog.as_deref())?;
-    let (mut state, events_log) = catalog.load_state_and_events()?;
     let now_ms = now_utc_ms();
-    let mut clock = catalog.new_clock(&state, now_ms)?;
-    let (events, report) = undo_batch(
-        &mut state,
-        &events_log,
-        &mut clock,
-        now_ms,
-        &bid,
-        a.on_conflict.into(),
-    )?;
-    if !a.dry_run {
-        catalog.commit_events(&events, &state)?;
-    }
+    let report = match (&mut catalog, a.dry_run) {
+        (CatalogTarget::Library(lib), false) => {
+            lib.undo_edit_batch(now_ms, &bid, a.on_conflict.into())?
+        }
+        _ => {
+            let (mut state, events_log) = catalog.load_state_and_events()?;
+            let mut clock = catalog.new_clock(&state, now_ms)?;
+            let (events, rep) = undo_batch(
+                &mut state,
+                &events_log,
+                &mut clock,
+                now_ms,
+                &bid,
+                a.on_conflict.into(),
+            )?;
+            if !a.dry_run {
+                catalog.commit_events(&events, &state)?;
+            }
+            rep
+        }
+    };
     if ndjson {
         return emit_ndjson_line(&report);
     }

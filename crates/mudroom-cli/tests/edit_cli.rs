@@ -448,3 +448,202 @@ fn cli_edit_people_and_publish_end_to_end() {
     assert!(strip_dir.join("a.png").is_file());
     assert!(!strip_dir.join("a.xmp").exists());
 }
+
+#[test]
+fn cli_rpc_proposal_and_undo_sync_end_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let lib_path = tmp.path().join("lib.sqlite");
+    let media_dir = tmp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    write_png(&media_dir.join("a.png"), [0.25, 0.25, 0.25]);
+
+    let lib = LibraryStore::init(&lib_path, LibraryInitOptions::default()).unwrap();
+    let (mut clock, now_ms) = lib.next_clock().unwrap();
+    let a_id = AssetId(blake3::hash(b"cli-prop-a"));
+    let dir_uri = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+    let evs = vec![
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertAsset {
+                asset_id: a_id,
+                byte_len: None,
+                format: Some("png".to_owned()),
+                pair_key: None,
+            },
+        )
+        .unwrap(),
+        CatalogEvent::new(
+            clock.tick(now_ms),
+            CatalogOp::UpsertLocation {
+                asset_id: a_id,
+                binding: LocationBinding {
+                    endpoint_uri: dir_uri,
+                    rel_path: RelPath::parse("a.png").unwrap(),
+                    role: LocationRole::Original,
+                    present: true,
+                    byte_len: None,
+                    mtime_ns: None,
+                    sidecar_path: None,
+                    sidecar_blake3: None,
+                },
+            },
+        )
+        .unwrap(),
+    ];
+    lib.append_events(&evs).unwrap();
+    drop(lib);
+
+    // 1. `mud rpc` stdio JSON-RPC 2.0 stages a proposal
+    let mut rpc_child = Command::new(bin())
+        .args(["rpc", "--library", lib_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = rpc_child.stdin.take().unwrap();
+        let req1 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "proposals.stage",
+            "params": {
+                "input": {
+                    "title": "CLI Batch 1",
+                    "ops": [
+                        { "asset_id": a_id.to_hex(), "op_kind": "set_flag", "value": "pick" }
+                    ]
+                }
+            }
+        });
+        let req2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "proposals.stage",
+            "params": {
+                "input": {
+                    "title": "CLI Batch 2",
+                    "ops": [
+                        { "asset_id": a_id.to_hex(), "op_kind": "set_rating", "value": 3 }
+                    ]
+                }
+            }
+        });
+        writeln!(stdin, "{req1}").unwrap();
+        writeln!(stdin, "{req2}").unwrap();
+    }
+    let rpc_out = rpc_child.wait_with_output().unwrap();
+    assert!(rpc_out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&rpc_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let pid1 = lines[0]["result"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pid2 = lines[1]["result"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. `mud proposal list` & `diff` & `accept`
+    let list_out = Command::new(bin())
+        .args([
+            "proposal",
+            "list",
+            "--status",
+            "staged",
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["proposals"].as_array().unwrap().len(), 2);
+
+    let diff_out = Command::new(bin())
+        .args([
+            "proposal",
+            "diff",
+            &pid1,
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let diff_json: Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(diff_json["counts"]["picks"], 1);
+
+    let accept_out = Command::new(bin())
+        .args([
+            "proposal",
+            "accept",
+            &pid1,
+            "--on-conflict",
+            "abort",
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--agent",
+        ])
+        .output()
+        .unwrap();
+    assert!(accept_out.status.success());
+    let accept_json: Value = serde_json::from_slice(&accept_out.stdout).unwrap();
+    let batch_id = accept_json["batch_id"].as_str().unwrap().to_owned();
+
+    // 3. `mud edit undo-batch` syncs ProposalStatus::Reverted in local.sqlite
+    let undo_out = Command::new(bin())
+        .args([
+            "edit",
+            "undo-batch",
+            &batch_id,
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(undo_out.status.success());
+    let undo_json: Value = serde_json::from_slice(&undo_out.stdout).unwrap();
+    assert_eq!(undo_json["reverted_proposal_id"], pid1);
+
+    let rev_out = Command::new(bin())
+        .args([
+            "proposal",
+            "list",
+            "--status",
+            "reverted",
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rev_out.status.success());
+    let rev_json: Value = serde_json::from_slice(&rev_out.stdout).unwrap();
+    assert_eq!(rev_json["proposals"].as_array().unwrap().len(), 1);
+
+    // 4. `mud proposal discard`
+    let disc_out = Command::new(bin())
+        .args([
+            "proposal",
+            "discard",
+            &pid2,
+            "--library",
+            lib_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(disc_out.status.success());
+    let disc_json: Value = serde_json::from_slice(&disc_out.stdout).unwrap();
+    assert_eq!(disc_json["status"]["status"], "discarded");
+}

@@ -1731,3 +1731,67 @@ notes = "Unified web/ PWA bundle staged in release.yml, installed to share/mudro
 l1_unit = ["crates/mudroom-cli/src/upgrade.rs"]
 l2_ui = ["verifiers/test_install.sh", "verifiers/test_ui_e2e.sh"]
 l3_e2e = ["verifiers/test_install.sh", "verifiers/test_ui_e2e.sh"]
+
+[[feature]]
+id = "cli.rpc"
+title = "mud rpc stdio JSON-RPC 2.0 + POST /api/rpc 24-op Host RPC dispatcher"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "api/api-spec.toml",
+  "crates/mudroom-cli/src/host_rpc.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
+  "crates/mudroom-cli/src/main.rs",
+]
+owner_ref = "crates/mudroom-cli"
+notes = "24-op Host RPC dispatcher wired to mudroom-api + libimg in-process + local.sqlite proposals."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/host_rpc.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
+
+[[feature]]
+id = "cli.proposal"
+title = "mud proposal {list, diff, accept, discard} + /api/proposals/* + Edit undo_batch sync"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "api/api-spec.toml",
+  "crates/mudroom-cli/src/proposal.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
+  "crates/mudroom-cli/src/edit.rs",
+  "crates/mudroom-cli/src/main.rs",
+]
+owner_ref = "crates/mudroom-cli"
+notes = "Proposal staging/diff/accept/discard CLI and HTTP endpoints with ProposalStatus::Reverted sync."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/host_rpc.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
+l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
+
+[[feature]]
+id = "ui.proposal_diff_bar"
+title = "Lazy-loaded Proposal Diff Bar, Diff/Conflict modal, and 1-click post-Accept Undo banner/toast"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "api/api-spec.toml",
+  "web/src/views/proposals.js",
+  "web/src/views/catalog.js",
+  "web/src/bridge.js",
+]
+owner_ref = "web"
+notes = "Dynamically imported only when staged proposals exist or ProposalStaged SSE fires so cold boot payload remains <= 90 KB."
+[feature.test_layers]
+l1_unit = "na"
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]

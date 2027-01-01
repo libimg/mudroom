@@ -11,6 +11,29 @@ let catalogBannerError = null;
 /** @type {number | null} */
 let searchDebounceTimer = null;
 let searchSeq = 0;
+/** @type {any} */
+let proposalsModule = null;
+let proposalsInFlight = false;
+let proposalsInitialized = false;
+
+/** @param {any} ctx */
+async function refreshProposalsInCatalog(ctx) {
+  if (proposalsInFlight || !ctx.store.libraryInitialized) return;
+  proposalsInFlight = true;
+  ctx.store._proposalsDirty = false;
+  try {
+    const res = await ctx.bridge.request('GET', '/api/proposals?status=staged');
+    ctx.store.stagedProposals = res.proposals || [];
+    if (ctx.store.stagedProposals.length > 0 && !proposalsModule) {
+      proposalsModule = await import('./proposals.js');
+    }
+    ctx.rerender();
+  } catch {
+    // Ignore transient errors.
+  } finally {
+    proposalsInFlight = false;
+  }
+}
 
 /** @param {import('../state.js').AppStore} store */
 export function getCatalogHeaderContext(store) {
@@ -34,8 +57,10 @@ export function getCatalogHeaderContext(store) {
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
  *   refreshCatalog: () => Promise<void>,
+ *   refreshProposals?: () => Promise<void>,
  *   refreshPeople?: () => Promise<void>,
  *   peopleModule?: any,
+ *   proposalsModule?: any,
  *   onOpenPeople?: () => Promise<void> | void,
  *   rerender: () => void,
  *   onOpenEdit: (assetId: string) => void,
@@ -1148,6 +1173,19 @@ export function renderCatalogView(ctx) {
 
   const isPeopleSurface = store.catalogSurface === 'people';
   const isConflictMode = store.catalogSurface === 'conflicts' && Boolean(activeConflict);
+  if (store.libraryInitialized && (!proposalsInitialized || store._proposalsDirty)) {
+    proposalsInitialized = true;
+    refreshProposalsInCatalog(ctx);
+  }
+  const proposalBanner = (!(isConflictMode || isPeopleSurface) && proposalsModule?.renderProposalBanner)
+    ? proposalsModule.renderProposalBanner({
+        store,
+        bridge,
+        refreshCatalog,
+        refreshProposals: () => refreshProposalsInCatalog(ctx),
+        rerender,
+      })
+    : null;
   const centerPane = el(
     'section',
     { class: 'catalog-center studio-stage' },
@@ -1155,6 +1193,7 @@ export function renderCatalogView(ctx) {
     (isConflictMode || isPeopleSurface) ? null : cullStrip,
     bannerNode,
     (isConflictMode || isPeopleSurface) ? null : conflictBanner,
+    proposalBanner,
     el('div', { class: 'stage-scroll' }, centerSurface)
   );
 

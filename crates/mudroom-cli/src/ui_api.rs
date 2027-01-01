@@ -53,9 +53,9 @@ use crate::doctor::Redactor;
 use crate::edit::CatalogTarget;
 use crate::library::MudroomIoPublishDest;
 use crate::ui::{
-    MAX_JSON_BODY_BYTES, ServerState, broadcast_sse_event, build_catalog_redactor,
-    decode_url_segment, error_json, json_response, parse_query_params, read_json_body,
-    record_active_catalog_ctx, scrub_catalog_str, validate_no_inline_uri_secrets,
+    MAX_JSON_BODY_BYTES, ServerState, broadcast_raw_sse_json, broadcast_sse_event,
+    build_catalog_redactor, decode_url_segment, error_json, json_response, parse_query_params,
+    read_json_body, record_active_catalog_ctx, scrub_catalog_str, validate_no_inline_uri_secrets,
 };
 
 #[derive(Debug, Clone)]
@@ -435,6 +435,30 @@ pub(crate) fn dispatch_extended_api(
             handle_edit_preview(req, state);
             None
         }
+        (Method::Post, "/api/rpc") => {
+            handle_host_rpc(req, state);
+            None
+        }
+        (Method::Get, "/api/proposals") => {
+            handle_proposals_list(req, state, raw_url);
+            None
+        }
+        (Method::Post, "/api/proposals") => {
+            handle_proposals_stage(req, state);
+            None
+        }
+        (Method::Get, p) if p.starts_with("/api/proposals/") && p.ends_with("/diff") => {
+            handle_proposal_diff(req, state, p, raw_url);
+            None
+        }
+        (Method::Post, p) if p.starts_with("/api/proposals/") && p.ends_with("/accept") => {
+            handle_proposal_accept(req, state, p);
+            None
+        }
+        (Method::Post, p) if p.starts_with("/api/proposals/") && p.ends_with("/discard") => {
+            handle_proposal_discard(req, state, p);
+            None
+        }
         (Method::Get, "/api/people") => {
             handle_people_list(req, state, raw_url);
             None
@@ -534,6 +558,9 @@ fn open_active_library(
         .active_library_path
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = Some(path.clone());
+    state
+        .rpc_dispatcher
+        .set_default_library_path(Some(path.clone()));
     Ok((path, lib))
 }
 
@@ -5548,30 +5575,58 @@ fn handle_edit_undo_batch(mut req: Request, state: &Arc<ServerState>) {
                 let (mut cat, target_path, _) =
                     open_writable_catalog_target(state, body.path.as_deref())
                         .map_err(ApiErr::bad)?;
-                let (mut cat_state, events_log) =
-                    cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
                 let batch_id = mudroom_catalog::BatchId::parse(body.batch_id.trim())
                     .map_err(|e| ApiErr::bad(e.to_string()))?;
                 let ms = now_utc_ms();
-                let mut clock = cat.new_clock(&cat_state, ms).map_err(ApiErr::from_anyhow)?;
-                let (events, report) = undo_batch(
-                    &mut cat_state,
-                    &events_log,
-                    &mut clock,
-                    ms,
-                    &batch_id,
-                    policy,
-                )
-                .map_err(ApiErr::from_catalog)?;
-                if !events.is_empty() {
-                    cat.commit_events(&events, &cat_state)
-                        .map_err(ApiErr::from_anyhow)?;
-                    refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
+                let (catalog_id, report) = match &mut cat {
+                    CatalogTarget::Library(lib) => {
+                        let rep = lib
+                            .undo_edit_batch(ms, &batch_id, policy)
+                            .map_err(ApiErr::from_catalog)?;
+                        let next_state = lib.load_state().map_err(ApiErr::from_catalog)?;
+                        let cid = next_state.catalog_id.clone();
+                        refresh_catalog_target(state, &cat, &target_path, next_state);
+                        (cid, rep)
+                    }
+                    CatalogTarget::CanonicalFile(_, _) => {
+                        let (mut cat_state, events_log) =
+                            cat.load_state_and_events().map_err(ApiErr::from_anyhow)?;
+                        let mut clock =
+                            cat.new_clock(&cat_state, ms).map_err(ApiErr::from_anyhow)?;
+                        let (events, rep) = undo_batch(
+                            &mut cat_state,
+                            &events_log,
+                            &mut clock,
+                            ms,
+                            &batch_id,
+                            policy,
+                        )
+                        .map_err(ApiErr::from_catalog)?;
+                        if !events.is_empty() {
+                            cat.commit_events(&events, &cat_state)
+                                .map_err(ApiErr::from_anyhow)?;
+                            refresh_catalog_target(state, &cat, &target_path, cat_state.clone());
+                        }
+                        (cat_state.catalog_id, rep)
+                    }
+                };
+                if let Some(ref pid) = report.reverted_proposal_id {
+                    broadcast_raw_sse_json(
+                        state,
+                        &serde_json::json!({
+                            "ProposalReverted": {
+                                "proposal_id": pid.as_str(),
+                                "batch_id": report.reverted_batch_id.as_str(),
+                                "undo_batch_id": report.undo_batch_id.as_str(),
+                            }
+                        }),
+                        &redactor,
+                    );
                 }
                 broadcast_sse_event(
                     state,
                     BackendEvent::EditApplied {
-                        catalog_id: cat_state.catalog_id.clone(),
+                        catalog_id,
                         batch_id: Some(batch_id.to_string()),
                         dry_run: false,
                     },
@@ -6278,6 +6333,421 @@ fn handle_people_split(mut req: Request, state: &Arc<ServerState>) {
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     };
+    let _ = req.respond(resp);
+}
+
+fn handle_host_rpc(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<serde_json::Value>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(val) => match crate::host_rpc::handle_json_rpc_value(&state.rpc_dispatcher, val) {
+            Some(out) => json_response(200, &out),
+            None => Response::from_data(Vec::<u8>::new()).with_status_code(StatusCode(204)),
+        },
+        Err((code, msg)) => json_response(
+            code,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": serde_json::Value::Null,
+                "error": {
+                    "code": -32700,
+                    "message": scrub_catalog_str(&redactor, &msg),
+                    "data": { "code": "INVALID_ARGUMENT" }
+                }
+            }),
+        ),
+    };
+    let _ = req.respond(resp);
+}
+
+fn extract_proposal_id_segment(path: &str, suffix: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/proposals/")?.strip_suffix(suffix)?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    Some(decode_url_segment(rest))
+}
+
+fn handle_proposals_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+        Ok((_, lib)) => {
+            let status_filter = params
+                .get("status")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (lib.list_proposals(status_filter), lib.load_state()) {
+                (Ok(props), Ok(cat_state)) => {
+                    let items: Vec<serde_json::Value> = props
+                        .iter()
+                        .map(|p| {
+                            let counts =
+                                if matches!(p.status, mudroom_catalog::ProposalStatus::Staged) {
+                                    Some(
+                                        mudroom_catalog::compute_proposal_diff(&cat_state, p)
+                                            .counts,
+                                    )
+                                } else {
+                                    None
+                                };
+                            serde_json::json!({
+                                "proposal_id": p.proposal_id.as_str(),
+                                "title": p.title,
+                                "status": p.status.status_kind(),
+                                "status_detail": p.status,
+                                "op_count": p.ops.len(),
+                                "created_at_ms": p.created_wall_ms,
+                                "source": p.source,
+                                "notes": p.notes,
+                                "counts": counts,
+                            })
+                        })
+                        .collect();
+                    json_response(200, &serde_json::json!({ "proposals": items }))
+                }
+                (Err(e), _) | (_, Err(e)) => api_error_response(ApiErr::from_catalog(e), &redactor),
+            }
+        }
+        Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize)]
+struct StageProposalHttpBody {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    proposal_id: Option<String>,
+    title: String,
+    ops: Vec<serde_json::Value>,
+    #[serde(default)]
+    source_workflow: Option<String>,
+    #[serde(default)]
+    source: Option<mudroom_catalog::ProposalSource>,
+    #[serde(default)]
+    notes: Vec<String>,
+}
+
+fn handle_proposals_stage(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<StageProposalHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            if body.title.trim().is_empty() || body.ops.is_empty() {
+                error_json(400, "proposal title and ops must not be empty")
+            } else {
+                let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
+                    let (_, lib) =
+                        open_active_library(state, body.path.as_deref()).map_err(ApiErr::bad)?;
+                    let ops = crate::host_rpc::parse_proposal_ops_json(&body.ops)
+                        .map_err(|e| ApiErr::bad(e.message))?;
+                    let actor_id = lib
+                        .actor_id()
+                        .unwrap_or_else(|_| ActorId::parse("web-api").expect("static actor"));
+                    let now_ms = now_utc_ms();
+                    let pid = match body
+                        .proposal_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(raw) => {
+                            mudroom_catalog::ProposalId::parse(raw).map_err(ApiErr::from_catalog)?
+                        }
+                        None => mudroom_catalog::ProposalId::generate(
+                            &actor_id,
+                            now_ms,
+                            &format!("{}:{}", body.title, now_ms),
+                        ),
+                    };
+                    let digest = mudroom_catalog::hash_blake3_hex(
+                        serde_json::to_string(&body.ops)
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    );
+                    let source = if let Some(s) = body.source {
+                        s
+                    } else if let Some(wf) = body
+                        .source_workflow
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        mudroom_catalog::ProposalSource::SavedWorkflow {
+                            workflow_id: wf.to_owned(),
+                            params_json: "{}".to_owned(),
+                            script_blake3: digest,
+                        }
+                    } else {
+                        mudroom_catalog::ProposalSource::CliScript {
+                            path_hint: "http_api".to_owned(),
+                            script_blake3: digest,
+                        }
+                    };
+                    let staged = mudroom_catalog::StagedProposal {
+                        proposal_id: pid,
+                        title: body.title,
+                        actor_id,
+                        created_wall_ms: now_ms,
+                        status: mudroom_catalog::ProposalStatus::Staged,
+                        source,
+                        ops,
+                        base_revs: BTreeMap::new(),
+                        notes: body.notes,
+                    };
+                    let saved = lib.stage_proposal(staged).map_err(ApiErr::from_catalog)?;
+                    let cat_state = lib.load_state().map_err(ApiErr::from_catalog)?;
+                    let diff = mudroom_catalog::compute_proposal_diff(&cat_state, &saved);
+                    let summary = crate::host_rpc::proposal_summary_from_staged(&saved);
+                    broadcast_raw_sse_json(
+                        state,
+                        &serde_json::json!({
+                            "ProposalStaged": {
+                                "proposal_id": saved.proposal_id.as_str(),
+                                "title": saved.title,
+                                "op_count": saved.ops.len(),
+                            }
+                        }),
+                        &redactor,
+                    );
+                    Ok(serde_json::json!({
+                        "proposal": saved,
+                        "summary": summary,
+                        "counts": diff.counts,
+                    }))
+                })();
+                match res {
+                    Ok(v) => json_response(200, &v),
+                    Err(e) => api_error_response(e, &redactor),
+                }
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn handle_proposal_diff(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let Some(raw_id) = extract_proposal_id_segment(path, "/diff") else {
+        let _ = req.respond(error_json(400, "invalid proposal id path"));
+        return;
+    };
+    let resp = match (
+        mudroom_catalog::ProposalId::parse(raw_id.trim()),
+        open_active_library(state, params.get("path").map(String::as_str)),
+    ) {
+        (Ok(pid), Ok((_, lib))) => match lib.diff_proposal(&pid) {
+            Ok(diff) => json_response(200, &diff),
+            Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
+        },
+        (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+        (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize, Default)]
+struct AcceptProposalHttpBody {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    conflict_policy: Option<String>,
+    #[serde(default)]
+    overrides: Option<BTreeMap<String, String>>,
+}
+
+fn handle_proposal_accept(mut req: Request, state: &Arc<ServerState>, path: &str) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let Some(raw_id) = extract_proposal_id_segment(path, "/accept") else {
+        let _ = req.respond(error_json(400, "invalid proposal accept path"));
+        return;
+    };
+    let resp = match read_optional_json_body::<AcceptProposalHttpBody>(
+        &mut req,
+        MAX_JSON_BODY_BYTES,
+    ) {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            struct AcceptProposalParsed {
+                pid: mudroom_catalog::ProposalId,
+                policy: ConflictPolicy,
+                overrides: BTreeMap<
+                    mudroom_catalog::TargetRegisterKey,
+                    mudroom_catalog::ProposalConflictOverride,
+                >,
+                lib_path: PathBuf,
+                lib: LibraryStore,
+            }
+            let parsed = (|| -> std::result::Result<AcceptProposalParsed, ApiErr> {
+                let pid = mudroom_catalog::ProposalId::parse(raw_id.trim())
+                    .map_err(ApiErr::from_catalog)?;
+                let policy = match body
+                    .conflict_policy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("abort")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "abort" => ConflictPolicy::Abort,
+                    "skip" => ConflictPolicy::Skip,
+                    "force" => ConflictPolicy::Force,
+                    other => {
+                        return Err(ApiErr::bad(format!(
+                            "unknown conflict_policy '{other}' (expected abort|skip|force)"
+                        )));
+                    }
+                };
+                let mut overrides = BTreeMap::new();
+                if let Some(raw_map) = body.overrides {
+                    for (raw_k, raw_v) in raw_map {
+                        let tk = mudroom_catalog::TargetRegisterKey::parse(&raw_k)
+                            .map_err(ApiErr::from_catalog)?;
+                        let ov = match raw_v.trim().to_ascii_lowercase().as_str() {
+                            "keep_mine" | "keep-mine" => {
+                                mudroom_catalog::ProposalConflictOverride::KeepMine
+                            }
+                            "take_proposal" | "take-proposal" => {
+                                mudroom_catalog::ProposalConflictOverride::TakeProposal
+                            }
+                            other => {
+                                return Err(ApiErr::bad(format!(
+                                    "unknown override action '{other}' (expected keep_mine|take_proposal)"
+                                )));
+                            }
+                        };
+                        overrides.insert(tk, ov);
+                    }
+                }
+                let (lib_path, lib) =
+                    open_active_library(state, body.path.as_deref()).map_err(ApiErr::bad)?;
+                Ok(AcceptProposalParsed {
+                    pid,
+                    policy,
+                    overrides,
+                    lib_path,
+                    lib,
+                })
+            })();
+            match parsed {
+                Ok(AcceptProposalParsed {
+                    pid,
+                    policy,
+                    overrides,
+                    lib_path,
+                    lib,
+                }) => match lib.accept_proposal(&pid, policy, &overrides) {
+                    Ok(rep) => {
+                        refresh_catalog_from_library(state, &lib_path, &lib);
+                        let catalog_id = lib.catalog_id().unwrap_or_default();
+                        broadcast_raw_sse_json(
+                            state,
+                            &serde_json::json!({
+                                "ProposalApplied": {
+                                    "proposal_id": rep.proposal_id.as_str(),
+                                    "batch_id": rep.batch_id.as_str(),
+                                    "catalog_id": catalog_id,
+                                    "applied_ops": rep.applied_ops,
+                                }
+                            }),
+                            &redactor,
+                        );
+                        broadcast_sse_event(
+                            state,
+                            BackendEvent::CatalogMutated {
+                                catalog_id,
+                                batch_id: Some(rep.batch_id.to_string()),
+                                events_emitted: rep.applied_ops,
+                            },
+                            &redactor,
+                        );
+                        json_response(200, &rep)
+                    }
+                    Err(CatalogError::Conflict(msg)) => {
+                        let diff_opt = lib.diff_proposal(&pid).ok();
+                        let conflicting_keys: Vec<String> = diff_opt
+                            .as_ref()
+                            .map(|d| {
+                                d.entries
+                                    .iter()
+                                    .filter(|e| e.conflict.is_some())
+                                    .map(|e| e.target_key.canonical_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let clean = scrub_catalog_str(&redactor, &msg);
+                        json_response(
+                            409,
+                            &serde_json::json!({
+                                "error": clean,
+                                "code": "conflict",
+                                "conflicting_keys": conflicting_keys,
+                                "diff": diff_opt,
+                            }),
+                        )
+                    }
+                    Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
+                },
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize, Default)]
+struct DiscardProposalHttpBody {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+fn handle_proposal_discard(mut req: Request, state: &Arc<ServerState>, path: &str) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let Some(raw_id) = extract_proposal_id_segment(path, "/discard") else {
+        let _ = req.respond(error_json(400, "invalid proposal discard path"));
+        return;
+    };
+    let resp =
+        match read_optional_json_body::<DiscardProposalHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
+            Ok(body) => match (
+                mudroom_catalog::ProposalId::parse(raw_id.trim()),
+                open_active_library(state, body.path.as_deref()),
+            ) {
+                (Ok(pid), Ok((_, lib))) => match lib.discard_proposal(&pid) {
+                    Ok(prop) => {
+                        let summary = crate::host_rpc::proposal_summary_from_staged(&prop);
+                        broadcast_raw_sse_json(
+                            state,
+                            &serde_json::json!({
+                                "ProposalDiscarded": {
+                                    "proposal_id": prop.proposal_id.as_str(),
+                                }
+                            }),
+                            &redactor,
+                        );
+                        json_response(
+                            200,
+                            &serde_json::json!({
+                                "proposal": prop,
+                                "summary": summary,
+                            }),
+                        )
+                    }
+                    Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
+                },
+                (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+            },
+            Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+        };
     let _ = req.respond(resp);
 }
 
@@ -7785,5 +8255,220 @@ mod tests {
                 .0,
             expected_hash
         );
+    }
+
+    #[test]
+    fn rpc_and_proposals_http_lifecycle_with_conflict_and_undo_sync() {
+        let tmp = TempDir::new().unwrap();
+        let pwa = make_pwa_dir(tmp.path());
+        let lib_path = tmp.path().join("lib.sqlite");
+        let media_dir = tmp.path().join("media");
+        fs::create_dir_all(&media_dir).unwrap();
+        let png = sample_p3_png(42);
+        let aid = mudroom_core::AssetId::from_bytes(*blake3::hash(&png).as_bytes());
+        let aid_hex = aid.to_hex();
+        fs::write(media_dir.join("IMG_PROP.png"), &png).unwrap();
+
+        let (_srv, base) = start_test_server(&pwa, None, false, None);
+        let agent = make_agent();
+
+        let (code, _) = post_json(
+            &agent,
+            &format!("{base}/api/library/init"),
+            serde_json::json!({
+                "path": lib_path.display().to_string(),
+                "catalog_id": "ui-prop-cat",
+            }),
+        );
+        assert_eq!(code, 200);
+
+        let (code, _) = post_json(
+            &agent,
+            &format!("{base}/api/library/locations/register"),
+            serde_json::json!({
+                "name": "Media",
+                "uri": format!("file://{}", media_dir.display()),
+                "role": "archive",
+                "scan": true,
+            }),
+        );
+        assert_eq!(code, 200);
+
+        {
+            let lib = LibraryStore::open_existing(&lib_path).unwrap();
+            let mut state = lib.load_state().unwrap();
+            let (mut clock, _) = lib.next_clock().unwrap();
+            let ep = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+            let evs = vec![
+                CatalogEvent::new(
+                    clock.tick(10_000),
+                    CatalogOp::UpsertAsset {
+                        asset_id: aid,
+                        byte_len: Some(png.len() as u64),
+                        format: Some("PNG".to_owned()),
+                        pair_key: None,
+                    },
+                )
+                .unwrap(),
+                CatalogEvent::new(
+                    clock.tick(10_000),
+                    CatalogOp::UpsertLocation {
+                        asset_id: aid,
+                        binding: mudroom_catalog::model::LocationBinding {
+                            endpoint_uri: ep,
+                            rel_path: mudroom_core::RelPath::parse("IMG_PROP.png").unwrap(),
+                            role: mudroom_core::LocationRole::Original,
+                            present: true,
+                            byte_len: Some(png.len() as u64),
+                            mtime_ns: None,
+                            sidecar_path: None,
+                            sidecar_blake3: None,
+                        },
+                    },
+                )
+                .unwrap(),
+            ];
+            state.apply_events(&evs).unwrap();
+            lib.append_events(&evs).unwrap();
+        }
+
+        // 1. POST /api/rpc: connect + query + in-process proxy + stage proposal
+        let (code, rpc_conn) = post_json(
+            &agent,
+            &format!("{base}/api/rpc"),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "mud.connect",
+                "params": { "options": { "capability": "stage_only" } }
+            }),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(rpc_conn["result"]["library_id"], "ui-prop-cat");
+
+        let (code, rpc_proxy) = post_json(
+            &agent,
+            &format!("{base}/api/rpc"),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "img.render_proxy",
+                "params": { "asset_id": aid_hex }
+            }),
+        );
+        assert_eq!(code, 200);
+        let handle = rpc_proxy["result"].as_str().unwrap().to_owned();
+
+        let (code, rpc_tel) = post_json(
+            &agent,
+            &format!("{base}/api/rpc"),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "img.cull_telemetry",
+                "params": { "image": handle }
+            }),
+        );
+        assert_eq!(code, 200);
+        assert!(rpc_tel["result"]["phash_hex"].as_str().unwrap().len() == 16);
+
+        let (code, rpc_stage) = post_json(
+            &agent,
+            &format!("{base}/api/rpc"),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "proposals.stage",
+                "params": {
+                    "input": {
+                        "title": "AI Cull Picks",
+                        "ops": [
+                            { "asset_id": aid_hex, "op_kind": "set_flag", "value": "pick" },
+                            { "asset_id": aid_hex, "op_kind": "set_rating", "value": 4 }
+                        ]
+                    }
+                }
+            }),
+        );
+        assert_eq!(code, 200);
+        let pid = rpc_stage["result"]["proposal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 2. Concurrent human edit triggers 409 conflict on Accept(Abort), then resolved with TakeProposal
+        let (code, _) = post_json(
+            &agent,
+            &format!("{base}/api/catalog/rate-flag-label"),
+            serde_json::json!({
+                "asset_ids": [aid_hex],
+                "rating": 2
+            }),
+        );
+        assert_eq!(code, 200);
+
+        let (code, conflict_resp) = post_json(
+            &agent,
+            &format!("{base}/api/proposals/{pid}/accept"),
+            serde_json::json!({ "conflict_policy": "abort" }),
+        );
+        assert_eq!(code, 409);
+        let keys = conflict_resp["conflicting_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1);
+        let conflict_key = keys[0].as_str().unwrap().to_owned();
+
+        let (code, accept_ok) = post_json(
+            &agent,
+            &format!("{base}/api/proposals/{pid}/accept"),
+            serde_json::json!({
+                "conflict_policy": "abort",
+                "overrides": { conflict_key: "take_proposal" }
+            }),
+        );
+        assert_eq!(code, 200);
+        let batch_id = accept_ok["batch_id"].as_str().unwrap().to_owned();
+
+        // 3. 1-click Undo syncs ProposalStatus::Reverted
+        let (code, undo_rep) = post_json(
+            &agent,
+            &format!("{base}/api/edit/undo-batch"),
+            serde_json::json!({
+                "batch_id": batch_id,
+                "conflict_policy": "abort"
+            }),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(undo_rep["reverted_proposal_id"], pid);
+
+        let (code, list_reverted) = read_json(
+            agent
+                .get(&format!("{base}/api/proposals?status=reverted"))
+                .call()
+                .unwrap(),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(list_reverted["proposals"].as_array().unwrap().len(), 1);
+
+        // 4. POST /api/proposals + discard
+        let (code, staged2) = post_json(
+            &agent,
+            &format!("{base}/api/proposals"),
+            serde_json::json!({
+                "title": "Discard Test",
+                "ops": [{ "asset_id": aid_hex, "op_kind": "set_flag", "value": "reject" }]
+            }),
+        );
+        assert_eq!(code, 200);
+        let pid2 = staged2["summary"]["proposal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (code, disc) = post_json(
+            &agent,
+            &format!("{base}/api/proposals/{pid2}/discard"),
+            serde_json::json!({}),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(disc["summary"]["status"], "discarded");
     }
 }
