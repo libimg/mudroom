@@ -42,6 +42,11 @@ const GLYPHS = {
   star: ['M12 3.2l2.55 5.25 5.75.85-4.15 4.05.98 5.7L12 16.35l-5.13 2.7.98-5.7L3.7 9.3l5.75-.85L12 3.2Z'],
   flag: ['M5 14.5s1-1 3.5-1 4.5 1.5 7 1.5 3.5-1 3.5-1v-10s-1 1-3.5 1-4.5-1.5-7-1.5-3.5 1-3.5 1Z', 'M5 20.5v-6'],
   ban: ['M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z', 'm6.35 6.35 11.3 11.3'],
+  clear: ['M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z', 'M8.5 12h7'],
+  info: ['M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z', 'M12 11.5v4.5', 'M12 8h.01'],
+  scopes: ['M4 19V11', 'M9.3 19V5', 'M14.7 19V13', 'M20 19V8'],
+  export: ['M14 4h6v6', 'M10 14 20 4', 'M19 13.5v5A1.5 1.5 0 0 1 17.5 20h-12A1.5 1.5 0 0 1 4 18.5v-12A1.5 1.5 0 0 1 5.5 5h5'],
+  pencil: ['M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z'],
   eye: ['M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z', 'M12 14.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z'],
   link: ['M10 14a4.5 4.5 0 0 0 6.36.36l2.5-2.5a4.5 4.5 0 0 0-6.36-6.36L11 7', 'M14 10a4.5 4.5 0 0 0-6.36-.36l-2.5 2.5a4.5 4.5 0 0 0 6.36 6.36L13 17'],
   crop: ['M6.5 3v13a1.5 1.5 0 0 0 1.5 1.5h13', 'M17.5 21V8A1.5 1.5 0 0 0 16 6.5H3'],
@@ -68,20 +73,20 @@ const GLYPHS = {
 GLYPHS.grid = GLYPHS.catalog;
 
 /**
- * Create an optically uniform 24x24 (1.5px stroke) inline SVG icon inheriting `currentColor`.
+ * Create an optically uniform 24x24 inline SVG icon inheriting `currentColor`.
  * @param {string} name
  * @param {number} [size]
  * @param {{ filled?: boolean, className?: string }} [opts]
  * @returns {SVGSVGElement}
  */
-export function icon(name, size = 15, opts = {}) {
+export function icon(name, size = 14, opts = {}) {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('width', String(size));
   svg.setAttribute('height', String(size));
   svg.setAttribute('fill', opts.filled ? 'currentColor' : 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-width', '1.35');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
@@ -90,6 +95,7 @@ export function icon(name, size = 15, opts = {}) {
   for (const d of GLYPHS[name] || GLYPHS.catalog) {
     const path = document.createElementNS(SVG_NS, 'path');
     path.setAttribute('d', d);
+    path.setAttribute('vector-effect', 'non-scaling-stroke');
     svg.appendChild(path);
   }
   return svg;

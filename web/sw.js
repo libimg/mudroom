@@ -16,6 +16,7 @@ const SHELL_ASSETS = [
   './src/bridge.js',
   './src/dom.js',
   './src/icons.js',
+  './src/menu.js',
   './src/state.js',
   './src/components/index.js',
   './src/components/controls.js',

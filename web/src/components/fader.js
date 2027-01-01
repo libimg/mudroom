@@ -73,7 +73,7 @@ export function HardwareFader(opts) {
   const toPct = (/** @type {number} */ v) => Math.max(0, Math.min(100, ((v - min) / span) * 100));
   const originPct = toPct(defVal);
 
-  const valSpan = el('span', { class: 'pro-slider-val mono' }, fmt(value));
+  const valSpan = el('span', { class: 'pro-slider-val num' }, fmt(value));
   const wrap = el('div', {
     class: `pro-slider ${large ? 'pro-slider-lg' : ''}`.trim(),
     'data-kind': kind,

@@ -117,7 +117,7 @@ export function renderBackOfficeSheet(ctx) {
 /** @type {HTMLElement | null} */
 let prevFocus = null;
 /** @type {((e: KeyboardEvent) => void) | null} */
-let escHandler = null;
+let keyHandler = null;
 
 /** @param {any} ctx */
 export function closeBackOffice(ctx) {
@@ -130,9 +130,9 @@ export function closeBackOffice(ctx) {
     root.onclick = null;
     root.replaceChildren();
   }
-  if (escHandler) {
-    window.removeEventListener('keydown', escHandler);
-    escHandler = null;
+  if (keyHandler) {
+    window.removeEventListener('keydown', keyHandler);
+    keyHandler = null;
   }
   renderNav();
   const target = (prevFocus && prevFocus.isConnected)
@@ -194,16 +194,44 @@ export function renderBackOffice(ctx) {
   root.onclick = (e) => {
     if (e.target === root) close();
   };
-  if (!escHandler) {
-    escHandler = (e) => {
+  if (!keyHandler) {
+    keyHandler = (e) => {
       const modalRoot = document.getElementById('modal-root');
       if (modalRoot && !modalRoot.hidden) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         closeBackOffice(ctx);
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const curSheet = /** @type {HTMLElement | null} */ (document.querySelector('#backoffice-root .bo-sheet'));
+      if (!curSheet) return;
+      const focusables = /** @type {HTMLElement[]} */ (
+        Array.from(curSheet.querySelectorAll('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'))
+          .filter((n) => {
+            const h = /** @type {any} */ (n);
+            return !h.disabled && !h.closest('[hidden]') && h.offsetParent !== null;
+          })
+      );
+      if (!focusables.length) {
+        e.preventDefault();
+        curSheet.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !curSheet.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !curSheet.contains(active)) {
+        e.preventDefault();
+        first.focus();
       }
     };
-    window.addEventListener('keydown', escHandler);
+    window.addEventListener('keydown', keyHandler);
   }
   const wasHidden = root.hidden;
   root.replaceChildren(sheet);

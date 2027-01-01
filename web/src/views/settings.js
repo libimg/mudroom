@@ -45,6 +45,7 @@ export function renderSettingsView(ctx) {
     ['0 \u2013 5', 'Set star rating 0..5'],
     ['6 \u2013 9', 'Set Red / Yellow / Green / Blue color label'],
     ['G / Space / C', 'Switch Grid / Loupe / 2-Up Compare'],
+    ['I', 'Toggle Library Info inspector'],
     ['\\ / J / R / F', 'Before|After / Clipping / Crop grid / Face boxes'],
     ['Q/W/E/C/H/S/A/V + Drag', 'Speed-Edit Exposure, Temp, Tint, Contrast, Highlights, Shadows, Clarity, Vibrance'],
   ];
@@ -88,16 +89,20 @@ export function renderSettingsView(ctx) {
           ? EdRow(
               'Desktop App',
               el(
-                'button',
-                {
-                  id: 'install-btn',
-                  type: 'button',
-                  class: 'btn btn-sm',
-                  'data-testid': 'settings-install-btn',
-                  onClick: () => /** @type {any} */ (window).__mudroomTriggerInstall?.(),
-                },
-                icon('download', 14),
-                el('span', null, 'Install Mudroom')
+                'div',
+                { class: 'row', style: { gap: '8px' } },
+                el(
+                  'button',
+                  {
+                    id: 'install-btn',
+                    type: 'button',
+                    class: 'btn btn-sm',
+                    'data-testid': 'settings-install-btn',
+                    onClick: () => /** @type {any} */ (window).__mudroomTriggerInstall?.(),
+                  },
+                  icon('download', 14),
+                  el('span', null, 'Install Mudroom')
+                )
               )
             )
           : null

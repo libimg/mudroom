@@ -353,7 +353,7 @@ export function renderEditView(ctx) {
           } catch (err) { w.fail(err); }
         },
       },
-      icon('sparkles', 11),
+      icon('sparkles', 14),
       el('span', null, 'Auto')
     );
 
@@ -392,7 +392,7 @@ export function renderEditView(ctx) {
   const renderPrimariesBay = () => {
     const primaries = ADJUST_PARAMS.filter((p) => p.group === 'tone' || p.group === 'presence');
     const modCount = primaries.filter((p) => Math.abs(Number(store.editDelta[p.key] ?? p.defVal) - p.defVal) > 1e-4).length;
-    modCountBadge = el('span', { class: 'muted mono', style: { fontSize: '10px' } }, modCount ? `${modCount} active` : 'Neutral');
+    modCountBadge = el('span', { class: 'muted num', style: { fontSize: '11px' } }, modCount ? `${modCount} active` : 'Neutral');
     return el(
       'details',
       { class: 'resolve-bay', open: true, 'data-testid': 'edit-card-light' },
@@ -509,7 +509,7 @@ export function renderEditView(ctx) {
     return el(
       'div',
       { class: 'tool-panel col', 'data-testid': 'edit-card-curve' },
-      el('div', { class: 'tool-subhead' }, el('span', null, 'Parametric Tone Curve'), el('span', { class: 'muted mono' }, 'RGB')),
+      el('div', { class: 'tool-subhead' }, el('span', null, 'Parametric Tone Curve'), el('span', { class: 'muted num' }, 'RGB')),
       svg,
       HardwareFader({
         spec: { key: 'curve_shadow', label: 'Shadow Lift', min: 0.05, max: 0.6, step: 0.01, defVal: 0.25, kind: 'bipolar', fmt: (v) => v.toFixed(2) },
@@ -578,7 +578,7 @@ export function renderEditView(ctx) {
               } catch (err) { w.fail(err); }
             },
           },
-          icon('crop', 13),
+          icon('crop', 14),
           el('span', null, 'Apply Crop & Angle')
         )
       )
@@ -660,7 +660,7 @@ export function renderEditView(ctx) {
               } catch (err) { w.fail(err); }
             },
           },
-          icon('sparkles', 13),
+          icon('sparkles', 14),
           el('span', null, 'Match Look from Hero')
         )
       )
@@ -673,7 +673,7 @@ export function renderEditView(ctx) {
     ? el(
         'select',
         {
-          class: 'btn btn-xs',
+          class: 'loupe-variant-select',
           style: { maxWidth: '170px', marginLeft: '6px' },
           'aria-label': 'Edit variant',
           'data-testid': 'edit-variant-select',
@@ -753,7 +753,7 @@ export function renderEditView(ctx) {
                     } catch (err) { w.fail(err); }
                   },
                 },
-                icon('undo', 11),
+                icon('undo', 14),
                 el('span', null, 'Undo')
               )
             : StatusBadge({ text: 'Reverted', tone: 'muted' })
@@ -917,7 +917,7 @@ export function renderEditView(ctx) {
                 }
               },
             },
-            icon('upload', 13),
+            icon('export', 14),
             el('span', null, 'Export Files')
           ),
           el('button', { type: 'button', class: 'btn', onClick: () => closeModal() }, 'Close')
@@ -943,9 +943,9 @@ export function renderEditView(ctx) {
           bakedCanvasDelta = zeroDelta();
           rerender();
         },
-      }, icon('reset', 12), el('span', null, 'Reset')),
-      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-export-btn', onClick: openExportModal }, icon('upload', 12), el('span', null, 'Export')),
-      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-primary`, 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('check', 12), el('span', { class: 'num' }, `Apply (${targetIds.length || assets.length})`))
+      }, icon('reset', 14), el('span', null, 'Reset')),
+      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-export-btn', onClick: openExportModal }, icon('export', 14), el('span', null, 'Export')),
+      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-primary`, 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('check', 14), el('span', { class: 'num' }, `Apply (${targetIds.length || assets.length})`))
     );
 
   const filmstripItems = assets.slice(0, 60).map((a) => {
@@ -983,7 +983,7 @@ export function renderEditView(ctx) {
         ? el(
             'div',
             { class: 'scope-card' },
-            el('div', { class: 'scope-label' }, el('span', null, 'RGB Histogram'), el('span', { class: 'mono' }, 'Display-P3')),
+            el('div', { class: 'scope-label' }, el('span', null, 'RGB Histogram'), el('span', { class: 'num' }, 'Display-P3')),
             histCanvas
           )
         : null,
@@ -991,7 +991,7 @@ export function renderEditView(ctx) {
         ? el(
             'div',
             { class: 'scope-card' },
-            el('div', { class: 'scope-label' }, el('span', null, 'RGB Parade'), el('span', { class: 'mono' }, 'IRE 0-100')),
+            el('div', { class: 'scope-label' }, el('span', null, 'RGB Parade'), el('span', { class: 'num' }, 'IRE 0-100')),
             paradeCanvas
           )
         : null
@@ -1081,7 +1081,7 @@ export function renderEditView(ctx) {
                 onClick: () => { mobileParamKey = p.key; rerender(); },
               },
               el('span', { class: 'param-pill-name' }, p.short),
-              el('span', { class: 'param-pill-val mono' }, isMod ? p.fmt(cur) : '')
+              el('span', { class: 'param-pill-val num' }, isMod ? p.fmt(cur) : '')
             );
           })
         ),
@@ -1155,7 +1155,7 @@ export function renderEditView(ctx) {
     { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
     { id: 'looks', label: 'Looks', icon: 'sparkles', testId: 'edit-tool-looks' },
     { id: 'history', label: 'History', icon: 'undo', count: batches.length + activeConflicts.length, testId: 'edit-tool-history' },
-    ...(isNarrowDesktop ? [{ id: 'scopes', label: 'Scopes', icon: 'eye', testId: 'edit-tool-scopes' }] : []),
+    ...(isNarrowDesktop ? [{ id: 'scopes', label: 'Scopes', icon: 'scopes', testId: 'edit-tool-scopes' }] : []),
   ];
 
   const { wheelEl, tempFader, tintFader } = makeWheelAndFaders(false);
@@ -1179,7 +1179,7 @@ export function renderEditView(ctx) {
         fetchPreview(false);
       },
     },
-    icon('reset', 11)
+    icon('reset', 14)
   );
   const balanceBay = el(
     'details',

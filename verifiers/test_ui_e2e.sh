@@ -1792,10 +1792,45 @@ def main():
             })()""")
             if not hover_chk or not hover_chk.get("hovered") or hover_chk.get("bg") in ("", "rgba(0, 0, 0, 0)", "transparent"):
                 raise RuntimeError(f".btn-primary hover check failed: before={hover_bg['normal']} after={hover_chk}")
+        # Verify Back Office Tab focus trap keeps focus inside .bo-sheet (PR 3)
+        bo_trap_res = cdp.eval_js("""(() => {
+            const sheet = document.querySelector('#backoffice-root .bo-sheet');
+            if (!sheet) return { ok: false, reason: 'missing .bo-sheet' };
+            const focusables = Array.from(sheet.querySelectorAll('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'))
+                .filter(n => !n.disabled && !n.closest('[hidden]') && n.offsetParent !== null);
+            if (focusables.length < 2) return { ok: false, reason: 'too few focusables' };
+            focusables[focusables.length - 1].focus();
+            return { ok: true, firstId: focusables[0].dataset?.testid || focusables[0].tagName, lastId: focusables[focusables.length - 1].dataset?.testid || focusables[focusables.length - 1].tagName };
+        })()""")
+        if not bo_trap_res or not bo_trap_res.get("ok"):
+            raise RuntimeError(f"Back Office Tab trap setup failed: {bo_trap_res}")
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9})
+        time.sleep(0.05)
+        tab_inside = cdp.eval_js("Boolean(document.querySelector('#backoffice-root .bo-sheet')?.contains(document.activeElement))")
+        if not tab_inside:
+            raise RuntimeError("Back Office Tab focus trap escaped .bo-sheet")
         close_backoffice()
         cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
         time.sleep(0.2)
+        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-inspector\"]'))"):
+            cdp.click('[data-testid="catalog-inspector-toggle"]')
+            cdp.wait_for('[data-testid="catalog-inspector"]')
+        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-inspector\"] .star-btn.is-filled'))"):
+            cdp.click('[data-testid="inspector-rating-4"]')
+            time.sleep(0.15)
+        daylight_star_chk = cdp.eval_js("""(() => {
+            const st = document.querySelector('[data-testid="catalog-inspector"] .star-btn.is-filled');
+            if (!st) return null;
+            const c = getComputedStyle(st).color;
+            const m = c.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+            if (!m) return { c, contrast: 0 };
+            const lin = (v) => { const s = Number(v) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            const lStar = 0.2126 * lin(m[1]) + 0.7152 * lin(m[2]) + 0.0722 * lin(m[3]);
+            return { c, r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), contrast: Number(((1.0 + 0.05) / (lStar + 0.05)).toFixed(2)) };
+        })()""")
+        if not daylight_star_chk or daylight_star_chk.get("contrast", 0) < 3.0 or daylight_star_chk.get("c") == "rgb(180, 83, 9)":
+            raise RuntimeError(f"Daylight --star contrast/token invalid: {daylight_star_chk}")
         cdp.snap("10b_catalog_desktop_light")
         cdp.click('[data-testid="nav-edit"]')
         cdp.wait_for('[data-testid="edit-tool-adjust"]')
@@ -1938,15 +1973,57 @@ def main():
             if err:
                 raise RuntimeError(f"Layout invariant failed ({vp_name} {vp_w}px, view={view_id}): {err}")
 
-        # Desktop 1440x900 all-view sweep
+        # Desktop 1440x900 all-view sweep + Context Menu checks (PR 3)
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
         time.sleep(0.25)
         for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
             open_view(view_id, is_mobile=False)
             time.sleep(0.25)
             assert_layout_invariants(view_id, "desktop", 1440, False)
+            if view_id == "io":
+                loc_ctx = cdp.eval_js("""(() => {
+                    const row = document.querySelector('[data-testid^="location-row-"]');
+                    if (!row) return null;
+                    const r = row.getBoundingClientRect();
+                    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 10 }));
+                    const m = document.querySelector('[data-testid="context-menu"]');
+                    return m ? m.innerText : null;
+                })()""")
+                if not loc_ctx or "Scan Location" not in loc_ctx or "Remove Location" not in loc_ctx:
+                    raise RuntimeError(f"Location row context menu invalid: {loc_ctx!r}")
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.05)
+                if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"context-menu\"]'))"):
+                    raise RuntimeError("Location context menu did not close on Escape")
+            if view_id == "catalog":
+                tile_ctx = cdp.eval_js("""(() => {
+                    const t = document.querySelector('[data-testid$="-contact-grid"] .tile');
+                    if (!t) return null;
+                    const r = t.getBoundingClientRect();
+                    t.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 24, clientY: r.top + 24 }));
+                    const m = document.querySelector('[data-testid="context-menu"]');
+                    return m ? m.innerText : null;
+                })()""")
+                if not tile_ctx or "Pick" not in tile_ctx or "Reject" not in tile_ctx or "Edit" not in tile_ctx:
+                    raise RuntimeError(f"Photo tile context menu invalid: {tile_ctx!r}")
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.05)
+                col_ctx = cdp.eval_js("""(() => {
+                    const row = document.querySelector('[data-testid^="collection-row-"]');
+                    if (!row) return null;
+                    const r = row.getBoundingClientRect();
+                    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 10 }));
+                    const delBtn = Array.from(document.querySelectorAll('[data-testid="context-menu"] .ctx-item')).find(b => b.textContent?.includes('Delete Collection'));
+                    if (!delBtn) return { ok: false, txt: document.querySelector('[data-testid="context-menu"]')?.innerText || '' };
+                    delBtn.click();
+                    return { ok: true, armedTxt: delBtn.textContent, rowStillPresent: Boolean(document.querySelector(`[data-testid="${row.dataset.testid}"]`)) };
+                })()""")
+                if not col_ctx or not col_ctx.get("ok") or "Confirm Delete Collection?" not in str(col_ctx.get("armedTxt")) or not col_ctx.get("rowStillPresent"):
+                    raise RuntimeError(f"Collection context menu inline confirm failed: {col_ctx}")
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.05)
         close_backoffice()
-        print("  ✓ Desktop 1440x900: layout invariants passed across all 6 surfaces")
+        print("  ✓ Desktop 1440x900: layout invariants, Tab trap, Daylight --star, and context menus passed across all 6 surfaces")
 
         # Tablet 768x1024 all-view sweep
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": 768, "height": 1024, "deviceScaleFactor": 1, "mobile": False})

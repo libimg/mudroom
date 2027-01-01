@@ -41,7 +41,7 @@ export function SegmentedBar(opts) {
           'data-testid': it.testId || undefined,
           onClick: () => onSelect(it.id),
         },
-        it.icon ? icon(it.icon, 13) : null,
+        it.icon ? icon(it.icon, 14) : null,
         el('span', it.num ? { class: 'num' } : null, it.label)
       );
     })

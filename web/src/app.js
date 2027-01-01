@@ -310,7 +310,7 @@ function renderNav() {
           'data-testid': `nav-${v.id}`,
           onClick: () => navigateTo(v.id),
         },
-        icon(v.icon, 15),
+        icon(v.icon, 16),
         el('span', null, v.label)
       )
     );
@@ -340,7 +340,7 @@ function renderNav() {
             }
           },
         },
-        el('span', { class: 'nav-icon-pill' }, icon(v.icon, 18)),
+        el('span', { class: 'nav-icon-pill' }, icon(v.icon, 20)),
         el('span', { class: 'nav-label' }, v.label)
       );
     });

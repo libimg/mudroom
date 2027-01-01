@@ -228,7 +228,7 @@ export function openModal(opts) {
     el(
       'div',
       { class: 'row-between' },
-      el('h3', { style: { margin: '0', fontSize: '15px', fontWeight: '600' } }, opts.title),
+      el('h3', { style: { margin: '0', fontSize: '17px', fontWeight: '600', letterSpacing: '-0.015em' } }, opts.title),
       el(
         'button',
         {
@@ -237,7 +237,7 @@ export function openModal(opts) {
           'aria-label': 'Close modal',
           onClick: () => closeModal(),
         },
-        icon('x', 15)
+        icon('x', 16)
       )
     ),
     ...(Array.isArray(opts.body) ? opts.body : [opts.body])

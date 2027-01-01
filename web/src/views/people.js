@@ -1,5 +1,5 @@
 // @ts-check
-import { beginWorking, closeModal, el, openModal, plural, toast } from '../dom.js';
+import { beginWorking, el, openModal, plural, toast } from '../dom.js';
 import { icon } from '../icons.js';
 import { StatusBadge } from '../components/index.js';
 import { renderLoupeDetailView } from '../loupe.js';
@@ -89,12 +89,12 @@ export function renderPeopleView(ctx) {
       },
       el(
         'div',
-        { class: 'row-between', style: { gap: '8px' } },
-        el('div', { class: 'row', style: { gap: '8px', minWidth: '0' } },
-          el('span', { class: 'avatar-dot' }, initial),
-          el('strong', { class: 'truncate' }, p.person.display_name)
-        ),
-        el('span', { class: 'muted num', style: { fontSize: '11px', flexShrink: '0' } }, `${plural(p.asset_count, 'photo')} \u00b7 ${plural(p.region_count, 'face')}`)
+        { class: 'row', style: { gap: '8px', flexWrap: 'nowrap', minWidth: '0' } },
+        el('span', { class: 'avatar-dot' }, initial),
+        el('div', { class: 'col', style: { gap: '1px', minWidth: '0', flex: '1 1 auto' } },
+          el('strong', { class: 'truncate', style: { fontSize: '13px', fontWeight: '600' } }, p.person.display_name),
+          el('span', { class: 'muted num', style: { fontSize: '11px' } }, `${plural(p.asset_count, 'photo')} \u00b7 ${plural(p.region_count, 'face')}`)
+        )
       ),
       isSel
         ? el(
@@ -194,14 +194,14 @@ export function renderPeopleView(ctx) {
               } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
             },
           },
-          icon('x', 13)
+          icon('x', 14)
         )
       )
     );
   });
 
   const isMobile = store.breakpoint === 'mobile';
-  const splitNameIn = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Split to new person name...', 'data-testid': 'people-split-name' }));
+  const splitNameIn = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'New person name\u2026', 'data-testid': 'people-split-name' }));
   const addFaceLabelSpan = el('span', null, '');
   const updateAddFaceLabel = () => {
     const lbl = assignPersonIdDraft.trim() || selectedPerson?.person?.display_name || '';
@@ -211,7 +211,8 @@ export function renderPeopleView(ctx) {
     el('input', {
       type: 'text',
       value: assignPersonIdDraft,
-      placeholder: selectedPerson ? `Assign (${selectedPerson.person.display_name})` : 'Person ID (optional)',
+      placeholder: 'Assign person\u2026',
+      title: selectedPerson ? `Assign (${selectedPerson.person.display_name})` : 'Person ID or name (optional)',
       'data-testid': 'people-region-person-id',
       onInput: () => {
         assignPersonIdDraft = assignPersonIn.value;
@@ -324,7 +325,7 @@ export function renderPeopleView(ctx) {
       : null,
   ].filter(Boolean);
 
-  const livePeopleSheet = document.querySelector('[data-testid="people-sheet-body"]');
+  const livePeopleSheet = isMobile ? document.querySelector('[data-testid="people-sheet-body"]') : null;
   if (livePeopleSheet) {
     livePeopleSheet.replaceChildren(.../** @type {Node[]} */ (buildDirectorySections()));
   }
@@ -349,7 +350,7 @@ export function renderPeopleView(ctx) {
         rerender();
       },
     },
-    icon(addFaceMode ? 'x' : 'plus', 12),
+    icon(addFaceMode ? 'x' : 'plus', 14),
     addFaceLabelSpan
   );
 
@@ -360,7 +361,7 @@ export function renderPeopleView(ctx) {
       ? el(
           'button',
           { type: 'button', class: 'btn btn-xs', 'data-testid': 'people-directory-btn', onClick: openPeopleSheet },
-          icon('people', 12),
+          icon('people', 14),
           el('span', { class: 'num' }, `People (${people.length})`)
         )
       : null,
@@ -440,6 +441,8 @@ export function renderPeopleView(ctx) {
               store.peopleOverview = res.overview || store.peopleOverview;
               const det = await bridge.assetDetail(active.asset_id);
               store.assetDetails[active.asset_id] = det;
+              assignPersonIdDraft = '';
+              assignPersonIn.value = '';
               await refreshPeople();
               rerender();
               toast('Added face region', 'ok');

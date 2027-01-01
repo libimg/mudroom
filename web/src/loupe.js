@@ -12,11 +12,12 @@ import { icon } from './icons.js';
  *   onOpenLoupe?: (asset: any) => void,
  *   onDropTag?: (tagPath: string, assetIds: string[]) => void,
  *   onSelectionChange?: () => void,
+ *   onTileContextMenu?: (e: MouseEvent, asset: any) => void,
  * }} opts
  * @returns {HTMLElement}
  */
 export function renderContactSheetGrid(opts) {
-  const { assets, store, bridge, hostMode, onOpenLoupe, onDropTag, onSelectionChange } = opts;
+  const { assets, store, bridge, hostMode, onOpenLoupe, onDropTag, onSelectionChange, onTileContextMenu } = opts;
   if (!assets.length) {
     return el(
       'div',
@@ -71,9 +72,9 @@ export function renderContactSheetGrid(opts) {
           'div',
           { class: 'tile-overlay-tl' },
           flag === 'pick'
-            ? el('span', { class: 'tile-status-pick', title: 'Picked' }, icon('check', 10))
+            ? el('span', { class: 'tile-status-pick', title: 'Picked' }, icon('check', 14))
             : flag === 'reject'
-              ? el('span', { class: 'tile-status-reject', title: 'Rejected' }, icon('ban', 10))
+              ? el('span', { class: 'tile-status-reject', title: 'Rejected' }, icon('ban', 14))
               : null,
           dotColor ? el('span', { class: 'color-dot', style: { background: dotColor }, title: asset.color_label }) : null,
           (asset.variant_conflicts || []).length > 0 ? el('span', { class: 'conflict-dot', title: 'Concurrent edit conflict' }) : null,
@@ -87,7 +88,7 @@ export function renderContactSheetGrid(opts) {
           el(
             'span',
             { class: 'stars', title: `${ratingVal} stars` },
-            ...Array.from({ length: ratingVal }, () => icon('star', 10, { filled: true }))
+            ...Array.from({ length: ratingVal }, () => icon('star', 14, { filled: true }))
           )
         )
       : null;
@@ -104,6 +105,13 @@ export function renderContactSheetGrid(opts) {
         onClick: (/** @type {MouseEvent} */ e) => {
           store.selectAssetClick(id, e.shiftKey, e.ctrlKey || e.metaKey, assets);
           if (onSelectionChange) onSelectionChange();
+        },
+        onContextMenu: (/** @type {MouseEvent} */ e) => {
+          if (!store.selectedIds.has(id)) {
+            store.setSingleSelection(id);
+            if (onSelectionChange) onSelectionChange();
+          }
+          if (onTileContextMenu) onTileContextMenu(e, asset);
         },
         onDblClick: () => {
           store.setSingleSelection(id);
@@ -377,7 +385,7 @@ export function renderLoupeDetailView(opts) {
                     onConfirmRegion(reg);
                   },
                 },
-                icon('check', 10)
+                icon('check', 14)
               )
             : null,
           onRejectRegion
@@ -393,7 +401,7 @@ export function renderLoupeDetailView(opts) {
                     onRejectRegion(reg);
                   },
                 },
-                icon('x', 10)
+                icon('x', 14)
               )
             : null
         )
@@ -660,7 +668,7 @@ export function renderLoupeDetailView(opts) {
         ? el(
             'button',
             { type: 'button', class: 'loupe-rail-btn', title: 'Back to contact sheet (G)', onClick: onClose },
-            icon('grid', 13),
+            icon('grid', 14),
             el('span', null, 'Grid')
           )
         : null
@@ -683,7 +691,7 @@ export function renderLoupeDetailView(opts) {
               title: 'Before / After (\\)',
               onClick: () => onToggleOverlay('beforeAfter'),
             },
-            icon('compare', 13),
+            icon('compare', 14),
             el('span', null, 'Compare')
           ),
           el(
@@ -695,7 +703,7 @@ export function renderLoupeDetailView(opts) {
               title: 'Clipping warning (J)',
               onClick: () => onToggleOverlay('clipping'),
             },
-            icon('alert', 13),
+            icon('alert', 14),
             el('span', null, 'Clip')
           ),
           el(
@@ -707,7 +715,7 @@ export function renderLoupeDetailView(opts) {
               title: 'Crop rule-of-thirds grid (R)',
               onClick: () => onToggleOverlay('crop'),
             },
-            icon('crop', 13),
+            icon('crop', 14),
             el('span', null, 'Crop')
           ),
           el(
@@ -719,7 +727,7 @@ export function renderLoupeDetailView(opts) {
               title: 'Face overlays (F)',
               onClick: () => onToggleOverlay('faces'),
             },
-            icon('faces', 13),
+            icon('faces', 14),
             el('span', null, 'Faces')
           )
         )
@@ -808,7 +816,7 @@ export function renderCompareView(opts) {
       return el(
         'div',
         { class: 'compare-pane col' },
-        el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono' }, 'None')),
+        el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted num' }, 'None')),
         el('div', { class: 'empty-state muted' }, 'Select a second photo to compare.')
       );
     }
@@ -856,7 +864,7 @@ export function renderCompareView(opts) {
     return el(
       'div',
       { class: 'compare-pane col', style: { gap: '8px' } },
-      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted mono truncate' }, meta ?? (a.primary_filename || a.short_id))),
+      el('div', { class: 'row-between' }, el('strong', null, lbl), el('span', { class: 'muted num truncate' }, meta ?? (a.primary_filename || a.short_id))),
       mediaBox,
       paneFooter
     );
@@ -921,7 +929,7 @@ export function renderCompareView(opts) {
         { class: 'row', style: { gap: '6px' } },
         headerActions,
         zoomSeg,
-        !backLabel && onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, icon('grid', 13), el('span', null, 'Grid')) : null
+        !backLabel && onClose ? el('button', { type: 'button', class: 'btn btn-sm', title: 'Back to contact sheet (G)', onClick: onClose }, icon('grid', 14), el('span', null, 'Grid')) : null
       )
     ),
     gridAndFooter
@@ -1052,7 +1060,7 @@ export function renderConflictCompareView(opts) {
         'div',
         { class: 'row', style: { gap: '4px' } },
         el('button', { type: 'button', class: 'btn btn-xs', disabled: index <= 0, 'data-testid': 'conflict-prev-btn', onClick: () => onStep(-1) }, 'Prev'),
-        el('span', { class: 'muted num', style: { fontSize: '11.5px' }, 'data-testid': 'conflict-step-label' }, `${index + 1} of ${total}`),
+        el('span', { class: 'muted num', style: { fontSize: '11px' }, 'data-testid': 'conflict-step-label' }, `${index + 1} of ${total}`),
         el('button', { type: 'button', class: 'btn btn-xs', disabled: index >= total - 1, 'data-testid': 'conflict-next-btn', onClick: () => onStep(1) }, 'Next')
       )
     : null;
