@@ -21,7 +21,7 @@
     };
   }
 
-  const assetById = {};
+  const assetById = Object.create(null);
   const assetIds = [];
   for (const a of assets) {
     assetById[a.id] = a;

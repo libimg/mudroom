@@ -1,6 +1,6 @@
 //! Hermetic pure-Rust `boa_engine` JS isolate runner for Mudroom workflows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -201,10 +201,16 @@ struct GuardedJobExecutor {
     clock: ActiveClock,
     max_active_wall: Duration,
     cancel: Arc<AtomicBool>,
+    max_jobs: u64,
+    enqueued_jobs: Cell<u64>,
+    breach: RefCell<Option<String>>,
 }
 
 impl GuardedJobExecutor {
     fn check(&self) -> JsResult<()> {
+        if let Some(msg) = self.breach.borrow().as_ref() {
+            return Err(JsNativeError::error().with_message(msg.clone()).into());
+        }
         if self.cancel.load(Ordering::Relaxed) {
             return Err(JsNativeError::error()
                 .with_message("CANCELLED: workflow execution cancelled")
@@ -224,7 +230,27 @@ impl GuardedJobExecutor {
 
 impl JobExecutor for GuardedJobExecutor {
     fn enqueue_job(self: Rc<Self>, job: Job, context: &mut Context) {
+        if self.breach.borrow().is_some() {
+            return;
+        }
         if self.cancel.load(Ordering::Relaxed) {
+            *self.breach.borrow_mut() = Some("CANCELLED: workflow execution cancelled".to_string());
+            return;
+        }
+        if self.clock.elapsed() > self.max_active_wall {
+            *self.breach.borrow_mut() = Some(format!(
+                "LIMIT_EXCEEDED: active wall-time limit ({:?}) exceeded",
+                self.max_active_wall
+            ));
+            return;
+        }
+        let next = self.enqueued_jobs.get().saturating_add(1);
+        self.enqueued_jobs.set(next);
+        if next > self.max_jobs {
+            *self.breach.borrow_mut() = Some(format!(
+                "LIMIT_EXCEEDED: microtask job limit ({}) exceeded",
+                self.max_jobs
+            ));
             return;
         }
         self.inner.clone().enqueue_job(job, context);
@@ -277,11 +303,14 @@ impl JsRunner {
             clock: clock.clone(),
             max_active_wall: config.max_active_wall_time,
             cancel: Arc::clone(&cancel),
+            max_jobs: config.max_loop_iterations.max(1024),
+            enqueued_jobs: Cell::new(0),
+            breach: RefCell::new(None),
         });
 
         let mut context = Context::builder()
             .module_loader(loader)
-            .job_executor(job_executor)
+            .job_executor(Rc::clone(&job_executor))
             .build()
             .map_err(|err| {
                 JsRunError::RuntimeError(format!("failed building JS context: {err}"))
@@ -299,13 +328,9 @@ impl JsRunner {
             .map_err(|err| classify_js_error(err, &mut context))?;
 
         install_sdk_globals(&mut context).map_err(|err| classify_js_error(err, &mut context))?;
+        job_executor.enqueued_jobs.set(0);
 
-        let trimmed = source.trim();
-        let looks_like_module = trimmed.contains("import ")
-            || trimmed.contains("import{")
-            || trimmed.contains("export ");
-
-        let result_val = if !looks_like_module {
+        let result_val =
             match Script::parse(Source::from_bytes(source.as_bytes()), None, &mut context) {
                 Ok(script) => {
                     let val = script
@@ -317,7 +342,7 @@ impl JsRunner {
                     resolve_maybe_promise(val, &mut context)?
                 }
                 Err(script_err) => {
-                    // Support plain top-level `await` scripts via ES module evaluation.
+                    // Fall back to ES module evaluation for `import`/`export`/top-level `await`.
                     if let Ok(module) =
                         Module::parse(Source::from_bytes(source.as_bytes()), None, &mut context)
                     {
@@ -329,13 +354,7 @@ impl JsRunner {
                         )));
                     }
                 }
-            }
-        } else {
-            let module =
-                Module::parse(Source::from_bytes(source.as_bytes()), None, &mut context)
-                    .map_err(|err| JsRunError::CompileError(format_js_error(err, &mut context)))?;
-            eval_module_and_extract(&module, &mut context)?
-        };
+            };
 
         check_execution_guards(&bridge).map_err(|err| classify_js_error(err, &mut context))?;
 

@@ -114,11 +114,24 @@ pub struct HostCallRecord {
 }
 
 /// Configuration for [`HttpRpcTransport`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpRpcConfig {
     pub endpoint_url: String,
     pub timeout: Duration,
     pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for HttpRpcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRpcConfig")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("timeout", &self.timeout)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl HttpRpcConfig {
@@ -133,12 +146,24 @@ impl HttpRpcConfig {
 }
 
 /// Synchronous HTTP JSON-RPC 2.0 [`HostTransport`] for live Mudroom hosts (`/api/rpc`).
-#[derive(Debug)]
 pub struct HttpRpcTransport {
     endpoint_url: String,
     agent: ureq::Agent,
     auth_token: Option<String>,
     next_id: AtomicU64,
+}
+
+impl std::fmt::Debug for HttpRpcTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRpcTransport")
+            .field("endpoint_url", &self.endpoint_url)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("next_id", &self.next_id.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpRpcTransport {

@@ -59,6 +59,7 @@ const fn default_capability() -> CapabilityLevel {
 
 /// Serializable `mudroom.workflow@v1` bundle (TOML manifest + JS source + optional replay fixture).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowBundle {
     pub schema: String,
     pub id: String,
@@ -167,13 +168,20 @@ pub fn blake3_hex(source: &str) -> String {
     blake3::hash(source.as_bytes()).to_hex().to_string()
 }
 
-/// Local Trust-On-First-Use (TOFU) pin store mapping `workflow_id -> blake3(source)`.
+/// Pinned TOFU trust entry binding a workflow hash to its maximum approved capability tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TofuPin {
+    source_blake3: String,
+    max_capability: CapabilityLevel,
+}
+
+/// Local Trust-On-First-Use (TOFU) pin store mapping `workflow_id -> (blake3(source), max_capability)`.
 ///
 /// Synced or previously unseen workflows are never trusted for `commit_with_undo`
-/// until explicitly pinned here, and any source modification invalidates trust.
+/// until explicitly pinned here, and any source modification or capability elevation invalidates trust.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TofuTrustStore {
-    pinned: BTreeMap<String, String>,
+    pinned: BTreeMap<String, TofuPin>,
 }
 
 impl TofuTrustStore {
@@ -183,17 +191,42 @@ impl TofuTrustStore {
         Self::default()
     }
 
-    /// Pins `bundle.id` to `bundle.source_blake3` after verifying bundle integrity.
+    /// Pins `bundle.id` to `bundle.source_blake3` and `bundle.capability` after verifying integrity.
     pub fn trust_bundle(&mut self, bundle: &WorkflowBundle) -> Result<(), WorkflowError> {
         bundle.verify_integrity()?;
-        self.pinned
-            .insert(bundle.id.clone(), bundle.source_blake3.clone());
+        self.pinned.insert(
+            bundle.id.clone(),
+            TofuPin {
+                source_blake3: bundle.source_blake3.clone(),
+                max_capability: bundle.capability,
+            },
+        );
         Ok(())
     }
 
-    /// Pins `workflow_id` to an explicit lowercase hex BLAKE3 digest.
+    /// Pins `workflow_id` to an explicit lowercase hex BLAKE3 digest (allowing up to `CommitWithUndo`).
     pub fn trust_hash(&mut self, workflow_id: impl Into<String>, source_blake3: impl Into<String>) {
-        self.pinned.insert(workflow_id.into(), source_blake3.into());
+        self.trust_hash_with_capability(
+            workflow_id,
+            source_blake3,
+            CapabilityLevel::CommitWithUndo,
+        );
+    }
+
+    /// Pins `workflow_id` to `source_blake3` with an explicit `max_capability` bound.
+    pub fn trust_hash_with_capability(
+        &mut self,
+        workflow_id: impl Into<String>,
+        source_blake3: impl Into<String>,
+        max_capability: CapabilityLevel,
+    ) {
+        self.pinned.insert(
+            workflow_id.into(),
+            TofuPin {
+                source_blake3: source_blake3.into(),
+                max_capability,
+            },
+        );
     }
 
     /// Removes any local trust pin for `workflow_id`.
@@ -201,14 +234,15 @@ impl TofuTrustStore {
         self.pinned.remove(workflow_id).is_some()
     }
 
-    /// Returns `true` iff `bundle` passes integrity verification and matches the pinned BLAKE3 hash.
+    /// Returns `true` iff `bundle` passes integrity verification, matches the pinned BLAKE3 hash,
+    /// and does not exceed the pinned `max_capability`.
     #[must_use]
     pub fn is_trusted(&self, bundle: &WorkflowBundle) -> bool {
         bundle.verify_integrity().is_ok()
-            && self
-                .pinned
-                .get(&bundle.id)
-                .is_some_and(|pinned_hash| pinned_hash == &bundle.source_blake3)
+            && self.pinned.get(&bundle.id).is_some_and(|pin| {
+                pin.source_blake3 == bundle.source_blake3
+                    && capability_rank(bundle.capability) <= capability_rank(pin.max_capability)
+            })
     }
 
     /// Resolves the effective capability tier for executing `bundle`.
@@ -226,7 +260,12 @@ impl TofuTrustStore {
     ) -> Result<CapabilityLevel, WorkflowError> {
         bundle.verify_integrity()?;
         let desired = requested.unwrap_or(bundle.capability);
-        if desired == CapabilityLevel::CommitWithUndo && !self.is_trusted(bundle) {
+        let commit_trusted = self.pinned.get(&bundle.id).is_some_and(|pin| {
+            pin.source_blake3 == bundle.source_blake3
+                && pin.max_capability == CapabilityLevel::CommitWithUndo
+                && capability_rank(bundle.capability) <= capability_rank(pin.max_capability)
+        });
+        if desired == CapabilityLevel::CommitWithUndo && !commit_trusted {
             if require_commit_trust {
                 return Err(WorkflowError::UntrustedWorkflow {
                     workflow_id: bundle.id.clone(),
@@ -255,7 +294,7 @@ pub fn save_workflow(
 }
 
 /// Loads a [`WorkflowBundle`] via `mud.workspace_docs_get` (`namespace = "workflow.saved"`)
-/// and verifies its BLAKE3 integrity.
+/// and verifies its BLAKE3 integrity and document ID binding.
 pub fn load_workflow(
     host: &AgentHostClient,
     workflow_id: &str,
@@ -265,6 +304,12 @@ pub fn load_workflow(
         .mud_workspace_docs_get(WORKFLOW_DOCS_NAMESPACE.to_string(), workflow_id.to_string())?;
     let bundle: WorkflowBundle = serde_json::from_value(record.payload)?;
     bundle.verify_integrity()?;
+    if bundle.id != workflow_id {
+        return Err(WorkflowError::InvalidBundle(format!(
+            "workflow doc '{workflow_id}' contains mismatched bundle id '{}'",
+            bundle.id
+        )));
+    }
     Ok(bundle)
 }
 

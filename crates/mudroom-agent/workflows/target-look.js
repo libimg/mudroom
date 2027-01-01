@@ -24,7 +24,7 @@
     };
   }
 
-  const assetById = {};
+  const assetById = Object.create(null);
   for (const a of assets) {
     assetById[a.id] = a;
   }
@@ -118,6 +118,8 @@
       asset_id: item.asset_id,
       op_kind: "upsert_variant",
       value: {
+        op: "upsert_variant",
+        asset_id: item.asset_id,
         variant_id: variantId,
         delta: safeDelta,
       },

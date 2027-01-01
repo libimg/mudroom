@@ -195,7 +195,7 @@ pub fn build_isolated_prompt(req: &AskRequest) -> IsolatedPrompt {
 
     let untrusted_block = req.untrusted_metadata.as_ref().map(|meta| {
         let raw = canonical_json(meta);
-        let escaped = raw.replace("<<<", "< < <").replace(">>>", "> > >");
+        let escaped = raw.replace('<', "\\u003c").replace('>', "\\u003e");
         format!("{UNTRUSTED_FENCE_START}\n{escaped}\n{UNTRUSTED_FENCE_END}")
     });
 
@@ -604,12 +604,18 @@ pub trait AskBackend: Send + Sync {
 }
 
 /// Deterministic fixture-driven mock backend for testing and workflow replay.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReplayMockBackend {
     provider: String,
     model: String,
     by_key: Mutex<BTreeMap<String, Value>>,
     sequence: Mutex<VecDeque<AskBackendReply>>,
+}
+
+impl Default for ReplayMockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ReplayMockBackend {
@@ -817,7 +823,7 @@ pub enum VlmDialect {
 }
 
 /// Configuration for [`VlmBackend`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VlmConfig {
     pub dialect: VlmDialect,
     pub endpoint_url: Option<String>,
@@ -825,6 +831,22 @@ pub struct VlmConfig {
     pub model: String,
     pub timeout: Duration,
     pub estimated_cost_per_call_usd: f64,
+}
+
+impl std::fmt::Debug for VlmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlmConfig")
+            .field("dialect", &self.dialect)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field(
+                "estimated_cost_per_call_usd",
+                &self.estimated_cost_per_call_usd,
+            )
+            .finish()
+    }
 }
 
 impl Default for VlmConfig {
@@ -898,9 +920,10 @@ impl AskBackend for VlmBackend {
             });
         };
 
+        let wire_schema = normalize_schema_for_vlm(&req.output_schema);
         let body = match self.config.dialect {
             VlmDialect::OpenAiCompatible => serde_json::json!({
-                "model": req.model.as_deref().unwrap_or(&self.config.model),
+                "model": self.config.model,
                 "messages": [
                     { "role": "system", "content": ctx.isolated_prompt.system_instruction },
                     { "role": "user", "content": ctx.isolated_prompt.user_prompt },
@@ -910,7 +933,7 @@ impl AskBackend for VlmBackend {
                     "json_schema": {
                         "name": "mudroom_ask_response",
                         "strict": true,
-                        "schema": req.output_schema,
+                        "schema": wire_schema,
                     }
                 },
                 "temperature": 0.0,
@@ -926,7 +949,7 @@ impl AskBackend for VlmBackend {
                 "generationConfig": {
                     "temperature": 0.0,
                     "responseMimeType": "application/json",
-                    "responseSchema": req.output_schema,
+                    "responseSchema": wire_schema,
                 }
             }),
         };
@@ -1009,11 +1032,40 @@ impl AskBackend for VlmBackend {
             .and_then(|u| u.get("cost_usd"))
             .and_then(Value::as_f64)
             .unwrap_or(self.config.estimated_cost_per_call_usd);
+        if !cost.is_finite() || cost < 0.0 {
+            return Err(AskError::BackendError(format!(
+                "VLM returned invalid cost_usd ({cost})"
+            )));
+        }
 
         Ok(AskBackendReply::Answer {
             value: parsed_val,
-            cost_usd: cost.max(0.0),
+            cost_usd: cost,
         })
+    }
+}
+
+fn normalize_schema_for_vlm(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            let mut saw_deny = false;
+            for (k, v) in map {
+                if k == "deny_unknown_fields" {
+                    if v.as_bool() == Some(true) {
+                        saw_deny = true;
+                    }
+                    continue;
+                }
+                out.insert(k.clone(), normalize_schema_for_vlm(v));
+            }
+            if saw_deny && !out.contains_key("additionalProperties") {
+                out.insert("additionalProperties".to_string(), Value::Bool(false));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(normalize_schema_for_vlm).collect()),
+        other => other.clone(),
     }
 }
 
@@ -1144,9 +1196,15 @@ impl AskRuntime {
             });
         }
 
-        // Reserve budget slot before invoking backend.
+        // Atomically reserve call + estimated cost slot before invoking backend.
+        let reserved_cost = self.config.estimated_cost_per_call_usd;
+        if !reserved_cost.is_finite() || reserved_cost < 0.0 {
+            return Err(AskError::InvalidArgument(
+                "AskConfig.estimated_cost_per_call_usd must be finite and >= 0".to_string(),
+            ));
+        }
         {
-            let st = self
+            let mut st = self
                 .budget
                 .lock()
                 .map_err(|_| AskError::BackendError("budget lock poisoned".to_string()))?;
@@ -1156,17 +1214,29 @@ impl AskRuntime {
                     self.config.max_oracle_calls
                 )));
             }
-            if st.cost_used_usd + self.config.estimated_cost_per_call_usd
-                > self.config.max_oracle_cost_usd + 1e-12
-            {
+            if st.cost_used_usd + reserved_cost > self.config.max_oracle_cost_usd + 1e-12 {
                 return Err(AskError::BudgetExceeded(format!(
                     "max_oracle_cost_usd ({:.4}) exceeded",
                     self.config.max_oracle_cost_usd
                 )));
             }
+            st.calls_used += 1;
+            st.cost_used_usd += reserved_cost;
         }
 
-        let _permit = self.limiter.acquire()?;
+        let release_reserved_cost = |budget: &Mutex<AskBudgetState>| {
+            if let Ok(mut st) = budget.lock() {
+                st.cost_used_usd = (st.cost_used_usd - reserved_cost).max(0.0);
+            }
+        };
+
+        let permit = match self.limiter.acquire() {
+            Ok(p) => p,
+            Err(err) => {
+                release_reserved_cost(&self.budget);
+                return Err(err);
+            }
+        };
         let isolated_prompt = build_isolated_prompt(req);
         let ctx = AskBackendContext {
             cache_key: cache_key.clone(),
@@ -1174,31 +1244,40 @@ impl AskRuntime {
             active_clock: active_clock.clone(),
         };
 
-        let reply = self.backend.invoke(req, &ctx)?;
+        let reply = match self.backend.invoke(req, &ctx) {
+            Ok(r) => r,
+            Err(err) => {
+                release_reserved_cost(&self.budget);
+                return Err(err);
+            }
+        };
+        drop(permit);
+
         match reply {
             AskBackendReply::Answer { value, cost_usd } => {
-                validate_json_schema(&req.output_schema, &value)
-                    .map_err(AskError::SchemaValidation)?;
+                if !cost_usd.is_finite() || cost_usd < 0.0 {
+                    release_reserved_cost(&self.budget);
+                    return Err(AskError::BackendError(format!(
+                        "backend returned invalid cost_usd ({cost_usd})"
+                    )));
+                }
                 {
                     let mut st = self
                         .budget
                         .lock()
                         .map_err(|_| AskError::BackendError("budget lock poisoned".to_string()))?;
-                    if st.calls_used >= self.config.max_oracle_calls {
+                    let base = (st.cost_used_usd - reserved_cost).max(0.0);
+                    let updated = base + cost_usd;
+                    st.cost_used_usd = updated;
+                    if updated > self.config.max_oracle_cost_usd + 1e-12 {
                         return Err(AskError::BudgetExceeded(format!(
-                            "max_oracle_calls ({}) exceeded",
-                            self.config.max_oracle_calls
+                            "max_oracle_cost_usd ({:.4}) exceeded (total {:.4})",
+                            self.config.max_oracle_cost_usd, updated
                         )));
                     }
-                    if st.cost_used_usd + cost_usd > self.config.max_oracle_cost_usd + 1e-12 {
-                        return Err(AskError::BudgetExceeded(format!(
-                            "max_oracle_cost_usd ({:.4}) exceeded (next call {:.4})",
-                            self.config.max_oracle_cost_usd, cost_usd
-                        )));
-                    }
-                    st.calls_used += 1;
-                    st.cost_used_usd += cost_usd;
                 }
+                validate_json_schema(&req.output_schema, &value)
+                    .map_err(AskError::SchemaValidation)?;
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.insert(cache_key.clone(), value.clone());
                 }
@@ -1210,9 +1289,7 @@ impl AskRuntime {
                 })
             }
             AskBackendReply::Abstain { reason } => {
-                if let Ok(mut st) = self.budget.lock() {
-                    st.calls_used += 1;
-                }
+                release_reserved_cost(&self.budget);
                 Ok(AskOutcome::Abstain { reason, cache_key })
             }
         }
