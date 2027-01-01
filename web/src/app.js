@@ -31,7 +31,9 @@ function ensureStylesheet(href) {
       link.remove();
       resolve(undefined);
     };
-    document.head.appendChild(link);
+    const editLink = href === './photo.css' ? document.querySelector('link[href="./edit.css"]') : null;
+    if (editLink) document.head.insertBefore(link, editLink);
+    else document.head.appendChild(link);
   });
   stylePromises.set(href, p);
   return p;
@@ -41,14 +43,20 @@ function ensureStylesheet(href) {
 async function loadViewModule(id) {
   if (viewModules[id]) return viewModules[id];
   if (id === 'onboarding') viewModules[id] = await import('./views/onboarding.js');
-  else if (id === 'io') viewModules[id] = await import('./views/io.js');
-  else if (id === 'catalog') viewModules[id] = await import('./views/catalog.js');
-  else if (id === 'edit') {
+  else if (id === 'io') {
+    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/io.js')]);
+    viewModules[id] = mod;
+  } else if (id === 'catalog') {
+    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/catalog.js')]);
+    viewModules[id] = mod;
+  } else if (id === 'edit') {
+    await ensureStylesheet('./photo.css');
     const [, mod] = await Promise.all([ensureStylesheet('./edit.css'), import('./views/edit.js')]);
     viewModules[id] = mod;
-  }
-  else if (id === 'people') viewModules[id] = await import('./views/people.js');
-  else if (id === 'settings') viewModules[id] = await import('./views/settings.js');
+  } else if (id === 'people') {
+    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/people.js')]);
+    viewModules[id] = mod;
+  } else if (id === 'settings') viewModules[id] = await import('./views/settings.js');
   return viewModules[id];
 }
 
@@ -63,8 +71,9 @@ const VIEWS = [
 ];
 
 let lastEditWide = true;
+let appReady = false;
 
-function updateBreakpoint() {
+function updateBreakpoint(shouldRender = appReady) {
   const w = window.innerWidth || 1280;
   const next = w < 768 ? 'mobile' : w <= 1024 ? 'tablet' : 'desktop';
   const nextWide = w > 1240;
@@ -72,7 +81,7 @@ function updateBreakpoint() {
   lastEditWide = nextWide;
   if (next !== store.breakpoint || wideChanged) {
     store.breakpoint = next;
-    renderApp();
+    if (shouldRender) renderApp();
   }
 }
 
@@ -148,6 +157,7 @@ async function refreshIo() {
 
 async function refreshCatalog() {
   if (!store.libraryInitialized) return;
+  const epoch = store.mutationEpoch;
   try {
     const [searchRes, tagsRes, colsRes, linksRes, confRes, docsRes] = await Promise.all([
       bridge
@@ -165,7 +175,7 @@ async function refreshCatalog() {
       bridge.listConflicts().catch(() => ({ conflicts: [] })),
       bridge.listWorkspaceDocs().catch(() => ({ docs: [] })),
     ]);
-    if (searchRes) {
+    if (searchRes && store.mutationEpoch === epoch) {
       store.assets = searchRes.hits || [];
       if (searchRes.facets) store.facets = searchRes.facets;
     }
@@ -233,6 +243,8 @@ async function refreshAll() {
 /** @param {import('./state.js').ViewId} nextView */
 async function navigateTo(nextView) {
   store.view = nextView;
+  store.loupeZoom = 'fit';
+  store.loupePan = { x: 0, y: 0 };
   await loadViewModule(nextView);
   renderApp();
   if (nextView === 'io') await refreshIo();
@@ -380,13 +392,19 @@ function bindGlobalEvents() {
         skipped: plan.skipped || [],
         is_sample: data.Planned.is_sample,
       };
-      renderApp();
+      if (store.view === 'io' && store.ioSubtab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+        renderApp();
+      }
     } else if (data.Progress) {
       store.latestTransfer = data.Progress;
-      renderApp();
+      if (store.view === 'io' && store.ioSubtab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+        renderApp();
+      }
     } else if (data.Finished) {
       store.latestTransfer = data.Finished.snapshot;
-      renderApp();
+      if (store.view === 'io' && store.ioSubtab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+        renderApp();
+      }
     } else if (data.IoStateUpdated) {
       Promise.all([refreshIo(), refreshCatalog()]).then(() => renderApp());
     } else if (data.CatalogMutated || data.EditApplied || data.PeopleUpdated || data.LibraryUpdated) {
@@ -394,7 +412,7 @@ function bindGlobalEvents() {
     }
   });
 
-  window.addEventListener('resize', updateBreakpoint);
+  window.addEventListener('resize', () => updateBreakpoint(appReady));
 
   window.addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
@@ -420,14 +438,45 @@ function bindGlobalEvents() {
       }
       return;
     }
-    if ((store.view === 'catalog' || (store.view === 'io' && store.ioSubtab === 'cull')) && store.assets.length) {
-      const assets = store.assets;
-      const idx = Math.max(0, assets.findIndex((a) => a.asset_id === store.activeAssetId));
+    const isCull = store.view === 'io' && store.ioSubtab === 'cull';
+    if (store.view === 'catalog' || isCull) {
+      const assets = store.getActiveViewAssets();
+      const active = store.resolveActiveInList(assets);
+      if (!assets.length || !active) return;
+      const idx = Math.max(0, assets.findIndex((a) => a.asset_id === active.asset_id));
+      const validIds = new Set(assets.map((a) => a.asset_id));
       const advanceIfCull = () => {
-        if (store.view === 'io' && store.ioSubtab === 'cull' && store.cullAutoAdvance) {
+        if (isCull && store.cullAutoAdvance) {
           const next = assets[idx + 1];
           if (next) store.setSingleSelection(next.asset_id);
         }
+      };
+      const applyPatch = (/** @type {Record<string, any>} */ patch) => {
+        const ids = store.getSelectedAssetIds().filter((id) => validIds.has(id));
+        if (!ids.length) return;
+        const snap = store.applyOptimisticAssetPatch(ids, patch);
+        advanceIfCull();
+        renderApp();
+        const req = isCull
+          ? bridge.cullDecide({
+              session_id: 'default',
+              decisions: ids.map((id) => ({
+                key: id,
+                asset_id: id,
+                ...patch,
+                copy: patch.flag !== 'reject',
+              })),
+              persist_to_catalog: true,
+            })
+          : bridge.catalogRateFlagLabel({ asset_ids: ids, ...patch });
+        req
+          .then(() => refreshCatalog())
+          .then(renderApp)
+          .catch((err) => {
+            store.restoreAssetsSnapshot(snap);
+            renderApp();
+            toast(/** @type {Error} */ (err).message, 'err');
+          });
       };
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         const next = assets[Math.min(assets.length - 1, idx + 1)];
@@ -437,62 +486,26 @@ function bindGlobalEvents() {
         if (prev) { store.setSingleSelection(prev.asset_id); renderApp(); }
       } else if (lower === 'g') {
         if (store.view === 'catalog') store.catalogSurface = 'grid';
-        else if (store.view === 'io' && store.ioSubtab === 'cull') store.cullSurface = 'grid';
+        else store.cullSurface = 'grid';
         renderApp();
       } else if (e.key === ' ' && store.activeAssetId) {
         e.preventDefault();
         if (store.view === 'catalog') store.catalogSurface = 'loupe';
-        else if (store.view === 'io' && store.ioSubtab === 'cull') store.cullSurface = 'loupe';
+        else store.cullSurface = 'loupe';
         renderApp();
       } else if (lower === 'c' && store.activeAssetId) {
         if (store.view === 'catalog') store.catalogSurface = 'compare';
-        else if (store.view === 'io' && store.ioSubtab === 'cull') store.cullSurface = 'compare';
+        else store.cullSurface = 'compare';
         renderApp();
       } else if (lower === 'e' && store.activeAssetId) {
         navigateTo('edit');
       } else if (e.key.length === 1 && '012345'.includes(e.key) && store.activeAssetId) {
-        const rating = Number(e.key);
-        const ids = store.getSelectedAssetIds();
-        const snap = store.applyOptimisticAssetPatch(ids, { rating });
-        advanceIfCull();
-        renderApp();
-        bridge.catalogRateFlagLabel({ asset_ids: ids, rating })
-          .then(() => refreshCatalog())
-          .then(renderApp)
-          .catch((err) => {
-            store.restoreAssetsSnapshot(snap);
-            renderApp();
-            toast(/** @type {Error} */ (err).message, 'err');
-          });
+        applyPatch({ rating: Number(e.key) });
       } else if (e.key.length === 1 && '6789'.includes(e.key) && store.activeAssetId) {
         const map = /** @type {Record<string, string>} */ ({ '6': 'red', '7': 'yellow', '8': 'green', '9': 'blue' });
-        const color_label = map[e.key];
-        const ids = store.getSelectedAssetIds();
-        const snap = store.applyOptimisticAssetPatch(ids, { color_label });
-        advanceIfCull();
-        renderApp();
-        bridge.catalogRateFlagLabel({ asset_ids: ids, color_label })
-          .then(() => refreshCatalog())
-          .then(renderApp)
-          .catch((err) => {
-            store.restoreAssetsSnapshot(snap);
-            renderApp();
-            toast(/** @type {Error} */ (err).message, 'err');
-          });
+        applyPatch({ color_label: map[e.key] });
       } else if (['p', 'u', 'x'].includes(lower) && store.activeAssetId) {
-        const flag = lower === 'p' ? 'pick' : lower === 'x' ? 'reject' : 'unflagged';
-        const ids = store.getSelectedAssetIds();
-        const snap = store.applyOptimisticAssetPatch(ids, { flag });
-        advanceIfCull();
-        renderApp();
-        bridge.catalogRateFlagLabel({ asset_ids: ids, flag })
-          .then(() => refreshCatalog())
-          .then(renderApp)
-          .catch((err) => {
-            store.restoreAssetsSnapshot(snap);
-            renderApp();
-            toast(/** @type {Error} */ (err).message, 'err');
-          });
+        applyPatch({ flag: lower === 'p' ? 'pick' : lower === 'x' ? 'reject' : 'unflagged' });
       }
     }
   });
@@ -505,7 +518,7 @@ function bindGlobalEvents() {
 }
 
 async function boot() {
-  updateBreakpoint();
+  updateBreakpoint(false);
   bindGlobalEvents();
   await ensureAuth();
   bridge.connectEvents();
@@ -519,6 +532,7 @@ async function boot() {
     store.view = 'onboarding';
     await loadViewModule('onboarding');
   }
+  appReady = true;
   renderApp();
 }
 

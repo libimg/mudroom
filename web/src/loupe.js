@@ -255,6 +255,7 @@ export function drawRgbHistogram(canvas, source, serverHist = null) {
  *   asset: any,
  *   bridge: import('./bridge.js').TransportBridge,
  *   zoomMode?: 'fit' | '1:1' | '2:1',
+ *   pan?: { x: number, y: number },
  *   beforeAfter?: boolean,
  *   showClipping?: boolean,
  *   showCrop?: boolean,
@@ -269,6 +270,7 @@ export function drawRgbHistogram(canvas, source, serverHist = null) {
  *   speedHudText?: string | null,
  *   onToggleOverlay?: (key: string) => void,
  *   onZoomChange?: (zoom: 'fit' | '1:1' | '2:1') => void,
+ *   onPanChange?: (pan: { x: number, y: number }) => void,
  *   onConfirmRegion?: (region: any) => void,
  *   onRejectRegion?: (region: any) => void,
  *   onAddFaceRect?: (rect: { x: number, y: number, w: number, h: number }) => void,
@@ -282,6 +284,7 @@ export function renderLoupeDetailView(opts) {
     asset,
     bridge,
     zoomMode = 'fit',
+    pan = { x: 0, y: 0 },
     beforeAfter = false,
     showClipping = false,
     showCrop = false,
@@ -296,6 +299,7 @@ export function renderLoupeDetailView(opts) {
     speedHudText = null,
     onToggleOverlay,
     onZoomChange,
+    onPanChange,
     onConfirmRegion,
     onRejectRegion,
     onAddFaceRect,
@@ -303,10 +307,15 @@ export function renderLoupeDetailView(opts) {
     onClose,
   } = opts;
 
+  let panX = zoomMode === 'fit' ? 0 : (pan?.x || 0);
+  let panY = zoomMode === 'fit' ? 0 : (pan?.y || 0);
   const canvas = /** @type {HTMLCanvasElement} */ (
-    el('canvas', { class: 'loupe-canvas', 'data-testid': 'loupe-canvas' })
+    el('canvas', { class: 'loupe-canvas', 'data-testid': 'loupe-canvas', dataset: { zoomMode } })
   );
   const frame = el('div', { class: 'loupe-frame' }, canvas);
+  if (zoomMode !== 'fit' && (panX || panY)) {
+    frame.style.transform = `translate(${panX}px, ${panY}px)`;
+  }
   const stage = el('div', { class: 'loupe-stage', 'data-testid': 'loupe-stage' }, frame);
 
   // Face RegionRect overlay
@@ -406,6 +415,40 @@ export function renderLoupeDetailView(opts) {
     });
   }
 
+  if (zoomMode !== 'fit' && !addFaceMode) {
+    let panning = false;
+    let startX = 0;
+    let startY = 0;
+    stage.addEventListener('pointerdown', (e) => {
+      const target = /** @type {HTMLElement | null} */ (e.target);
+      if (e.button !== 0 || target?.closest('button, .face-box')) return;
+      panning = true;
+      stage.classList.add('is-panning');
+      startX = e.clientX - panX;
+      startY = e.clientY - panY;
+    });
+    stage.addEventListener('pointermove', (e) => {
+      if (!panning) return;
+      panX = e.clientX - startX;
+      panY = e.clientY - startY;
+      frame.style.transform = `translate(${panX}px, ${panY}px)`;
+    });
+    const endPan = () => {
+      if (!panning) return;
+      panning = false;
+      stage.classList.remove('is-panning');
+      onPanChange?.({ x: panX, y: panY });
+    };
+    stage.addEventListener('pointerup', endPan);
+    stage.addEventListener('pointercancel', endPan);
+    stage.addEventListener('dblclick', () => {
+      panX = 0;
+      panY = 0;
+      frame.style.transform = '';
+      onPanChange?.({ x: 0, y: 0 });
+    });
+  }
+
   if (speedHudText) {
     stage.appendChild(el('div', { class: 'speed-hud', 'data-testid': 'speed-edit-hud' }, speedHudText));
   }
@@ -415,17 +458,26 @@ export function renderLoupeDetailView(opts) {
   const img = new Image();
   img.crossOrigin = 'same-origin';
   img.onload = () => {
-    const scale = zoomMode === '2:1' ? 2 : zoomMode === '1:1' ? 1 : 1;
-    const maxW = zoomMode === 'fit' ? 880 : Math.min(2048, img.naturalWidth * scale);
-    const maxH = zoomMode === 'fit' ? 540 : Math.min(2048, img.naturalHeight * scale);
-    const ratio = zoomMode === 'fit'
-      ? Math.min(maxW / Math.max(1, img.naturalWidth), maxH / Math.max(1, img.naturalHeight), 3)
-      : scale;
-    const cw = Math.max(240, Math.round(img.naturalWidth * ratio));
-    const ch = Math.max(180, Math.round(img.naturalHeight * ratio));
+    const scale = zoomMode === '2:1' ? 2 : 1;
+    const nw = Math.max(1, img.naturalWidth);
+    const nh = Math.max(1, img.naturalHeight);
+    let cw;
+    let ch;
+    if (zoomMode === 'fit') {
+      const ratio = Math.min(880 / nw, 540 / nh, 3);
+      cw = Math.max(1, Math.round(nw * ratio));
+      ch = Math.max(1, Math.round(nh * ratio));
+    } else {
+      const targetW = nw * scale;
+      const targetH = nh * scale;
+      const cap = Math.min(1, 4096 / Math.max(targetW, targetH));
+      cw = Math.max(1, Math.round(targetW * cap));
+      ch = Math.max(1, Math.round(targetH * cap));
+    }
     canvas.width = cw;
     canvas.height = ch;
-    const ctx = canvas.getContext('2d', { colorSpace: 'display-p3' }) || canvas.getContext('2d');
+    const ctxOpts = showClipping ? { colorSpace: 'display-p3', willReadFrequently: true } : { colorSpace: 'display-p3' };
+    const ctx = canvas.getContext('2d', ctxOpts) || canvas.getContext('2d');
     if (ctx) {
       ctx.save();
       if (!beforeAfter && delta && !previewSrcOverride) {
@@ -445,10 +497,41 @@ export function renderLoupeDetailView(opts) {
       }
       ctx.drawImage(img, 0, 0, cw, ch);
       ctx.restore();
+      if (onImagePainted) onImagePainted(canvas, img);
       if (showClipping) {
-        ctx.strokeStyle = 'rgba(248, 81, 73, 0.7)';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(4, 4, cw - 8, ch - 8);
+        try {
+          const imgData = ctx.getImageData(0, 0, cw, ch);
+          const d = imgData.data;
+          let hi = 0;
+          let sh = 0;
+          for (let i = 0; i < d.length; i += 4) {
+            const r = d[i];
+            const g = d[i + 1];
+            const b = d[i + 2];
+            if (r >= 253 && g >= 253 && b >= 253) {
+              d[i] = 248;
+              d[i + 1] = 64;
+              d[i + 2] = 64;
+              d[i + 3] = 255;
+              hi++;
+            } else if (r <= 2 && g <= 2 && b <= 2) {
+              d[i] = 56;
+              d[i + 1] = 139;
+              d[i + 2] = 253;
+              d[i + 3] = 255;
+              sh++;
+            }
+          }
+          if (hi > 0 || sh > 0) ctx.putImageData(imgData, 0, 0);
+          canvas.dataset.clipHighlights = String(hi);
+          canvas.dataset.clipShadows = String(sh);
+        } catch {
+          canvas.dataset.clipHighlights = '0';
+          canvas.dataset.clipShadows = '0';
+        }
+      } else {
+        delete canvas.dataset.clipHighlights;
+        delete canvas.dataset.clipShadows;
       }
       if (showCrop) {
         let gx = 0;
@@ -492,10 +575,11 @@ export function renderLoupeDetailView(opts) {
           ctx.stroke();
         }
       }
+    } else if (onImagePainted) {
+      onImagePainted(canvas, img);
     }
     canvas.style.filter = '';
     canvas.style.transform = '';
-    if (onImagePainted) onImagePainted(canvas, img);
   };
   img.onerror = () => {
     canvas.width = 480;
@@ -536,6 +620,7 @@ export function renderLoupeDetailView(opts) {
               type: 'button',
               class: `loupe-rail-btn ${zoomMode === z ? 'is-active' : ''}`,
               'aria-pressed': zoomMode === z ? 'true' : 'false',
+              dataset: { zoom: z },
               onClick: () => onZoomChange && onZoomChange(/** @type {any} */ (z)),
             },
             z.toUpperCase()
@@ -612,7 +697,7 @@ export function renderLoupeDetailView(opts) {
       )
     : null;
 
-  return el('div', { class: 'loupe-shell', 'data-testid': 'loupe-detail-view' }, topBar, stage, bottomBar);
+  return el('div', { class: `loupe-shell${zoomMode !== 'fit' ? ' is-zoomed' : ''}`, 'data-testid': 'loupe-detail-view' }, topBar, stage, bottomBar);
 }
 
 /**
@@ -656,7 +741,7 @@ export function renderCompareView(opts) {
     onClose,
   } = opts;
 
-  let zoom = /** @type {'fit' | '1:1' | '2:1'} */ ('fit');
+  let zoom = /** @type {'fit' | '1.8x' | '2.8x'} */ ('fit');
   let panX = 0;
   let panY = 0;
   /** @type {HTMLImageElement[]} */
@@ -665,7 +750,7 @@ export function renderCompareView(opts) {
   const zoomBtns = [];
 
   const syncTransform = () => {
-    const scale = zoom === 'fit' ? 1 : zoom === '1:1' ? 1.8 : 2.8;
+    const scale = zoom === 'fit' ? 1 : zoom === '1.8x' ? 1.8 : 2.8;
     const tx = zoom === 'fit' ? 'none' : `translate(${panX}px, ${panY}px) scale(${scale})`;
     for (const im of imgRefs) {
       im.style.transformOrigin = 'center center';
@@ -745,8 +830,9 @@ export function renderCompareView(opts) {
 
   const zoomSeg = el(
     'div',
-    { class: 'loupe-seg', role: 'group', 'aria-label': 'Synced zoom' },
-    ...(['fit', '1:1', '2:1'].map((z) => {
+    { class: 'loupe-seg', role: 'group', 'aria-label': 'Synced relative zoom' },
+    ...(['fit', '1.8x', '2.8x'].map((z) => {
+      const label = z === 'fit' ? 'FIT' : z === '1.8x' ? '1.8\u00d7' : '2.8\u00d7';
       const btn = /** @type {HTMLButtonElement} */ (
         el(
           'button',
@@ -754,6 +840,7 @@ export function renderCompareView(opts) {
             type: 'button',
             class: `loupe-rail-btn ${zoom === z ? 'is-active' : ''}`,
             'aria-pressed': zoom === z ? 'true' : 'false',
+            title: z === 'fit' ? 'Fit to pane' : `${label} relative magnification`,
             dataset: { zoom: z },
             onClick: () => {
               zoom = /** @type {any} */ (z);
@@ -761,7 +848,7 @@ export function renderCompareView(opts) {
               syncTransform();
             },
           },
-          z.toUpperCase()
+          label
         )
       );
       zoomBtns.push(btn);

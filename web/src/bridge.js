@@ -71,25 +71,6 @@ export class TransportBridge {
     return payload;
   }
 
-  /**
-   * @param {string} path
-   * @param {any} body
-   * @returns {Promise<Blob>}
-   */
-  async postBlob(path, body) {
-    const resp = await fetch(`${this.baseUrl}${path}`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text();
-      throw new Error(txt || `HTTP ${resp.status}`);
-    }
-    return resp.blob();
-  }
-
   /** @param {(ev: { type: string, data: any }) => void} fn */
   onEvent(fn) {
     this.listeners.add(fn);
@@ -128,7 +109,6 @@ export class TransportBridge {
   }
 
   // Auth & Health
-  capabilities() { return this.request('GET', '/api/capabilities'); }
   authStatus() { return this.request('GET', '/api/auth/status'); }
   authenticate(/** @type {string} */ token) { return this.request('POST', '/api/auth', { token }); }
 
@@ -149,7 +129,6 @@ export class TransportBridge {
       ignore_locks: Boolean(body.ignore_locks),
     });
   }
-  libraryMirrorGet() { return this.request('GET', '/api/io/repo/status'); }
   libraryMirror(/** @type {any} */ body) {
     if (body.action === 'add') return this.request('POST', '/api/io/repo/remotes', body);
     if (body.action === 'remove') return this.request('DELETE', `/api/io/repo/remotes/${encodeURIComponent(body.name || body.remote)}`);
@@ -165,10 +144,8 @@ export class TransportBridge {
 
   // I/O
   getConfig() { return this.request('GET', '/api/config'); }
-  doctor(/** @type {any} */ body) { return this.request('POST', '/api/doctor', body); }
   plan(/** @type {any} */ body) { return this.request('POST', '/api/plan', body); }
   startTransfer(/** @type {any} */ body) { return this.request('POST', '/api/transfers', body); }
-  cancelTransfer(/** @type {number} */ jobId) { return this.request('POST', `/api/transfers/${jobId}/cancel`, {}); }
   listLocations() { return this.request('GET', '/api/library/locations'); }
   listLocationDefs() { return this.request('GET', '/api/library/locations/defs'); }
   upsertLocationDef(/** @type {any} */ body) { return this.request('POST', '/api/library/locations/defs', body); }
@@ -233,22 +210,11 @@ export class TransportBridge {
   mutateCache(/** @type {any} */ body) {
     return this.request('POST', '/api/io/cache/prune', { target_bytes: body.target_bytes });
   }
-  /** @param {string} [source] */
-  cullSessions(source) {
-    const q = source ? `?source=${encodeURIComponent(source)}` : '';
-    return this.request('GET', `/api/io/cull/sessions${q}`);
-  }
   cullDecide(/** @type {any} */ body) { return this.request('POST', '/api/io/cull/decide', body); }
-  cullCommit(/** @type {any} */ body) { return this.request('POST', '/api/io/cull/commit', body); }
 
   // Catalog
-  catalogOpen(/** @type {any} */ body = {}) { return this.request('POST', '/api/catalog/open', body); }
   catalogSearch(/** @type {any} */ body) { return this.request('POST', '/api/catalog/search', body); }
-  catalogFacets(/** @type {any} */ body = {}) { return this.request('POST', '/api/catalog/facets', body); }
-  catalogConvert(/** @type {any} */ body) { return this.request('POST', '/api/catalog/convert', body); }
-  catalogSync(/** @type {any} */ body) { return this.request('POST', '/api/catalog/sync', body); }
   catalogRateFlagLabel(/** @type {any} */ body) { return this.request('POST', '/api/catalog/rate-flag-label', body); }
-  catalogMetadata(/** @type {any} */ body) { return this.request('POST', '/api/catalog/metadata', body); }
   catalogTags() { return this.request('GET', '/api/catalog/tag-tree'); }
   catalogAddTag(/** @type {any} */ body) { return this.request('POST', '/api/catalog/tags', { action: 'add', ...body }); }
   catalogRemoveTag(/** @type {any} */ body) { return this.request('POST', '/api/catalog/tags', { action: 'remove', ...body }); }

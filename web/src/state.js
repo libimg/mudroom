@@ -68,11 +68,19 @@ export class AppStore {
     this.latestPlan = null;
     /** @type {any} */
     this.latestTransfer = null;
+    /** @type {'copy' | 'move'} */
+    this.ingestMode = 'copy';
+    /** @type {'balanced' | 'quiet' | 'ludicrous'} */
+    this.ingestPreset = 'balanced';
     /** @type {string[]} */
     this.queuedCullIds = [];
     this.cullAutoAdvance = true;
     /** @type {'grid' | 'loupe' | 'compare'} */
     this.cullSurface = 'grid';
+    /** @type {'fit' | '1:1' | '2:1'} */
+    this.loupeZoom = 'fit';
+    this.loupePan = { x: 0, y: 0 };
+    this.mutationEpoch = 0;
 
     // Catalog
     /** @type {any[]} */
@@ -164,6 +172,7 @@ export class AppStore {
    * @returns {Array<{ asset_id: string, rating?: any, flag?: any, color_label?: any, tags?: string[] }>}
    */
   applyOptimisticAssetPatch(assetIds, patch) {
+    this.mutationEpoch++;
     const idSet = new Set(assetIds);
     const hasRating = 'rating' in patch && patch.rating !== undefined;
     const hasFlag = 'flag' in patch && patch.flag !== undefined;
@@ -224,6 +233,48 @@ export class AppStore {
     }
   }
 
+  /** @returns {any[]} */
+  getCullAssets() {
+    const all = this.assets || [];
+    if (!this.queuedCullIds.length) return all;
+    const queued = new Set(this.queuedCullIds);
+    return all.filter((a) => queued.has(a.asset_id));
+  }
+
+  /** @returns {any[]} */
+  getActiveViewAssets() {
+    return this.view === 'io' && this.ioSubtab === 'cull' ? this.getCullAssets() : (this.assets || []);
+  }
+
+  /**
+   * Resolve the active asset inside `list`, keeping `activeAssetId` and `selectedIds` synchronized.
+   * @param {any[]} list
+   * @returns {any | null}
+   */
+  resolveActiveInList(list) {
+    if (!list || !list.length) return null;
+    const valid = new Set(list.map((a) => a.asset_id));
+    const hit = this.activeAssetId && valid.has(this.activeAssetId)
+      ? list.find((a) => a.asset_id === this.activeAssetId) || list[0]
+      : null;
+    if (hit) {
+      if (this.selectedIds.size > 0) {
+        for (const id of Array.from(this.selectedIds)) {
+          if (!valid.has(id)) this.selectedIds.delete(id);
+        }
+      }
+      if (this.selectedIds.size === 0) {
+        this.selectedIds = new Set([hit.asset_id]);
+      }
+      return hit;
+    }
+    this.activeAssetId = list[0].asset_id;
+    this.selectedIds = new Set([list[0].asset_id]);
+    this.loupeZoom = 'fit';
+    this.loupePan = { x: 0, y: 0 };
+    return list[0];
+  }
+
   /** @returns {string[]} */
   getSelectedAssetIds() {
     if (this.selectedIds.size > 0) return Array.from(this.selectedIds);
@@ -232,6 +283,10 @@ export class AppStore {
 
   /** @param {string} id */
   setSingleSelection(id) {
+    if (this.activeAssetId !== id) {
+      this.loupeZoom = 'fit';
+      this.loupePan = { x: 0, y: 0 };
+    }
     this.activeAssetId = id;
     this.selectedIds = new Set(id ? [id] : []);
     this.notify('selection');

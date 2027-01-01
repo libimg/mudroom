@@ -710,6 +710,43 @@ function renderWatchersSubtab(ctx) {
   );
 }
 
+function renderIngestLiveCards(/** @type {any} */ store) {
+  const plan = store.latestPlan;
+  const snap = store.latestTransfer;
+  const pct = snap && snap.total_bytes > 0 ? Math.min(100, Math.round((snap.bytes_read / snap.total_bytes) * 100)) : 0;
+  return [
+    plan
+      ? el(
+          'div',
+          { class: 'tonal-panel col', 'data-testid': 'ingest-plan-card' },
+          el(
+            'div',
+            { class: 'panel-title num' },
+            `Plan Preview (${(plan.items || plan.rows || []).length} planned, ${(plan.skipped || []).length} skipped)`
+          ),
+          el('div', { class: 'muted' }, plan.is_sample ? 'Sample preview' : 'Full scan plan')
+        )
+      : null,
+    snap
+      ? el(
+          'div',
+          { class: 'tonal-panel col', 'data-testid': 'ingest-telemetry-card' },
+          el('div', { class: 'row-between' }, el('strong', null, `Transfer #${snap.job_id} (${snap.state})`), el('span', { class: 'muted num' }, `${snap.files_succeeded}/${snap.files_total} files \u00b7 ${pct}%`)),
+          el('div', { class: 'progress-track' }, el('div', { class: 'progress-fill', style: { width: `${pct}%` } })),
+          el('div', { class: 'muted' }, snap.status_message || '')
+        )
+      : null,
+  ].filter(Boolean);
+}
+
+/** @param {any} store @returns {boolean} */
+export function patchIngestLive(store) {
+  const slot = document.querySelector('[data-testid="ingest-live-slot"]');
+  if (!slot) return false;
+  slot.replaceChildren(.../** @type {Node[]} */ (renderIngestLiveCards(store)));
+  return true;
+}
+
 /** @param {any} ctx */
 function renderIngestSubtab(ctx) {
   const { store, bridge, rerender } = ctx;
@@ -761,10 +798,27 @@ function renderIngestSubtab(ctx) {
     })
   );
   const modeSelect = /** @type {HTMLSelectElement} */ (
-    el('select', { 'data-testid': 'ingest-mode-select' }, el('option', { value: 'copy' }, 'Copy'), el('option', { value: 'move' }, 'Move'))
+    el(
+      'select',
+      {
+        'data-testid': 'ingest-mode-select',
+        onChange: () => { store.ingestMode = /** @type {any} */ (modeSelect.value); },
+      },
+      el('option', { value: 'copy', selected: store.ingestMode === 'copy' }, 'Copy'),
+      el('option', { value: 'move', selected: store.ingestMode === 'move' }, 'Move')
+    )
   );
   const presetSelect = /** @type {HTMLSelectElement} */ (
-    el('select', { 'data-testid': 'ingest-preset-select' }, el('option', { value: 'balanced' }, 'Balanced'), el('option', { value: 'quiet' }, 'Quiet'), el('option', { value: 'ludicrous' }, 'Ludicrous'))
+    el(
+      'select',
+      {
+        'data-testid': 'ingest-preset-select',
+        onChange: () => { store.ingestPreset = /** @type {any} */ (presetSelect.value); },
+      },
+      el('option', { value: 'balanced', selected: store.ingestPreset === 'balanced' }, 'Balanced'),
+      el('option', { value: 'quiet', selected: store.ingestPreset === 'quiet' }, 'Quiet'),
+      el('option', { value: 'ludicrous', selected: store.ingestPreset === 'ludicrous' }, 'Ludicrous')
+    )
   );
 
   const buildReq = () => {
@@ -783,9 +837,6 @@ function renderIngestSubtab(ctx) {
       probe_headers: false,
     };
   };
-
-  const snap = store.latestTransfer;
-  const pct = snap && snap.total_bytes > 0 ? Math.min(100, Math.round((snap.bytes_read / snap.total_bytes) * 100)) : 0;
 
   return el(
     'div',
@@ -836,41 +887,19 @@ function renderIngestSubtab(ctx) {
         )
       )
     ),
-    store.latestPlan
-      ? el(
-          'div',
-          { class: 'tonal-panel col', 'data-testid': 'ingest-plan-card' },
-          el(
-            'div',
-            { class: 'panel-title num' },
-            `Plan Preview (${(store.latestPlan.items || store.latestPlan.rows || []).length} planned, ${(store.latestPlan.skipped || []).length} skipped)`
-          ),
-          el('div', { class: 'muted' }, store.latestPlan.is_sample ? 'Sample preview' : 'Full scan plan')
-        )
-      : null,
-    snap
-      ? el(
-          'div',
-          { class: 'tonal-panel col', 'data-testid': 'ingest-telemetry-card' },
-          el('div', { class: 'row-between' }, el('strong', null, `Transfer #${snap.job_id} (${snap.state})`), el('span', { class: 'muted num' }, `${snap.files_succeeded}/${snap.files_total} files · ${pct}%`)),
-          el('div', { class: 'progress-track' }, el('div', { class: 'progress-fill', style: { width: `${pct}%` } })),
-          el('div', { class: 'muted' }, snap.status_message || '')
-        )
-      : null
+    el('div', { class: 'col', 'data-testid': 'ingest-live-slot' }, .../** @type {Node[]} */ (renderIngestLiveCards(store)))
   );
 }
 
 /** @param {any} ctx */
 function renderCullSubtab(ctx) {
   const { store, bridge, refreshCatalog, rerender, onOpenEdit } = ctx;
-  const assets = store.queuedCullIds.length
-    ? (store.assets || []).filter((/** @type {any} */ a) => store.queuedCullIds.includes(a.asset_id))
-    : (store.assets || []);
-  const active = assets.find((/** @type {any} */ a) => a.asset_id === store.activeAssetId) || assets[0] || null;
-  if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
+  const assets = store.getCullAssets();
+  const active = store.resolveActiveInList(assets);
 
   const commitCull = async (/** @type {Record<string, any>} */ patch) => {
-    const ids = store.getSelectedAssetIds();
+    const valid = new Set(assets.map((/** @type {any} */ a) => a.asset_id));
+    const ids = store.getSelectedAssetIds().filter((/** @type {string} */ id) => valid.has(id));
     if (!ids.length) return;
     const snap = store.applyOptimisticAssetPatch(ids, patch);
     if (store.cullAutoAdvance && active) {
@@ -939,13 +968,20 @@ function renderCullSubtab(ctx) {
   });
   const cullStars = el(
     'div',
-    { class: 'star-strip', role: 'group', 'aria-label': 'Quick star rating' },
+    {
+      class: 'star-strip',
+      role: 'group',
+      'aria-label': 'Quick star rating',
+      'data-testid': 'cull-star-strip',
+      dataset: { rating: String(active?.rating || 0) },
+    },
     ...[1, 2, 3, 4, 5].map((r) =>
       el('button', {
         type: 'button',
         class: `star-btn ${(active?.rating || 0) >= r ? 'is-filled' : ''}`,
         title: `Rate ${r} star${r > 1 ? 's' : ''} (${r})`,
         'aria-label': `Rate ${r} star${r > 1 ? 's' : ''}`,
+        'aria-pressed': (active?.rating || 0) >= r ? 'true' : 'false',
         'data-testid': `cull-star-${r}`,
         onClick: () => commitCull({ rating: r }),
       }, icon('star', 15, { filled: (active?.rating || 0) >= r }))
@@ -973,6 +1009,16 @@ function renderCullSubtab(ctx) {
     surface = renderLoupeDetailView({
       asset: active,
       bridge,
+      zoomMode: store.loupeZoom,
+      pan: store.loupePan,
+      onZoomChange: (z) => {
+        store.loupeZoom = z;
+        if (z === 'fit') store.loupePan = { x: 0, y: 0 };
+        rerender();
+      },
+      onPanChange: (p) => {
+        store.loupePan = p;
+      },
       onClose: () => { store.cullSurface = 'grid'; rerender(); },
     });
   } else if (store.cullSurface === 'compare') {

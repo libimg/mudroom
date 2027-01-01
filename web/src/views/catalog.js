@@ -71,11 +71,11 @@ export function renderCatalogView(ctx) {
           row.classList.add('drop-ok');
         },
         onDragLeave: () => {
-          row.classList.remove('drop-ok', 'drop-bad');
+          row.classList.remove('drop-ok');
         },
         onDrop: async (/** @type {DragEvent} */ e) => {
           e.preventDefault();
-          row.classList.remove('drop-ok', 'drop-bad');
+          row.classList.remove('drop-ok');
           const raw = e.dataTransfer?.getData('application/x-mudroom-drag');
           if (!raw) return;
           try {
@@ -636,7 +636,17 @@ export function renderCatalogView(ctx) {
     centerSurface = renderLoupeDetailView({
       asset: active,
       bridge,
+      zoomMode: store.loupeZoom,
+      pan: store.loupePan,
       faceRegions: detail?.face_regions || [],
+      onZoomChange: (z) => {
+        store.loupeZoom = z;
+        if (z === 'fit') store.loupePan = { x: 0, y: 0 };
+        rerender();
+      },
+      onPanChange: (p) => {
+        store.loupePan = p;
+      },
       onClose: () => { store.catalogSurface = 'grid'; rerender(); },
     });
   } else if (store.catalogSurface === 'conflicts') {

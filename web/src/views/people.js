@@ -229,10 +229,20 @@ export function renderPeopleView(ctx) {
         renderLoupeDetailView({
           asset: active,
           bridge,
+          zoomMode: store.loupeZoom,
+          pan: store.loupePan,
           showFaces: true,
           addFaceMode,
           faceRegions,
           people,
+          onZoomChange: (z) => {
+            store.loupeZoom = z;
+            if (z === 'fit') store.loupePan = { x: 0, y: 0 };
+            rerender();
+          },
+          onPanChange: (p) => {
+            store.loupePan = p;
+          },
           onConfirmRegion: async (reg) => {
             try {
               const pid = reg.subject?.Named || assignPersonIn.value.trim() || people[0]?.person?.id;

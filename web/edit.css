@@ -4,10 +4,14 @@
   --origin-pct: 50%;
   --fill-start: 50%;
   --fill-end: 50%;
+  --track-rail: #787878;
   display: flex;
   flex-direction: column;
   gap: 1px;
   padding: 1px 0;
+}
+html[data-theme="light"] .pro-slider {
+  --track-rail: #888888;
 }
 .pro-slider-head {
   display: flex;
@@ -47,12 +51,12 @@
 .pro-slider-track {
   position: relative;
   width: 100%;
-  height: 1.5px;
+  height: 2px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--track-rail);
 }
 html[data-theme="light"] .pro-slider-track {
-  background: rgba(24, 24, 27, 0.16);
+  background: var(--track-rail);
 }
 .pro-slider-ramp {
   position: absolute;
@@ -105,7 +109,7 @@ html[data-theme="light"] .pro-slider-track {
 }
 html[data-theme="light"] .pro-slider-thumb {
   background: #ffffff;
-  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.28), 0 0 0 1px rgba(24, 24, 27, 0.22);
+  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.3), 0 0 0 1.5px rgba(24, 24, 27, 0.55);
 }
 .pro-slider-input {
   position: absolute;
@@ -166,6 +170,11 @@ html[data-theme="light"] .pro-slider-thumb {
   max-height: 100cqh;
   width: auto;
   height: auto;
+}
+.edit-workspace > .loupe-shell.is-zoomed .loupe-frame,
+.edit-workspace > .loupe-shell.is-zoomed .loupe-canvas {
+  max-width: none;
+  max-height: none;
 }
 .filmstrip {
   grid-column: 1;

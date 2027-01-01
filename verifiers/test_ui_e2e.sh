@@ -711,9 +711,32 @@ def main():
         if sw_and_perf.get("swCount", 0) < 1:
             raise RuntimeError("Service Worker did not register")
         init_kb = sw_and_perf.get("appBytes", 0) / 1024.0
-        if init_kb >= 100.0:
-            raise RuntimeError(f"Initial app bundle payload {init_kb:.1f} KB exceeds 100 KB budget: {sw_and_perf.get('breakdown')}")
-        print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.1f} KB (< 100 KB)")
+        if init_kb > 90.0:
+            raise RuntimeError(f"Initial app bundle payload {init_kb:.2f} KB exceeds 90.0 KB budget: {sw_and_perf.get('breakdown')}")
+        boot_names = [b["name"] for b in sw_and_perf.get("breakdown", [])]
+        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n for n in boot_names):
+            raise RuntimeError(f"Lazy photo/edit assets leaked onto cold Setup boot: {boot_names}")
+        print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.2f} KB (<= 90.0 KB)")
+
+        # Verify cold narrow/mobile Setup boot does NOT prematurely load catalog.js / photo.css via updateBreakpoint()
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
+        cdp.call("Page.reload", {"ignoreCache": True})
+        cdp.wait_for("#app-main", timeout=10.0)
+        time.sleep(0.5)
+        mobile_cold = cdp.eval_js("""(() => {
+            const nav = performance.getEntriesByType('navigation')[0];
+            const res = performance.getEntriesByType('resource').filter((r) => /\\.(css|js|html)(\\?|$)/.test(r.name));
+            const breakdown = res.map((r) => ({ name: r.name.split('/').slice(-2).join('/'), bytes: r.encodedBodySize || r.transferSize || 0 }));
+            const appBytes = (nav?.encodedBodySize || nav?.transferSize || 0) + breakdown.reduce((acc, r) => acc + r.bytes, 0);
+            return { appBytes, breakdown, view: document.getElementById('app-main')?.dataset?.view || '' };
+        })()""")
+        mobile_cold_kb = mobile_cold.get("appBytes", 0) / 1024.0
+        mobile_names = [b["name"] for b in mobile_cold.get("breakdown", [])]
+        if mobile_cold.get("view") != "onboarding" or any("photo.css" in n or "catalog.js" in n for n in mobile_names) or mobile_cold_kb > 90.0:
+            raise RuntimeError(f"Cold mobile Setup boot failed lazy gate ({mobile_cold_kb:.2f} KB, view={mobile_cold.get('view')}): {mobile_names}")
+        print(f"  ✓ Cold mobile 390x844 Setup payload={mobile_cold_kb:.2f} KB (<= 90.0 KB, no premature catalog/photo.css)")
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.2)
 
         nav_labels = cdp.eval_js("""(() => ({
             setup: document.querySelector('[data-testid="nav-onboarding"]')?.innerText?.trim() || '',
@@ -947,24 +970,63 @@ def main():
                 raise RuntimeError(f"UI Watcher dest sync content mismatch for {fname}")
         print("  ✓ I/O Watchers: offline->online destination sync verified without premature stub dir")
 
-        # Ingest subtab -> Plan + Start
+        # Ingest subtab -> Plan + Start (verify Mode/Preset survive Planned/Progress SSE ticks)
         cdp.click('[data-testid="io-subtab-ingest"]')
         cdp.wait_for('[data-testid="ingest-plan-btn"]')
         cdp.fill('[data-testid="ingest-sources-input"]', f"file://{card_src}")
         cdp.fill('[data-testid="ingest-dests-input"]', f"file://{archive_dst}")
+        cdp.eval_js("""(() => {
+            const m = document.querySelector('[data-testid="ingest-mode-select"]');
+            const p = document.querySelector('[data-testid="ingest-preset-select"]');
+            if (m) { m.value = 'move'; m.dispatchEvent(new Event('change', { bubbles: true })); }
+            if (p) { p.value = 'quiet'; p.dispatchEvent(new Event('change', { bubbles: true })); }
+        })()""")
         cdp.click('[data-testid="ingest-plan-btn"]')
         cdp.wait_for('[data-testid="ingest-plan-card"]', timeout=8.0)
+        ingest_sel = cdp.eval_js("""(() => ({
+            mode: document.querySelector('[data-testid="ingest-mode-select"]')?.value || '',
+            preset: document.querySelector('[data-testid="ingest-preset-select"]')?.value || '',
+        }))()""")
+        if ingest_sel != {"mode": "move", "preset": "quiet"}:
+            raise RuntimeError(f"SSE Planned event reset ingest Mode/Preset selects: {ingest_sel}")
+        cdp.eval_js("""(() => {
+            const m = document.querySelector('[data-testid="ingest-mode-select"]');
+            const p = document.querySelector('[data-testid="ingest-preset-select"]');
+            if (m) { m.value = 'copy'; m.dispatchEvent(new Event('change', { bubbles: true })); }
+            if (p) { p.value = 'balanced'; p.dispatchEvent(new Event('change', { bubbles: true })); }
+        })()""")
         cdp.click('[data-testid="ingest-start-btn"]')
         time.sleep(0.8)
         cdp.snap("04_io_ingest_desktop")
 
-        # Cull subtab -> Pick + 5* + Loupe
+        # Cull subtab -> Pick + 5* + active/toolbar star sync before & after auto-advance
         cdp.click('[data-testid="io-subtab-cull"]')
         cdp.wait_for('[data-testid="cull-pick-btn"]')
+
+        def assert_cull_star_sync(stage_label: str):
+            sync = cdp.eval_js("""(() => {
+                const strip = document.querySelector('[data-testid="cull-star-strip"]');
+                const toolbarFilled = Array.from(document.querySelectorAll('[data-testid^="cull-star-"].is-filled')).length;
+                const activeTile = document.querySelector('[data-testid="io_cull-contact-grid"] .tile.active');
+                const tileTitle = activeTile?.querySelector('.tile-title')?.textContent || '';
+                const tileStars = activeTile ? activeTile.querySelectorAll('.stars svg').length : -1;
+                return {
+                    dataRating: Number(strip?.dataset?.rating || -1),
+                    toolbarFilled,
+                    tileTitle,
+                    tileStars,
+                };
+            })()""")
+            if sync["tileStars"] < 0 or sync["toolbarFilled"] != sync["tileStars"] or sync["dataRating"] != sync["tileStars"]:
+                raise RuntimeError(f"Cull toolbar/tile star mismatch ({stage_label}): {sync}")
+
+        assert_cull_star_sync("initial")
         cdp.click('[data-testid="cull-pick-btn"]')
         time.sleep(0.25)
+        assert_cull_star_sync("after-pick-auto-advance")
         cdp.click('[data-testid="cull-star-5"]')
         time.sleep(0.25)
+        assert_cull_star_sync("after-star5-auto-advance")
         cdp.snap("05_io_cull_desktop")
 
         # Repos & Sync subtab
@@ -1105,6 +1167,14 @@ def main():
         cdp.call("Page.reload")
         cdp.wait_for("#app-main", timeout=10.0)
         time.sleep(1.0)
+        ret_lib = cdp.eval_js("""(() => {
+            const nav = performance.getEntriesByType('navigation')[0];
+            const res = performance.getEntriesByType('resource').filter((r) => /\\.(css|js|html)(\\?|$)/.test(r.name));
+            const bytes = (nav?.encodedBodySize || nav?.transferSize || 0) + res.reduce((acc, r) => acc + (r.encodedBodySize || r.transferSize || 0), 0);
+            return bytes;
+        })()""")
+        returning_lib_kb = ret_lib / 1024.0
+        print(f"  ✓ Returning Library cold reload payload={returning_lib_kb:.2f} KB")
         cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
         persisted = cdp.eval_js("document.body.innerText.includes('TopKyoto') && document.body.innerText.includes('Kyoto') && document.body.innerText.includes('SelectsFourPlus')")
@@ -1265,6 +1335,66 @@ def main():
             return String(acc);
         })()""")
         cdp.snap("08_edit_desktop")
+
+        # Verify stylesheet cascade order (styles.css -> photo.css -> edit.css), real FIT/1:1/2:1 zoom, and real pixel Clipping overlay
+        css_order = cdp.eval_js("Array.from(document.querySelectorAll('link[rel=\"stylesheet\"]')).map(l => l.getAttribute('href'))")
+        if css_order != ["./styles.css", "./photo.css", "./edit.css"]:
+            raise RuntimeError(f"Unexpected CSS cascade order in Edit: {css_order}")
+        fit_dim = cdp.eval_js("""(() => {
+            const c = document.querySelector('[data-testid="loupe-canvas"]');
+            const r = c?.getBoundingClientRect();
+            return { z: c?.dataset?.zoomMode || '', cw: c?.width || 0, rw: Math.round(r?.width || 0) };
+        })()""")
+        cdp.click('[data-testid="loupe-zoom-hud"] [data-zoom="1:1"]')
+        time.sleep(0.25)
+        z1_dim = cdp.eval_js("""(() => {
+            const c = document.querySelector('[data-testid="loupe-canvas"]');
+            const r = c?.getBoundingClientRect();
+            return { z: c?.dataset?.zoomMode || '', cw: c?.width || 0, rw: Math.round(r?.width || 0) };
+        })()""")
+        cdp.click('[data-testid="loupe-zoom-hud"] [data-zoom="2:1"]')
+        time.sleep(0.25)
+        z2_dim = cdp.eval_js("""(() => {
+            const c = document.querySelector('[data-testid="loupe-canvas"]');
+            const r = c?.getBoundingClientRect();
+            return { z: c?.dataset?.zoomMode || '', cw: c?.width || 0, rw: Math.round(r?.width || 0) };
+        })()""")
+        cdp.click('[data-testid="loupe-zoom-hud"] [data-zoom="fit"]')
+        time.sleep(0.25)
+        if z1_dim["z"] != "1:1" or z2_dim["z"] != "2:1" or z1_dim["rw"] == fit_dim["rw"] or z2_dim["rw"] <= z1_dim["rw"]:
+            raise RuntimeError(f"Edit FIT/1:1/2:1 zoom did not change rendered dimensions honestly: fit={fit_dim} 1:1={z1_dim} 2:1={z2_dim}")
+        prev_ev = cdp.eval_js("document.querySelector('[data-testid=\"edit-slider-ev_delta\"]')?.value || '0'")
+        prev_wh = cdp.eval_js("document.querySelector('[data-testid=\"edit-slider-whites\"]')?.value || '0'")
+        cdp.fill('[data-testid="edit-slider-ev_delta"]', "3.50")
+        cdp.fill('[data-testid="edit-slider-whites"]', "100")
+        cdp.click('[data-testid="edit-preview-btn"]')
+        time.sleep(0.45)
+        cdp.click('[data-testid="loupe-overlay-hud"] button:nth-child(2)')
+        deadline_clip = time.time() + 4.0
+        clip_chk = None
+        while time.time() < deadline_clip:
+            clip_chk = cdp.eval_js("""(() => {
+                const c = document.querySelector('[data-testid="loupe-canvas"]');
+                const ctx = c?.getContext('2d');
+                if (!c || !ctx || c.dataset.clipHighlights === undefined) return null;
+                const d = ctx.getImageData(0, 0, c.width, c.height).data;
+                let redClip = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                    if (d[i] === 248 && d[i + 1] === 64 && d[i + 2] === 64) redClip++;
+                }
+                return { hiAttr: Number(c.dataset.clipHighlights || 0), redClip };
+            })()""")
+            if clip_chk and clip_chk["hiAttr"] > 0 and clip_chk["redClip"] > 0:
+                break
+            time.sleep(0.1)
+        if not clip_chk or clip_chk["hiAttr"] <= 0 or clip_chk["redClip"] <= 0:
+            raise RuntimeError(f"Edit Clip mode did not render real pixel-level highlight clipping overlay: {clip_chk}")
+        cdp.click('[data-testid="loupe-overlay-hud"] button:nth-child(2)')
+        cdp.fill('[data-testid="edit-slider-ev_delta"]', str(prev_ev))
+        cdp.fill('[data-testid="edit-slider-whites"]', str(prev_wh))
+        cdp.click('[data-testid="edit-preview-btn"]')
+        time.sleep(0.35)
+
         cdp.click('[data-testid="edit-apply-batch-btn"]')
         time.sleep(0.4)
         cdp.click('[data-testid="edit-auto-level-btn"]')
@@ -1588,6 +1718,18 @@ def main():
         cdp.click('[data-testid="nav-edit"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         time.sleep(0.25)
+        light_track_contrast = cdp.eval_js("""(() => {
+            const t = document.querySelector('.pro-slider-track');
+            if (!t) return null;
+            const bg = getComputedStyle(t).backgroundColor;
+            const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+            if (!m) return { bg, contrast: 0 };
+            const lin = (v) => { const s = Number(v) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            const lTrack = 0.2126 * lin(m[1]) + 0.7152 * lin(m[2]) + 0.0722 * lin(m[3]);
+            return { bg, contrast: Number(((1.0 + 0.05) / (lTrack + 0.05)).toFixed(2)) };
+        })()""")
+        if not light_track_contrast or light_track_contrast.get("contrast", 0) < 3.0:
+            raise RuntimeError(f"Daylight fader track contrast < 3.0:1: {light_track_contrast}")
         cdp.snap("10c_edit_desktop_light")
         cdp.click('[data-testid="nav-settings"]')
         cdp.wait_for('[data-testid="settings-theme-btn"]')
@@ -1846,6 +1988,8 @@ def main():
         report = {
             "schema": "mudroom.ui_e2e_report@v1",
             "initial_payload_kb": round(init_kb, 2),
+            "mobile_cold_setup_kb": round(mobile_cold_kb, 2),
+            "returning_library_kb": round(returning_lib_kb, 2),
             "pwa_installable": True,
             "mobile_overflow": False,
             "errors": 0,
@@ -1861,7 +2005,7 @@ def main():
             with open(summary_path, "a", encoding="utf-8") as fh:
                 fh.write("\n### Mudroom Web UI E2E & V8 Coverage\n\n")
                 fh.write("| Metric | Value |\n|---|---|\n")
-                fh.write(f"| Initial Web Payload | `{report['initial_payload_kb']} KB` (< 100 KB) |\n")
+                fh.write(f"| Initial Web Payload | `{report['initial_payload_kb']} KB` (<= 90 KB) |\n")
                 fh.write(f"| PWA Installability | `PASS` (0 manifest/install errors) |\n")
                 fh.write(f"| JS Coverage (V8 Precise) | `{cov['js']['pct']}%` ({cov['js']['covered_bytes']}/{cov['js']['total_bytes']} B) |\n")
                 fh.write(f"| CSS Rule Coverage | `{cov['css']['pct']}%` ({cov['css']['covered_bytes']}/{cov['css']['total_bytes']} B) |\n")

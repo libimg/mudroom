@@ -772,6 +772,8 @@ export function renderEditView(ctx) {
     ? renderLoupeDetailView({
         asset: active,
         bridge,
+        zoomMode: store.loupeZoom,
+        pan: store.loupePan,
         delta: store.editDelta,
         previewSrcOverride: activePreviewUrl,
         beforeAfter: store.editOverlays.beforeAfter,
@@ -782,6 +784,14 @@ export function renderEditView(ctx) {
         speedHudText,
         faceRegions: store.assetDetails[active.asset_id]?.face_regions || [],
         fileMetaExtra: variantSel,
+        onZoomChange: (z) => {
+          store.loupeZoom = z;
+          if (z === 'fit') store.loupePan = { x: 0, y: 0 };
+          rerender();
+        },
+        onPanChange: (p) => {
+          store.loupePan = p;
+        },
         onToggleOverlay: (key) => {
           /** @type {any} */ (store.editOverlays)[key] = !/** @type {any} */ (store.editOverlays)[key];
           rerender();
