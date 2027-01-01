@@ -826,7 +826,7 @@ export function renderCatalogView(ctx) {
               el('button', {
                 type: 'button',
                 class: `star-btn ${(active?.rating || 0) >= r ? 'is-filled' : ''}`,
-                title: `${r} star (${r})`,
+                title: `${r} star${r > 1 ? 's' : ''} (${r})`,
                 'aria-label': `${r} star`,
                 'aria-pressed': (active?.rating || 0) >= r ? 'true' : 'false',
                 'data-testid': `cull-star-${r}`,

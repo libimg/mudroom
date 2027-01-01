@@ -2011,17 +2011,20 @@ def main():
                 time.sleep(0.05)
                 if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"context-menu\"]'))"):
                     raise RuntimeError("Location context menu did not close on Escape")
-                if not cdp.eval_js("Boolean(document.querySelector('#backoffice-root'))"):
+                if not cdp.eval_js("Boolean(document.querySelector('#backoffice-root:not([hidden]) .bo-sheet'))"):
                     raise RuntimeError("Escape on Location context menu should keep #backoffice-root open")
             if view_id == "catalog":
                 tile_ctx = cdp.eval_js("""(() => {
                     const tiles = Array.from(document.querySelectorAll('[data-testid$="-contact-grid"] .tile'));
                     if (tiles.length < 2) return null;
+                    const t0Id = tiles[0].dataset.testid, t1Id = tiles[1].dataset.testid;
                     tiles[0].click();
-                    const r = tiles[1].getBoundingClientRect();
-                    tiles[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 24, clientY: r.top + 24 }));
+                    const t1Live = document.querySelector(`[data-testid="${t1Id}"]`);
+                    if (!t1Live) return null;
+                    const r = t1Live.getBoundingClientRect();
+                    t1Live.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 24, clientY: r.top + 24 }));
                     const m = document.querySelector('[data-testid="context-menu"]');
-                    return { txt: m ? m.innerText : null, t0: tiles[0].dataset.testid, t1: tiles[1].dataset.testid, t1Active: document.querySelector(`[data-testid="${tiles[1].dataset.testid}"]`)?.classList.contains('active') };
+                    return { txt: m ? m.innerText : null, t0: t0Id, t1: t1Id, t1Active: document.querySelector(`[data-testid="${t1Id}"]`)?.classList.contains('active') };
                 })()""")
                 if not tile_ctx or "Pick" not in str(tile_ctx.get("txt")) or "Reject" not in str(tile_ctx.get("txt")) or "Edit" not in str(tile_ctx.get("txt")) or not tile_ctx.get("t1Active"):
                     raise RuntimeError(f"Photo tile context menu invalid: {tile_ctx!r}")
