@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod agent;
 mod config;
 mod doctor;
 mod edit;
@@ -76,6 +77,9 @@ enum Cmd {
     /// Run the minimal Foundation Host JSON-RPC 2.0 server over stdio.
     #[command(display_order = 26)]
     Rpc(Box<host_rpc::RpcArgs>),
+    /// Run isolated Mudroom JS agent workflows (`burst-cull`, `target-look`, saved or local scripts).
+    #[command(display_order = 27)]
+    Agent(Box<agent::AgentArgs>),
     /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
     #[command(display_order = 30)]
     Ui(ui::UiArgs),
@@ -388,6 +392,7 @@ fn main() -> ExitCode {
         Cmd::Edit(a) => edit::cmd_edit(*a, json),
         Cmd::Proposal(a) => proposal::cmd_proposal(*a, json),
         Cmd::Rpc(a) => host_rpc::cmd_rpc(*a, json),
+        Cmd::Agent(a) => agent::cmd_agent(*a, json),
         Cmd::Ui(a) => ui::cmd_ui(a, json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, json),
         Cmd::Upgrade(a) => upgrade::cmd_upgrade(a, json),

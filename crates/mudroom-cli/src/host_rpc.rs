@@ -24,12 +24,13 @@ use mudroom_api::generated::{
     ConflictPolicy as ApiConflictPolicy, ConnectOptions, ContactSheetOptions, CullExposure,
     CullFlag, CullOptions, CullSharpness, CullTelemetry, DagDocument, DagRunResult,
     EditDelta as ApiEditDelta, EditPatch as ApiEditPatch, HeadroomBounds, HostRpcDispatcher,
-    HostRpcError, HostRpcErrorCode, ImageHandle, LookDeltaResult, LookExtractOptions,
-    LookProfile as ApiLookProfile, OverrideAction, ProposalDiff, ProposalDiffItem,
-    ProposalId as ApiProposalId, ProposalListFilter, ProposalStatus as ApiProposalStatus,
-    ProposalSummary, ProxyOptions, QueryOptions, ResourceBudget as ApiResourceBudget, SessionInfo,
-    SheetHandle, SmoothDeltasOptions, SolveLookOptions, StageProposalInput, StagedOp,
-    TimeLocationCluster, UndoBatchReport, WorkspaceDocRecord, dispatch_host_rpc,
+    HostRpcError, HostRpcErrorCode, HostTransport, ImageHandle, LookDeltaResult,
+    LookExtractOptions, LookProfile as ApiLookProfile, OverrideAction, ProposalDiff,
+    ProposalDiffItem, ProposalId as ApiProposalId, ProposalListFilter,
+    ProposalStatus as ApiProposalStatus, ProposalSummary, ProxyOptions, QueryOptions,
+    ResourceBudget as ApiResourceBudget, SessionInfo, SheetHandle, SmoothDeltasOptions,
+    SolveLookOptions, StageProposalInput, StagedOp, TimeLocationCluster, UndoBatchReport,
+    WorkspaceDocRecord, dispatch_host_rpc,
 };
 use mudroom_catalog::edit::{
     DecodedLinearFrame, ExportImageFormat, decode_bytes_to_linear, decode_path_to_linear,
@@ -266,6 +267,17 @@ impl MudHostDispatcher {
     pub(crate) fn with_event_callback(mut self, cb: RpcEventCallback) -> Self {
         self.event_cb = Some(cb);
         self
+    }
+
+    pub(crate) fn event_callback_clone(&self) -> Option<RpcEventCallback> {
+        self.event_cb.clone()
+    }
+
+    pub(crate) fn config_snapshot(&self) -> MudroomConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn set_default_library_path(&self, path: Option<PathBuf>) {
@@ -1500,7 +1512,8 @@ impl HostRpcDispatcher for MudHostDispatcher {
         }
         let (_, lib) = self.open_library()?;
         let state = lib.load_state().map_err(map_catalog_err)?;
-        let predicate = if query.trim() == "*" {
+        let trimmed_q = query.trim();
+        let predicate = if trimmed_q == "*" || trimmed_q.eq_ignore_ascii_case("all") {
             None
         } else {
             let parsed = parse_query(&query)
@@ -1974,9 +1987,24 @@ impl HostRpcDispatcher for MudHostDispatcher {
         let state = lib.load_state().map_err(map_catalog_err)?;
         let budget = to_libimg_budget(None)?;
         let mut out = BTreeMap::new();
+        let mut last_offline_err: Option<HostRpcError> = None;
         for api_id in asset_ids {
-            let (_, frame) =
-                self.load_proxy_frame(&lib_path, &lib, &state, api_id.as_ref(), max_edge, &budget)?;
+            resolve_asset(&state, api_id.as_ref())?;
+            let (_, frame) = match self.load_proxy_frame(
+                &lib_path,
+                &lib,
+                &state,
+                api_id.as_ref(),
+                max_edge,
+                &budget,
+            ) {
+                Ok(pair) => pair,
+                Err(e) if e.code == HostRpcErrorCode::NotFound => {
+                    last_offline_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let tel = compute_cull_telemetry(
                 frame.width,
                 frame.height,
@@ -1986,6 +2014,11 @@ impl HostRpcDispatcher for MudHostDispatcher {
             )
             .map_err(|e| HostRpcError::new(HostRpcErrorCode::BudgetExceeded, e.to_string()))?;
             out.insert(api_id, map_libimg_cull_to_api(&tel));
+        }
+        if out.is_empty()
+            && let Some(err) = last_offline_err
+        {
+            return Err(err);
         }
         Ok(out)
     }
@@ -2677,6 +2710,28 @@ impl HostRpcDispatcher for MudHostDispatcher {
             conflict_count: u32::try_from(rep.conflicts.len()).unwrap_or(u32::MAX),
             skipped_count: u32::try_from(rep.skipped.len()).unwrap_or(u32::MAX),
         })
+    }
+}
+
+impl HostTransport for MudHostDispatcher {
+    fn call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, HostRpcError> {
+        dispatch_host_rpc(self, method, params)
+    }
+}
+
+pub(crate) struct ArcHostTransport(pub(crate) Arc<MudHostDispatcher>);
+
+impl HostTransport for ArcHostTransport {
+    fn call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, HostRpcError> {
+        dispatch_host_rpc(&*self.0, method, params)
     }
 }
 

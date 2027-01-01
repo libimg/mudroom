@@ -459,6 +459,30 @@ pub(crate) fn dispatch_extended_api(
             handle_proposal_discard(req, state, p);
             None
         }
+        (Method::Get, p) if p.starts_with("/api/proposals/") && !p[15..].contains('/') => {
+            handle_proposal_get(req, state, p, raw_url);
+            None
+        }
+        (Method::Get, "/api/agent/workflows") => {
+            handle_agent_workflows_list(req, state, raw_url);
+            None
+        }
+        (Method::Post, "/api/agent/workflows/save") => {
+            handle_agent_workflow_save(req, state);
+            None
+        }
+        (Method::Post, "/api/agent/run") => {
+            handle_agent_run(req, state);
+            None
+        }
+        (Method::Post, p) if p.starts_with("/api/runs/") && p.contains("/oracle/") => {
+            handle_agent_run_oracle(req, state, p);
+            None
+        }
+        (Method::Post, p) if p.starts_with("/api/runs/") && p.ends_with("/cancel") => {
+            handle_agent_run_cancel(req, state, p);
+            None
+        }
         (Method::Get, "/api/people") => {
             handle_people_list(req, state, raw_url);
             None
@@ -6578,6 +6602,114 @@ fn handle_proposals_stage(mut req: Request, state: &Arc<ServerState>) {
     let _ = req.respond(resp);
 }
 
+fn resolve_proposal_workflow_meta(
+    lib_path: &Path,
+    lib: &LibraryStore,
+    source: &mudroom_catalog::ProposalSource,
+) -> serde_json::Value {
+    let trust = crate::agent::load_trust_store(Some(lib_path));
+    match source {
+        mudroom_catalog::ProposalSource::SavedWorkflow {
+            workflow_id,
+            params_json,
+            script_blake3,
+        } => {
+            if let Ok((bundle, saved, is_builtin)) =
+                crate::agent::resolve_workflow_bundle(workflow_id, Some(lib))
+            {
+                serde_json::json!({
+                    "id": bundle.id,
+                    "title": bundle.title,
+                    "description": bundle.description,
+                    "source": bundle.source,
+                    "source_blake3": bundle.source_blake3,
+                    "params_json": params_json,
+                    "script_blake3": script_blake3,
+                    "trusted": trust.is_trusted(&bundle),
+                    "saved": saved,
+                    "is_builtin": is_builtin,
+                })
+            } else {
+                serde_json::json!({
+                    "id": workflow_id,
+                    "params_json": params_json,
+                    "script_blake3": script_blake3,
+                })
+            }
+        }
+        mudroom_catalog::ProposalSource::AdHocPrompt {
+            prompt,
+            model,
+            script_blake3,
+        } => serde_json::json!({
+            "kind": "ad_hoc_prompt",
+            "prompt": prompt,
+            "model": model,
+            "script_blake3": script_blake3,
+        }),
+        mudroom_catalog::ProposalSource::CliScript {
+            path_hint,
+            script_blake3,
+        } => {
+            if let Ok(list) = crate::agent::list_workflows_with_library(Some(lib), &trust)
+                && let Some(matched) = list
+                    .into_iter()
+                    .find(|w| w.source_blake3 == *script_blake3 || w.id == *path_hint)
+            {
+                serde_json::json!({
+                    "id": matched.id,
+                    "title": matched.title,
+                    "description": matched.description,
+                    "source": matched.source,
+                    "source_blake3": matched.source_blake3,
+                    "trusted": matched.trusted,
+                    "saved": matched.saved,
+                    "is_builtin": matched.is_builtin,
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "cli_script",
+                    "path_hint": path_hint,
+                    "script_blake3": script_blake3,
+                })
+            }
+        }
+    }
+}
+
+fn handle_proposal_get(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let Some(raw_id) = extract_proposal_id_segment(path, "") else {
+        let _ = req.respond(error_json(400, "invalid proposal id path"));
+        return;
+    };
+    let resp = match (
+        mudroom_catalog::ProposalId::parse(raw_id.trim()),
+        open_active_library(state, params.get("path").map(String::as_str)),
+    ) {
+        (Ok(pid), Ok((lib_path, lib))) => match (lib.get_proposal(&pid), lib.diff_proposal(&pid)) {
+            (Ok(Some(prop)), Ok(diff)) => {
+                let workflow = resolve_proposal_workflow_meta(&lib_path, &lib, &prop.source);
+                json_response(
+                    200,
+                    &serde_json::json!({
+                        "proposal": prop,
+                        "diff": diff,
+                        "source": prop.source,
+                        "workflow": workflow,
+                    }),
+                )
+            }
+            (Ok(None), _) => error_json(404, format!("proposal '{pid}' not found")),
+            (Err(e), _) | (_, Err(e)) => api_error_response(ApiErr::from_catalog(e), &redactor),
+        },
+        (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+        (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
+    };
+    let _ = req.respond(resp);
+}
+
 fn handle_proposal_diff(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
@@ -6589,9 +6721,23 @@ fn handle_proposal_diff(req: Request, state: &Arc<ServerState>, path: &str, raw_
         mudroom_catalog::ProposalId::parse(raw_id.trim()),
         open_active_library(state, params.get("path").map(String::as_str)),
     ) {
-        (Ok(pid), Ok((_, lib))) => match lib.diff_proposal(&pid) {
-            Ok(diff) => json_response(200, &diff),
-            Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
+        (Ok(pid), Ok((lib_path, lib))) => match (lib.get_proposal(&pid), lib.diff_proposal(&pid)) {
+            (Ok(Some(prop)), Ok(diff)) => {
+                let mut out = serde_json::to_value(&diff).unwrap_or_default();
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "source".to_string(),
+                        serde_json::to_value(&prop.source).unwrap_or(serde_json::Value::Null),
+                    );
+                    obj.insert(
+                        "workflow".to_string(),
+                        resolve_proposal_workflow_meta(&lib_path, &lib, &prop.source),
+                    );
+                }
+                json_response(200, &out)
+            }
+            (Ok(None), _) => error_json(404, format!("proposal '{pid}' not found")),
+            (Err(e), _) | (_, Err(e)) => api_error_response(ApiErr::from_catalog(e), &redactor),
         },
         (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
@@ -6805,6 +6951,632 @@ fn handle_proposal_discard(mut req: Request, state: &Arc<ServerState>, path: &st
             Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
         };
     let _ = req.respond(resp);
+}
+
+#[derive(Debug)]
+struct PendingOracleState {
+    call_id: String,
+    output_schema: serde_json::Value,
+    response: Option<mudroom_agent::HumanEscalationResponse>,
+}
+
+pub(crate) struct AgentRunHandle {
+    pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+    oracle_wait: std::sync::Mutex<Option<PendingOracleState>>,
+    oracle_cv: std::sync::Condvar,
+}
+
+impl AgentRunHandle {
+    fn new() -> Self {
+        Self {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            oracle_wait: std::sync::Mutex::new(None),
+            oracle_cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
+struct WebUiOracleHandler {
+    run_id: String,
+    handle: Arc<AgentRunHandle>,
+    state: Arc<ServerState>,
+    redactor: Redactor,
+    next_call_seq: std::sync::atomic::AtomicU64,
+}
+
+impl mudroom_agent::HumanPromptHandler for WebUiOracleHandler {
+    fn prompt_human(
+        &self,
+        request: mudroom_agent::HumanEscalationRequest,
+    ) -> std::result::Result<mudroom_agent::HumanEscalationResponse, mudroom_agent::AskError> {
+        if self
+            .handle
+            .cancel
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .state
+                .shutdown
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(mudroom_agent::AskError::Cancelled(
+                "agent run cancelled".to_string(),
+            ));
+        }
+        let seq = self
+            .next_call_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let call_id = format!("call_{seq:04}");
+        {
+            let mut guard = self
+                .handle
+                .oracle_wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(PendingOracleState {
+                call_id: call_id.clone(),
+                output_schema: request.output_schema.clone(),
+                response: None,
+            });
+        }
+        broadcast_raw_sse_json(
+            &self.state,
+            &serde_json::json!({
+                "OracleEscalation": {
+                    "run_id": self.run_id,
+                    "call_id": call_id,
+                    "prompt": request.prompt,
+                    "output_schema": request.output_schema,
+                    "media_blake3s": request.media_blake3s,
+                }
+            }),
+            &self.redactor,
+        );
+
+        let mut guard = self
+            .handle
+            .oracle_wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if self
+                .handle
+                .cancel
+                .load(std::sync::atomic::Ordering::Relaxed)
+                || self
+                    .state
+                    .shutdown
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                *guard = None;
+                return Ok(mudroom_agent::HumanEscalationResponse::Cancelled);
+            }
+            if let Some(ref st) = *guard
+                && let Some(resp) = st.response.clone()
+            {
+                *guard = None;
+                return Ok(resp);
+            }
+            let (next_guard, _) = self
+                .handle
+                .oracle_cv
+                .wait_timeout(guard, std::time::Duration::from_millis(200))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
+    }
+}
+
+fn parse_capability_level_str(
+    raw: Option<&str>,
+) -> std::result::Result<mudroom_api::generated::CapabilityLevel, ApiErr> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("stage_only")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "read_only" | "read-only" => Ok(mudroom_api::generated::CapabilityLevel::ReadOnly),
+        "stage_only" | "stage-only" => Ok(mudroom_api::generated::CapabilityLevel::StageOnly),
+        "commit_with_undo" | "commit-with-undo" | "commit" => {
+            Ok(mudroom_api::generated::CapabilityLevel::CommitWithUndo)
+        }
+        other => Err(ApiErr::bad(format!("unknown capability '{other}'"))),
+    }
+}
+
+fn handle_agent_workflows_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
+    let opened = open_active_library(state, params.get("path").map(String::as_str)).ok();
+    let lib_path_opt = opened.as_ref().map(|(p, _)| p.as_path());
+    let lib_opt = opened.as_ref().map(|(_, l)| l);
+    let trust = crate::agent::load_trust_store(lib_path_opt);
+    match crate::agent::list_workflows_with_library(lib_opt, &trust) {
+        Ok(workflows) => {
+            let _ = req.respond(json_response(
+                200,
+                &serde_json::json!({ "workflows": workflows }),
+            ));
+        }
+        Err(e) => {
+            let _ = req.respond(api_error_response(ApiErr::from_anyhow(e), &redactor));
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveWorkflowHttpBody {
+    #[serde(default)]
+    path: Option<String>,
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    source: String,
+    #[serde(default)]
+    capability: Option<String>,
+    #[serde(default)]
+    trust: Option<bool>,
+}
+
+fn handle_agent_workflow_save(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<SaveWorkflowHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
+                let (lib_path, _lib) =
+                    open_active_library(state, body.path.as_deref()).map_err(ApiErr::bad)?;
+                state
+                    .rpc_dispatcher
+                    .set_default_library_path(Some(lib_path.clone()));
+                let cap = parse_capability_level_str(body.capability.as_deref())?;
+                let host = mudroom_agent::AgentHostClient::new(
+                    Arc::new(crate::host_rpc::ArcHostTransport(Arc::clone(
+                        &state.rpc_dispatcher,
+                    ))),
+                    mudroom_api::generated::CapabilityLevel::StageOnly,
+                );
+                let pin_trust = body.trust.unwrap_or(true);
+                let trimmed_id = body.id.trim();
+                let resolved_title = body
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed_id);
+                let resolved_desc = body.description.as_deref().map(str::trim).unwrap_or("");
+                let bundle_in = mudroom_agent::WorkflowBundle::new(
+                    trimmed_id,
+                    resolved_title,
+                    resolved_desc,
+                    &body.source,
+                )
+                .with_capability(cap);
+                let is_builtin = mudroom_agent::builtin_workflows()
+                    .iter()
+                    .any(|b| b.id == trimmed_id);
+                let (bundle, trust) = crate::agent::save_workflow_doc_and_trust(
+                    Some(&lib_path),
+                    &host,
+                    bundle_in,
+                    pin_trust,
+                )
+                .map_err(ApiErr::from_anyhow)?;
+                let info = crate::agent::bundle_to_info(&bundle, &trust, true, is_builtin);
+                Ok(serde_json::json!({ "workflow": info }))
+            })();
+            match res {
+                Ok(v) => json_response(200, &v),
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize, Default)]
+struct AgentRunHttpBody {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+    #[serde(default)]
+    capability: Option<String>,
+    #[serde(default)]
+    max_oracle_calls: Option<usize>,
+    #[serde(default)]
+    oracle: Option<String>,
+    #[serde(default)]
+    replay: Option<serde_json::Value>,
+}
+
+fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let resp = match read_json_body::<AgentRunHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
+                let (lib_path, lib) =
+                    open_active_library(state, body.path.as_deref()).map_err(ApiErr::bad)?;
+                state
+                    .rpc_dispatcher
+                    .set_default_library_path(Some(lib_path.clone()));
+                let requested_cap = parse_capability_level_str(body.capability.as_deref())?;
+                let trust = crate::agent::load_trust_store(Some(&lib_path));
+                let max_oracle_calls = body.max_oracle_calls.unwrap_or(16).clamp(1, 128);
+
+                enum RunTarget {
+                    Bundle(
+                        mudroom_agent::WorkflowBundle,
+                        mudroom_api::generated::CapabilityLevel,
+                    ),
+                    Inline(String),
+                }
+
+                let (workflow_id, target, effective_cap) = if let Some(wf_id) = body
+                    .workflow_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (mut bundle, _, _) =
+                        crate::agent::resolve_workflow_bundle(wf_id, Some(&lib))
+                            .map_err(ApiErr::from_anyhow)?;
+                    if let Some(inline_src) = body
+                        .source
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() && *s != bundle.source)
+                    {
+                        if requested_cap == mudroom_api::generated::CapabilityLevel::CommitWithUndo
+                        {
+                            return Err(ApiErr::forbidden(
+                                "unsaved inline source edits cannot use commit_with_undo; Save & Re-Run first",
+                            ));
+                        }
+                        bundle = mudroom_agent::WorkflowBundle::new(
+                            &bundle.id,
+                            &bundle.title,
+                            &bundle.description,
+                            inline_src,
+                        );
+                    }
+                    let eff = trust
+                        .resolve_effective_capability(
+                            &bundle,
+                            Some(requested_cap),
+                            requested_cap
+                                == mudroom_api::generated::CapabilityLevel::CommitWithUndo,
+                        )
+                        .map_err(|e| match e {
+                            mudroom_agent::WorkflowError::UntrustedWorkflow { .. } => {
+                                ApiErr::forbidden(e.to_string())
+                            }
+                            other => ApiErr::bad(other.to_string()),
+                        })?;
+                    (bundle.id.clone(), RunTarget::Bundle(bundle, eff), eff)
+                } else if let Some(src) = body.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if requested_cap == mudroom_api::generated::CapabilityLevel::CommitWithUndo {
+                        return Err(ApiErr::forbidden(
+                            "ad-hoc inline source cannot use commit_with_undo",
+                        ));
+                    }
+                    let cap = if requested_cap == mudroom_api::generated::CapabilityLevel::ReadOnly
+                    {
+                        mudroom_api::generated::CapabilityLevel::ReadOnly
+                    } else {
+                        mudroom_api::generated::CapabilityLevel::StageOnly
+                    };
+                    (
+                        "ad-hoc".to_string(),
+                        RunTarget::Inline(src.to_string()),
+                        cap,
+                    )
+                } else {
+                    return Err(ApiErr::bad("workflow_id or source is required"));
+                };
+
+                static AGENT_RUN_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let seq = AGENT_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let run_id = format!("run_{seq:04}");
+                let handle = Arc::new(AgentRunHandle::new());
+                {
+                    let mut runs = state
+                        .agent_runs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if runs.len() > 64 {
+                        let stale_keys: Vec<String> = runs.keys().take(16).cloned().collect();
+                        for k in stale_keys {
+                            runs.remove(&k);
+                        }
+                    }
+                    runs.insert(run_id.clone(), Arc::clone(&handle));
+                }
+
+                let dispatcher_arc =
+                    if effective_cap == mudroom_api::generated::CapabilityLevel::CommitWithUndo {
+                        let mut d = crate::host_rpc::MudHostDispatcher::new(
+                            Some(lib_path.clone()),
+                            state.rpc_dispatcher.config_snapshot(),
+                            mudroom_api::generated::CapabilityLevel::CommitWithUndo,
+                        );
+                        if let Some(cb) = state.rpc_dispatcher.event_callback_clone() {
+                            d = d.with_event_callback(cb);
+                        }
+                        Arc::new(d)
+                    } else {
+                        Arc::clone(&state.rpc_dispatcher)
+                    };
+                let host = mudroom_agent::AgentHostClient::new(
+                    Arc::new(crate::host_rpc::ArcHostTransport(dispatcher_arc)),
+                    effective_cap,
+                );
+
+                let backend: Arc<dyn mudroom_agent::AskBackend> =
+                    if let Some(ref replay_json) = body.replay {
+                        Arc::new(
+                            mudroom_agent::ReplayMockBackend::from_replay_json(replay_json)
+                                .map_err(|e| ApiErr::bad(e.to_string()))?,
+                        )
+                    } else if body.oracle.as_deref() == Some("vlm") {
+                        crate::agent::vlm_backend_from_env()
+                    } else {
+                        Arc::new(mudroom_agent::HumanUiBackend::new(Arc::new(
+                            WebUiOracleHandler {
+                                run_id: run_id.clone(),
+                                handle: Arc::clone(&handle),
+                                state: Arc::clone(state),
+                                redactor: redactor.clone(),
+                                next_call_seq: std::sync::atomic::AtomicU64::new(1),
+                            },
+                        )))
+                    };
+                let ask_rt = Arc::new(mudroom_agent::AskRuntime::new(
+                    backend,
+                    mudroom_agent::AskConfig {
+                        max_oracle_calls,
+                        ..mudroom_agent::AskConfig::default()
+                    },
+                ));
+
+                broadcast_raw_sse_json(
+                    state,
+                    &serde_json::json!({
+                        "AgentRunStarted": {
+                            "run_id": run_id,
+                            "workflow_id": workflow_id,
+                            "capability": effective_cap,
+                            "max_oracle_calls": max_oracle_calls,
+                        }
+                    }),
+                    &redactor,
+                );
+
+                let bg_state = Arc::clone(state);
+                let bg_redactor = redactor.clone();
+                let bg_run_id = run_id.clone();
+                let bg_wf_id = workflow_id.clone();
+                let bg_params = body.params;
+                let bg_handle = Arc::clone(&handle);
+                std::thread::spawn(move || {
+                    broadcast_raw_sse_json(
+                        &bg_state,
+                        &serde_json::json!({
+                            "AgentProgress": {
+                                "run_id": bg_run_id,
+                                "workflow_id": bg_wf_id,
+                                "stage": "running",
+                            }
+                        }),
+                        &bg_redactor,
+                    );
+                    let js_cfg = mudroom_agent::JsRunConfig {
+                        input: bg_params,
+                        cancel: Some(Arc::clone(&bg_handle.cancel)),
+                        ..mudroom_agent::JsRunConfig::default()
+                    };
+                    let exec_res = match target {
+                        RunTarget::Bundle(bundle, eff) => mudroom_agent::run_workflow(
+                            &host,
+                            Some(ask_rt),
+                            &trust,
+                            &bundle,
+                            mudroom_agent::WorkflowRunConfig {
+                                requested_capability: Some(eff),
+                                require_commit_trust: eff
+                                    == mudroom_api::generated::CapabilityLevel::CommitWithUndo,
+                                js_config: js_cfg,
+                            },
+                        )
+                        .map(|r| r.output)
+                        .map_err(|e| e.to_string()),
+                        RunTarget::Inline(src) => mudroom_agent::JsRunner::new(host, Some(ask_rt))
+                            .run(&src, js_cfg)
+                            .map_err(|e| e.to_string()),
+                    };
+                    match exec_res {
+                        Ok(output) => {
+                            let proposal_id = output
+                                .value
+                                .get("proposal")
+                                .and_then(|p| p.get("proposal_id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            broadcast_raw_sse_json(
+                                &bg_state,
+                                &serde_json::json!({
+                                    "AgentRunFinished": {
+                                        "run_id": bg_run_id,
+                                        "workflow_id": bg_wf_id,
+                                        "ok": true,
+                                        "proposal_id": proposal_id,
+                                        "oracle_calls_used": output.oracle_calls_used,
+                                        "active_ms": output.active_elapsed.as_millis(),
+                                        "result": output.value,
+                                    }
+                                }),
+                                &bg_redactor,
+                            );
+                        }
+                        Err(err_msg) => {
+                            broadcast_raw_sse_json(
+                                &bg_state,
+                                &serde_json::json!({
+                                    "AgentRunFinished": {
+                                        "run_id": bg_run_id,
+                                        "workflow_id": bg_wf_id,
+                                        "ok": false,
+                                        "error": scrub_catalog_str(&bg_redactor, &err_msg),
+                                    }
+                                }),
+                                &bg_redactor,
+                            );
+                        }
+                    }
+                });
+
+                Ok(serde_json::json!({
+                    "run_id": run_id,
+                    "workflow_id": workflow_id,
+                    "capability": effective_cap,
+                    "max_oracle_calls": max_oracle_calls,
+                }))
+            })();
+            match res {
+                Ok(v) => json_response(200, &v),
+                Err(e) => api_error_response(e, &redactor),
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+#[derive(Deserialize, Default)]
+struct OracleAnswerHttpBody {
+    #[serde(default)]
+    answer: Option<serde_json::Value>,
+    #[serde(default)]
+    abstain: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn handle_agent_run_oracle(mut req: Request, state: &Arc<ServerState>, path: &str) {
+    let redactor = build_catalog_redactor(state, None, None);
+    let Some(rest) = path.strip_prefix("/api/runs/") else {
+        let _ = req.respond(error_json(400, "invalid oracle path"));
+        return;
+    };
+    let Some((raw_run, raw_call)) = rest.split_once("/oracle/") else {
+        let _ = req.respond(error_json(400, "invalid oracle path"));
+        return;
+    };
+    let run_id = decode_url_segment(raw_run);
+    let call_id = decode_url_segment(raw_call);
+    if run_id.is_empty() || call_id.is_empty() || call_id.contains('/') {
+        let _ = req.respond(error_json(400, "invalid run_id or call_id"));
+        return;
+    }
+
+    let resp = match read_optional_json_body::<OracleAnswerHttpBody>(&mut req, MAX_JSON_BODY_BYTES)
+    {
+        Ok(body) => {
+            let handle = state
+                .agent_runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&run_id)
+                .cloned();
+            let Some(handle) = handle else {
+                let _ = req.respond(error_json(404, format!("agent run '{run_id}' not found")));
+                return;
+            };
+            let mut guard = handle
+                .oracle_wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(ref mut pending) = *guard else {
+                let _ = req.respond(error_json(409, "no active oracle prompt for run"));
+                return;
+            };
+            if pending.call_id != call_id {
+                let _ = req.respond(error_json(
+                    409,
+                    format!(
+                        "oracle call mismatch (expected '{}', got '{call_id}')",
+                        pending.call_id
+                    ),
+                ));
+                return;
+            }
+            if body.abstain {
+                pending.response = Some(mudroom_agent::HumanEscalationResponse::Abstain(
+                    body.reason
+                        .unwrap_or_else(|| "abstained by user in UI".to_string()),
+                ));
+                handle.oracle_cv.notify_all();
+                json_response(200, &serde_json::json!({ "ok": true, "abstained": true }))
+            } else {
+                let answer = body.answer.unwrap_or(serde_json::Value::Null);
+                if let Err(err) =
+                    mudroom_agent::validate_json_schema(&pending.output_schema, &answer)
+                {
+                    error_json(400, format!("invalid oracle answer: {err}"))
+                } else {
+                    pending.response = Some(mudroom_agent::HumanEscalationResponse::Answer(answer));
+                    handle.oracle_cv.notify_all();
+                    json_response(200, &serde_json::json!({ "ok": true, "abstained": false }))
+                }
+            }
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    };
+    let _ = req.respond(resp);
+}
+
+fn handle_agent_run_cancel(req: Request, state: &Arc<ServerState>, path: &str) {
+    let Some(raw_run) = path
+        .strip_prefix("/api/runs/")
+        .and_then(|rest| rest.strip_suffix("/cancel"))
+    else {
+        let _ = req.respond(error_json(400, "invalid cancel path"));
+        return;
+    };
+    let run_id = decode_url_segment(raw_run);
+    if run_id.is_empty() || run_id.contains('/') {
+        let _ = req.respond(error_json(400, "invalid run_id"));
+        return;
+    }
+    let handle = state
+        .agent_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&run_id)
+        .cloned();
+    let Some(handle) = handle else {
+        let _ = req.respond(error_json(404, format!("agent run '{run_id}' not found")));
+        return;
+    };
+    handle
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    handle.oracle_cv.notify_all();
+    let _ = req.respond(json_response(
+        200,
+        &serde_json::json!({ "ok": true, "run_id": run_id, "cancelled": true }),
+    ));
 }
 
 fn scrub_mudroom_config_for_response(redactor: &Redactor, mut cfg: MudroomConfig) -> MudroomConfig {
@@ -8526,5 +9298,204 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert_eq!(disc["summary"]["status"], "discarded");
+    }
+
+    #[test]
+    fn agent_workflows_run_oracle_cancel_and_proposal_source_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let pwa = make_pwa_dir(tmp.path());
+        let lib_path = tmp.path().join("lib.sqlite");
+        let media_dir = tmp.path().join("media");
+        fs::create_dir_all(&media_dir).unwrap();
+        let png = sample_p3_png(77);
+        let aid = mudroom_core::AssetId::from_bytes(*blake3::hash(&png).as_bytes());
+        fs::write(media_dir.join("IMG_AG1.png"), &png).unwrap();
+
+        let (_srv, base) = start_test_server(&pwa, None, false, None);
+        let agent = make_agent();
+
+        let (code, _) = post_json(
+            &agent,
+            &format!("{base}/api/library/init"),
+            serde_json::json!({
+                "path": lib_path.display().to_string(),
+                "catalog_id": "ui-agent-cat",
+            }),
+        );
+        assert_eq!(code, 200);
+        let (code, _) = post_json(
+            &agent,
+            &format!("{base}/api/library/locations/register"),
+            serde_json::json!({
+                "name": "Media",
+                "uri": format!("file://{}", media_dir.display()),
+                "role": "archive",
+                "scan": false,
+            }),
+        );
+        assert_eq!(code, 200);
+
+        {
+            let lib = LibraryStore::open_existing(&lib_path).unwrap();
+            let (mut clock, _) = lib.next_clock().unwrap();
+            let ep = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
+            let evs = vec![
+                CatalogEvent::new(
+                    clock.tick(10_000),
+                    CatalogOp::UpsertAsset {
+                        asset_id: aid,
+                        byte_len: Some(png.len() as u64),
+                        format: Some("PNG".to_owned()),
+                        pair_key: None,
+                    },
+                )
+                .unwrap(),
+                CatalogEvent::new(
+                    clock.tick(10_000),
+                    CatalogOp::UpsertLocation {
+                        asset_id: aid,
+                        binding: mudroom_catalog::model::LocationBinding {
+                            endpoint_uri: ep,
+                            rel_path: mudroom_core::RelPath::parse("IMG_AG1.png").unwrap(),
+                            role: mudroom_core::LocationRole::Original,
+                            present: true,
+                            byte_len: Some(png.len() as u64),
+                            mtime_ns: None,
+                            sidecar_path: None,
+                            sidecar_blake3: None,
+                        },
+                    },
+                )
+                .unwrap(),
+            ];
+            lib.append_events(&evs).unwrap();
+        }
+
+        // 1. GET /api/agent/workflows
+        let (code, wf_res) = read_json(
+            agent
+                .get(&format!("{base}/api/agent/workflows"))
+                .call()
+                .unwrap(),
+        );
+        assert_eq!(code, 200);
+        let wfs = wf_res["workflows"].as_array().unwrap();
+        assert!(wfs.iter().any(|w| w["id"] == "burst-cull"));
+        assert!(wfs.iter().any(|w| w["id"] == "target-look"));
+
+        // 2. Run burst-cull asynchronously & wait for staged proposal
+        let (code, run_res) = post_json(
+            &agent,
+            &format!("{base}/api/agent/run"),
+            serde_json::json!({
+                "workflow_id": "burst-cull",
+                "params": { "query": "all" }
+            }),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(run_res["capability"], "stage_only");
+
+        let mut pid = String::new();
+        for _ in 0..80 {
+            let (_, plist) = read_json(
+                agent
+                    .get(&format!("{base}/api/proposals?status=staged"))
+                    .call()
+                    .unwrap(),
+            );
+            if let Some(first) = plist["proposals"].as_array().and_then(|a| a.first()) {
+                pid = first["proposal_id"].as_str().unwrap().to_owned();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!pid.is_empty(), "burst-cull did not stage proposal");
+
+        // 3. GET /api/proposals/{id} and /diff expose workflow source metadata for [View Code]
+        let (code, pget) = read_json(
+            agent
+                .get(&format!("{base}/api/proposals/{pid}"))
+                .call()
+                .unwrap(),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(pget["workflow"]["id"], "burst-cull");
+        assert!(
+            pget["workflow"]["source"]
+                .as_str()
+                .unwrap()
+                .contains("proposals.stage")
+        );
+
+        let (code, pdiff) = read_json(
+            agent
+                .get(&format!("{base}/api/proposals/{pid}/diff"))
+                .call()
+                .unwrap(),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(pdiff["workflow"]["id"], "burst-cull");
+
+        // 4. Save workflow + HumanUiBackend escalation + cancel
+        let (code, saved_wf) = post_json(
+            &agent,
+            &format!("{base}/api/agent/workflows/save"),
+            serde_json::json!({
+                "id": "human-tie",
+                "title": "Human Tie",
+                "source": r#"(async () => {
+                  const ans = await ask({
+                    prompt: "choose ok",
+                    output_schema: { type: "object", required: ["ok"], additionalProperties: false, properties: { ok: { type: "boolean" } } }
+                  });
+                  return ans;
+                })();"#,
+                "trust": true
+            }),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(saved_wf["workflow"]["trusted"], true);
+
+        let (code, run2) = post_json(
+            &agent,
+            &format!("{base}/api/agent/run"),
+            serde_json::json!({
+                "workflow_id": "human-tie",
+            }),
+        );
+        assert_eq!(code, 200);
+        let run2_id = run2["run_id"].as_str().unwrap().to_owned();
+
+        // Wait briefly for HumanUiBackend to block on call_0001 and submit answer
+        let mut answered = false;
+        for _ in 0..60 {
+            let (oc, o_res) = post_json(
+                &agent,
+                &format!("{base}/api/runs/{run2_id}/oracle/call_0001"),
+                serde_json::json!({ "answer": { "ok": true } }),
+            );
+            if oc == 200 && o_res["ok"] == true {
+                answered = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(answered, "HumanUiBackend did not accept oracle answer");
+
+        // 5. Cancel endpoint works
+        let (code, run3) = post_json(
+            &agent,
+            &format!("{base}/api/agent/run"),
+            serde_json::json!({ "workflow_id": "human-tie" }),
+        );
+        assert_eq!(code, 200);
+        let run3_id = run3["run_id"].as_str().unwrap().to_owned();
+        let (code, can_res) = post_json(
+            &agent,
+            &format!("{base}/api/runs/{run3_id}/cancel"),
+            serde_json::json!({}),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(can_res["cancelled"], true);
     }
 }

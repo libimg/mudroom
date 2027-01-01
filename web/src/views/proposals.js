@@ -304,6 +304,21 @@ export function renderProposalBanner(ctx) {
             'data-testid': 'proposal-review-diff-btn',
             onClick: () => openProposalDiffModal(ctx, top),
           }, 'Review Diff'),
+          top.source
+            ? el('button', {
+                type: 'button',
+                class: 'btn btn-xs btn-ghost',
+                'data-testid': 'proposal-view-code-btn',
+                onClick: async () => {
+                  if (ctx.onOpenAgent) {
+                    await ctx.onOpenAgent({ proposal: top, viewCode: true });
+                  } else {
+                    const mod = await import('./agent.js');
+                    await mod.openAgentSheet(ctx, { proposal: top, viewCode: true });
+                  }
+                },
+              }, 'View Code')
+            : null,
           el('button', {
             type: 'button',
             class: 'btn btn-xs btn-primary',

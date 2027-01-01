@@ -29,7 +29,18 @@
   }
 
   const telemetry = await img.cullTelemetryBatch(assetIds, { max_edge: 512 });
-  const bursts = await mud.groupBursts(assetIds, telemetry, { window_ms: burstWindowMs });
+  const onlineIds = assetIds.filter((id) => Boolean(telemetry[id]));
+  if (onlineIds.length === 0) {
+    return {
+      proposal: null,
+      picks: [],
+      rejects: [],
+      ties_asked: 0,
+      abstained_ties: 0,
+      burst_count: 0,
+    };
+  }
+  const bursts = await mud.groupBursts(onlineIds, telemetry, { window_ms: burstWindowMs });
 
   const picks = [];
   const rejects = [];

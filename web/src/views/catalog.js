@@ -66,13 +66,14 @@ export function getCatalogHeaderContext(store) {
  *   peopleModule?: any,
  *   proposalsModule?: any,
  *   onOpenPeople?: () => Promise<void> | void,
+ *   onOpenAgent?: (opts?: any) => Promise<void> | void,
  *   rerender: () => void,
  *   onOpenEdit: (assetId: string) => void,
  * }} ctx
  * @returns {HTMLElement}
  */
 export function renderCatalogView(ctx) {
-  const { store, bridge, refreshCatalog, refreshPeople, peopleModule, onOpenPeople, rerender, onOpenEdit } = ctx;
+  const { store, bridge, refreshCatalog, refreshPeople, peopleModule, onOpenPeople, onOpenAgent, rerender, onOpenEdit } = ctx;
   const isCullMode = store.catalogSurface === 'cull';
   const assets = store.assets || [];
   const viewAssets = isCullMode ? store.getCullAssets() : assets;
@@ -796,6 +797,7 @@ export function renderCatalogView(ctx) {
     searchInput,
     searchClearBtn
   );
+  const agentBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-agent-btn', title: 'Agent Workflows (⌘K)', onClick: () => onOpenAgent?.() }, icon('sparkles', 14), isMobile ? null : el('span', null, 'Agent'));
   const smartBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 14), el('span', null, 'Smart'));
   const publishBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 14), el('span', null, 'Publish'));
   const inspectorToggleBtn = el('button', {
@@ -852,6 +854,7 @@ export function renderCatalogView(ctx) {
           'div',
           { class: 'cat-sr' },
           searchField,
+          agentBtn,
           el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-filters-btn', title: 'Tags & Collections', onClick: openBrowseSheet }, icon('tag', 14), el('span', null, 'Browse')),
           el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-info-btn', title: 'Photo Info & Actions (I)', onClick: () => openInfoSheet() }, icon('info', 14), el('span', null, 'Info'))
         ),
@@ -861,7 +864,7 @@ export function renderCatalogView(ctx) {
         'div',
         { class: 'stage-bar cat-toolbar' },
         el('div', { class: 'cat-toolbar-left' }, searchField, modeTabs),
-        el('div', { class: 'cat-toolbar-right' }, countLabel, smartBtn, publishBtn, inspectorToggleBtn)
+        el('div', { class: 'cat-toolbar-right' }, countLabel, agentBtn, smartBtn, publishBtn, inspectorToggleBtn)
       );
 
   if (store.activeConflictAssetId && pendingConflicts.length > 0) {
@@ -1187,6 +1190,7 @@ export function renderCatalogView(ctx) {
         bridge,
         refreshCatalog,
         refreshProposals: () => refreshProposalsInCatalog(ctx),
+        onOpenAgent,
         rerender,
       })
     : null;

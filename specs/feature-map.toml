@@ -1795,3 +1795,47 @@ notes = "Dynamically imported only when staged proposals exist or ProposalStaged
 l1_unit = "na"
 l2_ui = ["verifiers/test_ui_e2e.sh"]
 l3_e2e = ["verifiers/test_ui_e2e.sh"]
+
+[[feature]]
+id = "cli.agent"
+title = "Isolated mud agent CLI (`run`, `workflow {list, inspect, save, trust, test}`) and /api/agent/* + /api/runs/* backend"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-cli/src/agent.rs",
+  "crates/mudroom-cli/src/main.rs",
+  "crates/mudroom-cli/src/ui_api.rs",
+  "crates/mudroom-cli/src/ui.rs",
+]
+owner_ref = "crates/mudroom-cli"
+notes = "Isolated agentic CLI & HTTP/SSE run endpoints over MudHostDispatcher with StageOnly default and TOFU trust."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/ui_api.rs"]
+l2_ui = ["crates/mudroom-cli/src/ui_api.rs", "verifiers/test_ui_e2e.sh"]
+l3_e2e = ["crates/mudroom-cli/tests/agent_cli.rs"]
+
+[[feature]]
+id = "ui.agent_sheet"
+title = "Lazy-loaded ⌘K Command Sheet, ~1.5 KB textContent View Code editor + Save & Re-Run, and live HumanUiBackend prompt"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "web/src/views/agent.js",
+  "web/src/app.js",
+  "web/src/views/catalog.js",
+  "web/src/views/proposals.js",
+  "web/photo.css",
+  "web/sw.js",
+]
+owner_ref = "web"
+notes = "Strictly lazy-loaded on Mod+K / Agent button / [View Code] so cold Setup initial_payload_kb stays <= 90.0 KB."
+[feature.test_layers]
+l1_unit = "na"
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = ["verifiers/test_ui_e2e.sh"]

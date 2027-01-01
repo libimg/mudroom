@@ -714,8 +714,8 @@ def main():
         if init_kb > 90.0:
             raise RuntimeError(f"Initial app bundle payload {init_kb:.2f} KB exceeds 90.0 KB budget: {sw_and_perf.get('breakdown')}")
         boot_names = [b["name"] for b in sw_and_perf.get("breakdown", [])]
-        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n for n in boot_names):
-            raise RuntimeError(f"Lazy photo/edit/proposals assets leaked onto cold Setup boot: {boot_names}")
+        if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n or "agent.js" in n for n in boot_names):
+            raise RuntimeError(f"Lazy photo/edit/proposals/agent assets leaked onto cold Setup boot: {boot_names}")
         print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.2f} KB (<= 90.0 KB)")
 
         # Verify cold narrow/mobile Setup boot does NOT prematurely load catalog.js / photo.css via updateBreakpoint()
@@ -2518,6 +2518,109 @@ def main():
         if not any(p.get("proposal_id") == prop2_id for p in disc_chk.get("proposals", [])):
             raise RuntimeError(f"Discard button did not mark proposal discarded: {disc_chk}")
         print("  ✓ Lazy-loaded Proposal Diff Bar, Host RPC, Diff Modal, 1-click Undo, and Discard verified")
+
+        # 8c. Lazy ⌘K Command Sheet, ~1.5KB textContent View Code, & Playable Burst Cull -> Accept -> 1-click Undo
+        if cdp.eval_js("performance.getEntriesByType('resource').some(r => r.name.includes('agent.js'))"):
+            raise RuntimeError("agent.js was loaded before Mod+K or Agent click!")
+
+        pre_cull_assets = cdp.eval_js("""(async () => {
+            const r = await fetch('/api/rpc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'mud.query', params: { query: '*', options: { limit: 50 } } }),
+            });
+            return r.json();
+        })()""")
+        pre_cull_flags = {a["id"]: a.get("flag") for a in (pre_cull_assets.get("result") or [])}
+
+        # Open ⌘K via keyboard shortcut (Ctrl+K)
+        cdp.eval_js("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))")
+        cdp.wait_for('[data-testid="agent-sheet"]', timeout=8.0)
+        cdp.wait_for('[data-testid="agent-wf-burst-cull"]')
+        cdp.wait_for('[data-testid="agent-wf-target-look"]')
+
+        # Open View Code drawer and verify textContent-only highlighted spans (0 innerHTML)
+        cdp.click('[data-testid="agent-view-code-btn"]')
+        cdp.wait_for('[data-testid="agent-code-drawer"]')
+        span_count = cdp.eval_js("document.querySelectorAll('[data-testid=\"agent-code-highlight\"] span.tok-kw, [data-testid=\"agent-code-highlight\"] span.tok-sdk').length")
+        if not span_count or span_count < 5:
+            raise RuntimeError(f"View Code did not render syntax-highlighted spans: {span_count}")
+        cdp.snap("14_desktop_dark_agent_view_code")
+        cdp.eval_js("document.documentElement.dataset.theme = 'light'")
+        time.sleep(0.15)
+        cdp.snap("14_desktop_light_agent_view_code")
+        cdp.eval_js("document.documentElement.dataset.theme = 'dark'")
+        time.sleep(0.1)
+
+        # Run Burst Cull live inside the app
+        cdp.click('[data-testid="agent-run-btn"]')
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"proposal-diff-bar\"]'))"):
+                break
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"agent-oracle-card\"]'))"):
+                has_choice = cdp.eval_js("Boolean(document.querySelector('[data-testid^=\"agent-oracle-choice-\"]'))")
+                if has_choice:
+                    cdp.click('[data-testid^="agent-oracle-choice-"]')
+                else:
+                    cdp.click('[data-testid="agent-oracle-abstain-btn"]')
+            time.sleep(0.15)
+        cdp.wait_for('[data-testid="proposal-diff-bar"]', timeout=5.0)
+        burst_summary = cdp.eval_js("document.querySelector('[data-testid=\"proposal-diff-summary\"]')?.textContent || ''")
+        if "Burst cull" not in burst_summary:
+            raise RuntimeError(f"Expected Burst cull proposal summary, got: {burst_summary!r}")
+        cdp.snap("14_desktop_dark_burst_cull_proposal_bar")
+
+        # Click [View Code] directly from the Proposal Diff Bar
+        cdp.click('[data-testid="proposal-view-code-btn"]')
+        cdp.wait_for('[data-testid="agent-code-drawer"]', timeout=8.0)
+        cdp.eval_js("document.querySelector('[data-testid=\"agent-command-sheet\"] button[aria-label=\"Close modal\"]')?.click()")
+        time.sleep(0.15)
+
+        # Accept Burst Cull proposal -> verify catalog flags update -> 1-click Undo -> verify revert
+        cdp.click('[data-testid="proposal-accept-btn"]')
+        cdp.wait_for('[data-testid="proposal-undo-banner"]', timeout=8.0)
+        post_cull_assets = cdp.eval_js("""(async () => {
+            const r = await fetch('/api/rpc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'mud.query', params: { query: '*', options: { limit: 50 } } }),
+            });
+            return r.json();
+        })()""")
+        post_cull_flags = {a["id"]: a.get("flag") for a in (post_cull_assets.get("result") or [])}
+        if not any(post_cull_flags.get(aid) in ("pick", "reject") for aid in post_cull_flags):
+            raise RuntimeError(f"Burst Cull Accept did not update asset flags: {post_cull_flags}")
+
+        cdp.click('[data-testid="proposal-undo-btn"]')
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"proposal-undo-banner\"]'))"):
+                break
+            time.sleep(0.1)
+        reverted_assets = cdp.eval_js("""(async () => {
+            const r = await fetch('/api/rpc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'mud.query', params: { query: '*', options: { limit: 50 } } }),
+            });
+            return r.json();
+        })()""")
+        reverted_flags = {a["id"]: a.get("flag") for a in (reverted_assets.get("result") or [])}
+        if reverted_flags != pre_cull_flags:
+            raise RuntimeError(f"1-click Undo after Burst Cull did not restore flags: got {reverted_flags}, expected {pre_cull_flags}")
+
+        # Verify Mobile 390x844 ⌘K Command Sheet layout & zero horizontal overflow
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
+        time.sleep(0.2)
+        cdp.click('[data-testid="catalog-agent-btn"]')
+        cdp.wait_for('[data-testid="agent-sheet"]', timeout=8.0)
+        assert_layout_invariants("catalog", "mobile", 390, True)
+        cdp.snap("14_mobile_agent_sheet")
+        cdp.eval_js("document.querySelector('[data-testid=\"agent-command-sheet\"] button[aria-label=\"Close modal\"]')?.click()")
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.15)
+        print("  ✓ Lazy ⌘K Command Sheet, View Code (textContent), Burst Cull -> Accept -> 1-click Undo verified")
 
         # 9. Check zero console/runtime/network errors & collect V8 JS + CSS coverage
         cdp.drain()

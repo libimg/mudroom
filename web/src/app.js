@@ -39,28 +39,30 @@ function ensureStylesheet(href) {
   return p;
 }
 
+const VIEW_LOADERS = {
+  onboarding: () => import('./views/onboarding.js'),
+  settings: () => import('./views/settings.js'),
+  backoffice: () => import('./views/backoffice.js'),
+  io: () => import('./views/io.js'),
+  catalog: () => import('./views/catalog.js'),
+  edit: () => import('./views/edit.js'),
+  people: () => import('./views/people.js'),
+  agent: () => import('./views/agent.js'),
+};
+
 /** @param {string} id */
 async function loadViewModule(id) {
   if (viewModules[id]) return viewModules[id];
-  if (id === 'onboarding') viewModules[id] = await import('./views/onboarding.js');
-  else if (id === 'backoffice') {
-    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/backoffice.js')]);
-    viewModules[id] = mod;
-  } else if (id === 'io') {
-    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/io.js')]);
-    viewModules[id] = mod;
-  } else if (id === 'catalog') {
-    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/catalog.js')]);
-    viewModules[id] = mod;
-  } else if (id === 'edit') {
-    await ensureStylesheet('./photo.css');
-    const [, mod] = await Promise.all([ensureStylesheet('./edit.css'), import('./views/edit.js')]);
-    viewModules[id] = mod;
-  } else if (id === 'people') {
-    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/people.js')]);
-    viewModules[id] = mod;
-  } else if (id === 'settings') viewModules[id] = await import('./views/settings.js');
-  return viewModules[id];
+  if (id === 'edit') await ensureStylesheet('./photo.css');
+  const css = id === 'edit' ? './edit.css' : (id === 'onboarding' || id === 'settings') ? '' : './photo.css';
+  const [mod] = await Promise.all([VIEW_LOADERS[id](), css ? ensureStylesheet(css) : null]);
+  return (viewModules[id] = mod);
+}
+
+/** @param {any} [opts] */
+async function openAgentSheet(opts) {
+  const mod = await loadViewModule('agent');
+  await mod.openAgentSheet({ store, bridge, refreshCatalog, rerender: renderApp }, opts);
 }
 
 let lastEditWide = true;
@@ -120,9 +122,7 @@ async function refreshLibrary() {
     if (Array.isArray(st.locations)) store.locations = st.locations;
     if (Array.isArray(st.watchers)) store.watchers = st.watchers;
     if (Array.isArray(st.remotes)) store.repoRecords = st.remotes;
-  } catch {
-    // Non-fatal during initial boot.
-  }
+  } catch {}
 }
 
 async function refreshIo() {
@@ -143,9 +143,7 @@ async function refreshIo() {
     store.repoRecords = repos.remotes || repos.records || [];
     store.cacheInfo = cache;
     store.defaultRoute = cfg;
-  } catch {
-    // Ignore transient errors.
-  }
+  } catch {}
 }
 
 async function refreshCatalog() {
@@ -362,6 +360,7 @@ function renderApp() {
       refreshPeople,
       peopleModule: viewModules.people,
       onOpenPeople: openPeoplePanel,
+      onOpenAgent: openAgentSheet,
       rerender: renderApp,
       onOpenEdit: openEdit,
     });
@@ -443,17 +442,24 @@ function bindGlobalEvents() {
         (target.tagName === 'INPUT' && !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file'].includes((/** @type {HTMLInputElement} */ (target).type || 'text').toLowerCase()))
       )
     );
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === ',') {
-      if (inTextInput && target?.dataset?.testid !== 'settings-search-input') return;
-      if (modalOpen) return;
-      e.preventDefault();
-      if (!store.backOfficeOpen) openBackOffice();
-      else /** @type {HTMLElement | null} */ (document.querySelector('[data-testid="settings-search-input"]'))?.focus();
-      return;
+    const lower = e.key.toLowerCase();
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+      if (lower === 'k' && !modalOpen) {
+        e.preventDefault();
+        openAgentSheet();
+        return;
+      }
+      if (e.key === ',') {
+        if (inTextInput && target?.dataset?.testid !== 'settings-search-input') return;
+        if (modalOpen) return;
+        e.preventDefault();
+        if (!store.backOfficeOpen) openBackOffice();
+        else /** @type {HTMLElement | null} */ (document.querySelector('[data-testid="settings-search-input"]'))?.focus();
+        return;
+      }
     }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (modalOpen || store.backOfficeOpen || inTextInput) return;
-    const lower = e.key.toLowerCase();
     if (store.view === 'edit') {
       if (e.key === 'Escape' && !document.querySelector('[data-testid="context-menu"]')) {
         e.preventDefault();
