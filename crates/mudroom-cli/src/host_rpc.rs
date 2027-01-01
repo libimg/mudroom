@@ -783,22 +783,24 @@ fn api_delta_to_mudroom_delta(
     d: &ApiEditDelta,
 ) -> Result<mudroom_catalog::EditDelta, HostRpcError> {
     let extra = match d.params {
-        Some(ref v) => serde_json::from_value(v.clone()).map_err(|e| {
+        Some(ref v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
             HostRpcError::new(
                 HostRpcErrorCode::InvalidArgument,
                 format!("invalid EditDelta params: {e}"),
             )
         })?,
-        None => BTreeMap::new(),
+        _ => BTreeMap::new(),
     };
     Ok(mudroom_catalog::EditDelta {
         ev_delta: d.exposure_ev,
-        contrast: d.contrast,
-        highlights: d.highlights,
-        shadows: d.shadows,
+        contrast: d.contrast.map(|v| (v / 0.5 * 100.0).clamp(-100.0, 100.0)),
+        highlights: d
+            .highlights
+            .map(|v| (v / 0.25 * 100.0).clamp(-100.0, 100.0)),
+        shadows: d.shadows.map(|v| (v / 0.25 * 100.0).clamp(-100.0, 100.0)),
         wb_temp_k: d.temperature_k,
         wb_tint: d.tint,
-        saturation: d.saturation,
+        saturation: d.saturation.map(|v| (v * 100.0).clamp(-100.0, 100.0)),
         extra,
         ..mudroom_catalog::EditDelta::default()
     })
@@ -1428,9 +1430,7 @@ impl HostRpcDispatcher for MudHostDispatcher {
                         HostRpcErrorCode::CapabilityDenied,
                         format!(
                             "cannot escalate session capability beyond '{}'",
-                            serde_json::to_string(&self.max_capability)
-                                .unwrap_or_default()
-                                .trim_matches('"')
+                            capability_str(self.max_capability)
                         ),
                     ));
                 }
@@ -2652,6 +2652,7 @@ impl HostRpcDispatcher for MudHostDispatcher {
                 serde_json::json!({
                     "ProposalReverted": {
                         "proposal_id": pid.as_str(),
+                        "batch_id": rep.reverted_batch_id.as_str(),
                         "undo_batch_id": rep.undo_batch_id.as_str(),
                     }
                 }),
