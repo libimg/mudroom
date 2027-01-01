@@ -158,6 +158,34 @@ l1_unit = ["crates/mudroom-api/tests/api_parity.rs"]
 l2_ui = "na"
 l3_e2e = ["verifiers/coverage.sh"]
 
+# --- Isolated Agentic Runtime (boa_engine JS Isolate, ask(), Saved Workflows) ---
+
+[[feature]]
+id = "crate.mudroom-agent"
+title = "Isolated embedded JS agent runtime, typed ask() oracle, TOFU workflows, and built-in burst-cull/target-look"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-agent",
+  "crates/mudroom-agent/Cargo.toml",
+  "crates/mudroom-agent/src/lib.rs",
+  "crates/mudroom-agent/src/host.rs",
+  "crates/mudroom-agent/src/ask.rs",
+  "crates/mudroom-agent/src/js_runner.rs",
+  "crates/mudroom-agent/src/workflow.rs",
+  "crates/mudroom-agent/workflows/burst-cull.js",
+  "crates/mudroom-agent/workflows/target-look.js",
+]
+owner_ref = "crates/mudroom-agent"
+notes = "Pure-Rust boa_engine hermetic JS isolate talking strictly via mudroom-api HostTransport (in-process + HTTP JSON-RPC), typed ask() oracle with schema/cache/budget/isolation guards, and mudroom.workflow@v1 with BLAKE3 TOFU trust."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-agent/tests/agent_tests.rs"]
+l2_ui = "na"
+l3_e2e = ["crates/mudroom-agent/tests/agent_tests.rs"]
+
 # --- I/O core & engine ---
 
 [[feature]]

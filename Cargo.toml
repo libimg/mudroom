@@ -5,6 +5,7 @@ members = [
     "crates/mudroom-catalog",
     "crates/mudroom-io",
     "crates/mudroom-api",
+    "crates/mudroom-agent",
     "crates/mudroom-cli",
     "crates/mudroom-ui-core",
     "crates/mudroom-ui",
@@ -22,6 +23,7 @@ rust-version = "1.90"
 anyhow = "1.0"
 base64 = "0.23"
 blake3 = "1.8"
+boa_engine = "0.21.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
 crossbeam-channel = "0.5"
@@ -34,6 +36,7 @@ libimg-io = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e
 libimg-ops = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
 libimg-raw = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
 libimg-store = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
+mudroom-api = { version = "0.1.0", path = "crates/mudroom-api", default-features = false }
 mudroom-catalog = { version = "0.1.0", path = "crates/mudroom-catalog" }
 mudroom-core = { version = "0.1.0", path = "crates/mudroom-core" }
 mudroom-io = { version = "0.1.0", path = "crates/mudroom-io" }
