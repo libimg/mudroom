@@ -1587,6 +1587,7 @@ fn upsert_workspace_doc_tx(
 
 fn upsert_single_asset_tx(
     conn: &Connection,
+    state: &CatalogState,
     key: AssetKey,
     ac: &AssetCrdt,
     col_vec: &[String],
@@ -1638,7 +1639,8 @@ fn upsert_single_asset_tx(
          RETURNING rowid",
     )?;
 
-    if let Some(asset) = ac.resolve(aid) {
+    if let Some(resolved) = ac.resolve(aid) {
+        let asset = state.enrich_resolved_asset_with_crdt(resolved, Some(ac));
         let mut loc_stmt = conn.prepare_cached(
             "INSERT INTO locations (asset_id, endpoint_uri, rel_path, present, byte_len, mtime_ns, sidecar_path, sidecar_blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
@@ -1911,6 +1913,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     let mut promote_pairs: Vec<(AssetId, AssetId)> = Vec::new();
     let mut needs_ext = false;
     let mut has_upsert_variant = false;
+    let mut dirty_person_ids: BTreeSet<PersonId> = BTreeSet::new();
 
     for ev in events {
         actors.insert(ev.ts.actor_id.clone());
@@ -1991,13 +1994,26 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
                     raw_assets.insert(pv.asset_id);
                 }
             }
-            CatalogOp::UpsertPerson { cover_region, .. } => {
+            CatalogOp::UpsertPerson {
+                person_id,
+                cover_region,
+                ..
+            } => {
                 needs_ext = true;
+                dirty_person_ids.insert(person_id.clone());
                 if let Some(Some((aid, _))) = cover_region {
                     raw_assets.insert(*aid);
                 }
             }
-            CatalogOp::MergePersons { .. } | CatalogOp::DismissCluster { .. } => {
+            CatalogOp::MergePersons {
+                source_id,
+                target_id,
+            } => {
+                needs_ext = true;
+                dirty_person_ids.insert(source_id.clone());
+                dirty_person_ids.insert(target_id.clone());
+            }
+            CatalogOp::DismissCluster { .. } => {
                 needs_ext = true;
             }
             CatalogOp::NameCluster { region_refs, .. } => {
@@ -2266,6 +2282,22 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
             }
         }
     }
+    if !dirty_person_ids.is_empty() {
+        let mut p_asset_stmt = conn.prepare_cached(
+            "SELECT asset_id FROM assets WHERE asset_crdt_json LIKE ?1 ESCAPE '\\'",
+        )?;
+        for pid in &dirty_person_ids {
+            let escaped = pid
+                .as_str()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pat = format!("%\"{escaped}\"%");
+            for r in p_asset_stmt.query_map([pat.as_str()], |r| r.get::<_, String>(0))? {
+                dirty_member_assets.insert(AssetKey::from_hex(&r?)?);
+            }
+        }
+    }
 
     for (cid, cc) in &sparse.collections {
         upsert_single_collection_tx(conn, cid, cc)?;
@@ -2342,7 +2374,7 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
     for (key, ac) in &sparse.assets {
         let aid_hex = key.as_asset_id().to_hex();
         let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
-        upsert_single_asset_tx(conn, *key, ac, &cols, &loc_defs)?;
+        upsert_single_asset_tx(conn, &sparse, *key, ac, &cols, &loc_defs)?;
     }
 
     Ok(())
@@ -2751,7 +2783,7 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
             }
             for (&akey, ac) in &alias_state.assets {
                 let cols = load_asset_collections_sqlite(conn, &akey.as_asset_id().to_hex())?;
-                upsert_single_asset_tx(conn, akey, ac, &cols, &loc_defs)?;
+                upsert_single_asset_tx(conn, &ext_state, akey, ac, &cols, &loc_defs)?;
             }
             ext_state.publish_records = std::mem::take(&mut alias_state.publish_records);
             ext_state.publish_retracts = std::mem::take(&mut alias_state.publish_retracts);
@@ -2818,7 +2850,7 @@ fn merge_state_incremental_tx(conn: &Connection, incoming: &CatalogState) -> Res
                 (None, None) => continue,
             };
             let cols = load_asset_collections_sqlite(conn, &aid_hex)?;
-            upsert_single_asset_tx(conn, key, &merged, &cols, &loc_defs)?;
+            upsert_single_asset_tx(conn, &ext_state, key, &merged, &cols, &loc_defs)?;
         }
     }
 
@@ -2892,7 +2924,7 @@ fn write_state_to_tx(conn: &Connection, state: &CatalogState) -> Result<()> {
             .get(key)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
-        upsert_single_asset_tx(conn, *key, ac, &col_vec, &loc_defs)?;
+        upsert_single_asset_tx(conn, state, *key, ac, &col_vec, &loc_defs)?;
     }
 
     Ok(())

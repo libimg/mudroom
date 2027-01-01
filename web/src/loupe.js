@@ -103,6 +103,11 @@ export function renderContactSheetGrid(opts) {
         dataset: { assetId: id },
         'data-testid': `asset-tile-${asset.short_id || id.slice(0, 8)}`,
         onClick: (/** @type {MouseEvent} */ e) => {
+          if (store.breakpoint === 'mobile' && hostMode === 'catalog' && !e.shiftKey && !e.ctrlKey && !e.metaKey && onOpenLoupe) {
+            store.setSingleSelection(id);
+            onOpenLoupe(asset);
+            return;
+          }
           store.selectAssetClick(id, e.shiftKey, e.ctrlKey || e.metaKey, assets);
           if (onSelectionChange) onSelectionChange();
         },
@@ -275,6 +280,7 @@ export function drawRgbHistogram(canvas, source, serverHist = null) {
  *   selectedRegionId?: string | null,
  *   fileMetaExtra?: HTMLElement | null,
  *   topBarExtra?: HTMLElement | null,
+ *   hideTopBar?: boolean,
  *   people?: any[],
  *   speedHudText?: string | null,
  *   onToggleOverlay?: (key: string) => void,
@@ -307,6 +313,7 @@ export function renderLoupeDetailView(opts) {
     selectedRegionId = null,
     fileMetaExtra = null,
     topBarExtra = null,
+    hideTopBar = false,
     people = [],
     speedHudText = null,
     onToggleOverlay,
@@ -633,7 +640,9 @@ export function renderLoupeDetailView(opts) {
   };
   img.src = imgUrl;
 
-  const topBar = el(
+  const topBar = hideTopBar
+    ? null
+    : el(
     'div',
     { class: 'loupe-topbar' },
     el(

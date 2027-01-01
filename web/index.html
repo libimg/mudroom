@@ -18,14 +18,16 @@
 <body>
   <div id="app-shell" class="app-shell">
     <header id="app-header" class="app-header" role="banner">
-      <div class="brand-group">
-        <img src="./icon.svg" width="18" height="18" alt="Mudroom" class="brand-icon">
-        <span class="brand-name">Mudroom</span>
+      <div id="header-start" class="header-start">
+        <div class="brand-group">
+          <img src="./icon.svg" width="18" height="18" alt="Mudroom" class="brand-icon">
+          <span class="brand-name">Mudroom</span>
+        </div>
       </div>
-      <nav id="primary-nav" class="primary-nav" aria-label="Workspace views"></nav>
       <div class="header-actions">
+        <div id="header-tools" class="header-tools"></div>
         <span id="sse-indicator" class="status-chip status-muted" hidden title="Server event stream status">Syncing</span>
-        <button id="settings-gear-btn" type="button" class="nav-btn btn-icon" data-testid="nav-settings" title="Settings &amp; Library" aria-label="Settings and Library"></button>
+        <button id="settings-gear-btn" type="button" class="nav-btn btn-icon" data-testid="nav-settings" title="Settings (⌘,)" aria-label="Settings"></button>
       </div>
       <div id="activity-rail" class="activity-rail" hidden aria-hidden="true"></div>
     </header>
@@ -33,8 +35,6 @@
     <main id="app-main" class="app-main" role="main"></main>
 
     <div id="toast-root" class="toast-root" aria-live="polite"></div>
-
-    <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation"></nav>
   </div>
 
   <form id="auth-overlay" class="auth-overlay" hidden>

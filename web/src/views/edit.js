@@ -5,6 +5,8 @@ import { INITIAL_EDIT_DELTA } from '../state.js';
 import { FieldRow, SegmentedBar, StatusBadge } from '../components/index.js';
 import { ColorBalanceWheel, HardwareFader, ToolTabBar, drawRgbParade } from '../components/fader.js';
 import { drawRgbHistogram, renderLoupeDetailView } from '../loupe.js';
+import { renderAssetInspectorBody } from './catalog.js';
+import { buildFaceRegionHandlers, getPeopleLoupeState, renderFacesInspector } from './people.js';
 
 /** @type {string | null} */
 let activePreviewAssetId = null;
@@ -24,6 +26,8 @@ let heldSpeedKey = null;
 let speedHudText = null;
 /** @type {string} */
 let desktopEditTool = 'adjust';
+/** @type {string} */
+let lastEditVariant = 'master';
 /** @type {'split' | 'hist' | 'parade'} */
 let scopeMode = 'split';
 /** @type {string} */
@@ -97,16 +101,22 @@ const LOOK_PRESETS = [
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
  *   refreshCatalog: () => Promise<void>,
+ *   refreshPeople?: () => Promise<void>,
  *   rerender: () => void,
  *   onOpenConflictCompare?: (assetId: string) => void,
  * }} ctx
  * @returns {HTMLElement}
  */
 export function renderEditView(ctx) {
-  const { store, bridge, refreshCatalog, rerender, onOpenConflictCompare } = ctx;
+  const { store, bridge, refreshCatalog, refreshPeople, rerender, onOpenConflictCompare } = ctx;
   const assets = store.assets || [];
   const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
   if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
+  if ((store.editVariant || 'master') !== lastEditVariant) {
+    lastEditVariant = store.editVariant || 'master';
+    probedAssetId = null;
+    activePreviewUrl = null;
+  }
   const zeroDelta = () => ({ ev_delta: 0, contrast: 0, saturation: 0, rotation_deg: 0, wb_temp_k: 5500, wb_tint: 0 });
   const deltaSnapshot = (/** @type {any} */ d) => ({
     ev_delta: Number(d?.ev_delta || 0),
@@ -762,6 +772,16 @@ export function renderEditView(ctx) {
       !batches.length ? el('div', { class: 'muted', style: { fontSize: '12px' } }, 'No edit batches recorded yet.') : null
     );
 
+  const { people, faceRegions, activeRegionId, addFaceMode } = getPeopleLoupeState(store, active);
+  const faceHandlers = buildFaceRegionHandlers({
+    store,
+    bridge,
+    active,
+    people,
+    refreshPeople: refreshPeople || (async () => {}),
+    rerender,
+  });
+
   const loupe = active
     ? renderLoupeDetailView({
         asset: active,
@@ -775,9 +795,13 @@ export function renderEditView(ctx) {
         showCrop: store.editOverlays.crop,
         cropAspect: selectedAspect,
         showFaces: store.editOverlays.faces,
+        addFaceMode,
         speedHudText,
-        faceRegions: store.assetDetails[active.asset_id]?.face_regions || [],
-        fileMetaExtra: variantSel,
+        faceRegions,
+        selectedRegionId: activeRegionId,
+        people,
+        hideTopBar: true,
+        ...faceHandlers,
         onZoomChange: (z) => {
           store.loupeZoom = z;
           if (z === 'fit') store.loupePan = { x: 0, y: 0 };
@@ -1005,6 +1029,8 @@ export function renderEditView(ctx) {
       { id: 'looks', label: 'Looks', testId: 'edit-tool-looks' },
       { id: 'scopes', label: 'Scopes', testId: 'edit-tool-scopes' },
       { id: 'history', label: 'History', testId: 'edit-tool-history' },
+      { id: 'info', label: 'Info', testId: 'edit-tool-info' },
+      { id: 'faces', label: 'Faces', testId: 'edit-tool-faces' },
     ];
     const activeExtra = extraTools.find((t) => t.id === mobileEditTab);
     const openMobileToolsSheet = () => {
@@ -1115,7 +1141,11 @@ export function renderEditView(ctx) {
                 ? el('div', { class: 'mobile-deck-body' }, renderLooksPanel())
                 : mobileEditTab === 'history'
                   ? el('div', { class: 'mobile-deck-body' }, renderHistoryPanel())
-                  : adjustDeck;
+                  : mobileEditTab === 'info'
+                    ? el('div', { class: 'mobile-deck-body', 'data-testid': 'edit-card-info' }, renderAssetInspectorBody({ store, bridge, active, refreshCatalog, rerender, onOpenConflict: onOpenConflictCompare }))
+                    : mobileEditTab === 'faces'
+                      ? el('div', { class: 'mobile-deck-body' }, renderFacesInspector({ store, bridge, refreshPeople: refreshPeople || (async () => {}), refreshCatalog, rerender }))
+                      : adjustDeck;
 
     const mobileFilmstrip = el(
       'div',
@@ -1155,6 +1185,8 @@ export function renderEditView(ctx) {
     { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
     { id: 'looks', label: 'Looks', icon: 'sparkles', testId: 'edit-tool-looks' },
     { id: 'history', label: 'History', icon: 'undo', count: batches.length + activeConflicts.length, testId: 'edit-tool-history' },
+    { id: 'info', label: 'Info', icon: 'info', testId: 'edit-tool-info' },
+    { id: 'faces', label: 'Faces', icon: 'faces', testId: 'edit-tool-faces' },
     ...(isNarrowDesktop ? [{ id: 'scopes', label: 'Scopes', icon: 'scopes', testId: 'edit-tool-scopes' }] : []),
   ];
 
@@ -1236,6 +1268,8 @@ export function renderEditView(ctx) {
     if (desktopEditTool === 'crop') return el('div', { class: 'edit-tool-scroll' }, renderCropPanel());
     if (desktopEditTool === 'looks') return el('div', { class: 'edit-tool-scroll' }, renderLooksPanel());
     if (desktopEditTool === 'history') return el('div', { class: 'edit-tool-scroll' }, renderHistoryPanel());
+    if (desktopEditTool === 'info') return el('div', { class: 'edit-tool-scroll', 'data-testid': 'edit-card-info' }, renderAssetInspectorBody({ store, bridge, active, refreshCatalog, rerender, onOpenConflict: onOpenConflictCompare }));
+    if (desktopEditTool === 'faces') return el('div', { class: 'edit-tool-scroll' }, renderFacesInspector({ store, bridge, refreshPeople: refreshPeople || (async () => {}), refreshCatalog, rerender }));
     if (desktopEditTool === 'scopes') return el('div', { class: 'edit-tool-scroll' }, renderScopesBody(true));
     return el('div', { class: 'col', style: { gap: '0' } }, primariesBay, balanceBay, scopesBay);
   };
@@ -1263,6 +1297,83 @@ export function renderEditView(ctx) {
     resolveConsole,
     editFooter
   );
+}
+
+/**
+ * Build Detail / Edit topbar left & right elements for `#app-header`.
+ * @param {{ store: import('../state.js').AppStore, renderApp: () => void, onBack: () => void }} ctx
+ * @returns {{ start: (HTMLElement | null)[], tools: (HTMLElement | null)[] }}
+ */
+export function renderEditHeader(ctx) {
+  const { store, renderApp, onBack } = ctx;
+  const assets = store.assets || [];
+  const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
+  const activeConflicts = (store.conflicts || []).filter((c) => active && c.asset_id === active.asset_id);
+  const variantList = active?.variants?.length ? active.variants : [{ variant_id: 'master', name: 'Master', is_master: true }];
+  const variantSel = (variantList.length > 1 || activeConflicts.length > 0)
+    ? el(
+        'select',
+        {
+          class: 'header-variant',
+          'aria-label': 'Edit variant',
+          'data-testid': 'edit-variant-select',
+          onChange: (/** @type {Event} */ e) => {
+            store.editVariant = /** @type {HTMLSelectElement} */ (e.target).value || 'master';
+            renderApp();
+          },
+        },
+        ...variantList.map((/** @type {any} */ v) => {
+          const baseLbl = v.name || v.variant_id;
+          const lbl = v.variant_id === 'master' && activeConflicts.length > 0
+            ? `${baseLbl} \u00b7 ${plural(activeConflicts.length, 'alternate')}`
+            : baseLbl;
+          return el('option', { value: v.variant_id, selected: (store.editVariant || 'master') === v.variant_id }, lbl);
+        })
+      )
+    : null;
+  return {
+    start: [
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'nav-btn',
+          title: 'Back to Library (Esc)',
+          'data-testid': 'detail-back-btn',
+          onClick: onBack,
+        },
+        icon('arrow-left', 14),
+        el('span', null, 'Library')
+      ),
+      active ? el('span', { class: 'header-filename truncate', 'data-testid': 'detail-header-filename' }, active.primary_filename || active.short_id || active.asset_id) : null,
+      variantSel,
+    ],
+    tools: active
+      ? [
+          el(
+            'div',
+            { class: 'seg-group', role: 'group', 'aria-label': 'Zoom level', 'data-testid': 'loupe-zoom-hud' },
+            ...(['fit', '1:1', '2:1'].map((z) =>
+              el(
+                'button',
+                {
+                  type: 'button',
+                  class: `seg-btn ${store.loupeZoom === z ? 'is-active' : ''}`,
+                  'aria-pressed': store.loupeZoom === z ? 'true' : 'false',
+                  dataset: { zoom: z },
+                  onClick: () => {
+                    store.loupeZoom = /** @type {any} */ (z);
+                    if (z === 'fit') store.loupePan = { x: 0, y: 0 };
+                    renderApp();
+                  },
+                },
+                z.toUpperCase()
+              )
+            ))
+          ),
+        ]
+      : [],
+  };
 }
 
 /** @param {string} key @param {boolean} down */

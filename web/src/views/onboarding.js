@@ -20,7 +20,7 @@ let lastMirrorSummary = '';
  * @returns {HTMLElement}
  */
 export function renderOnboardingView(ctx) {
-  const { store, bridge, refreshAll, onNavigate } = ctx;
+  const { store, bridge, refreshAll, onNavigate, embedded = false } = ctx;
   const st = store.libraryStatus;
   const photoCount = st?.assets ?? (store.assets || []).length ?? 0;
   const remoteSource = store.repoRecords?.length ? store.repoRecords : (store.repos || []);
@@ -285,6 +285,10 @@ export function renderOnboardingView(ctx) {
   const orderedSections = store.libraryInitialized
     ? [headerSection, importSection, mirrorSection, checkoutSection]
     : [headerSection, checkoutSection, importSection, mirrorSection];
+
+  if (embedded) {
+    return el('div', { class: 'col', style: { gap: '12px' }, 'data-testid': 'view-onboarding' }, ...orderedSections);
+  }
 
   return el(
     'div',

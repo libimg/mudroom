@@ -65,11 +65,12 @@ const DUMMY_ROUTE_URIS = new Set([
  *   rerender: () => void,
  *   onOpenCull?: () => Promise<void> | void,
  *   embedded?: boolean,
+ *   section?: string | null,
  * }} ctx
  * @returns {HTMLElement}
  */
 export function renderIoView(ctx) {
-  const { store, bridge, refreshIo, refreshCatalog, rerender, onOpenCull, embedded = false } = ctx;
+  const { store, bridge, refreshIo, refreshCatalog, rerender, onOpenCull, embedded = false, section = null } = ctx;
 
   const subtabs = [
     ['locations', 'Locations'],
@@ -78,14 +79,15 @@ export function renderIoView(ctx) {
     ['repos', 'Sync'],
   ];
 
-  const bar = !embedded
+  const activeSec = section || store.ioSubtab;
+  const bar = !embedded && !section
     ? el(
         'div',
         { class: 'subtab-bar' },
         SegmentedBar({
           role: 'tablist',
           ariaLabel: 'I/O subtabs',
-          value: store.ioSubtab,
+          value: activeSec,
           items: subtabs.map(([id, label]) => ({ id, label, testId: `io-subtab-${id}` })),
           onSelect: (id) => {
             store.ioSubtab = /** @type {any} */ (id);
@@ -96,16 +98,19 @@ export function renderIoView(ctx) {
     : null;
 
   let body;
-  if (store.ioSubtab === 'locations') {
+  if (activeSec === 'locations') {
     body = renderLocationsSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
-  } else if (store.ioSubtab === 'watchers') {
+  } else if (activeSec === 'watchers') {
     body = renderWatchersSubtab({ store, bridge, refreshIo, refreshCatalog, rerender, onOpenCull });
-  } else if (store.ioSubtab === 'ingest') {
+  } else if (activeSec === 'ingest') {
     body = renderIngestSubtab({ store, bridge, rerender });
   } else {
     body = renderReposSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
   }
 
+  if (embedded) {
+    return el('div', { class: 'col', style: { gap: '16px' }, 'data-testid': `view-io-${activeSec}` }, body);
+  }
   return el('div', { class: 'editorial-scroll', 'data-testid': 'view-io' },
     el('div', { class: 'editorial-page col' }, bar, body)
   );

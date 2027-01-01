@@ -361,18 +361,15 @@ html[data-theme="light"] .color-wheel-axis { stroke: rgba(24, 24, 27, 0.18); }
 /* Tools & Scopes Sections */
 .edit-tool-bar {
   flex: 0 0 auto;
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: center;
-  gap: 1px;
-  padding: 6px 4px;
-  height: 36px;
+  gap: 2px;
+  padding: 5px 6px;
   border-bottom: 1px solid var(--hairline);
-  overflow-x: auto;
-  scrollbar-width: none;
   user-select: none;
 }
 .edit-tool-btn {
-  flex: 1 0 auto;
   min-width: 0;
   display: flex;
   align-items: center;

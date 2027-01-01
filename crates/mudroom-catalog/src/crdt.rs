@@ -4500,8 +4500,16 @@ impl CatalogState {
             .collect()
     }
 
-    fn enrich_resolved_asset(&self, mut asset: Asset) -> Asset {
-        let asset_crdt = self.assets.get(&AssetKey(asset.id));
+    fn enrich_resolved_asset(&self, asset: Asset) -> Asset {
+        let aid = asset.id;
+        self.enrich_resolved_asset_with_crdt(asset, self.assets.get(&AssetKey(aid)))
+    }
+
+    pub(crate) fn enrich_resolved_asset_with_crdt(
+        &self,
+        mut asset: Asset,
+        asset_crdt: Option<&AssetCrdt>,
+    ) -> Asset {
         for reg in &mut asset.metadata.face_regions {
             let fc_opt = asset_crdt.and_then(|ac| ac.face_regions.get(&reg.id));
             if matches!(reg.provenance, TagProvenance::Human { .. })

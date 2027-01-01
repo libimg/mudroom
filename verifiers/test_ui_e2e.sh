@@ -743,19 +743,69 @@ def main():
                 cdp.click('[data-testid="backoffice-close-btn"]')
                 time.sleep(0.15)
 
+        TAB_TO_SECTION = {
+            "bo-tab-setup": "setup",
+            "io-subtab-locations": "locations",
+            "io-subtab-watchers": "watchers",
+            "io-subtab-ingest": "ingest",
+            "io-subtab-repos": "repos",
+            "bo-tab-settings": "appearance",
+            "bo-tab-keyboard": "keyboard",
+            "bo-tab-advanced": "advanced",
+        }
+
         def open_backoffice_tab(tab_testid: str, is_mobile: bool = False):
+            sec = TAB_TO_SECTION.get(tab_testid, tab_testid)
             if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"backoffice-sheet\"]'))"):
-                btn = '#mobile-nav [data-testid="mobile-nav-settings"]' if is_mobile else '[data-testid="nav-settings"]'
-                cdp.click(btn)
+                cdp.click('[data-testid="nav-settings"]')
                 cdp.wait_for('[data-testid="backoffice-sheet"]')
-            cdp.click(f'[data-testid="{tab_testid}"]')
-            time.sleep(0.2)
+                collapsed_chk = cdp.eval_js(
+                    "Array.from(document.querySelectorAll('.settings-section')).every(d => !d.open)"
+                )
+                if not collapsed_chk:
+                    raise RuntimeError("Settings sections were not collapsed by default on open")
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"settings-search-input\"]')?.value)"):
+                cdp.fill('[data-testid="settings-search-input"]', "")
+                time.sleep(0.1)
+            cdp.wait_for(f'[data-testid="settings-summary-{sec}"]')
+            is_open = cdp.eval_js(f"Boolean(document.querySelector('.settings-section[data-section-id=\"{sec}\"]')?.open)")
+            if not is_open:
+                cdp.click(f'[data-testid="settings-summary-{sec}"]')
+                time.sleep(0.2)
 
         def open_view(view_id: str, is_mobile: bool = False):
-            if view_id in ("catalog", "edit", "people"):
+            if view_id == "catalog":
                 close_backoffice()
-                sel = f'#mobile-nav [data-testid="mobile-nav-{view_id}"]' if is_mobile else f'[data-testid="nav-{view_id}"]'
-                cdp.click(sel)
+                if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"detail-back-btn\"]'))"):
+                    cdp.click('[data-testid="detail-back-btn"]')
+                    cdp.wait_for('[data-testid="view-catalog"]')
+                if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"view-people\"]'))"):
+                    if cdp.eval_js("Boolean(document.querySelector('button[title=\"Back to contact sheet (G)\"]'))"):
+                        cdp.click('button[title="Back to contact sheet (G)"]')
+                    elif not is_mobile:
+                        cdp.click('[data-testid="catalog-all-photos-btn"]')
+                    time.sleep(0.2)
+                elif cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-grid-tab-btn\"]:not(.is-active)'))"):
+                    cdp.click('[data-testid="catalog-grid-tab-btn"]')
+                    time.sleep(0.15)
+            elif view_id == "edit":
+                open_view("catalog", is_mobile=is_mobile)
+                if is_mobile:
+                    cdp.wait_for('[data-testid="catalog-contact-grid"] .tile')
+                    cdp.click('[data-testid="catalog-contact-grid"] .tile')
+                else:
+                    if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-inspector\"]'))"):
+                        cdp.click('[data-testid="catalog-inspector-toggle"]')
+                        cdp.wait_for('[data-testid="catalog-inspector"]')
+                    cdp.click('[data-testid="inspector-open-edit-btn"]')
+                cdp.wait_for('[data-testid="view-edit"]')
+            elif view_id == "people":
+                open_view("catalog", is_mobile=is_mobile)
+                if is_mobile:
+                    cdp.click('[data-testid="catalog-filters-btn"]')
+                    cdp.wait_for('[data-testid="people-manage-btn"]')
+                cdp.click('[data-testid="people-manage-btn"]')
+                cdp.wait_for('[data-testid="view-people"]')
             elif view_id == "onboarding":
                 open_backoffice_tab("bo-tab-setup", is_mobile=is_mobile)
             elif view_id == "io":
@@ -764,22 +814,26 @@ def main():
                 open_backoffice_tab("bo-tab-settings", is_mobile=is_mobile)
 
         nav_labels = cdp.eval_js("""(() => ({
-            library: document.querySelector('[data-testid="nav-catalog"]')?.innerText?.trim() || '',
-            edit: document.querySelector('[data-testid="nav-edit"]')?.innerText?.trim() || '',
-            people: document.querySelector('[data-testid="nav-people"]')?.innerText?.trim() || '',
+            hasPrimaryNav: Boolean(document.getElementById('primary-nav')),
+            hasMobileNav: Boolean(document.getElementById('mobile-nav')),
+            hasLegacyCatalog: Boolean(document.querySelector('[data-testid="nav-catalog"]')),
+            hasLegacyEdit: Boolean(document.querySelector('[data-testid="nav-edit"]')),
+            hasLegacyPeople: Boolean(document.querySelector('[data-testid="nav-people"]')),
             hasGear: Boolean(document.querySelector('[data-testid="nav-settings"]')),
             hasLegacyIo: Boolean(document.querySelector('[data-testid="nav-io"]')),
             hasLegacySetup: Boolean(document.querySelector('[data-testid="nav-onboarding"]')),
         }))()""")
         if (
-            nav_labels.get("library") != "Library"
-            or nav_labels.get("edit") != "Edit"
-            or nav_labels.get("people") != "People"
+            nav_labels.get("hasPrimaryNav")
+            or nav_labels.get("hasMobileNav")
+            or nav_labels.get("hasLegacyCatalog")
+            or nav_labels.get("hasLegacyEdit")
+            or nav_labels.get("hasLegacyPeople")
             or not nav_labels.get("hasGear")
             or nav_labels.get("hasLegacyIo")
             or nav_labels.get("hasLegacySetup")
         ):
-            raise RuntimeError(f"Top-bar collapsed navigation mismatch: {nav_labels}")
+            raise RuntimeError(f"Zero-tab top-bar check failed: {nav_labels}")
 
         # 2. Onboarding: init library if needed and import fixture folder
         lib_path = str(tmp_root / ".mudroom" / "library.sqlite")
@@ -1055,7 +1109,7 @@ def main():
         close_backoffice()
 
         # Library Cull mode -> Pick + 5* + active/toolbar star sync before & after auto-advance
-        cdp.click('[data-testid="nav-catalog"]')
+        open_view("catalog")
         cdp.wait_for('[data-testid="catalog-cull-tab-btn"]')
         cdp.click('[data-testid="catalog-cull-tab-btn"]')
         cdp.wait_for('[data-testid="cull-pick-btn"]')
@@ -1197,9 +1251,14 @@ def main():
         if not thumb_chk or thumb_chk.get("total", 0) == 0 or thumb_chk.get("broken"):
             raise RuntimeError(f"Broken or missing thumbnails in Catalog grid: {thumb_chk}")
 
-        # Loupe + Compare + optional Links
-        cdp.click('[data-testid="catalog-loupe-tab-btn"]')
-        time.sleep(0.2)
+        # Double-click -> Detail/Edit -> <- Library back + Compare + optional Links
+        cdp.eval_js("""(() => {
+            const tile = document.querySelector('[data-testid="catalog-contact-grid"] .tile');
+            tile?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+        })()""")
+        cdp.wait_for('[data-testid="detail-back-btn"]')
+        cdp.click('[data-testid="detail-back-btn"]')
+        cdp.wait_for('[data-testid="catalog-compare-tab-btn"]')
         cdp.click('[data-testid="catalog-compare-tab-btn"]')
         time.sleep(0.2)
         if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-links-tab-btn\"]'))"):
@@ -1233,7 +1292,6 @@ def main():
         })()""")
         returning_lib_kb = ret_lib / 1024.0
         print(f"  ✓ Returning Library cold reload payload={returning_lib_kb:.2f} KB")
-        cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
         persisted = cdp.eval_js("document.body.innerText.includes('TopKyoto') && document.body.innerText.includes('Kyoto') && document.body.innerText.includes('SelectsFourPlus')")
         if not persisted:
@@ -1248,8 +1306,9 @@ def main():
         time.sleep(0.25)
         print("  ✓ Catalog View: Tag tree, Smart Collection, Saved Views (WorkspaceDoc), SEARCH_DSL, Loupe/Compare, Publish & reload persistence verified")
 
-        # 5. Edit View: Canvas-First 2-Column Darkroom (Stage + 280px Inspector + Pinned Footer)
-        cdp.click('[data-testid="nav-edit"]')
+        # 5. Detail / Edit View: Canvas-First 2-Column Darkroom (← Library + Stage + 280px Inspector + Pinned Footer)
+        open_view("edit")
+        cdp.wait_for('[data-testid="detail-back-btn"]')
         cdp.wait_for('[data-testid="edit-filmstrip"]')
         cdp.eval_js("""(() => {
             const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] .filmstrip-item'));
@@ -1599,7 +1658,7 @@ def main():
         cdp.call("Page.reload")
         cdp.wait_for("#app-main", timeout=10.0)
         time.sleep(0.8)
-        cdp.click('[data-testid="nav-edit"]')
+        open_view("edit")
         cdp.wait_for('[data-testid="edit-export-btn"]')
         cdp.click('[data-testid="edit-export-btn"]')
         cdp.wait_for('[data-testid="edit-export-format-select"]')
@@ -1645,8 +1704,8 @@ def main():
             raise RuntimeError("Sync raised a blocking modal instead of surfacing conflicts calmly")
         close_backoffice()
 
-        # Jump from Edit -> History -> Compare A / B on IMG_005
-        cdp.click('[data-testid="nav-edit"]')
+        # Jump from Detail/Edit -> History -> Compare A / B on IMG_005
+        open_view("edit")
         cdp.wait_for('[data-testid="edit-filmstrip"]')
         cdp.eval_js("""(() => {
             const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] .filmstrip-item'));
@@ -1716,8 +1775,9 @@ def main():
             raise RuntimeError("Conflicts view/tab remained after single batch-resolve click")
         print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply, undo, export-preset & CompareView 3-head/batch conflict resolution verified")
 
-        # 6. People View: toggle + Add Face Box, drag face box over overlay, confirm/split
-        cdp.click('[data-testid="nav-people"]')
+        # 6. People Inside Contact View Sidebar & Detail/Edit Faces tab: Add Face Box, split, rename, & sidebar filter
+        cdp.wait_for('[data-testid="people-sidebar-card"]')
+        cdp.click('[data-testid="people-manage-btn"]')
         cdp.wait_for('[data-testid="people-add-face-toggle"]')
         cdp.fill('[data-testid="people-region-person-id"]', "alice")
         cdp.click('[data-testid="people-add-face-toggle"]')
@@ -1762,10 +1822,52 @@ def main():
                 toasts = cdp.eval_js("Array.from(document.querySelectorAll('.toast')).map(e => e.textContent)")
                 raise RuntimeError(f"Person rename did not update UI (toasts={toasts!r}, net={cdp.network_failures!r})")
         cdp.snap("09_people_desktop")
-        print("  ✓ People View: face box draw, person creation, split & rename verified")
+        # Verify sidebar person filter -> All Photos return + Detail/Edit Faces & Info tabs
+        cdp.wait_for('[data-testid^="person-sidebar-row-"]')
+        cdp.eval_js("Array.from(document.querySelectorAll('[data-testid^=\"person-sidebar-row-\"]')).find((el) => (el.textContent || '').includes('Bob Renamed'))?.click()")
+        cdp.wait_for('[data-testid="catalog-contact-grid"]')
+        time.sleep(0.25)
+        if not cdp.eval_js("(document.querySelector('[data-testid=\"header-context\"]')?.textContent || '').includes('Bob Renamed')"):
+            raise RuntimeError("Sidebar person filter did not update Contact View context")
+        cdp.click('[data-testid="catalog-all-photos-btn"]')
+        time.sleep(0.25)
+        open_view("edit")
+        cdp.click('[data-testid="edit-tool-info"]')
+        cdp.wait_for('[data-testid="edit-card-info"]')
+        cdp.click('[data-testid="edit-tool-faces"]')
+        cdp.wait_for('[data-testid="edit-card-faces"]')
+        # Escape returns from Detail/Edit to Contact View
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        cdp.wait_for('[data-testid="view-catalog"]')
+        print("  ✓ People in Contact sidebar & Detail/Edit Faces/Info tabs verified")
 
-        # 7. Back Office Settings: theme toggle + TOML editor + Library migrate dry run
-        open_backoffice_tab("bo-tab-settings")
+        # 7. Searchable Collapsed-by-Default Settings (Mod+,) + Keyboard Shortcuts + Theme + Config
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": ",", "code": "Comma", "windowsVirtualKeyCode": 188, "modifiers": 2})
+        cdp.wait_for('[data-testid="backoffice-sheet"]')
+        time.sleep(0.25)
+        settings_init = cdp.eval_js("""(() => {
+            const secs = Array.from(document.querySelectorAll('.settings-section'));
+            return {
+                count: secs.length,
+                allCollapsed: secs.length >= 7 && secs.every(d => !d.open),
+                searchFocused: document.activeElement?.dataset?.testid === 'settings-search-input',
+            };
+        })()""")
+        if not settings_init.get("allCollapsed") or not settings_init.get("searchFocused"):
+            raise RuntimeError(f"Mod+, Settings open check failed (expected collapsed & search focused): {settings_init}")
+        cdp.snap("10a_settings_collapsed_desktop")
+        # Live Search auto-expands matching sections
+        cdp.fill('[data-testid="settings-search-input"]', "shortcut")
+        time.sleep(0.15)
+        kb_chk = cdp.eval_js("""(() => ({
+            kbOpen: Boolean(document.querySelector('[data-testid="settings-section-keyboard"]')?.open),
+            appPresent: Boolean(document.querySelector('[data-testid="settings-section-appearance"]')),
+            hasModShortcut: (document.querySelector('[data-testid="settings-keyboard-table"]')?.innerText || '').includes('Ctrl+,'),
+        }))()""")
+        if not kb_chk.get("kbOpen") or kb_chk.get("appPresent") or not kb_chk.get("hasModShortcut"):
+            raise RuntimeError(f"Settings search for 'shortcut' failed: {kb_chk}")
+        cdp.fill('[data-testid="settings-search-input"]', "daylight")
+        time.sleep(0.15)
         cdp.wait_for('[data-testid="settings-theme-btn"]')
         cdp.click('[data-testid="settings-theme-btn"]')
         time.sleep(0.25)
@@ -1774,8 +1876,9 @@ def main():
         meta_light = cdp.eval_js("document.getElementById('theme-color-meta')?.getAttribute('content')")
         if theme_light != "light" or meta_light != "#f6f6f3":
             raise RuntimeError(f"Theme toggle failed: theme={theme_light} meta={meta_light}")
-        cdp.eval_js("(() => { const d = document.querySelector('[data-testid=\"settings-advanced-details\"]'); if (d) d.open = true; })()")
-        time.sleep(0.1)
+        cdp.fill('[data-testid="settings-search-input"]', "")
+        time.sleep(0.15)
+        open_backoffice_tab("bo-tab-advanced")
         # Verify hovered .btn-primary retains visible opaque background (P1-1 regression guard)
         hover_bg = cdp.eval_js("""(() => {
             const btn = document.querySelector('.btn-primary:not([hidden])');
@@ -1817,7 +1920,7 @@ def main():
         if shift_tab_mark != "last":
             raise RuntimeError(f"Back Office Shift+Tab did not wrap to last focusable: {shift_tab_mark!r}")
         close_backoffice()
-        cdp.click('[data-testid="nav-catalog"]')
+        open_view("catalog")
         cdp.wait_for('[data-testid="catalog-search-input"]')
         time.sleep(0.2)
         if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-inspector\"]'))"):
@@ -1848,7 +1951,7 @@ def main():
         if not daylight_star_chk or daylight_star_chk.get("contrast", 0) < 3.0 or daylight_star_chk.get("c") == "rgb(180, 83, 9)":
             raise RuntimeError(f"Daylight --star contrast/token invalid: {daylight_star_chk}")
         cdp.snap("10b_catalog_desktop_light")
-        cdp.click('[data-testid="nav-edit"]')
+        open_view("edit")
         cdp.wait_for('[data-testid="edit-tool-adjust"]')
         cdp.click('[data-testid="edit-tool-adjust"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
@@ -1873,7 +1976,7 @@ def main():
         open_backoffice_tab("bo-tab-settings")
         cdp.wait_for('[data-testid="settings-theme-btn"]')
         cdp.click('[data-testid="settings-theme-btn"]')
-        cdp.eval_js("(() => { const d = document.querySelector('[data-testid=\"settings-advanced-details\"]'); if (d) d.open = true; })()")
+        open_backoffice_tab("bo-tab-advanced")
         cdp.click('[data-testid="settings-save-btn"]')
         time.sleep(0.3)
         cdp.fill('[data-testid="lib-migrate-target"]', str(tmp_root / "migrated.sqlite"))
@@ -1951,7 +2054,7 @@ def main():
                         const firstTile = document.querySelector('[data-testid$="-contact-grid"] .tile')?.getBoundingClientRect();
                         if (!firstTile || firstTile.top > 120) return `mobile catalog first tile too low (top=${{firstTile?.top}} > 120)`;
                         const tabs = Array.from(document.querySelectorAll('.cat-tr .seg-btn'));
-                        if (tabs.length >= 4) {{
+                        if (tabs.length >= 3) {{
                             const y0 = tabs[0].getBoundingClientRect().top;
                             if (tabs.some(t => Math.abs(t.getBoundingClientRect().top - y0) > 6)) return 'mobile catalog view tabs wrapped to second row';
                             const tg = document.querySelector('.cat-tr .seg-group')?.getBoundingClientRect();
@@ -2081,12 +2184,11 @@ def main():
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": 768, "height": 1024, "deviceScaleFactor": 1, "mobile": False})
         time.sleep(0.3)
         tablet_hdr_chk = cdp.eval_js("""(() => {
-            const bg = document.querySelector('.brand-group')?.getBoundingClientRect();
-            const nav = document.getElementById('primary-nav')?.getBoundingClientRect();
+            const st = document.getElementById('header-start')?.getBoundingClientRect();
             const act = document.querySelector('.header-actions')?.getBoundingClientRect();
-            if (!bg || !nav || !act) return 'missing header parts';
-            if (Math.abs(bg.top - act.top) > 8) return `header actions wrapped to row 2 (bg.top=${bg.top}, act.top=${act.top})`;
-            if (bg.right > nav.left + 1 || nav.right > act.left + 1) return 'tablet header overlap';
+            if (!st || !act) return 'missing header parts';
+            if (Math.abs(st.top - act.top) > 8) return `header actions wrapped to row 2 (st.top=${st.top}, act.top=${act.top})`;
+            if (st.right > act.left + 1) return 'tablet header overlap';
             return null;
         })()""")
         if tablet_hdr_chk:
@@ -2110,13 +2212,12 @@ def main():
             time.sleep(0.3)
             if view_id == "io":
                 for sub_id in ("locations", "watchers", "ingest", "repos"):
-                    cdp.click(f'[data-testid="io-subtab-{sub_id}"]')
-                    time.sleep(0.2)
+                    open_backoffice_tab(f"io-subtab-{sub_id}", is_mobile=True)
                     assert_layout_invariants(f"io:{sub_id}", "mobile", 390, True)
                     if sub_id == "locations":
                         cdp.snap("11_mobile_io_locations")
                 # Escape on Add Location modal must NOT close Back Office sheet underneath (P2-3 regression guard)
-                cdp.click('[data-testid="io-subtab-locations"]')
+                open_backoffice_tab("io-subtab-locations", is_mobile=True)
                 cdp.wait_for('[data-testid="loc-open-add-btn"]')
                 cdp.click('[data-testid="loc-open-add-btn"]')
                 cdp.wait_for('[data-testid="loc-add-modal"]')
@@ -2133,7 +2234,7 @@ def main():
                 time.sleep(0.35)
                 mob_zoom_err = cdp.eval_js("""(() => {
                     const st = document.querySelector('.loupe-stage');
-                    const top = document.querySelector('.loupe-topbar');
+                    const top = document.getElementById('app-header');
                     const bot = document.querySelector('.loupe-bottombar');
                     if (!st || !top || !bot) return 'missing loupe chrome';
                     const ov = getComputedStyle(st).overflow;
@@ -2160,7 +2261,7 @@ def main():
                 })()""")
                 if c_overlap:
                     raise RuntimeError(f"Mobile catalog vertical overlap at 390x844: {c_overlap}")
-                # Sweep mobile Library Cull + Browse sheet + live Info sheet
+                # Sweep mobile Library Cull + Browse sheet (with People) + live Info sheet
                 cdp.click('[data-testid="catalog-cull-tab-btn"]')
                 cdp.wait_for('[data-testid="cull-pick-btn"]')
                 assert_layout_invariants("catalog:cull", "mobile", 390, True)
@@ -2168,6 +2269,7 @@ def main():
                 cdp.wait_for('[data-testid="catalog-filters-btn"]')
                 cdp.click('[data-testid="catalog-filters-btn"]')
                 cdp.wait_for('[data-testid="catalog-browse-sheet"]')
+                cdp.wait_for('[data-testid="people-sidebar-card"]')
                 cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
                 time.sleep(0.15)
                 cdp.click('[data-testid="catalog-info-btn"]')
@@ -2205,11 +2307,13 @@ def main():
                     const t = document.querySelector('.mobile-edit-tabs')?.getBoundingClientRect();
                     const p = document.querySelector('.param-carousel');
                     const ap = document.querySelector('[data-testid="edit-apply-batch-btn"]')?.getBoundingClientRect();
-                    const mn = document.getElementById('mobile-nav')?.getBoundingClientRect();
+                    const hdrSt = document.getElementById('header-start')?.getBoundingClientRect();
+                    const hdrAct = document.querySelector('.header-actions')?.getBoundingClientRect();
                     if (l && t && l.bottom > t.top + 1) return `loupe.bottom=${l.bottom} > tabs.top=${t.top}`;
                     if (l && l.height < 300) return `loupe.height=${l.height} < 300 (photo stage must dominate mobile Edit)`;
                     if (t && t.height < 28) return `tabs.height=${t.height} < 28`;
-                    if (ap && mn && ap.bottom > mn.top + 1) return `Apply button clipped by mobile-nav (${ap.bottom} > ${mn.top})`;
+                    if (ap && ap.bottom > window.innerHeight + 1) return `Apply button clipped at bottom (${ap.bottom} > ${window.innerHeight})`;
+                    if (hdrSt && hdrAct && hdrSt.right > hdrAct.left + 1) return `mobile detail header overlap (${hdrSt.right} > ${hdrAct.left})`;
                     if (!p) return 'missing .param-carousel on mobile Edit';
                     return null;
                 })()""")
@@ -2234,21 +2338,19 @@ def main():
                     raise RuntimeError(hist_row_err)
                 cdp.click('[data-testid="edit-mobile-tab-adjust"]')
         close_backoffice()
-        min_touch = cdp.eval_js(
-            "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"
-        )
-        if min_touch < 44:
-            raise RuntimeError(f"Mobile nav touch target {min_touch}px < 44px")
+        open_view("catalog", is_mobile=True)
+        if cdp.eval_js("Boolean(document.getElementById('mobile-nav'))"):
+            raise RuntimeError("#mobile-nav should not be rendered")
         hdr_overlap = cdp.eval_js("""(() => {
-            const bg = document.querySelector('.brand-group')?.getBoundingClientRect();
+            const st = document.getElementById('header-start')?.getBoundingClientRect();
             const act = document.querySelector('.header-actions')?.getBoundingClientRect();
-            if (!bg || !act) return null;
-            if (bg.right > act.left + 1) return `brand.right=${bg.right} > actions.left=${act.left}`;
+            if (!st || !act) return null;
+            if (st.right > act.left + 1) return `header-start.right=${st.right} > actions.left=${act.left}`;
             return null;
         })()""")
         if hdr_overlap:
             raise RuntimeError(f"Mobile header overlap at 390x844: {hdr_overlap}")
-        print("  ✓ Mobile 390x844: zero horizontal overflow, zero half-empty rows across all 6 views, touch targets >= 44px")
+        print("  ✓ Mobile 390x844: zero bottom bar, zero horizontal overflow, zero half-empty rows across all views")
 
         # 9. Check zero console/runtime/network errors & collect V8 JS + CSS coverage
         cdp.drain()

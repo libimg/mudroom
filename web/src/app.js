@@ -63,13 +63,6 @@ async function loadViewModule(id) {
   return viewModules[id];
 }
 
-/** @type {{ id: import('./state.js').ViewId, label: string, icon: string, title: string }[]} */
-const PRIMARY_VIEWS = [
-  { id: 'catalog', label: 'Library', icon: 'catalog', title: 'Library browser, cull, tags, collections & compare' },
-  { id: 'edit', label: 'Edit', icon: 'edit', title: 'Non-destructive Display-P3 darkroom edits' },
-  { id: 'people', label: 'People', icon: 'people', title: 'Face regions, clusters & named people' },
-];
-
 let lastEditWide = true;
 let appReady = false;
 
@@ -158,12 +151,17 @@ async function refreshIo() {
 async function refreshCatalog() {
   if (!store.libraryInitialized) return;
   const epoch = store.mutationEpoch;
+  const queryParts = [];
+  if (store.searchQuery && store.searchQuery.trim()) queryParts.push(store.searchQuery.trim());
+  if (store.selectedPersonId) {
+    queryParts.push(`person:"${String(store.selectedPersonId).replace(/"/g, '')}"`);
+  }
   try {
     const [searchRes, tagsRes, colsRes, linksRes, confRes, docsRes] = await Promise.all([
       bridge
         .catalogSearch({
           catalog_path: store.libraryPath || '',
-          query: store.searchQuery || '',
+          query: queryParts.join(' '),
           tag: store.selectedTag || undefined,
           collection: store.selectedCollection || undefined,
           limit: 200,
@@ -259,7 +257,7 @@ function renderBackOffice() {
 /** @param {import('./state.js').ViewId | 'io' | 'settings'} nextView */
 async function navigateTo(nextView) {
   if (nextView === 'settings') {
-    await openBackOffice('settings');
+    await openBackOffice();
     return;
   }
   if (nextView === 'io') {
@@ -272,16 +270,15 @@ async function navigateTo(nextView) {
   store.loupePan = { x: 0, y: 0 };
   await loadViewModule(nextView);
   renderApp();
-  if (nextView === 'catalog') await refreshCatalog();
-  else if (nextView === 'people') await refreshPeople();
-  else if (nextView === 'edit') await refreshEdit();
+  if (nextView === 'catalog') await Promise.all([refreshCatalog(), refreshPeople()]);
+  else if (nextView === 'edit') await Promise.all([refreshEdit(), refreshPeople()]);
   else if (nextView === 'onboarding') await refreshLibrary();
   renderApp();
 }
 
 function renderNav() {
-  const primary = document.getElementById('primary-nav');
-  const mobile = document.getElementById('mobile-nav');
+  const headerStart = document.getElementById('header-start');
+  const headerTools = document.getElementById('header-tools');
   const gearBtn = document.getElementById('settings-gear-btn');
 
   if (gearBtn) {
@@ -298,55 +295,29 @@ function renderNav() {
     }
   }
 
-  const makePrimaryButtons = () =>
-    PRIMARY_VIEWS.map((v) =>
-      el(
-        'button',
-        {
-          type: 'button',
-          class: 'nav-btn',
-          title: v.title,
-          'aria-current': !store.backOfficeOpen && store.view === v.id ? 'page' : 'false',
-          'data-testid': `nav-${v.id}`,
-          onClick: () => navigateTo(v.id),
-        },
-        icon(v.icon, 16),
-        el('span', null, v.label)
-      )
-    );
+  const brandGroup = el(
+    'div',
+    { class: 'brand-group' },
+    el('img', { src: './icon.svg', width: '18', height: '18', alt: 'Mudroom', class: 'brand-icon' }),
+    el('span', { class: 'brand-name' }, 'Mudroom')
+  );
 
-  const mobileItems = [
-    ...PRIMARY_VIEWS,
-    { id: 'settings', label: 'Settings', icon: 'settings', title: 'Settings & Library Back Office' },
-  ];
+  if (store.view === 'edit' && viewModules.edit?.renderEditHeader) {
+    const hdr = viewModules.edit.renderEditHeader({ store, renderApp, onBack: () => navigateTo('catalog') });
+    mount(headerStart, ...hdr.start);
+    mount(headerTools, ...hdr.tools);
+    return;
+  }
 
-  const makeMobileButtons = () =>
-    mobileItems.map((v) => {
-      const active = v.id === 'settings' ? store.backOfficeOpen : (!store.backOfficeOpen && store.view === v.id);
-      return el(
-        'button',
-        {
-          type: 'button',
-          class: 'nav-btn mobile-nav-btn',
-          title: v.title,
-          'aria-current': active ? 'page' : 'false',
-          'data-testid': `mobile-nav-${v.id}`,
-          onClick: () => {
-            if (v.id === 'settings') {
-              if (store.backOfficeOpen) closeBackOffice();
-              else openBackOffice();
-            } else {
-              navigateTo(/** @type {import('./state.js').ViewId} */ (v.id));
-            }
-          },
-        },
-        el('span', { class: 'nav-icon-pill' }, icon(v.icon, 20)),
-        el('span', { class: 'nav-label' }, v.label)
-      );
-    });
-
-  mount(primary, ...makePrimaryButtons());
-  mount(mobile, ...makeMobileButtons());
+  const ctxText = store.view === 'catalog'
+    ? (viewModules.catalog?.getCatalogHeaderContext?.(store) || '')
+    : '';
+  mount(
+    headerStart,
+    brandGroup,
+    ctxText ? el('span', { class: 'header-context truncate', 'data-testid': 'header-context' }, ctxText) : null
+  );
+  mount(headerTools);
 }
 
 function renderApp() {
@@ -379,11 +350,28 @@ function renderApp() {
   if (store.view === 'onboarding') {
     viewNode = mod.renderOnboardingView({ store, bridge, refreshAll, onNavigate: navigateTo });
   } else if (store.view === 'catalog') {
-    viewNode = mod.renderCatalogView({ store, bridge, refreshCatalog, rerender: renderApp, onOpenEdit: openEdit });
-  } else if (store.view === 'edit') {
-    viewNode = mod.renderEditView({ store, bridge, refreshCatalog, rerender: renderApp, onOpenConflictCompare: openConflictCompare });
+    viewNode = mod.renderCatalogView({
+      store,
+      bridge,
+      refreshCatalog,
+      refreshPeople,
+      peopleModule: viewModules.people,
+      onOpenPeople: async () => {
+        await Promise.all([loadViewModule('people'), refreshPeople()]);
+        renderApp();
+      },
+      rerender: renderApp,
+      onOpenEdit: openEdit,
+    });
   } else {
-    viewNode = mod.renderPeopleView({ store, bridge, refreshPeople, refreshCatalog, rerender: renderApp });
+    viewNode = mod.renderEditView({
+      store,
+      bridge,
+      refreshCatalog,
+      refreshPeople,
+      rerender: renderApp,
+      onOpenConflictCompare: openConflictCompare,
+    });
   }
   mount(main, viewNode);
 }
@@ -418,38 +406,50 @@ function bindGlobalEvents() {
         skipped: plan.skipped || [],
         is_sample: data.Planned.is_sample,
       };
-      if (store.backOfficeOpen && store.backOfficeTab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store)) {
         renderBackOffice();
       }
     } else if (data.Progress) {
       store.latestTransfer = data.Progress;
-      if (store.backOfficeOpen && store.backOfficeTab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store)) {
         renderBackOffice();
       }
     } else if (data.Finished) {
       store.latestTransfer = data.Finished.snapshot;
-      if (store.backOfficeOpen && store.backOfficeTab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+      if (store.backOfficeOpen && !viewModules.io?.patchIngestLive?.(store)) {
         renderBackOffice();
       }
     } else if (data.IoStateUpdated) {
       Promise.all([refreshIo(), refreshCatalog()]).then(() => renderApp());
     } else if (data.CatalogMutated || data.EditApplied || data.PeopleUpdated || data.LibraryUpdated) {
-      refreshCatalog().then(() => renderApp());
+      Promise.all([refreshCatalog(), data.PeopleUpdated ? refreshPeople() : Promise.resolve()]).then(() => renderApp());
     }
   });
 
   window.addEventListener('resize', () => updateBreakpoint(appReady));
 
   window.addEventListener('keydown', (e) => {
-    if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    if (e.isComposing) return;
     const modalOpen = !document.getElementById('modal-root')?.hidden;
-    if (modalOpen || store.backOfficeOpen) return;
     const target = /** @type {HTMLElement | null} */ (e.target);
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+    const inTextInput = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable));
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === ',') {
+      if (inTextInput && target?.dataset?.testid !== 'settings-search-input') return;
+      if (modalOpen) return;
+      e.preventDefault();
+      if (!store.backOfficeOpen) openBackOffice();
+      else /** @type {HTMLElement | null} */ (document.querySelector('[data-testid="settings-search-input"]'))?.focus();
       return;
     }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (modalOpen || store.backOfficeOpen || inTextInput) return;
     const lower = e.key.toLowerCase();
     if (store.view === 'edit') {
+      if (e.key === 'Escape' && !document.querySelector('[data-testid="context-menu"]')) {
+        e.preventDefault();
+        navigateTo('catalog');
+        return;
+      }
       viewModules.edit?.setEditHeldKey?.(e.key, true);
       if (e.key === '\\') {
         store.editOverlays.beforeAfter = !store.editOverlays.beforeAfter;
@@ -476,7 +476,7 @@ function bindGlobalEvents() {
   });
 
   window.addEventListener('mudroom:install-change', () => {
-    if (store.backOfficeOpen && store.backOfficeTab === 'settings') renderBackOffice();
+    if (store.backOfficeOpen) renderBackOffice();
   });
 
   store.subscribe(() => renderNav());

@@ -1,8 +1,8 @@
 // @ts-check
 
 /**
- * @typedef {'onboarding' | 'catalog' | 'edit' | 'people'} ViewId
- * @typedef {'setup' | 'locations' | 'watchers' | 'ingest' | 'repos' | 'settings'} BackOfficeTab
+ * @typedef {'onboarding' | 'catalog' | 'edit'} ViewId
+ * @typedef {'appearance' | 'keyboard' | 'setup' | 'locations' | 'watchers' | 'ingest' | 'repos' | 'advanced'} BackOfficeTab
  * @typedef {'locations' | 'watchers' | 'ingest' | 'repos'} IoSubtab
  */
 
@@ -106,13 +106,14 @@ export class AppStore {
     this.searchQuery = '';
     this.selectedTag = '';
     this.selectedCollection = '';
+    this.selectedPersonId = '';
     /** @type {Set<string>} */
     this.selectedIds = new Set();
     /** @type {string | null} */
     this.activeAssetId = null;
     /** @type {Record<string, any>} */
     this.assetDetails = {};
-    this.catalogSurface = /** @type {'grid' | 'loupe' | 'compare' | 'cull' | 'links' | 'conflicts'} */ ('grid');
+    this.catalogSurface = /** @type {'grid' | 'compare' | 'cull' | 'links' | 'conflicts' | 'people'} */ ('grid');
     this.catalogInspectorOpen = false;
     /** @type {string | null} */
     this.activeConflictAssetId = null;

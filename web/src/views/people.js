@@ -16,34 +16,23 @@ const localRegions = {};
 const drawnRects = {};
 
 /**
- * Render the People View:
- * - Named People Grid + Unnamed Clusters Strip
- * - Rename, Merge, Split, Dismiss actions
- * - Shared LoupeDetailView with RegionRect overlay + Add Face drag
- * @param {{
- *   store: import('../state.js').AppStore,
- *   bridge: import('../bridge.js').TransportBridge,
- *   refreshPeople: () => Promise<void>,
- *   refreshCatalog: () => Promise<void>,
- *   rerender: () => void,
- * }} ctx
- * @returns {HTMLElement}
+ * Compute synchronized face-region & selected-person state for an asset.
+ * Shared between the Library People view and the Detail/Edit Faces inspector.
+ * @param {import('../state.js').AppStore} store
+ * @param {any} active
  */
-export function renderPeopleView(ctx) {
-  const { store, bridge, refreshPeople, refreshCatalog, rerender } = ctx;
+export function getPeopleLoupeState(store, active) {
   const overview = store.peopleOverview || { people: [], clusters: [] };
   const people = overview.people || [];
   const clusters = (overview.clusters || []).filter((/** @type {any} */ c) => !c.hidden);
   if (!people.length) {
     selectedPersonId = null;
+  } else if (store.selectedPersonId && people.some((/** @type {any} */ p) => p.person.id === store.selectedPersonId)) {
+    selectedPersonId = store.selectedPersonId;
   } else if (!selectedPersonId || !people.some((/** @type {any} */ p) => p.person.id === selectedPersonId)) {
     selectedPersonId = people[0].person.id;
   }
   const selectedPerson = people.find((/** @type {any} */ p) => p.person.id === selectedPersonId) || null;
-
-  const assets = store.assets || [];
-  const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
-  if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
   const activeDetail = active ? store.assetDetails[active.asset_id] : null;
   const overviewRegions = active ? (overview.asset_regions?.[active.asset_id] || []) : [];
   const rawServerRegions = overviewRegions.length
@@ -60,6 +49,98 @@ export function renderPeopleView(ctx) {
   const activeRegionId = activeRegion ? (activeRegion.id || activeRegion.region_id) : null;
   if (!faceRegions.length) selectedRegionId = null;
   else if (activeRegionId !== selectedRegionId) selectedRegionId = activeRegionId;
+  return { overview, people, clusters, selectedPerson, faceRegions, activeRegion, activeRegionId, addFaceMode };
+}
+
+/**
+ * Shared face-region & people actions handler for LoupeDetailView.
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   active: any,
+ *   people: any[],
+ *   refreshPeople: () => Promise<void>,
+ *   rerender: () => void,
+ * }} ctx
+ */
+export function buildFaceRegionHandlers(ctx) {
+  const { store, bridge, active, people, refreshPeople, rerender } = ctx;
+  return {
+    onSelectRegion: (/** @type {any} */ reg) => {
+      selectedRegionId = reg.id || reg.region_id;
+      const namedPid = reg.subject?.Named ? String(reg.subject.Named) : '';
+      if (namedPid) selectedPersonId = namedPid;
+      rerender();
+    },
+    onConfirmRegion: async (/** @type {any} */ reg) => {
+      try {
+        const pid = reg.subject?.Named || assignPersonIdDraft.trim() || selectedPersonId || people[0]?.person?.id;
+        if (!pid) throw new Error('Specify or create a person before confirming');
+        const res = await bridge.peopleConfirm({ asset_id: active.asset_id, region_id: reg.id || reg.region_id, person_id: pid });
+        store.peopleOverview = res.overview || store.peopleOverview;
+        const det = await bridge.assetDetail(active.asset_id);
+        store.assetDetails[active.asset_id] = det;
+        rerender();
+        toast('Confirmed face region', 'ok');
+      } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+    },
+    onRejectRegion: async (/** @type {any} */ reg) => {
+      try {
+        const res = await bridge.peopleReject({ asset_id: active.asset_id, region_id: reg.id || reg.region_id, reason: 'not-a-face' });
+        store.peopleOverview = res.overview || store.peopleOverview;
+        const det = await bridge.assetDetail(active.asset_id);
+        store.assetDetails[active.asset_id] = det;
+        rerender();
+        toast('Rejected face region', 'ok');
+      } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+    },
+    onAddFaceRect: async (/** @type {{ x: number, y: number, w: number, h: number }} */ rect) => {
+      try {
+        addFaceMode = false;
+        const pid = assignPersonIdDraft.trim() || selectedPersonId || undefined;
+        const rid = `reg-${Date.now()}`;
+        drawnRects[rid] = rect;
+        selectedRegionId = rid;
+        const res = await bridge.peopleRegion({
+          asset_id: active.asset_id,
+          region_id: rid,
+          person_id: pid,
+          display_name: pid || undefined,
+          rect,
+        });
+        localRegions[active.asset_id] = [
+          ...(localRegions[active.asset_id] || []),
+          { region_id: rid, rect, display_name: pid || 'Face', subject: pid ? { Named: pid } : 'Unassigned' },
+        ];
+        store.peopleOverview = res.overview || store.peopleOverview;
+        const det = await bridge.assetDetail(active.asset_id);
+        store.assetDetails[active.asset_id] = det;
+        assignPersonIdDraft = '';
+        await refreshPeople();
+        rerender();
+        toast('Added face region', 'ok');
+      } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
+    },
+  };
+}
+
+/**
+ * Build directory & face-split/merge sections shared by Library People view and Detail/Edit Faces tab.
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshPeople: () => Promise<void>,
+ *   refreshCatalog: () => Promise<void>,
+ *   rerender: () => void,
+ *   includeDrawControls?: boolean,
+ * }} ctx
+ */
+export function buildPeopleSections(ctx) {
+  const { store, bridge, refreshCatalog, rerender, includeDrawControls = false } = ctx;
+  const assets = store.assets || [];
+  const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
+  if (active && !store.activeAssetId) store.activeAssetId = active.asset_id;
+  const { people, clusters, selectedPerson, faceRegions, activeRegion, activeRegionId } = getPeopleLoupeState(store, active);
 
   const mergeSrc = /** @type {HTMLSelectElement} */ (
     el('select', { 'data-testid': 'people-merge-src' }, ...people.map((p) => el('option', { value: p.person.id }, `${p.person.display_name} (${p.person.id})`)))
@@ -325,20 +406,6 @@ export function renderPeopleView(ctx) {
       : null,
   ].filter(Boolean);
 
-  const livePeopleSheet = isMobile ? document.querySelector('[data-testid="people-sheet-body"]') : null;
-  if (livePeopleSheet) {
-    livePeopleSheet.replaceChildren(.../** @type {Node[]} */ (buildDirectorySections()));
-  }
-
-  const openPeopleSheet = () => {
-    openModal({
-      title: `People (${people.length}) · Clusters (${clusters.length})`,
-      testId: 'people-directory-sheet',
-      variant: 'sheet',
-      body: el('div', { class: 'col', 'data-testid': 'people-sheet-body' }, .../** @type {Node[]} */ (buildDirectorySections())),
-    });
-  };
-
   const addFaceBtn = el(
     'button',
     {
@@ -353,6 +420,81 @@ export function renderPeopleView(ctx) {
     icon(addFaceMode ? 'x' : 'plus', 14),
     addFaceLabelSpan
   );
+
+  return {
+    people,
+    clusters,
+    selectedPerson,
+    faceRegions,
+    activeRegion,
+    activeRegionId,
+    active,
+    assignPersonIn,
+    addFaceBtn,
+    sections: includeDrawControls && active
+      ? [
+          el(
+            'div',
+            { class: 'rail-section col', style: { gap: '8px' }, 'data-testid': 'faces-draw-controls' },
+            el('span', { class: 'rail-title' }, `Face Regions (${faceRegions.length})`),
+            el('div', { class: 'inline-action-row' }, assignPersonIn, addFaceBtn)
+          ),
+          ...buildDirectorySections(),
+        ]
+      : buildDirectorySections(),
+    buildDirectorySections,
+  };
+}
+
+/**
+ * Render the People & Faces inspector tab inside Detail / Edit View.
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshPeople: () => Promise<void>,
+ *   refreshCatalog: () => Promise<void>,
+ *   rerender: () => void,
+ * }} ctx
+ * @returns {HTMLElement}
+ */
+export function renderFacesInspector(ctx) {
+  const { sections } = buildPeopleSections({ ...ctx, includeDrawControls: true });
+  return el('div', { class: 'col', style: { gap: '0' }, 'data-testid': 'edit-card-faces' }, .../** @type {Node[]} */ (sections));
+}
+
+/**
+ * Render the People Workspace (embedded inside Library when managing people/clusters):
+ * - Named People Directory + Unnamed Clusters Strip
+ * - Rename, Merge, Split, Dismiss actions
+ * - Shared LoupeDetailView with RegionRect overlay + Add Face drag
+ * @param {{
+ *   store: import('../state.js').AppStore,
+ *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshPeople: () => Promise<void>,
+ *   refreshCatalog: () => Promise<void>,
+ *   rerender: () => void,
+ *   onClose?: () => void,
+ * }} ctx
+ * @returns {HTMLElement}
+ */
+export function renderPeopleView(ctx) {
+  const { store, bridge, refreshPeople, rerender, onClose } = ctx;
+  const { people, clusters, faceRegions, activeRegionId, active, assignPersonIn, addFaceBtn, buildDirectorySections } = buildPeopleSections(ctx);
+  const isMobile = store.breakpoint === 'mobile';
+
+  const livePeopleSheet = isMobile ? document.querySelector('[data-testid="people-sheet-body"]') : null;
+  if (livePeopleSheet) {
+    livePeopleSheet.replaceChildren(.../** @type {Node[]} */ (buildDirectorySections()));
+  }
+
+  const openPeopleSheet = () => {
+    openModal({
+      title: `People (${people.length}) \u00b7 Clusters (${clusters.length})`,
+      testId: 'people-directory-sheet',
+      variant: 'sheet',
+      body: el('div', { class: 'col', 'data-testid': 'people-sheet-body' }, .../** @type {Node[]} */ (buildDirectorySections())),
+    });
+  };
 
   const topBarExtra = el(
     'div',
@@ -369,6 +511,8 @@ export function renderPeopleView(ctx) {
     addFaceBtn
   );
 
+  const handlers = buildFaceRegionHandlers({ store, bridge, active, people, refreshPeople, rerender });
+
   const loupeSection = active
     ? el(
         'section',
@@ -384,12 +528,7 @@ export function renderPeopleView(ctx) {
           selectedRegionId: activeRegionId,
           topBarExtra,
           people,
-          onSelectRegion: (reg) => {
-            selectedRegionId = reg.id || reg.region_id;
-            const namedPid = reg.subject?.Named ? String(reg.subject.Named) : '';
-            if (namedPid) selectedPersonId = namedPid;
-            rerender();
-          },
+          ...handlers,
           onZoomChange: (z) => {
             store.loupeZoom = z;
             if (z === 'fit') store.loupePan = { x: 0, y: 0 };
@@ -398,56 +537,7 @@ export function renderPeopleView(ctx) {
           onPanChange: (p) => {
             store.loupePan = p;
           },
-          onConfirmRegion: async (reg) => {
-            try {
-              const pid = reg.subject?.Named || assignPersonIn.value.trim() || selectedPersonId || people[0]?.person?.id;
-              if (!pid) throw new Error('Specify or create a person before confirming');
-              const res = await bridge.peopleConfirm({ asset_id: active.asset_id, region_id: reg.id || reg.region_id, person_id: pid });
-              store.peopleOverview = res.overview || store.peopleOverview;
-              const det = await bridge.assetDetail(active.asset_id);
-              store.assetDetails[active.asset_id] = det;
-              rerender();
-              toast('Confirmed face region', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
-          },
-          onRejectRegion: async (reg) => {
-            try {
-              const res = await bridge.peopleReject({ asset_id: active.asset_id, region_id: reg.id || reg.region_id, reason: 'not-a-face' });
-              store.peopleOverview = res.overview || store.peopleOverview;
-              const det = await bridge.assetDetail(active.asset_id);
-              store.assetDetails[active.asset_id] = det;
-              rerender();
-              toast('Rejected face region', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
-          },
-          onAddFaceRect: async (rect) => {
-            try {
-              addFaceMode = false;
-              const pid = assignPersonIn.value.trim() || selectedPersonId || undefined;
-              const rid = `reg-${Date.now()}`;
-              drawnRects[rid] = rect;
-              selectedRegionId = rid;
-              const res = await bridge.peopleRegion({
-                asset_id: active.asset_id,
-                region_id: rid,
-                person_id: pid,
-                display_name: pid || undefined,
-                rect,
-              });
-              localRegions[active.asset_id] = [
-                ...(localRegions[active.asset_id] || []),
-                { region_id: rid, rect, display_name: pid || 'Face', subject: pid ? { Named: pid } : 'Unassigned' },
-              ];
-              store.peopleOverview = res.overview || store.peopleOverview;
-              const det = await bridge.assetDetail(active.asset_id);
-              store.assetDetails[active.asset_id] = det;
-              assignPersonIdDraft = '';
-              assignPersonIn.value = '';
-              await refreshPeople();
-              rerender();
-              toast('Added face region', 'ok');
-            } catch (err) { toast(/** @type {Error} */ (err).message, 'err'); }
-          },
+          onClose,
         })
       )
     : el('section', { class: 'people-stage studio-stage' }, el('div', { class: 'empty-state muted' }, 'Open or import photos to label faces.'));
