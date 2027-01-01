@@ -1136,3 +1136,274 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
     server.unblock();
     handle.join().unwrap();
 }
+
+#[test]
+fn cli_binary_stamps_non_zero_git_version_when_built_in_repo() {
+    let out = mud_bin().arg("--version").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(
+        text.starts_with("mud "),
+        "expected `mud <version>`, got: {text}"
+    );
+    let ver = text.strip_prefix("mud ").unwrap().trim();
+    assert_ne!(
+        ver, "0.1.0",
+        "compiled mud binary must not stamp bare 0.1.0 inside git repo: {text}"
+    );
+    if std::env::var("MUDROOM_RELEASE_VERSION")
+        .ok()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if let Ok(head_out) = Command::new("git")
+            .current_dir(&repo_root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            && head_out.status.success()
+        {
+            let full_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
+            let expected_suffix = format!("+g{}", &full_sha[..full_sha.len().min(7)]);
+            assert!(
+                ver.ends_with(&expected_suffix),
+                "expected built mud version `{ver}` to end with `{expected_suffix}` (stale build.rs cache?)"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_reports_target_binary_version_and_head_stamps_release_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let target = current_target_triple();
+    let tag = "v0.1.151";
+    let pkg_name = format!("mud-{tag}-{target}");
+    let archive_name = format!("{pkg_name}.tar.gz");
+    let archive_bytes = make_release_tarball(tmp.path(), &archive_name, "0.1.151");
+    let good_sha = sha256_hex(&archive_bytes);
+    let sha_line = format!("{good_sha}  {archive_name}\n");
+
+    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let addr = server.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_w = Arc::clone(&server);
+    let stop_w = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !stop_w.load(Ordering::Acquire) {
+            let req = match srv_w.recv_timeout(Duration::from_millis(25)) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let url = req.url().to_owned();
+            if url == "/releases/latest" {
+                let loc = format!("http://{addr}/releases/tag/{tag}");
+                let _ = req.respond(
+                    Response::empty(StatusCode(302))
+                        .with_header(Header::from_bytes("Location", loc).unwrap()),
+                );
+            } else if url == format!("/releases/download/{tag}/{archive_name}.sha256") {
+                let _ = req.respond(Response::from_data(sha_line.as_bytes()));
+            } else if url == format!("/releases/download/{tag}/{archive_name}") {
+                let _ = req.respond(Response::from_data(archive_bytes.clone()));
+            } else {
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+        }
+    });
+
+    let base_url = format!("http://{addr}/releases");
+    let xdg_data = tmp.path().join("xdg_data");
+    let install_dir = tmp.path().join("bin");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(xdg_data.join("mudroom")).unwrap();
+
+    // 1. Fresh --dir without binary reports current_version = "none".
+    let fresh_chk = mud_bin()
+        .env("XDG_DATA_HOME", &xdg_data)
+        .args([
+            "upgrade",
+            "--release",
+            "--check",
+            "--json",
+            "--release-base-url",
+            &base_url,
+            "--dir",
+            install_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(fresh_chk.status.success());
+    let fresh_v: Value = serde_json::from_slice(&fresh_chk.stdout).unwrap();
+    assert_eq!(fresh_v["current_version"], "none");
+    assert_eq!(fresh_v["target_version"], tag);
+
+    // 2. Existing 0.1.0 binary with stale v0.1.151 receipt (even with a valid web bundle) is NOT
+    // treated as up-to-date and prints 0.1.0 -> v0.1.151.
+    let web_dir = tmp.path().join("share/mudroom/web");
+    fs::create_dir_all(web_dir.join("src")).unwrap();
+    fs::write(web_dir.join("index.html"), "<html>ok</html>").unwrap();
+    fs::write(web_dir.join("src/app.js"), "export {};\n").unwrap();
+    let installed_bin = install_dir.join("mud");
+    fs::write(&installed_bin, "#!/bin/sh\necho 'mud 0.1.0'\n").unwrap();
+    let mut perms = fs::metadata(&installed_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&installed_bin, perms).unwrap();
+    fs::write(
+        xdg_data.join("mudroom/install.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "channel": "release",
+            "version": tag,
+            "commit": null,
+            "install_dir": install_dir,
+            "src_dir": null,
+            "updated_at": "2027-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let up_rel = mud_bin()
+        .env("XDG_DATA_HOME", &xdg_data)
+        .args([
+            "upgrade",
+            "--release",
+            "--release-base-url",
+            &base_url,
+            "--dir",
+            install_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up_rel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_rel.stderr)
+    );
+    let up_rel_out = String::from_utf8_lossy(&up_rel.stdout);
+    assert!(
+        up_rel_out.contains("0.1.0") && up_rel_out.contains(tag),
+        "expected `0.1.0 -> {tag}` in:\n{up_rel_out}"
+    );
+    let new_ver = Command::new(&installed_bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&new_ver.stdout).trim(),
+        "mud 0.1.151"
+    );
+
+    // 3. `mud upgrade --head` passes MUDROOM_RELEASE_VERSION=0.1.<count>+g<sha> to cargo and never prints 0.1.0 -> 0.1.0.
+    let remote_repo = tmp.path().join("remote-repo");
+    fs::create_dir_all(&remote_repo).unwrap();
+    fs::write(
+        remote_repo.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let git_in = |dir: &Path, args: &[&str]| {
+        let st = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git_in(&remote_repo, &["init", "-q"]);
+    git_in(&remote_repo, &["config", "user.name", "Test"]);
+    git_in(&remote_repo, &["config", "user.email", "test@example.com"]);
+    git_in(&remote_repo, &["add", "Cargo.toml"]);
+    git_in(&remote_repo, &["commit", "-q", "-m", "c1"]);
+    fs::write(remote_repo.join("README.md"), "# mud\n").unwrap();
+    git_in(&remote_repo, &["add", "README.md"]);
+    git_in(&remote_repo, &["commit", "-q", "-m", "c2"]);
+
+    let sha_out = Command::new("git")
+        .current_dir(&remote_repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_owned();
+    let expected_head_ver = format!("0.1.2+g{}", &head_sha[..7]);
+
+    let cargo_shim_dir = tmp.path().join("cargo_shim");
+    fs::create_dir_all(&cargo_shim_dir).unwrap();
+    let cargo_shim = cargo_shim_dir.join("cargo");
+    fs::write(
+        &cargo_shim,
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"build\" ]; then\n  [ -n \"${MUDROOM_RELEASE_VERSION:-}\" ] || { echo 'missing MUDROOM_RELEASE_VERSION' >&2; exit 1; }\n  mkdir -p target/release\n  printf '#!/bin/sh\\necho \"mud %s\"\\n' \"${MUDROOM_RELEASE_VERSION}\" > target/release/mud\n  chmod 0755 target/release/mud\n  exit 0\nfi\nexit 0\n",
+    )
+    .unwrap();
+    let mut cp = fs::metadata(&cargo_shim).unwrap().permissions();
+    cp.set_mode(0o755);
+    fs::set_permissions(&cargo_shim, cp).unwrap();
+
+    // Reset installed binary back to 0.1.0 before running --head upgrade.
+    fs::write(&installed_bin, "#!/bin/sh\necho 'mud 0.1.0'\n").unwrap();
+    let src_dir = tmp.path().join("head-src");
+    let git_url = format!("file://{}", remote_repo.display());
+    let up_head = mud_bin()
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("CARGO", &cargo_shim)
+        .env_remove("CARGO_TARGET_DIR")
+        .args([
+            "upgrade",
+            "--head",
+            "--git-url",
+            &git_url,
+            "--src-dir",
+            src_dir.to_str().unwrap(),
+            "--dir",
+            install_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up_head.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_head.stderr)
+    );
+    let up_head_out = String::from_utf8_lossy(&up_head.stdout);
+    assert!(
+        up_head_out.contains("0.1.0") && up_head_out.contains(&expected_head_ver),
+        "expected `0.1.0 -> {expected_head_ver}` in:\n{up_head_out}"
+    );
+    let head_rcpt: Value =
+        serde_json::from_str(&fs::read_to_string(xdg_data.join("mudroom/install.json")).unwrap())
+            .unwrap();
+    assert_eq!(head_rcpt["version"], expected_head_ver);
+
+    // Re-running --head --force on the same commit must say `reinstalled` (never `ver -> ver`).
+    let up_head_re = mud_bin()
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("CARGO", &cargo_shim)
+        .env_remove("CARGO_TARGET_DIR")
+        .args([
+            "upgrade",
+            "--head",
+            "--force",
+            "--git-url",
+            &git_url,
+            "--src-dir",
+            src_dir.to_str().unwrap(),
+            "--dir",
+            install_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(up_head_re.status.success());
+    let up_head_re_out = String::from_utf8_lossy(&up_head_re.stdout);
+    assert!(
+        up_head_re_out.contains("reinstalled") && up_head_re_out.contains(&expected_head_ver),
+        "expected `reinstalled mud {expected_head_ver}` in:\n{up_head_re_out}"
+    );
+
+    stop.store(true, Ordering::Release);
+    server.unblock();
+    handle.join().unwrap();
+}

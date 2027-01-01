@@ -36,7 +36,7 @@ Examples:
 Install / update:
   curl -fsSL https://suo.is/mud | sh";
 
-pub(crate) const CLI_VERSION: &str = match option_env!("MUDROOM_RELEASE_VERSION") {
+pub(crate) const CLI_VERSION: &str = match option_env!("MUDROOM_BUILD_VERSION") {
     Some(v) if !v.is_empty() => v,
     _ => env!("CARGO_PKG_VERSION"),
 };

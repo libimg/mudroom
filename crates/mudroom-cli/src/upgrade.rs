@@ -291,6 +291,31 @@ fn current_version() -> &'static str {
     crate::CLI_VERSION
 }
 
+fn probe_installed_binary_version(target_bin: &Path) -> Option<String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let (Ok(exe_canon), Ok(target_canon)) =
+            (fs::canonicalize(exe), fs::canonicalize(target_bin))
+        && exe_canon == target_canon
+    {
+        return Some(current_version().to_owned());
+    }
+    probe_binary_version(target_bin, false).ok()
+}
+
+fn installed_version_for_dir(install_dir: &Path, receipt: Option<&InstallReceipt>) -> String {
+    let target_bin = install_dir.join(BIN_NAME);
+    if !target_bin.is_file() {
+        return "none".to_owned();
+    }
+    if let Some(probed) = probe_installed_binary_version(&target_bin) {
+        return probed;
+    }
+    if let Some(r) = receipt.filter(|r| r.install_dir == install_dir) {
+        return r.version.clone();
+    }
+    current_version().to_owned()
+}
+
 fn current_target_triple() -> Result<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => Ok("x86_64-unknown-linux-gnu"),
@@ -1681,7 +1706,7 @@ fn run_status(
     };
     let rep = UpgradeStatusReport {
         ok: true,
-        current_version: current_version().to_owned(),
+        current_version: installed_version_for_dir(install_dir, receipt.as_ref()),
         binary_exists: binary_path.is_file(),
         binary_path,
         install_dir: install_dir.to_path_buf(),
@@ -1784,6 +1809,7 @@ fn run_rollback(
     }
 
     let restored_version = probe_binary_version(&lkg_bin, !dry_run)?;
+    let from_version = installed_version_for_dir(install_dir, receipt);
     let active_channel = receipt.map_or(InstallChannel::Release, |r| r.channel);
 
     if dry_run {
@@ -1793,7 +1819,7 @@ fn run_rollback(
             channel: active_channel,
             changed: false,
             dry_run: true,
-            current_version: current_version().to_owned(),
+            current_version: from_version.clone(),
             target_version: restored_version.clone(),
             commit: None,
             sha256: None,
@@ -1809,7 +1835,7 @@ fn run_rollback(
             println!(
                 "{} rollback {} {} {} ({})",
                 t.warn("[dry-run]"),
-                t.dim(current_version()),
+                t.dim(&from_version),
                 t.dim(t.glyphs().arrow),
                 t.code(&restored_version),
                 rep.lkg_path.display(),
@@ -1849,7 +1875,7 @@ fn run_rollback(
         channel: active_channel,
         changed: true,
         dry_run: false,
-        current_version: current_version().to_owned(),
+        current_version: from_version,
         target_version: restored_version.clone(),
         commit: None,
         sha256: None,
@@ -1884,13 +1910,15 @@ fn release_installed_version_matches(
     if !target_bin.is_file() {
         return false;
     }
+    let Some(probed) = probe_installed_binary_version(&target_bin) else {
+        return false;
+    };
     if let Some(r) = receipt.filter(|r| r.install_dir == install_dir) {
-        r.channel == InstallChannel::Release && versions_match(tag, &r.version)
-    } else {
-        probe_binary_version(&target_bin, false)
-            .ok()
-            .is_some_and(|v| versions_match(tag, &v))
+        return r.channel == InstallChannel::Release
+            && versions_match(tag, &r.version)
+            && versions_match(tag, &probed);
     }
+    versions_match(tag, &probed)
 }
 
 fn run_check_release(
@@ -1905,13 +1933,14 @@ fn run_check_release(
     let latest_tag = resolve_latest_release_tag(&base_url, target)?;
     sp.finish_clear();
 
+    let from_version = installed_version_for_dir(install_dir, receipt);
     let available = !release_installed_version_matches(install_dir, receipt, &latest_tag)
         || !has_installed_web_bundle(install_dir);
     let rep = UpgradeCheckReport {
         ok: true,
         channel: InstallChannel::Release,
         available,
-        current_version: current_version().to_owned(),
+        current_version: from_version,
         current_commit: None,
         target_version: latest_tag.clone(),
         target_commit: None,
@@ -1967,6 +1996,7 @@ fn run_upgrade_release(
     let target_bin = install_dir.join(BIN_NAME);
     let lkg_bin = install_dir.join(LKG_BACKUP_NAME);
     let preserved_src_dir = receipt.and_then(|r| r.src_dir.clone());
+    let from_version = installed_version_for_dir(install_dir, receipt);
     let installed_matches = release_installed_version_matches(install_dir, receipt, &tag);
 
     if !args.force && installed_matches && has_installed_web_bundle(install_dir) {
@@ -1977,7 +2007,7 @@ fn run_upgrade_release(
             channel: InstallChannel::Release,
             changed: false,
             dry_run: args.dry_run,
-            current_version: current_version().to_owned(),
+            current_version: from_version,
             target_version: tag.clone(),
             commit: None,
             sha256: None,
@@ -2005,7 +2035,7 @@ fn run_upgrade_release(
             channel: InstallChannel::Release,
             changed: false,
             dry_run: true,
-            current_version: current_version().to_owned(),
+            current_version: from_version.clone(),
             target_version: tag.clone(),
             commit: None,
             sha256: None,
@@ -2023,7 +2053,7 @@ fn run_upgrade_release(
             println!(
                 "{} upgrade release {} {} {} ({target}) -> {}",
                 t.warn("[dry-run]"),
-                t.dim(current_version()),
+                t.dim(&from_version),
                 t.dim(t.glyphs().arrow),
                 t.code(&tag),
                 rep.binary_path.display(),
@@ -2098,7 +2128,7 @@ fn run_upgrade_release(
         channel: InstallChannel::Release,
         changed: true,
         dry_run: false,
-        current_version: current_version().to_owned(),
+        current_version: from_version,
         target_version: tag.clone(),
         commit: None,
         sha256: Some(sha256.clone()),
@@ -2112,17 +2142,29 @@ fn run_upgrade_release(
     emit(json, &rep, || {
         let t = Theme::stdout();
         let g = t.glyphs();
-        println!(
-            "{}",
-            t.ok_line(&format!(
-                "upgraded {} {} {} {} (sha256 {})",
-                t.bold("mud"),
-                t.dim(&rep.current_version),
-                t.dim(g.arrow),
-                t.code(&tag),
-                t.dim(short_sha(&sha256)),
-            ))
-        );
+        if versions_match(&rep.current_version, &tag) {
+            println!(
+                "{}",
+                t.ok_line(&format!(
+                    "reinstalled {} {} (sha256 {})",
+                    t.bold("mud"),
+                    t.code(&tag),
+                    t.dim(short_sha(&sha256)),
+                ))
+            );
+        } else {
+            println!(
+                "{}",
+                t.ok_line(&format!(
+                    "upgraded {} {} {} {} (sha256 {})",
+                    t.bold("mud"),
+                    t.dim(&rep.current_version),
+                    t.dim(g.arrow),
+                    t.code(&tag),
+                    t.dim(short_sha(&sha256)),
+                ))
+            );
+        }
         print_upgrade_warnings_human(&warnings);
     })
 }
@@ -2168,6 +2210,65 @@ fn git_rev_parse_head(src_dir: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn resolve_workspace_maj_min(src_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(src_dir.join("Cargo.toml")).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    let ver = val
+        .get("workspace")?
+        .get("package")?
+        .get("version")?
+        .as_str()?
+        .trim();
+    let mut parts = ver.split('.');
+    let (Some(maj), Some(min)) = (parts.next(), parts.next()) else {
+        return None;
+    };
+    if maj.is_empty() || min.is_empty() {
+        return None;
+    }
+    Some(format!("{maj}.{min}"))
+}
+
+fn short_git_sha(sha: &str) -> &str {
+    let trimmed = sha.trim();
+    match trimmed.char_indices().nth(7) {
+        Some((idx, _)) => &trimmed[..idx],
+        None => trimmed,
+    }
+}
+
+fn resolve_head_build_version(src_dir: &Path, head_commit: &str) -> String {
+    let short = short_git_sha(head_commit);
+    let maj_min = resolve_workspace_maj_min(src_dir).unwrap_or_else(|| "0.1".to_owned());
+    let is_shallow = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(src_dir)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
+    if !is_shallow
+        && let Ok(out) = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(src_dir)
+            .args(["rev-list", "--count", "HEAD"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        && out.status.success()
+        && let Ok(count) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+        && count > 0
+    {
+        return format!("{maj_min}.{count}+g{short}");
+    }
+    format!("{maj_min}.0-head+g{short}")
+}
+
 fn run_check_head(
     args: &UpgradeArgs,
     install_dir: &Path,
@@ -2181,6 +2282,7 @@ fn run_check_head(
     let remote_sha = remote_sha?;
 
     let target_bin = install_dir.join(BIN_NAME);
+    let from_version = installed_version_for_dir(install_dir, receipt);
     let local_commit = receipt
         .filter(|r| r.channel == InstallChannel::Head && r.install_dir == install_dir)
         .and_then(|r| r.commit.clone());
@@ -2192,7 +2294,7 @@ fn run_check_head(
         ok: true,
         channel: InstallChannel::Head,
         available,
-        current_version: current_version().to_owned(),
+        current_version: from_version,
         current_commit: local_commit.clone(),
         target_version: format!("head:{}", short_sha(&remote_sha)),
         target_commit: Some(remote_sha.clone()),
@@ -2243,6 +2345,10 @@ fn run_upgrade_head(
     };
     let target_bin = install_dir.join(BIN_NAME);
     let lkg_bin = install_dir.join(LKG_BACKUP_NAME);
+    let from_version = installed_version_for_dir(install_dir, receipt);
+    let prev_commit = receipt
+        .filter(|r| r.channel == InstallChannel::Head && r.install_dir == install_dir)
+        .and_then(|r| r.commit.clone());
 
     if args.dry_run {
         let sp = Spinner::start_if(!json, "Checking upstream git HEAD...");
@@ -2255,7 +2361,7 @@ fn run_upgrade_head(
             channel: InstallChannel::Head,
             changed: false,
             dry_run: true,
-            current_version: current_version().to_owned(),
+            current_version: from_version.clone(),
             target_version: format!("head:{}", short_sha(&remote_sha)),
             commit: Some(remote_sha.clone()),
             sha256: None,
@@ -2271,7 +2377,7 @@ fn run_upgrade_head(
             println!(
                 "{} upgrade head {} {} {} -> {}",
                 t.warn("[dry-run]"),
-                t.dim(current_version()),
+                t.dim(&from_version),
                 t.dim(t.glyphs().arrow),
                 t.code(short_sha(&remote_sha)),
                 rep.binary_path.display(),
@@ -2382,6 +2488,7 @@ fn run_upgrade_head(
         && r.install_dir == install_dir
         && r.commit.as_deref() == Some(head_commit.as_str())
         && target_bin.is_file()
+        && probe_installed_binary_version(&target_bin).is_some_and(|v| v == r.version)
         && has_installed_web_bundle(install_dir)
     {
         sp.finish_clear();
@@ -2392,7 +2499,7 @@ fn run_upgrade_head(
             channel: InstallChannel::Head,
             changed: false,
             dry_run: false,
-            current_version: current_version().to_owned(),
+            current_version: from_version,
             target_version: r.version.clone(),
             commit: Some(head_commit.clone()),
             sha256: None,
@@ -2418,8 +2525,10 @@ fn run_upgrade_head(
 
     sp.set_message("Building mud (--locked --release)...");
     let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let head_build_version = resolve_head_build_version(&src_dir, &head_commit);
     let build_out = Command::new(&cargo_bin)
         .current_dir(&src_dir)
+        .env("MUDROOM_RELEASE_VERSION", &head_build_version)
         .args([
             "build",
             "--locked",
@@ -2496,7 +2605,7 @@ fn run_upgrade_head(
         channel: InstallChannel::Head,
         changed: true,
         dry_run: false,
-        current_version: current_version().to_owned(),
+        current_version: from_version,
         target_version: built_ver.clone(),
         commit: Some(head_commit.clone()),
         sha256: None,
@@ -2510,17 +2619,53 @@ fn run_upgrade_head(
     emit(json, &rep, || {
         let t = Theme::stdout();
         let g = t.glyphs();
-        println!(
-            "{}",
-            t.ok_line(&format!(
-                "upgraded {} {} {} {} (commit {})",
-                t.bold("mud"),
-                t.dim(&rep.current_version),
-                t.dim(g.arrow),
-                t.code(&built_ver),
-                t.dim(short_sha(&head_commit)),
-            ))
-        );
+        if rep.current_version == built_ver {
+            if prev_commit.as_deref() == Some(head_commit.as_str()) {
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "reinstalled {} {} (commit {})",
+                        t.bold("mud"),
+                        t.code(&built_ver),
+                        t.dim(short_sha(&head_commit)),
+                    ))
+                );
+            } else if let Some(prev) = prev_commit.as_deref() {
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "upgraded {} {} ({} {} {})",
+                        t.bold("mud"),
+                        t.code(&built_ver),
+                        t.dim(short_sha(prev)),
+                        t.dim(g.arrow),
+                        t.code(short_sha(&head_commit)),
+                    ))
+                );
+            } else {
+                println!(
+                    "{}",
+                    t.ok_line(&format!(
+                        "upgraded {} {} (commit {})",
+                        t.bold("mud"),
+                        t.code(&built_ver),
+                        t.dim(short_sha(&head_commit)),
+                    ))
+                );
+            }
+        } else {
+            println!(
+                "{}",
+                t.ok_line(&format!(
+                    "upgraded {} {} {} {} (commit {})",
+                    t.bold("mud"),
+                    t.dim(&rep.current_version),
+                    t.dim(g.arrow),
+                    t.code(&built_ver),
+                    t.dim(short_sha(&head_commit)),
+                ))
+            );
+        }
         print_upgrade_warnings_human(&warnings);
     })
 }
@@ -2791,5 +2936,111 @@ mod tests {
         // P3-1: pid_is_alive rejects 0 and dead PIDs cleanly.
         assert!(!pid_is_alive(0));
         assert!(!pid_is_alive(u32::MAX));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_version_and_head_build_version_resolution() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("bin");
+        fs::create_dir_all(&install_dir).unwrap();
+
+        // 1. Missing binary reports "none" and does not match any release tag.
+        assert_eq!(installed_version_for_dir(&install_dir, None), "none");
+        assert!(!release_installed_version_matches(
+            &install_dir,
+            None,
+            "v0.1.151"
+        ));
+
+        // 2. Executable 0.1.0 binary with stale v0.1.151 receipt reports "0.1.0" and forces upgrade.
+        let bin = install_dir.join("mud");
+        fs::write(&bin, "#!/bin/sh\necho 'mud 0.1.0'\n").unwrap();
+        let mut perms = fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin, perms).unwrap();
+        let stale_receipt = InstallReceipt {
+            schema_version: INSTALL_RECEIPT_SCHEMA_VERSION,
+            channel: InstallChannel::Release,
+            version: "v0.1.151".to_owned(),
+            commit: None,
+            install_dir: install_dir.clone(),
+            src_dir: None,
+            updated_at: "2027-01-01T00:00:00Z".to_owned(),
+        };
+        assert_eq!(
+            installed_version_for_dir(&install_dir, Some(&stale_receipt)),
+            "0.1.0"
+        );
+        assert!(!release_installed_version_matches(
+            &install_dir,
+            Some(&stale_receipt),
+            "v0.1.151"
+        ));
+
+        // 3. Matching binary + receipt passes release_installed_version_matches.
+        fs::write(&bin, "#!/bin/sh\necho 'mud 0.1.151'\n").unwrap();
+        assert_eq!(
+            installed_version_for_dir(&install_dir, Some(&stale_receipt)),
+            "0.1.151"
+        );
+        assert!(release_installed_version_matches(
+            &install_dir,
+            Some(&stale_receipt),
+            "v0.1.151"
+        ));
+
+        // 4. resolve_head_build_version computes 0.1.<count>+g<sha> on full clone and -head on shallow clone.
+        let origin = tmp.path().join("origin");
+        fs::create_dir_all(&origin).unwrap();
+        fs::write(
+            origin.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed in {}", dir.display());
+        };
+        git_in(&origin, &["init", "-q"]);
+        git_in(&origin, &["config", "user.name", "Test"]);
+        git_in(&origin, &["config", "user.email", "test@example.com"]);
+        git_in(&origin, &["add", "Cargo.toml"]);
+        git_in(&origin, &["commit", "-q", "-m", "c1"]);
+        fs::write(origin.join("README.md"), "hi\n").unwrap();
+        git_in(&origin, &["add", "README.md"]);
+        git_in(&origin, &["commit", "-q", "-m", "c2"]);
+
+        let sha_out = Command::new("git")
+            .current_dir(&origin)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_owned();
+        let expected_full = format!("0.1.2+g{}", short_git_sha(&head_sha));
+        assert_eq!(
+            resolve_head_build_version(&origin, &head_sha),
+            expected_full
+        );
+
+        let shallow = tmp.path().join("shallow");
+        let shallow_url = format!("file://{}", origin.display());
+        let cl_st = Command::new("git")
+            .args(["clone", "--depth=1", "-q", &shallow_url])
+            .arg(&shallow)
+            .status()
+            .unwrap();
+        assert!(cl_st.success());
+        let expected_shallow = format!("0.1.0-head+g{}", short_git_sha(&head_sha));
+        assert_eq!(
+            resolve_head_build_version(&shallow, &head_sha),
+            expected_shallow
+        );
     }
 }

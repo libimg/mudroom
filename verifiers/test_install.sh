@@ -463,6 +463,10 @@ cat > "${SHIM_DIR}/cargo" <<'SHIM'
 #!/bin/sh
 set -eu
 if [ "${1:-}" = "build" ]; then
+  case "${MUDROOM_RELEASE_VERSION:-}" in
+    0.1.*+g*) ;;
+    *) echo "expected MUDROOM_RELEASE_VERSION=0.1.*+g* in cargo build, got '${MUDROOM_RELEASE_VERSION:-}'" >&2; exit 1 ;;
+  esac
   case " $* " in
     *" --locked "*);;
     *) echo "missing --locked in cargo build: $*" >&2; exit 1 ;;

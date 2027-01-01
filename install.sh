@@ -1252,6 +1252,67 @@ resolve_cargo_target_dir() {
   printf '%s/target\n' "${rctd_src}"
 }
 
+resolve_head_release_version() {
+  rhrv_src="$1"
+  rhrv_commit="$2"
+  rhrv_short="$(printf '%s' "${rhrv_commit}" | cut -c1-7)"
+  rhrv_maj_min="0.1"
+  if [ -f "${rhrv_src}/Cargo.toml" ]; then
+    rhrv_ws_ver="$(awk '
+      /^\[workspace\.package\]/ { in_ws = 1; next }
+      /^\[/ { in_ws = 0 }
+      in_ws && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+        sub(/^[^"]*"/, "")
+        sub(/".*$/, "")
+        print
+        exit
+      }
+    ' "${rhrv_src}/Cargo.toml" 2>/dev/null || true)"
+    case "${rhrv_ws_ver}" in
+      [0-9]*.[0-9]*.[0-9]*)
+        rhrv_maj="${rhrv_ws_ver%%.*}"
+        rhrv_rest="${rhrv_ws_ver#*.}"
+        rhrv_min="${rhrv_rest%%.*}"
+        rhrv_maj_min="${rhrv_maj}.${rhrv_min}"
+        ;;
+    esac
+  fi
+  rhrv_shallow="$(GIT_TERMINAL_PROMPT=0 git -C "${rhrv_src}" rev-parse --is-shallow-repository 2>/dev/null || printf 'true')"
+  if [ "${rhrv_shallow}" != "true" ]; then
+    rhrv_count="$(GIT_TERMINAL_PROMPT=0 git -C "${rhrv_src}" rev-list --count HEAD 2>/dev/null || true)"
+    case "${rhrv_count}" in
+      ''|*[!0-9]*|0) ;;
+      *)
+        printf '%s.%s+g%s\n' "${rhrv_maj_min}" "${rhrv_count}" "${rhrv_short}"
+        return 0
+        ;;
+    esac
+  fi
+  printf '%s.0-head+g%s\n' "${rhrv_maj_min}" "${rhrv_short}"
+}
+
+warn_path_shadow() {
+  wps_install_dir="$1"
+  wps_target="${wps_install_dir}/mud"
+  wps_target_dir_canon="$(canonical_dir "${wps_install_dir}")"
+  wps_rest="${PATH:-}:"
+  while [ -n "${wps_rest}" ]; do
+    wps_entry="${wps_rest%%:*}"
+    wps_rest="${wps_rest#*:}"
+    [ -n "${wps_entry}" ] || continue
+    wps_entry="${wps_entry%/}"
+    [ -n "${wps_entry}" ] || wps_entry="/"
+    wps_cand="${wps_entry%/}/mud"
+    [ -f "${wps_cand}" ] && [ -x "${wps_cand}" ] || continue
+    wps_entry_canon="$(canonical_dir "${wps_entry}")"
+    if [ "${wps_entry_canon}" = "${wps_target_dir_canon}" ]; then
+      return 0
+    fi
+    warn "another mud binary at '${wps_cand}' precedes '${wps_target}' in PATH"
+    return 0
+  done
+}
+
 install_from_head() {
   ifh_git_url="$1"
   ifh_src_dir="$2"
@@ -1281,11 +1342,12 @@ install_from_head() {
 
   MUD_INSTALLED_COMMIT="$(GIT_TERMINAL_PROMPT=0 git -C "${ifh_src_dir}" rev-parse HEAD)" \
     || die "could not determine HEAD commit in ${ifh_src_dir}"
+  ifh_release_version="$(resolve_head_release_version "${ifh_src_dir}" "${MUD_INSTALLED_COMMIT}")"
 
-  log "Building mud from source (--locked --release)..."
+  log "Building mud (${ifh_release_version}) from source (--locked --release)..."
   (
     cd "${ifh_src_dir}"
-    cargo build --locked --release -p mudroom-cli --bin mud
+    MUDROOM_RELEASE_VERSION="${ifh_release_version}" cargo build --locked --release -p mudroom-cli --bin mud
   ) || die "cargo build --locked --release -p mudroom-cli --bin mud failed in ${ifh_src_dir}"
 
   ifh_target_dir="$(resolve_cargo_target_dir "${ifh_src_dir}")"
@@ -1743,6 +1805,7 @@ main() {
   fi
 
   configure_path "${m_install_dir}" "${m_no_modify_path}"
+  warn_path_shadow "${m_install_dir}"
   log "Installed mud (${MUD_INSTALLED_VERSION}) to ${m_install_dir}/mud."
 }
 
