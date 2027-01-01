@@ -32,6 +32,10 @@ export function renderPeopleView(ctx) {
   const overview = store.peopleOverview || { people: [], clusters: [] };
   const people = overview.people || [];
   const clusters = (overview.clusters || []).filter((/** @type {any} */ c) => !c.hidden);
+  if (people.length > 0 && (!selectedPersonId || !people.some((/** @type {any} */ p) => p.person.id === selectedPersonId))) {
+    selectedPersonId = people[0].person.id;
+  }
+  const selectedPerson = people.find((/** @type {any} */ p) => p.person.id === selectedPersonId) || null;
 
   const assets = store.assets || [];
   const active = assets.find((a) => a.asset_id === store.activeAssetId) || assets[0] || null;
@@ -59,16 +63,20 @@ export function renderPeopleView(ctx) {
   const peopleCards = people.map((p) => {
     const pid = p.person.id;
     const initial = (p.person.display_name || '?').trim().slice(0, 1).toUpperCase();
+    const isSel = selectedPersonId === pid;
     const renameIn = /** @type {HTMLInputElement} */ (
       el('input', { type: 'text', value: p.person.display_name, 'data-testid': `person-name-input-${pid}` })
     );
     return el(
       'div',
       {
-        class: `person-row col ${selectedPersonId === pid ? 'selected' : ''}`,
+        class: `person-row col ${isSel ? 'selected' : ''}`,
         'data-testid': `person-card-${pid}`,
         onClick: () => {
-          selectedPersonId = pid;
+          if (!isSel) {
+            selectedPersonId = pid;
+            rerender();
+          }
         },
       },
       el(
@@ -80,42 +88,44 @@ export function renderPeopleView(ctx) {
         ),
         el('span', { class: 'muted num', style: { fontSize: '11px', flexShrink: '0' } }, `${plural(p.asset_count, 'photo')} \u00b7 ${plural(p.region_count, 'face')}`)
       ),
-      el(
-        'div',
-        { class: 'inline-action-row' },
-        renameIn,
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-xs',
-            'data-testid': `person-rename-btn-${pid}`,
-            onClick: async (/** @type {MouseEvent} */ ev) => {
-              const nextName = renameIn.value.trim();
-              if (!nextName) {
-                toast('Enter a display name', 'warn');
-                return;
-              }
-              const w = beginWorking('Renaming person...', /** @type {HTMLElement} */ (ev.currentTarget));
-              try {
-                const res = await bridge.peopleRename({
-                  person_id: pid,
-                  display_name: nextName,
-                });
-                store.peopleOverview = res.overview || store.peopleOverview;
-                if (store.activeAssetId) {
-                  delete localRegions[store.activeAssetId];
-                  store.assetDetails[store.activeAssetId] = await bridge.assetDetail(store.activeAssetId);
-                }
-                await refreshCatalog();
-                rerender();
-                w.done('Person renamed', 'ok');
-              } catch (err) { w.fail(err); }
-            },
-          },
-          'Rename'
-        )
-      )
+      isSel
+        ? el(
+            'div',
+            { class: 'inline-action-row', onClick: (/** @type {MouseEvent} */ ev) => ev.stopPropagation() },
+            renameIn,
+            el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-xs',
+                'data-testid': `person-rename-btn-${pid}`,
+                onClick: async (/** @type {MouseEvent} */ ev) => {
+                  const nextName = renameIn.value.trim();
+                  if (!nextName) {
+                    toast('Enter a display name', 'warn');
+                    return;
+                  }
+                  const w = beginWorking('Renaming person...', /** @type {HTMLElement} */ (ev.currentTarget));
+                  try {
+                    const res = await bridge.peopleRename({
+                      person_id: pid,
+                      display_name: nextName,
+                    });
+                    store.peopleOverview = res.overview || store.peopleOverview;
+                    if (store.activeAssetId) {
+                      delete localRegions[store.activeAssetId];
+                      store.assetDetails[store.activeAssetId] = await bridge.assetDetail(store.activeAssetId);
+                    }
+                    await refreshCatalog();
+                    rerender();
+                    w.done('Person renamed', 'ok');
+                  } catch (err) { w.fail(err); }
+                },
+              },
+              'Rename'
+            )
+          )
+        : null
     );
   });
 
@@ -183,17 +193,24 @@ export function renderPeopleView(ctx) {
   });
 
   const splitNameIn = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Split to new person name...', 'data-testid': 'people-split-name' }));
+  const addFaceLabelSpan = el('span', null, '');
+  const updateAddFaceLabel = () => {
+    const lbl = assignPersonIdDraft.trim() || selectedPerson?.person?.display_name || '';
+    addFaceLabelSpan.textContent = addFaceMode ? 'Cancel Draw' : (lbl ? `Add face for ${lbl}` : 'Add unassigned face');
+  };
   const assignPersonIn = /** @type {HTMLInputElement} */ (
     el('input', {
       type: 'text',
       value: assignPersonIdDraft,
-      placeholder: 'Person ID (optional)',
+      placeholder: selectedPerson ? `Assign (${selectedPerson.person.display_name})` : 'Person ID (optional)',
       'data-testid': 'people-region-person-id',
       onInput: () => {
         assignPersonIdDraft = assignPersonIn.value;
+        updateAddFaceLabel();
       },
     })
   );
+  updateAddFaceLabel();
 
   const loupeSection = active
     ? el(
@@ -204,7 +221,7 @@ export function renderPeopleView(ctx) {
           { class: 'stage-bar row-between' },
           el('span', { class: 'row', style: { gap: '6px' } },
             icon('faces', 14),
-            el('strong', { style: { fontSize: '13px' } }, 'Face Regions')
+            el('strong', { style: { fontSize: '13px' } }, selectedPerson ? selectedPerson.person.display_name : 'Face Regions')
           ),
           el(
             'div',
@@ -222,7 +239,7 @@ export function renderPeopleView(ctx) {
                 },
               },
               icon(addFaceMode ? 'x' : 'plus', 13),
-              el('span', null, addFaceMode ? 'Cancel Draw' : 'Add Face Box')
+              addFaceLabelSpan
             )
           )
         ),
@@ -356,9 +373,9 @@ export function renderPeopleView(ctx) {
       : null,
     people.length >= 2
       ? el(
-          'div',
-          { class: 'rail-section col' },
-          el('span', { class: 'rail-title' }, 'Merge People'),
+          'details',
+          { class: 'rail-section ed-details' },
+          el('summary', null, 'Merge People'),
           el('div', { class: 'col', style: { gap: '6px' } },
             mergeSrc,
             mergeDst,

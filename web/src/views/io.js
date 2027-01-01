@@ -2,7 +2,6 @@
 import { beginWorking, closeModal, el, formatBytes, openModal, plural, toast } from '../dom.js';
 import { icon } from '../icons.js';
 import { SegmentedBar, StatusBadge } from '../components/index.js';
-import { renderCompareView, renderContactSheetGrid, renderLoupeDetailView } from '../loupe.js';
 
 /** @param {any} r @returns {string} */
 function formatReachability(r) {
@@ -16,6 +15,38 @@ function formatReachability(r) {
   return 'unknown';
 }
 
+/** @param {string} k */
+function humanKind(k) {
+  switch (k) {
+    case 'local_disk': return 'Local Disk';
+    case 'cloud_bucket': return 'Cloud Bucket';
+    case 'nas_share': return 'NAS Share';
+    case 'http_endpoint': return 'HTTP';
+    default: return k || 'Storage';
+  }
+}
+
+/** @param {string} r */
+function humanRole(r) {
+  switch (r) {
+    case 'source_only': return 'Source Only';
+    case 'working_store': return 'Working Library';
+    case 'archive': return 'Archive';
+    case 'mirror': return 'Mirror';
+    default: return r || 'Store';
+  }
+}
+
+/** @param {string} t */
+function humanTrust(t) {
+  switch (t) {
+    case 'trusted': return 'Trusted';
+    case 'semi_trusted': return 'Semi-trusted';
+    case 'untrusted': return 'Untrusted';
+    default: return t || '';
+  }
+}
+
 const DUMMY_ROUTE_URIS = new Set([
   'file:///photos/card',
   'file:///photos/raw',
@@ -24,52 +55,52 @@ const DUMMY_ROUTE_URIS = new Set([
 ]);
 
 /**
- * Render the 5-subtab I/O Workspace (Locations, Watchers, Ingest, Cull, Repos & Sync).
+ * Render the Back Office I/O panes (Locations, Watchers, Transfer photos, Sync).
  * @param {{
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
  *   refreshIo: () => Promise<void>,
  *   refreshCatalog: () => Promise<void>,
  *   rerender: () => void,
- *   onOpenEdit: (assetId: string) => void,
+ *   onOpenCull?: () => Promise<void> | void,
+ *   embedded?: boolean,
  * }} ctx
  * @returns {HTMLElement}
  */
 export function renderIoView(ctx) {
-  const { store, bridge, refreshIo, refreshCatalog, rerender, onOpenEdit } = ctx;
+  const { store, bridge, refreshIo, refreshCatalog, rerender, onOpenCull, embedded = false } = ctx;
 
   const subtabs = [
     ['locations', 'Locations'],
     ['watchers', 'Watchers'],
-    ['ingest', 'Ingest (M\u2192N)'],
-    ['cull', `Cull${store.queuedCullIds.length ? ` (${store.queuedCullIds.length})` : ''}`],
-    ['repos', 'Repos & Sync'],
+    ['ingest', 'Ingest'],
+    ['repos', 'Sync'],
   ];
 
-  const bar = el(
-    'div',
-    { class: 'subtab-bar' },
-    SegmentedBar({
-      role: 'tablist',
-      ariaLabel: 'I/O subtabs',
-      value: store.ioSubtab,
-      items: subtabs.map(([id, label]) => ({ id, label, testId: `io-subtab-${id}` })),
-      onSelect: (id) => {
-        store.ioSubtab = /** @type {any} */ (id);
-        rerender();
-      },
-    })
-  );
+  const bar = !embedded
+    ? el(
+        'div',
+        { class: 'subtab-bar' },
+        SegmentedBar({
+          role: 'tablist',
+          ariaLabel: 'I/O subtabs',
+          value: store.ioSubtab,
+          items: subtabs.map(([id, label]) => ({ id, label, testId: `io-subtab-${id}` })),
+          onSelect: (id) => {
+            store.ioSubtab = /** @type {any} */ (id);
+            rerender();
+          },
+        })
+      )
+    : null;
 
   let body;
   if (store.ioSubtab === 'locations') {
     body = renderLocationsSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
   } else if (store.ioSubtab === 'watchers') {
-    body = renderWatchersSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
+    body = renderWatchersSubtab({ store, bridge, refreshIo, refreshCatalog, rerender, onOpenCull });
   } else if (store.ioSubtab === 'ingest') {
     body = renderIngestSubtab({ store, bridge, rerender });
-  } else if (store.ioSubtab === 'cull') {
-    body = renderCullSubtab({ store, bridge, refreshCatalog, rerender, onOpenEdit });
   } else {
     body = renderReposSubtab({ store, bridge, refreshIo, refreshCatalog, rerender });
   }
@@ -265,18 +296,20 @@ function renderLocationsSubtab(ctx) {
     ...(store.locations || []).map((/** @type {any} */ loc) => {
       const reach = formatReachability(loc.reachability);
       const def = defsById.get(loc.id);
-      const trustLabel = def ? (def.retired ? `${def.trust} · retired` : def.trust) : null;
+      const trustLabel = def ? (def.retired ? `${humanTrust(def.trust)} \u00b7 retired` : humanTrust(def.trust)) : null;
       return el(
         'tr',
         { 'data-testid': `location-row-${loc.id}` },
-        el('td', { 'data-label': 'Name' }, el('strong', { style: { fontWeight: '600' } }, loc.name || loc.id), el('div', { class: 'muted mono', style: { fontSize: '11px' } }, loc.id)),
-        el('td', { 'data-label': 'URI', class: 'mono truncate', style: { maxWidth: '280px', color: 'var(--muted)' } }, loc.redacted_uri || ''),
-        el('td', { 'data-label': 'Kind / Role' }, `${loc.kind} / ${loc.role}`, trustLabel ? el('div', { class: 'muted mono', style: { fontSize: '11px' } }, trustLabel) : null),
+        el('td', { 'data-label': 'Name' },
+          el('strong', { style: { fontWeight: '600' } }, loc.name || loc.id),
+          el('div', { class: 'muted mono truncate', style: { fontSize: '11px', maxWidth: '240px' }, title: loc.redacted_uri || loc.id }, loc.redacted_uri || loc.id)
+        ),
+        el('td', { 'data-label': 'Type' }, `${humanKind(loc.kind)} \u00b7 ${humanRole(loc.role)}`, trustLabel ? el('div', { class: 'muted', style: { fontSize: '11px' } }, trustLabel) : null),
         el(
           'td',
           { 'data-label': 'Status' },
           StatusBadge({ text: reach, tone: reach === 'online' ? 'ok' : 'warn' }),
-          el('div', { class: 'muted num', style: { fontSize: '11px' } }, `${loc.indexed_file_count ?? 0} files (${formatBytes(loc.indexed_total_bytes)})`)
+          el('div', { class: 'muted num', style: { fontSize: '11px' } }, `${loc.indexed_file_count ?? 0} files \u00b7 ${formatBytes(loc.indexed_total_bytes)}`)
         ),
         el(
           'td',
@@ -318,20 +351,20 @@ function renderLocationsSubtab(ctx) {
               'button',
               {
                 type: 'button',
-                class: 'btn btn-xs btn-danger',
+                class: 'btn btn-xs btn-ghost',
                 'data-testid': `del-loc-${loc.id}`,
+                title: `Remove ${loc.name || loc.id}`,
                 onClick: async () => {
                   try {
                     await bridge.deleteLocation(loc.id);
                     await refreshIo();
                     rerender();
-                    toast(`Removed ${loc.name}`, 'ok');
                   } catch (err) {
                     toast(/** @type {Error} */ (err).message, 'err');
                   }
                 },
               },
-              'Delete'
+              'Remove'
             )
           )
         )
@@ -341,9 +374,8 @@ function renderLocationsSubtab(ctx) {
       el(
         'tr',
         { 'data-testid': `location-def-row-${def.location_id}` },
-        el('td', { 'data-label': 'Name' }, el('strong', null, def.label || def.location_id), el('div', { class: 'muted mono' }, def.location_id)),
-        el('td', { 'data-label': 'URI', class: 'mono truncate' }, def.canonical_uri || 'Unbound on this device'),
-        el('td', { 'data-label': 'Kind / Role' }, `${def.kind} / ${def.role}`, el('div', { class: 'muted mono', style: { fontSize: '11px' } }, def.retired ? `${def.trust} · retired` : def.trust)),
+        el('td', { 'data-label': 'Name' }, el('strong', null, def.label || def.location_id), el('div', { class: 'muted mono truncate', style: { fontSize: '11px', maxWidth: '240px' } }, def.canonical_uri || 'Unbound on this device')),
+        el('td', { 'data-label': 'Type' }, `${humanKind(def.kind)} \u00b7 ${humanRole(def.role)}`, el('div', { class: 'muted', style: { fontSize: '11px' } }, def.retired ? `${humanTrust(def.trust)} \u00b7 retired` : humanTrust(def.trust))),
         el('td', { 'data-label': 'Status' }, StatusBadge({ text: 'Synced Remote', tone: 'muted' })),
         el(
           'td',
@@ -351,7 +383,7 @@ function renderLocationsSubtab(ctx) {
           el('div', { class: 'row' },
             el('button', {
               type: 'button',
-              class: 'btn btn-sm',
+              class: 'btn btn-xs btn-ghost',
               'data-testid': `policy-loc-${def.location_id}`,
               onClick: () => openLocationPolicyModal(null, def),
             }, 'Alias / Policy')
@@ -361,33 +393,19 @@ function renderLocationsSubtab(ctx) {
     ),
   ];
 
-  const indexRows = (store.indexEntries || []).slice(0, 80).map((/** @type {any} */ entry) =>
-    el(
-      'tr',
-      null,
-      el('td', { 'data-label': 'Location', class: 'mono' }, entry.location_id || entry.locations?.[0]?.endpoint_uri || '-'),
-      el('td', { 'data-label': 'RelPath', class: 'mono' }, entry.rel_path || entry.primary_filename || entry.short_id || '-'),
-      el('td', { 'data-label': 'Size' }, formatBytes(entry.byte_len)),
-      el('td', { 'data-label': 'Presence' }, String(entry.presence || (entry.locations?.[0]?.present === false ? 'missing' : 'present'))),
-      el('td', { 'data-label': 'Asset', class: 'mono' }, entry.asset_id ? String(entry.asset_id).slice(0, 12) : '-')
-    )
-  );
-
-  return el(
-    'div',
-    { class: 'col', style: { gap: '20px' } },
-    el(
-      'div',
-      { class: 'io-action-grid' },
-      el(
+  const openAddLocationModal = () => {
+    openModal({
+      title: 'Register Location',
+      testId: 'loc-add-modal',
+      variant: store.breakpoint === 'mobile' ? 'sheet' : 'center',
+      body: el(
         'div',
-        { class: 'tonal-panel col' },
-        el('h3', { class: 'panel-title' }, 'Register Location'),
+        { class: 'col', style: { gap: '12px' } },
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Name', locName), el('div', { class: 'field' }, 'Kind', inferredKindEl)),
         el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'URI', locUri), el('label', { class: 'field' }, 'Role', locRole)),
         el(
           'div',
-          { class: 'act-pair' },
+          { class: 'row' },
           el(
             'button',
             {
@@ -407,16 +425,46 @@ function renderLocationsSubtab(ctx) {
                   locName.value = '';
                   locUri.value = '';
                   inferredKindEl.textContent = 'Inferred from URI scheme';
+                  closeModal();
                   await refreshIo();
                   rerender();
-                  toast('Location saved', 'ok');
                 } catch (err) {
                   toast(/** @type {Error} */ (err).message, 'err');
                 }
               },
             },
             'Save Location'
-          ),
+          )
+        )
+      ),
+    });
+  };
+
+  const indexRows = (store.indexEntries || []).slice(0, 80).map((/** @type {any} */ entry) =>
+    el(
+      'tr',
+      null,
+      el('td', { 'data-label': 'Location', class: 'mono' }, entry.location_id || entry.locations?.[0]?.endpoint_uri || '-'),
+      el('td', { 'data-label': 'RelPath', class: 'mono' }, entry.rel_path || entry.primary_filename || entry.short_id || '-'),
+      el('td', { 'data-label': 'Size' }, formatBytes(entry.byte_len)),
+      el('td', { 'data-label': 'Presence' }, String(entry.presence || (entry.locations?.[0]?.present === false ? 'missing' : 'present'))),
+      el('td', { 'data-label': 'Asset', class: 'mono' }, entry.asset_id ? String(entry.asset_id).slice(0, 12) : '-')
+    )
+  );
+
+  return el(
+    'div',
+    { class: 'col', style: { gap: '18px' } },
+    el(
+      'section',
+      { class: 'col', style: { gap: '10px' } },
+      el(
+        'div',
+        { class: 'row-between' },
+        el('h3', { class: 'panel-title num' }, `Locations \u00b7 ${locRows.length}`),
+        el(
+          'div',
+          { class: 'row', style: { gap: '6px' } },
           el(
             'button',
             {
@@ -426,74 +474,40 @@ function renderLocationsSubtab(ctx) {
               onClick: async (/** @type {MouseEvent} */ ev) => {
                 const locsToProbe = store.locations || [];
                 if (!locsToProbe.length) {
-                  toast('No locations registered to probe', 'info');
+                  toast('No locations registered to check', 'info');
                   return;
                 }
-                const work = beginWorking(`Probing ${plural(locsToProbe.length, 'location')}...`, /** @type {HTMLElement} */ (ev.currentTarget));
+                const work = beginWorking(`Checking ${plural(locsToProbe.length, 'location')}...`, /** @type {HTMLElement} */ (ev.currentTarget));
                 try {
                   await Promise.all(locsToProbe.map((/** @type {any} */ l) => bridge.probeLocations({ id: l.id })));
                   await refreshIo();
                   rerender();
-                  work.done(`Probed ${plural(locsToProbe.length, 'location')}`, 'ok');
+                  work.done(`Checked ${plural(locsToProbe.length, 'location')}`, 'ok');
                 } catch (err) {
                   work.fail(err);
                 }
               },
             },
-            'Probe All'
-          )
+            'Check All'
+          ),
+          el('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-testid': 'loc-open-add-btn', onClick: openAddLocationModal }, icon('plus', 13), el('span', null, 'Add Location'))
         )
       ),
-      el(
-        'div',
-        { class: 'tonal-panel col' },
-        el('h3', { class: 'panel-title' }, 'Prefix Rebind'),
-        el('label', { class: 'field' }, 'From Prefix', fromPrefix),
-        el('label', { class: 'field' }, 'To Prefix', toPrefix),
-        el('div', { class: 'act-pair', style: { marginTop: 'auto' } },
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'btn btn-sm',
-              'data-testid': 'loc-rebind-btn',
-              onClick: async () => {
-                try {
-                  const rep = await bridge.rebindLocations({
-                    from_prefix: fromPrefix.value.trim(),
-                    to_prefix: toPrefix.value.trim(),
-                  });
-                  await refreshIo();
-                  toast(`Rebound ${rep.locations_updated ?? 0} locations`, 'ok');
-                } catch (err) {
-                  toast(/** @type {Error} */ (err).message, 'err');
-                }
-              },
-            },
-            'Rebind Prefix'
-          )
-        )
-      )
-    ),
-    el(
-      'section',
-      { class: 'io-section' },
-      el('h3', { class: 'panel-title num' }, `Registered Locations (${locRows.length})`),
       el(
         'div',
         { class: 'table-wrap' },
         el(
           'table',
           { class: 'data-table rt' },
-          el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'URI'), el('th', null, 'Kind / Role'), el('th', null, 'Status'), el('th', null, 'Actions'))),
-          el('tbody', null, ...(locRows.length ? locRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No locations registered yet.'))]))
+          el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'Type'), el('th', null, 'Status'), el('th', null, 'Actions'))),
+          el('tbody', null, ...(locRows.length ? locRows : [el('tr', null, el('td', { colspan: '4', class: 'muted' }, 'No locations registered yet. Add one to scan photos.'))]))
         )
       )
     ),
     el(
       'section',
       { class: 'io-section' },
-      el('h3', { class: 'panel-title num' }, `Offline Location Index (${store.indexTotal || indexRows.length})`),
+      el('h3', { class: 'panel-title num' }, `Indexed Files${store.indexQueried ? ` (${store.indexTotal || indexRows.length})` : ''}`),
       el(
         'div',
         { class: 'index-toolbar' },
@@ -517,6 +531,7 @@ function renderLocationsSubtab(ctx) {
                 if (indexPresence.value) {
                   files = files.filter((/** @type {any} */ f) => String(f.presence || '').toLowerCase() === indexPresence.value);
                 }
+                store.indexQueried = true;
                 store.indexEntries = files;
                 store.indexTotal = files.length;
                 rerender();
@@ -534,8 +549,43 @@ function renderLocationsSubtab(ctx) {
         el(
           'table',
           { class: 'data-table rt' },
-          el('thead', null, el('tr', null, el('th', null, 'Location'), el('th', null, 'RelPath'), el('th', null, 'Size'), el('th', null, 'Presence'), el('th', null, 'Asset'))),
-          el('tbody', null, ...(indexRows.length ? indexRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No indexed files yet. Scan a location above.'))]))
+          indexRows.length ? el('thead', null, el('tr', null, el('th', null, 'Location'), el('th', null, 'RelPath'), el('th', null, 'Size'), el('th', null, 'Presence'), el('th', null, 'Asset'))) : null,
+          el('tbody', null, ...(indexRows.length ? indexRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, store.indexQueried ? 'No indexed files match this filter.' : 'Click Browse Index to inspect scanned files.'))]))
+        )
+      )
+    ),
+    el(
+      'details',
+      { class: 'ed-details', 'data-testid': 'loc-rebind-details' },
+      el('summary', null, 'Repair / Rebind Mount Paths'),
+      el(
+        'div',
+        { class: 'col', style: { gap: '10px' } },
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'From Prefix', fromPrefix), el('label', { class: 'field' }, 'To Prefix', toPrefix)),
+        el(
+          'div',
+          { class: 'act-pair' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              'data-testid': 'loc-rebind-btn',
+              onClick: async () => {
+                try {
+                  const rep = await bridge.rebindLocations({
+                    from_prefix: fromPrefix.value.trim(),
+                    to_prefix: toPrefix.value.trim(),
+                  });
+                  await refreshIo();
+                  toast(`Rebound ${rep.locations_updated ?? 0} locations`, 'info');
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
+            },
+            'Rebind Prefix'
+          )
         )
       )
     )
@@ -544,38 +594,94 @@ function renderLocationsSubtab(ctx) {
 
 /** @param {any} ctx */
 function renderWatchersSubtab(ctx) {
-  const { store, bridge, refreshIo, refreshCatalog, rerender } = ctx;
+  const { store, bridge, refreshIo, refreshCatalog, rerender, onOpenCull } = ctx;
   const wName = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Card Auto-Ingest', 'data-testid': 'watcher-name-input' }));
   const locs = store.locations || [];
+  const locNames = new Map(locs.map((/** @type {any} */ l) => [l.id, l.name || l.id]));
   const defaultSrcId = (locs.find((/** @type {any} */ l) => l.role === 'source_only') || locs[0])?.id || '';
   const defaultDstId = (locs.find((/** @type {any} */ l) => l.id !== defaultSrcId) || locs[0])?.id || '';
   const wSrcLoc = /** @type {HTMLSelectElement} */ (
     el(
       'select',
       { 'data-testid': 'watcher-src-select' },
-      ...locs.map((/** @type {any} */ l) => el('option', { value: l.id, selected: l.id === defaultSrcId }, `${l.name} (${l.id})`))
+      ...locs.map((/** @type {any} */ l) => el('option', { value: l.id, selected: l.id === defaultSrcId }, l.name || l.id))
     )
   );
   const wDstLoc = /** @type {HTMLSelectElement} */ (
     el(
       'select',
       { 'data-testid': 'watcher-dst-select' },
-      ...locs.map((/** @type {any} */ l) => el('option', { value: l.id, selected: l.id === defaultDstId }, `${l.name} (${l.id})`))
+      ...locs.map((/** @type {any} */ l) => el('option', { value: l.id, selected: l.id === defaultDstId }, l.name || l.id))
     )
   );
   const wTrigger = /** @type {HTMLSelectElement} */ (
-    el('select', { 'data-testid': 'watcher-trigger-select' }, el('option', { value: 'continuous' }, 'Continuous'), el('option', { value: 'on_mount' }, 'OnMount'))
+    el('select', { 'data-testid': 'watcher-trigger-select' }, el('option', { value: 'continuous' }, 'Continuous'), el('option', { value: 'on_mount' }, 'On Mount'))
   );
   const wFilter = /** @type {HTMLSelectElement} */ (
-    el('select', { 'data-testid': 'watcher-filter-select' }, el('option', { value: 'queue_human_filter' }, 'Queue for Human Cull'), el('option', { value: 'immediate' }, 'Immediate Ingest'))
+    el('select', { 'data-testid': 'watcher-filter-select' }, el('option', { value: 'queue_human_filter' }, 'Review before copying'), el('option', { value: 'immediate' }, 'Copy immediately'))
   );
 
-  const rows = (store.watchers || []).map((/** @type {any} */ w) =>
-    el(
+  const openAddWatcherModal = () => {
+    openModal({
+      title: 'Add Watcher',
+      testId: 'watcher-add-modal',
+      variant: store.breakpoint === 'mobile' ? 'sheet' : 'center',
+      body: el(
+        'div',
+        { class: 'col', style: { gap: '12px' } },
+        el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'Name', wName), el('label', { class: 'field' }, 'Trigger', wTrigger), el('label', { class: 'field' }, 'Action', wFilter)),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'From Location', wSrcLoc), el('label', { class: 'field' }, 'To Location', wDstLoc)),
+        el(
+          'div',
+          { class: 'row' },
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              'data-testid': 'watcher-add-btn',
+              onClick: async () => {
+                try {
+                  await bridge.upsertWatcher({
+                    name: wName.value.trim(),
+                    enabled: true,
+                    sources: [{ location_id: wSrcLoc.value }],
+                    dest_location_ids: [wDstLoc.value],
+                    trigger_mode: wTrigger.value,
+                    filter_mode: wFilter.value,
+                    mode: 'copy',
+                    emit_initial: true,
+                  });
+                  wName.value = '';
+                  closeModal();
+                  await refreshIo();
+                  rerender();
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
+            },
+            'Save Watcher'
+          )
+        )
+      ),
+    });
+  };
+
+  const rows = (store.watchers || []).map((/** @type {any} */ w) => {
+    const srcLbl = (w.sources || []).map((/** @type {any} */ s) => locNames.get(s.location_id) || s.location_id).filter(Boolean).join(', ');
+    const dstLbl = (w.dest_location_ids || []).map((/** @type {string} */ id) => locNames.get(id) || id).filter(Boolean).join(', ');
+    const routeTxt = srcLbl && dstLbl ? `${srcLbl} \u2192 ${dstLbl}` : '';
+    const trigTxt = w.trigger_mode === 'on_mount' ? 'On mount' : 'Continuously';
+    const filtTxt = w.filter_mode === 'immediate' ? 'copy immediately' : 'review before copying';
+    return el(
       'tr',
       { 'data-testid': `watcher-row-${w.id}` },
-      el('td', { 'data-label': 'Name' }, el('strong', null, w.name), el('div', { class: 'muted mono' }, w.id)),
-      el('td', { 'data-label': 'Mode' }, `${w.trigger_mode} / ${w.filter_mode}`),
+      el('td', { 'data-label': 'Name' },
+        el('strong', null, w.name),
+        routeTxt ? el('div', { class: 'muted', style: { fontSize: '11.5px' } }, routeTxt) : null
+      ),
+      el('td', { 'data-label': 'Rule' }, `${trigTxt} \u00b7 ${filtTxt}`),
       el('td', { 'data-label': 'State' }, StatusBadge({ text: w.enabled ? 'Enabled' : 'Paused', tone: w.enabled ? 'ok' : 'muted' })),
       el(
         'td',
@@ -601,110 +707,74 @@ function renderWatchersSubtab(ctx) {
                   } else {
                     store.queuedCullIds = (store.assets || []).map((/** @type {any} */ a) => a.asset_id);
                   }
-                  store.ioSubtab = 'cull';
-                  rerender();
+                  if (onOpenCull) await onOpenCull();
+                  else {
+                    store.catalogSurface = 'cull';
+                    rerender();
+                  }
                   work.done(`Watcher "${w.name}" executed`, 'ok');
                 } catch (err) {
                   work.fail(err);
                 }
               },
-          },
-          icon('play', 12),
-          el('span', null, 'Run Now')
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-xs btn-ghost',
-            onClick: async () => {
-              try {
-                await bridge.upsertWatcher({ id: w.id, enabled: !w.enabled });
-                await refreshIo();
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
             },
-          },
-          w.enabled ? 'Pause' : 'Enable'
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-xs btn-danger',
-            onClick: async () => {
-              try {
-                await bridge.deleteWatcher(w.id);
-                await refreshIo();
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
+            icon('play', 12),
+            el('span', null, 'Run Now')
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-xs btn-ghost',
+              onClick: async () => {
+                try {
+                  await bridge.upsertWatcher({ id: w.id, enabled: !w.enabled });
+                  await refreshIo();
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
             },
-          },
-            'Delete'
+            w.enabled ? 'Pause' : 'Enable'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-xs btn-ghost',
+              onClick: async () => {
+                try {
+                  await bridge.deleteWatcher(w.id);
+                  await refreshIo();
+                } catch (err) {
+                  toast(/** @type {Error} */ (err).message, 'err');
+                }
+              },
+            },
+            'Remove'
           )
         )
       )
-    )
-  );
+    );
+  });
 
   return el(
     'div',
-    { class: 'col' },
+    { class: 'col', style: { gap: '16px' } },
     el(
       'div',
-      { class: 'tonal-panel col' },
-      el('h3', { class: 'panel-title' }, 'Create Watcher Rule'),
-      el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'Name', wName), el('label', { class: 'field' }, 'Trigger Mode', wTrigger), el('label', { class: 'field' }, 'Filter Mode', wFilter)),
-      el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Source Location', wSrcLoc), el('label', { class: 'field' }, 'Destination Location', wDstLoc)),
-      el(
-        'div',
-        { class: 'act-pair' },
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-primary',
-            'data-testid': 'watcher-add-btn',
-            onClick: async () => {
-              try {
-                await bridge.upsertWatcher({
-                  name: wName.value.trim(),
-                  enabled: true,
-                  sources: [{ location_id: wSrcLoc.value }],
-                  dest_location_ids: [wDstLoc.value],
-                  trigger_mode: wTrigger.value,
-                  filter_mode: wFilter.value,
-                  mode: 'copy',
-                  emit_initial: true,
-                });
-                wName.value = '';
-                await refreshIo();
-                rerender();
-                toast('Watcher saved', 'ok');
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
-            },
-          },
-          'Save Watcher'
-        )
-      )
+      { class: 'row-between' },
+      el('h3', { class: 'panel-title num' }, `Watchers \u00b7 ${(store.watchers || []).length}`),
+      el('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-testid': 'watcher-open-add-btn', onClick: openAddWatcherModal }, icon('plus', 13), el('span', null, 'Add Watcher'))
     ),
     el(
-      'section',
-      { class: 'io-section' },
-      el('h3', { class: 'panel-title num' }, `Persisted Watchers (${(store.watchers || []).length})`),
+      'div',
+      { class: 'table-wrap' },
       el(
-        'div',
-        { class: 'table-wrap' },
-        el(
-          'table',
-          { class: 'data-table rt' },
-          el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'Mode'), el('th', null, 'State'), el('th', null, 'Actions'))),
-          el('tbody', null, ...(rows.length ? rows : [el('tr', null, el('td', { colspan: '4', class: 'muted' }, 'No watchers configured.'))]))
-        )
+        'table',
+        { class: 'data-table rt' },
+        el('thead', null, el('tr', null, el('th', null, 'Name'), el('th', null, 'Rule'), el('th', null, 'State'), el('th', null, 'Actions'))),
+        el('tbody', null, ...(rows.length ? rows : [el('tr', null, el('td', { colspan: '4', class: 'muted' }, 'No watchers configured.'))]))
       )
     )
   );
@@ -840,208 +910,48 @@ function renderIngestSubtab(ctx) {
 
   return el(
     'div',
-    { class: 'col' },
+    { class: 'col', style: { gap: '16px' } },
     el(
-      'div',
-      { class: 'tonal-panel col' },
-      el('h3', { class: 'panel-title' }, 'M \u2192 N Deduplicated Ingest'),
-      el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Sources (one URI per line)', sourcesInput), el('label', { class: 'field' }, 'Destinations (one URI per line)', destsInput)),
-      el('div', { class: 'grid-3' }, el('label', { class: 'field' }, 'PathTransform Template', templateInput), el('label', { class: 'field' }, 'Mode', modeSelect), el('label', { class: 'field' }, 'Preset', presetSelect)),
+      'section',
+      { class: 'col', style: { gap: '12px' } },
+      el('h3', { class: 'panel-title' }, 'Transfer photos'),
+      el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'From', sourcesInput), el('label', { class: 'field' }, 'To', destsInput)),
+      el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Action', modeSelect), el('div', { class: 'field' }, '\u00a0', el('div', { class: 'act-pair' },
+        el('button', {
+          type: 'button',
+          class: 'btn',
+          'data-testid': 'ingest-plan-btn',
+          onClick: async () => {
+            try {
+              await bridge.plan(buildReq());
+            } catch (err) {
+              toast(/** @type {Error} */ (err).message, 'err');
+            }
+          },
+        }, 'Dry-Run Plan'),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-primary',
+          'data-testid': 'ingest-start-btn',
+          onClick: async () => {
+            try {
+              await bridge.startTransfer(buildReq());
+              rerender();
+            } catch (err) {
+              toast(/** @type {Error} */ (err).message, 'err');
+            }
+          },
+        }, 'Start Transfer')
+      ))),
       el(
-        'div',
-        { class: 'act-pair' },
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn',
-            'data-testid': 'ingest-plan-btn',
-            onClick: async () => {
-              try {
-                await bridge.plan(buildReq());
-                toast('Plan queued via SSE', 'ok');
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
-            },
-          },
-          'Dry-Run Plan'
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn-primary',
-            'data-testid': 'ingest-start-btn',
-            onClick: async () => {
-              try {
-                await bridge.startTransfer(buildReq());
-                toast('M \u2192 N Transfer started', 'ok');
-                rerender();
-              } catch (err) {
-                toast(/** @type {Error} */ (err).message, 'err');
-              }
-            },
-          },
-          'Start Transfer'
-        )
+        'details',
+        { class: 'ed-details', 'data-testid': 'ingest-options-details' },
+        el('summary', null, 'Options \u00b7 Path Template & Speed'),
+        el('div', { class: 'grid-2' }, el('label', { class: 'field' }, 'Path Template', templateInput), el('label', { class: 'field' }, 'Speed Preset', presetSelect))
       )
     ),
     el('div', { class: 'col', 'data-testid': 'ingest-live-slot' }, .../** @type {Node[]} */ (renderIngestLiveCards(store)))
   );
-}
-
-/** @param {any} ctx */
-function renderCullSubtab(ctx) {
-  const { store, bridge, refreshCatalog, rerender, onOpenEdit } = ctx;
-  const assets = store.getCullAssets();
-  const active = store.resolveActiveInList(assets);
-
-  const commitCull = async (/** @type {Record<string, any>} */ patch) => {
-    const valid = new Set(assets.map((/** @type {any} */ a) => a.asset_id));
-    const ids = store.getSelectedAssetIds().filter((/** @type {string} */ id) => valid.has(id));
-    if (!ids.length) return;
-    const byId = new Map(assets.map((/** @type {any} */ a) => [a.asset_id, a]));
-    const snap = store.applyOptimisticAssetPatch(ids, patch);
-    if (store.cullAutoAdvance && active) {
-      const idx = assets.findIndex((/** @type {any} */ a) => a.asset_id === active.asset_id);
-      if (idx >= 0 && idx + 1 < assets.length) {
-        store.setSingleSelection(assets[idx + 1].asset_id);
-      }
-    }
-    rerender();
-    try {
-      await bridge.cullDecide({
-        session_id: 'default',
-        decisions: ids.map((id) => ({
-          key: id,
-          asset_id: id,
-          ...patch,
-          copy: (patch.flag !== undefined ? patch.flag : byId.get(id)?.flag) !== 'reject',
-        })),
-        persist_to_catalog: true,
-      });
-      await refreshCatalog();
-      rerender();
-    } catch (err) {
-      store.restoreAssetsSnapshot(snap);
-      rerender();
-      toast(/** @type {Error} */ (err).message, 'err');
-    }
-  };
-
-  const isMobileCull = store.breakpoint === 'mobile';
-  const cullSurfaceSeg = SegmentedBar({
-    full: isMobileCull,
-    role: 'tablist',
-    ariaLabel: 'Cull surface',
-    value: store.cullSurface,
-    items: [
-      { id: 'grid', label: 'Grid', icon: 'grid', title: 'Grid (G)' },
-      { id: 'loupe', label: 'Loupe', icon: 'eye', title: 'Loupe (Space)' },
-      { id: 'compare', label: 'Compare', icon: 'compare', title: 'Compare (C)' },
-    ],
-    onSelect: (id) => { store.cullSurface = /** @type {any} */ (id); rerender(); },
-  });
-  const cullAutoAdvanceChk = el(
-    'label',
-    { class: 'check' },
-    el('input', {
-      type: 'checkbox',
-      checked: store.cullAutoAdvance,
-      onChange: (/** @type {Event} */ e) => {
-        store.cullAutoAdvance = /** @type {HTMLInputElement} */ (e.target).checked;
-      },
-    }),
-    'Auto-advance'
-  );
-  const cullFlagSeg = SegmentedBar({
-    full: isMobileCull,
-    role: 'group',
-    ariaLabel: 'Cull flag',
-    value: active?.flag === 'pick' ? 'pick' : active?.flag === 'reject' ? 'reject' : 'unflagged',
-    items: [
-      { id: 'pick', label: 'Pick', icon: 'check', title: 'Pick (P)', testId: 'cull-pick-btn' },
-      { id: 'unflagged', label: 'Unflag', icon: 'flag', title: 'Unflag (U)', testId: 'cull-unflag-btn' },
-      { id: 'reject', label: 'Reject', icon: 'ban', danger: true, title: 'Reject (X)', testId: 'cull-reject-btn' },
-    ],
-    onSelect: (flag) => commitCull({ flag }),
-  });
-  const cullStars = el(
-    'div',
-    {
-      class: 'star-strip',
-      role: 'group',
-      'aria-label': 'Quick star rating',
-      'data-testid': 'cull-star-strip',
-      dataset: { rating: String(active?.rating || 0) },
-    },
-    ...[1, 2, 3, 4, 5].map((r) =>
-      el('button', {
-        type: 'button',
-        class: `star-btn ${(active?.rating || 0) >= r ? 'is-filled' : ''}`,
-        title: `Rate ${r} star${r > 1 ? 's' : ''} (${r})`,
-        'aria-label': `Rate ${r} star${r > 1 ? 's' : ''}`,
-        'aria-pressed': (active?.rating || 0) >= r ? 'true' : 'false',
-        'data-testid': `cull-star-${r}`,
-        onClick: () => commitCull({ rating: r }),
-      }, icon('star', 15, { filled: (active?.rating || 0) >= r }))
-    )
-  );
-  const cullEditBtn = active ? el('button', { type: 'button', class: 'btn btn-sm btn-primary', title: 'Open in Edit (E)', onClick: () => onOpenEdit(active.asset_id) }, icon('edit', 13), el('span', null, 'Edit')) : null;
-
-  const controls = isMobileCull
-    ? el(
-        'div',
-        { class: 'tonal-panel cull-ctl', style: { padding: '10px 12px' } },
-        cullSurfaceSeg,
-        cullFlagSeg,
-        el('div', { class: 'cull-bot' }, cullStars, cullAutoAdvanceChk, cullEditBtn)
-      )
-    : el(
-        'div',
-        { class: 'tonal-panel row-between', style: { padding: '10px 14px' } },
-        el('div', { class: 'row', style: { gap: '10px' } }, cullSurfaceSeg, cullAutoAdvanceChk),
-        el('div', { class: 'row', style: { gap: '8px' } }, cullFlagSeg, cullStars, cullEditBtn)
-      );
-
-  let surface;
-  if (store.cullSurface === 'loupe' && active) {
-    surface = renderLoupeDetailView({
-      asset: active,
-      bridge,
-      zoomMode: store.loupeZoom,
-      pan: store.loupePan,
-      onZoomChange: (z) => {
-        store.loupeZoom = z;
-        if (z === 'fit') store.loupePan = { x: 0, y: 0 };
-        rerender();
-      },
-      onPanChange: (p) => {
-        store.loupePan = p;
-      },
-      onClose: () => { store.cullSurface = 'grid'; rerender(); },
-    });
-  } else if (store.cullSurface === 'compare') {
-    const sel = store.getSelectedAssetIds().map((id) => assets.find((/** @type {any} */ a) => a.asset_id === id)).filter(Boolean);
-    surface = renderCompareView({
-      leftAsset: sel[0] || assets[0] || null,
-      rightAsset: sel[1] || assets[1] || null,
-      bridge,
-      onClose: () => { store.cullSurface = 'grid'; rerender(); },
-    });
-  } else {
-    surface = renderContactSheetGrid({
-      assets,
-      store,
-      bridge,
-      hostMode: 'io_cull',
-      onOpenLoupe: () => { store.cullSurface = 'loupe'; rerender(); },
-      onSelectionChange: () => rerender(),
-    });
-  }
-
-  return el('div', { class: 'col', 'data-testid': 'io-cull-surface' }, controls, surface);
 }
 
 /** @param {any} ctx */
@@ -1061,50 +971,57 @@ function renderReposSubtab(ctx) {
     }
   };
 
-  const repoRows = (store.repos || []).map((/** @type {any} */ r) =>
-    el(
-      'tr',
-      null,
-      el('td', { 'data-label': 'Remote' }, el('strong', null, r.remote_name), el('div', { class: 'muted mono' }, r.redacted_uri)),
-      el('td', { 'data-label': 'Role' }, r.role),
-      el('td', { 'data-label': 'Ahead/Behind' }, `+${r.ahead_events ?? 0} / -${r.behind_events ?? 0}`),
-      el('td', { 'data-label': 'Health' }, StatusBadge({ text: r.health || 'unknown', tone: r.health === 'synced' ? 'ok' : 'warn' })),
+  const humanSyncSummary = (/** @type {any} */ r) => {
+    const ahead = Number(r.ahead_events ?? 0);
+    const behind = Number(r.behind_events ?? 0);
+    if (ahead > 0 && behind > 0) return `${ahead} to send \u00b7 ${behind} to receive`;
+    if (ahead > 0) return `${ahead} ${ahead === 1 ? 'change' : 'changes'} to send`;
+    if (behind > 0) return `${behind} ${behind === 1 ? 'change' : 'changes'} to receive`;
+    return 'Up to date';
+  };
+
+  const repoRows = (store.repos || []).map((/** @type {any} */ r) => {
+    const syncText = humanSyncSummary(r);
+    return el(
+      'div',
+      { class: 'col', style: { gap: '8px', padding: '10px 0', borderBottom: '1px solid var(--hairline)' }, 'data-testid': `repo-row-${r.remote_name}` },
       el(
-        'td',
-        { 'data-label': 'Actions', class: 'rt-act' },
-        el(
-          'div',
-          { class: 'row', style: { gap: '4px', flexWrap: 'nowrap' } },
-          el('button', { type: 'button', class: 'btn btn-xs', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing remote', 'Synced', r.remote_name, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync'),
-          el('button', { type: 'button', class: 'btn btn-xs btn-ghost', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pushing remote', 'Pushed', r.remote_name, 'push', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Push'),
-          el('button', { type: 'button', class: 'btn btn-xs btn-ghost', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pulling remote', 'Pulled', r.remote_name, 'pull', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Pull')
+        'div',
+        { class: 'row-between' },
+        el('div', { class: 'col', style: { gap: '2px', minWidth: '0' } },
+          el('strong', { style: { fontWeight: '600' } }, `${r.remote_name} \u00b7 ${syncText}`),
+          el('span', { class: 'muted', style: { fontSize: '11.5px' } }, r.health || 'connected')
+        ),
+        el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': `repo-sync-${r.remote_name}`, onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing remote', 'Synced', r.remote_name, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Sync')
+      ),
+      el(
+        'details',
+        { class: 'muted', style: { fontSize: '11.5px' } },
+        el('summary', { style: { cursor: 'pointer' } }, 'Details'),
+        el('div', { class: 'col', style: { gap: '8px', paddingTop: '6px' } },
+          el('div', { class: 'mono truncate', title: r.redacted_uri || '' }, r.redacted_uri || ''),
+          el('div', { class: 'row', style: { gap: '6px' } },
+            el('button', { type: 'button', class: 'btn btn-xs btn-ghost', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pushing remote', 'Pushed', r.remote_name, 'push', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Push'),
+            el('button', { type: 'button', class: 'btn btn-xs btn-ghost', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Pulling remote', 'Pulled', r.remote_name, 'pull', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Pull')
+          )
         )
       )
-    )
-  );
+    );
+  });
 
   return el(
     'div',
     { class: 'col', style: { gap: '20px' } },
     el(
       'section',
-      { class: 'col', style: { gap: '12px' } },
+      { class: 'col', style: { gap: '8px' } },
       el(
         'div',
         { class: 'row-between' },
-        el('h3', { class: 'panel-title' }, 'Library Remotes & Sync'),
+        el('h3', { class: 'panel-title num' }, `Remotes \u00b7 ${repoRows.length}`),
         el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'repos-sync-all-btn', onClick: (/** @type {MouseEvent} */ ev) => runRepoOp('Syncing all remotes', 'Synced', undefined, 'sync', /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('sync', 13), el('span', null, 'Sync All'))
       ),
-      el(
-        'div',
-        { class: 'table-wrap' },
-        el(
-          'table',
-          { class: 'data-table rt' },
-          el('thead', null, el('tr', null, el('th', null, 'Remote'), el('th', null, 'Role'), el('th', null, 'Ahead/Behind'), el('th', null, 'Health'), el('th', null, 'Actions'))),
-          el('tbody', null, ...(repoRows.length ? repoRows : [el('tr', null, el('td', { colspan: '5', class: 'muted' }, 'No remotes registered. Add one in Library.'))]))
-        )
-      )
+      ...(repoRows.length ? repoRows : [el('div', { class: 'muted', style: { fontSize: '12px' } }, 'No remotes registered. Add one in Setup.')])
     ),
     el(
       'section',
@@ -1112,37 +1029,27 @@ function renderReposSubtab(ctx) {
       el(
         'div',
         { class: 'row-between' },
-        el('h3', { class: 'panel-title' }, 'Read-Through Media Cache & WAL Queue'),
-        el(
-          'div',
-          { class: 'row' },
-          el('button', {
-            type: 'button',
-            class: 'btn btn-sm',
-            'data-testid': 'cache-prune-btn',
-            onClick: async (/** @type {MouseEvent} */ ev) => {
-              const work = beginWorking('Pruning read-through cache...', /** @type {HTMLElement} */ (ev.currentTarget));
-              try {
-                await bridge.mutateCache({ action: 'prune' });
-                await refreshIo();
-                rerender();
-                work.done('Cache pruned', 'ok');
-              } catch (err) {
-                work.fail(err);
-              }
-            },
-          }, icon('trash', 13), el('span', null, 'Prune Cache'))
-        )
-      ),
-      cache
-        ? el(
-            'div',
-            { class: 'kpi-strip' },
-            el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Used / Max'), el('span', { class: 'kpi-val num' }, `${formatBytes(cache.used_bytes)} / ${formatBytes(cache.max_bytes)}`)),
-            el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Entries / Pinned'), el('span', { class: 'kpi-val num' }, `${cache.entry_count} / ${cache.pinned_count}`)),
-            el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Pending WAL Uploads'), el('span', { class: 'kpi-val num' }, String(cache.pending_uploads ?? 0)))
-          )
-        : el('div', { class: 'muted' }, 'Cache status unavailable.')
+        el('div', { class: 'col', style: { gap: '2px' } },
+          el('h3', { class: 'panel-title' }, cache ? `Local Cache \u00b7 ${formatBytes(cache.used_bytes)} of ${formatBytes(cache.max_bytes)}` : 'Local Cache'),
+          cache ? el('span', { class: 'muted num', style: { fontSize: '11.5px' } }, `${cache.entry_count} entries \u00b7 ${cache.pending_uploads ?? 0} pending uploads`) : null
+        ),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-sm',
+          'data-testid': 'cache-prune-btn',
+          onClick: async (/** @type {MouseEvent} */ ev) => {
+            const work = beginWorking('Pruning cache...', /** @type {HTMLElement} */ (ev.currentTarget));
+            try {
+              await bridge.mutateCache({ action: 'prune' });
+              await refreshIo();
+              rerender();
+              work.done('Cache pruned', 'ok');
+            } catch (err) {
+              work.fail(err);
+            }
+          },
+        }, icon('trash', 13), el('span', null, 'Prune Cache'))
+      )
     )
   );
 }

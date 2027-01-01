@@ -1,6 +1,6 @@
 // @ts-check
 import { TransportBridge } from './bridge.js';
-import { el, mount, plural, toast } from './dom.js';
+import { el, mount, toast } from './dom.js';
 import { icon } from './icons.js';
 import { AppStore } from './state.js';
 
@@ -39,11 +39,14 @@ function ensureStylesheet(href) {
   return p;
 }
 
-/** @param {import('./state.js').ViewId} id */
+/** @param {string} id */
 async function loadViewModule(id) {
   if (viewModules[id]) return viewModules[id];
   if (id === 'onboarding') viewModules[id] = await import('./views/onboarding.js');
-  else if (id === 'io') {
+  else if (id === 'backoffice') {
+    const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/backoffice.js')]);
+    viewModules[id] = mod;
+  } else if (id === 'io') {
     const [, mod] = await Promise.all([ensureStylesheet('./photo.css'), import('./views/io.js')]);
     viewModules[id] = mod;
   } else if (id === 'catalog') {
@@ -61,13 +64,10 @@ async function loadViewModule(id) {
 }
 
 /** @type {{ id: import('./state.js').ViewId, label: string, icon: string, title: string }[]} */
-const VIEWS = [
-  { id: 'onboarding', label: 'Setup', icon: 'library', title: 'Library setup, local cache, remotes & import' },
-  { id: 'io', label: 'I/O', icon: 'io', title: 'Locations, watchers, M->N ingest, culling & remote sync' },
-  { id: 'catalog', label: 'Library', icon: 'catalog', title: 'Library browser, tags, collections & compare' },
+const PRIMARY_VIEWS = [
+  { id: 'catalog', label: 'Library', icon: 'catalog', title: 'Library browser, cull, tags, collections & compare' },
   { id: 'edit', label: 'Edit', icon: 'edit', title: 'Non-destructive Display-P3 darkroom edits' },
   { id: 'people', label: 'People', icon: 'people', title: 'Face regions, clusters & named people' },
-  { id: 'settings', label: 'Settings', icon: 'settings', title: 'Config, library lifecycle & shortcuts' },
 ];
 
 let lastEditWide = true;
@@ -240,18 +240,41 @@ async function refreshAll() {
   renderApp();
 }
 
-/** @param {import('./state.js').ViewId} nextView */
+const boCtx = () => ({ store, bridge, viewModules, loadViewModule, refreshAll, refreshLibrary, refreshSettings, refreshIo, refreshCatalog, renderNav, renderApp, navigateTo });
+
+function closeBackOffice() {
+  viewModules.backoffice?.closeBackOffice?.(boCtx());
+}
+
+/** @param {import('./state.js').BackOfficeTab} [tab] */
+async function openBackOffice(tab) {
+  const mod = await loadViewModule('backoffice');
+  await mod.openBackOffice(boCtx(), tab);
+}
+
+function renderBackOffice() {
+  viewModules.backoffice?.renderBackOffice?.(boCtx());
+}
+
+/** @param {import('./state.js').ViewId | 'io' | 'settings'} nextView */
 async function navigateTo(nextView) {
+  if (nextView === 'settings') {
+    await openBackOffice('settings');
+    return;
+  }
+  if (nextView === 'io') {
+    await openBackOffice(store.ioSubtab || 'locations');
+    return;
+  }
+  if (store.backOfficeOpen) closeBackOffice();
   store.view = nextView;
   store.loupeZoom = 'fit';
   store.loupePan = { x: 0, y: 0 };
   await loadViewModule(nextView);
   renderApp();
-  if (nextView === 'io') await refreshIo();
-  else if (nextView === 'catalog') await refreshCatalog();
+  if (nextView === 'catalog') await refreshCatalog();
   else if (nextView === 'people') await refreshPeople();
   else if (nextView === 'edit') await refreshEdit();
-  else if (nextView === 'settings') await refreshSettings();
   else if (nextView === 'onboarding') await refreshLibrary();
   renderApp();
 }
@@ -259,35 +282,31 @@ async function navigateTo(nextView) {
 function renderNav() {
   const primary = document.getElementById('primary-nav');
   const mobile = document.getElementById('mobile-nav');
-  const pill = document.getElementById('library-pill');
-  const themeBtn = document.getElementById('theme-toggle-btn');
+  const gearBtn = document.getElementById('settings-gear-btn');
 
-  if (themeBtn) {
-    themeBtn.replaceChildren(
-      icon(store.theme === 'dark' ? 'moon' : 'sun', 14),
-      el('span', null, store.theme === 'dark' ? 'Darkroom' : 'Daylight')
-    );
-  }
-
-  if (pill) {
-    pill.textContent = store.libraryInitialized
-      ? plural(store.libraryStatus?.assets ?? 0, 'asset')
-      : 'No Library';
-    pill.className = `status-chip ${store.libraryInitialized ? 'status-ok' : 'status-warn'}`;
-    pill.title = store.libraryPath
-      ? `Local Library cache: ${store.libraryPath}`
-      : 'Centralized Library not initialized locally';
+  if (gearBtn) {
+    gearBtn.replaceChildren(icon('settings', 16));
+    gearBtn.setAttribute('aria-expanded', store.backOfficeOpen ? 'true' : 'false');
+    gearBtn.setAttribute('aria-current', store.backOfficeOpen ? 'page' : 'false');
+    gearBtn.classList.toggle('is-active', store.backOfficeOpen);
+    if (!gearBtn.dataset.bound) {
+      gearBtn.dataset.bound = '1';
+      gearBtn.addEventListener('click', () => {
+        if (store.backOfficeOpen) closeBackOffice();
+        else openBackOffice();
+      });
+    }
   }
 
   const makePrimaryButtons = () =>
-    VIEWS.map((v) =>
+    PRIMARY_VIEWS.map((v) =>
       el(
         'button',
         {
           type: 'button',
           class: 'nav-btn',
           title: v.title,
-          'aria-current': store.view === v.id ? 'page' : 'false',
+          'aria-current': !store.backOfficeOpen && store.view === v.id ? 'page' : 'false',
           'data-testid': `nav-${v.id}`,
           onClick: () => navigateTo(v.id),
         },
@@ -296,22 +315,35 @@ function renderNav() {
       )
     );
 
+  const mobileItems = [
+    ...PRIMARY_VIEWS,
+    { id: 'settings', label: 'Settings', icon: 'settings', title: 'Settings & Library Back Office' },
+  ];
+
   const makeMobileButtons = () =>
-    VIEWS.map((v) =>
-      el(
+    mobileItems.map((v) => {
+      const active = v.id === 'settings' ? store.backOfficeOpen : (!store.backOfficeOpen && store.view === v.id);
+      return el(
         'button',
         {
           type: 'button',
           class: 'nav-btn mobile-nav-btn',
           title: v.title,
-          'aria-current': store.view === v.id ? 'page' : 'false',
+          'aria-current': active ? 'page' : 'false',
           'data-testid': `mobile-nav-${v.id}`,
-          onClick: () => navigateTo(v.id),
+          onClick: () => {
+            if (v.id === 'settings') {
+              if (store.backOfficeOpen) closeBackOffice();
+              else openBackOffice();
+            } else {
+              navigateTo(/** @type {import('./state.js').ViewId} */ (v.id));
+            }
+          },
         },
         el('span', { class: 'nav-icon-pill' }, icon(v.icon, 18)),
         el('span', { class: 'nav-label' }, v.label)
-      )
-    );
+      );
+    });
 
   mount(primary, ...makePrimaryButtons());
   mount(mobile, ...makeMobileButtons());
@@ -319,6 +351,7 @@ function renderNav() {
 
 function renderApp() {
   renderNav();
+  if (store.backOfficeOpen) renderBackOffice();
   const main = document.getElementById('app-main');
   if (!main) return;
   main.dataset.view = store.view;
@@ -345,16 +378,12 @@ function renderApp() {
   let viewNode;
   if (store.view === 'onboarding') {
     viewNode = mod.renderOnboardingView({ store, bridge, refreshAll, onNavigate: navigateTo });
-  } else if (store.view === 'io') {
-    viewNode = mod.renderIoView({ store, bridge, refreshIo, refreshCatalog, rerender: renderApp, onOpenEdit: openEdit });
   } else if (store.view === 'catalog') {
     viewNode = mod.renderCatalogView({ store, bridge, refreshCatalog, rerender: renderApp, onOpenEdit: openEdit });
   } else if (store.view === 'edit') {
     viewNode = mod.renderEditView({ store, bridge, refreshCatalog, rerender: renderApp, onOpenConflictCompare: openConflictCompare });
-  } else if (store.view === 'people') {
-    viewNode = mod.renderPeopleView({ store, bridge, refreshPeople, refreshCatalog, rerender: renderApp });
   } else {
-    viewNode = mod.renderSettingsView({ store, bridge, refreshAll, rerender: renderApp });
+    viewNode = mod.renderPeopleView({ store, bridge, refreshPeople, refreshCatalog, rerender: renderApp });
   }
   mount(main, viewNode);
 }
@@ -368,19 +397,16 @@ function bindGlobalEvents() {
     store.setTheme('dark');
   }
 
-  const themeBtn = document.getElementById('theme-toggle-btn');
-  if (themeBtn) {
-    themeBtn.addEventListener('click', () => {
-      store.setTheme(store.theme === 'dark' ? 'light' : 'dark');
-      renderApp();
-    });
-  }
-
   const ssePill = document.getElementById('sse-indicator');
   bridge.onSseStatus((st) => {
     if (!ssePill) return;
-    ssePill.textContent = st === 'open' ? 'Live' : st === 'connecting' ? 'Syncing' : 'Offline';
-    ssePill.className = `status-chip ${st === 'open' ? 'status-ok' : st === 'connecting' ? 'status-warn' : 'status-err'}`;
+    if (st === 'open') {
+      ssePill.hidden = true;
+      return;
+    }
+    ssePill.hidden = false;
+    ssePill.textContent = st === 'connecting' ? 'Syncing' : 'Offline';
+    ssePill.className = `status-chip ${st === 'connecting' ? 'status-warn' : 'status-err'}`;
   });
 
   bridge.onEvent(({ data }) => {
@@ -392,18 +418,18 @@ function bindGlobalEvents() {
         skipped: plan.skipped || [],
         is_sample: data.Planned.is_sample,
       };
-      if (store.view === 'io' && store.ioSubtab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
-        renderApp();
+      if (store.backOfficeOpen && store.backOfficeTab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+        renderBackOffice();
       }
     } else if (data.Progress) {
       store.latestTransfer = data.Progress;
-      if (store.view === 'io' && store.ioSubtab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
-        renderApp();
+      if (store.backOfficeOpen && store.backOfficeTab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+        renderBackOffice();
       }
     } else if (data.Finished) {
       store.latestTransfer = data.Finished.snapshot;
-      if (store.view === 'io' && store.ioSubtab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
-        renderApp();
+      if (store.backOfficeOpen && store.backOfficeTab === 'ingest' && !viewModules.io?.patchIngestLive?.(store)) {
+        renderBackOffice();
       }
     } else if (data.IoStateUpdated) {
       Promise.all([refreshIo(), refreshCatalog()]).then(() => renderApp());
@@ -416,6 +442,8 @@ function bindGlobalEvents() {
 
   window.addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    const modalOpen = !document.getElementById('modal-root')?.hidden;
+    if (modalOpen || store.backOfficeOpen) return;
     const target = /** @type {HTMLElement | null} */ (e.target);
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
       return;
@@ -438,81 +466,17 @@ function bindGlobalEvents() {
       }
       return;
     }
-    const isCull = store.view === 'io' && store.ioSubtab === 'cull';
-    if (store.view === 'catalog' || isCull) {
-      const assets = store.getActiveViewAssets();
-      const active = store.resolveActiveInList(assets);
-      if (!assets.length || !active) return;
-      const idx = Math.max(0, assets.findIndex((a) => a.asset_id === active.asset_id));
-      const validIds = new Set(assets.map((a) => a.asset_id));
-      const advanceIfCull = () => {
-        if (isCull && store.cullAutoAdvance) {
-          const next = assets[idx + 1];
-          if (next) store.setSingleSelection(next.asset_id);
-        }
-      };
-      const applyPatch = (/** @type {Record<string, any>} */ patch) => {
-        const ids = store.getSelectedAssetIds().filter((id) => validIds.has(id));
-        if (!ids.length) return;
-        const byId = new Map(assets.map((/** @type {any} */ a) => [a.asset_id, a]));
-        const snap = store.applyOptimisticAssetPatch(ids, patch);
-        advanceIfCull();
-        renderApp();
-        const req = isCull
-          ? bridge.cullDecide({
-              session_id: 'default',
-              decisions: ids.map((id) => ({
-                key: id,
-                asset_id: id,
-                ...patch,
-                copy: (patch.flag !== undefined ? patch.flag : byId.get(id)?.flag) !== 'reject',
-              })),
-              persist_to_catalog: true,
-            })
-          : bridge.catalogRateFlagLabel({ asset_ids: ids, ...patch });
-        req
-          .then(() => refreshCatalog())
-          .then(renderApp)
-          .catch((err) => {
-            store.restoreAssetsSnapshot(snap);
-            renderApp();
-            toast(/** @type {Error} */ (err).message, 'err');
-          });
-      };
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-        const next = assets[Math.min(assets.length - 1, idx + 1)];
-        if (next) { store.setSingleSelection(next.asset_id); renderApp(); }
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-        const prev = assets[Math.max(0, idx - 1)];
-        if (prev) { store.setSingleSelection(prev.asset_id); renderApp(); }
-      } else if (lower === 'g') {
-        if (store.view === 'catalog') store.catalogSurface = 'grid';
-        else store.cullSurface = 'grid';
-        renderApp();
-      } else if (e.key === ' ' && store.activeAssetId) {
-        e.preventDefault();
-        if (store.view === 'catalog') store.catalogSurface = 'loupe';
-        else store.cullSurface = 'loupe';
-        renderApp();
-      } else if (lower === 'c' && store.activeAssetId) {
-        if (store.view === 'catalog') store.catalogSurface = 'compare';
-        else store.cullSurface = 'compare';
-        renderApp();
-      } else if (lower === 'e' && store.activeAssetId) {
-        navigateTo('edit');
-      } else if (e.key.length === 1 && '012345'.includes(e.key) && store.activeAssetId) {
-        applyPatch({ rating: Number(e.key) });
-      } else if (e.key.length === 1 && '6789'.includes(e.key) && store.activeAssetId) {
-        const map = /** @type {Record<string, string>} */ ({ '6': 'red', '7': 'yellow', '8': 'green', '9': 'blue' });
-        applyPatch({ color_label: map[e.key] });
-      } else if (['p', 'u', 'x'].includes(lower) && store.activeAssetId) {
-        applyPatch({ flag: lower === 'p' ? 'pick' : lower === 'x' ? 'reject' : 'unflagged' });
-      }
+    if (store.view === 'catalog') {
+      viewModules.catalog?.handleCatalogKeyDown?.(e, { store, bridge, refreshCatalog, renderApp, navigateTo });
     }
   });
 
   window.addEventListener('keyup', (e) => {
     if (store.view === 'edit') viewModules.edit?.setEditHeldKey?.(e.key, false);
+  });
+
+  window.addEventListener('mudroom:install-change', () => {
+    if (store.backOfficeOpen && store.backOfficeTab === 'settings') renderBackOffice();
   });
 
   store.subscribe(() => renderNav());

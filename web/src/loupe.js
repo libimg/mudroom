@@ -65,13 +65,32 @@ export function renderContactSheetGrid(opts) {
     const onlineCount = (asset.locations || []).filter((/** @type {any} */ l) => l.present).length;
     const dotColor = colorLabelHex(asset.color_label);
     const ratingVal = Math.max(0, Math.min(5, Number(asset.rating || 0)));
-    const starEls = ratingVal > 0
+    const hasTopOverlay = onlineCount === 0 || flag === 'pick' || flag === 'reject' || Boolean(dotColor) || (asset.variant_conflicts || []).length > 0;
+    const topOverlay = hasTopOverlay
       ? el(
-          'span',
-          { class: 'stars', title: `${ratingVal} stars` },
-          ...Array.from({ length: ratingVal }, () => icon('star', 10, { filled: true }))
+          'div',
+          { class: 'tile-overlay-tl' },
+          flag === 'pick'
+            ? el('span', { class: 'tile-status-pick', title: 'Picked' }, icon('check', 10))
+            : flag === 'reject'
+              ? el('span', { class: 'tile-status-reject', title: 'Rejected' }, icon('ban', 10))
+              : null,
+          dotColor ? el('span', { class: 'color-dot', style: { background: dotColor }, title: asset.color_label }) : null,
+          (asset.variant_conflicts || []).length > 0 ? el('span', { class: 'conflict-dot', title: 'Concurrent edit conflict' }) : null,
+          onlineCount === 0 ? el('span', { title: 'Offline' }, 'Offline') : null
         )
-      : el('span', { class: 'stars' }, '\u00a0');
+      : null;
+    const starsOverlay = ratingVal > 0
+      ? el(
+          'div',
+          { class: 'tile-overlay-bl' },
+          el(
+            'span',
+            { class: 'stars', title: `${ratingVal} stars` },
+            ...Array.from({ length: ratingVal }, () => icon('star', 10, { filled: true }))
+          )
+        )
+      : null;
 
     const tile = el(
       'div',
@@ -120,31 +139,11 @@ export function renderContactSheetGrid(opts) {
         'div',
         { class: 'tile-media' },
         img,
-        fallbackEl
+        fallbackEl,
+        topOverlay,
+        starsOverlay
       ),
-      el(
-        'div',
-        { class: 'tile-meta' },
-        el('div', { class: 'truncate tile-title', title: asset.primary_filename || id }, asset.primary_filename || asset.short_id || id),
-        el(
-          'div',
-          { class: 'tile-flags' },
-          starEls,
-          el(
-            'span',
-            { class: 'row', style: { gap: '5px', flexWrap: 'nowrap' } },
-            onlineCount === 0 ? el('span', { class: 'tile-status muted' }, 'Offline') : null,
-            flag === 'pick'
-              ? el('span', { class: 'tile-status tile-status-pick', title: 'Picked' }, icon('check', 10), 'Pick')
-              : flag === 'reject'
-                ? el('span', { class: 'tile-status tile-status-reject', title: 'Rejected' }, icon('ban', 10), 'Reject')
-                : null,
-            dotColor ? el('span', { class: 'color-dot', style: { background: dotColor }, title: asset.color_label }) : null,
-            (asset.variant_conflicts || []).length > 0 ? el('span', { class: 'conflict-dot', title: 'Concurrent edit conflict' }) : null,
-            (asset.tags || []).length > 0 ? el('span', { class: 'muted num' }, `${asset.tags.length}t`) : null
-          )
-        )
-      )
+      el('div', { class: 'truncate tile-title', title: asset.primary_filename || id }, asset.primary_filename || asset.short_id || id)
     );
     grid.appendChild(tile);
   }
@@ -265,12 +264,15 @@ export function drawRgbHistogram(canvas, source, serverHist = null) {
  *   delta?: any,
  *   previewSrcOverride?: string | null,
  *   faceRegions?: any[],
+ *   selectedRegionId?: string | null,
  *   fileMetaExtra?: HTMLElement | null,
+ *   topBarExtra?: HTMLElement | null,
  *   people?: any[],
  *   speedHudText?: string | null,
  *   onToggleOverlay?: (key: string) => void,
  *   onZoomChange?: (zoom: 'fit' | '1:1' | '2:1') => void,
  *   onPanChange?: (pan: { x: number, y: number }) => void,
+ *   onSelectRegion?: (region: any) => void,
  *   onConfirmRegion?: (region: any) => void,
  *   onRejectRegion?: (region: any) => void,
  *   onAddFaceRect?: (rect: { x: number, y: number, w: number, h: number }) => void,
@@ -294,12 +296,15 @@ export function renderLoupeDetailView(opts) {
     delta = null,
     previewSrcOverride = null,
     faceRegions = [],
+    selectedRegionId = null,
     fileMetaExtra = null,
+    topBarExtra = null,
     people = [],
     speedHudText = null,
     onToggleOverlay,
     onZoomChange,
     onPanChange,
+    onSelectRegion,
     onConfirmRegion,
     onRejectRegion,
     onAddFaceRect,
@@ -335,17 +340,25 @@ export function renderLoupeDetailView(opts) {
         reg.display_name ||
         namedId ||
         'Unknown';
+      const rid = reg.id || reg.region_id || 'r';
+      const isRegSelected = Boolean(selectedRegionId && rid === selectedRegionId);
       const box = el(
         'div',
         {
-          class: `face-box ${isAuto ? 'auto' : ''}`,
+          class: `face-box ${isAuto ? 'auto' : ''} ${isRegSelected ? 'is-selected' : ''}`.trim(),
           style: {
             left: `${(rect.x || 0) * 100}%`,
             top: `${(rect.y || 0) * 100}%`,
             width: `${(rect.w || 0.15) * 100}%`,
             height: `${(rect.h || 0.15) * 100}%`,
           },
-          'data-testid': `face-box-${reg.id || reg.region_id || 'r'}`,
+          'data-testid': `face-box-${rid}`,
+          onClick: onSelectRegion
+            ? (/** @type {MouseEvent} */ e) => {
+                e.stopPropagation();
+                onSelectRegion(reg);
+              }
+            : undefined,
         },
         el(
           'div',
@@ -625,6 +638,7 @@ export function renderLoupeDetailView(opts) {
     el(
       'div',
       { class: 'loupe-rail-actions' },
+      topBarExtra,
       el(
         'div',
         { class: 'loupe-seg', role: 'group', 'aria-label': 'Zoom level', 'data-testid': 'loupe-zoom-hud' },
@@ -733,6 +747,8 @@ export function renderLoupeDetailView(opts) {
  *   rightFooter?: HTMLElement | null,
  *   headerActions?: HTMLElement | null,
  *   footerBar?: HTMLElement | null,
+ *   backLabel?: string,
+ *   bodyTestId?: string,
  *   onClose?: () => void,
  * }} opts
  * @returns {HTMLElement}
@@ -753,6 +769,8 @@ export function renderCompareView(opts) {
     rightFooter = null,
     headerActions = null,
     footerBar = null,
+    backLabel,
+    bodyTestId,
     onClose,
   } = opts;
 
@@ -823,6 +841,7 @@ export function renderCompareView(opts) {
     const mediaBox = el(
       'div',
       {
+        class: 'compare-media-box',
         style: { overflow: 'hidden', position: 'relative', flex: '1 1 auto' },
         onPointerMove: (/** @type {PointerEvent} */ e) => {
           if (zoom === 'fit' || e.buttons !== 1) return;
@@ -871,21 +890,9 @@ export function renderCompareView(opts) {
     }))
   );
 
-  return el(
+  const gridAndFooter = el(
     'div',
-    { class: 'compare-shell col', 'data-testid': 'compare-view' },
-    el(
-      'div',
-      { class: 'stage-bar row-between' },
-      el('strong', null, title),
-      el(
-        'div',
-        { class: 'row', style: { gap: '6px' } },
-        zoomSeg,
-        headerActions,
-        onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, icon('grid', 13), el('span', null, 'Grid')) : null
-      )
-    ),
+    { class: 'conflict-body col', 'data-testid': bodyTestId || undefined },
     el(
       'div',
       { class: 'compare-grid' },
@@ -893,6 +900,31 @@ export function renderCompareView(opts) {
       pane(rightAsset, rightLabel, rightMeta, rightSrc, rightFooter)
     ),
     footerBar
+  );
+
+  return el(
+    'div',
+    { class: 'compare-shell col', 'data-testid': 'compare-view' },
+    el(
+      'div',
+      { class: 'stage-bar row-between' },
+      el(
+        'div',
+        { class: 'row', style: { gap: '8px' } },
+        backLabel && onClose
+          ? el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'conflict-back-btn', onClick: onClose }, backLabel)
+          : null,
+        el('strong', null, title)
+      ),
+      el(
+        'div',
+        { class: 'row', style: { gap: '6px' } },
+        headerActions,
+        zoomSeg,
+        !backLabel && onClose ? el('button', { type: 'button', class: 'btn btn-sm', onClick: onClose }, icon('grid', 13), el('span', null, 'Grid')) : null
+      )
+    ),
+    gridAndFooter
   );
 }
 
@@ -1025,31 +1057,42 @@ export function renderConflictCompareView(opts) {
       )
     : null;
 
+  const winUseLabel = `Use A for ${winBatchCount} ${winBatchCount === 1 ? 'conflict' : 'conflicts'}`;
+  const confUseLabel = `Use B for ${confBatchCount} ${confBatchCount === 1 ? 'conflict' : 'conflicts'}`;
+  const bothCount = batchConflicts.filter((c) =>
+    (winBatchCount >= 2 && (c.winning_batch_id === conflict.winning_batch_id || c.conflict_batch_id === conflict.winning_batch_id)) ||
+    (confBatchCount >= 2 && (c.winning_batch_id === conflict.conflict_batch_id || c.conflict_batch_id === conflict.conflict_batch_id))
+  ).length;
+
   const batchBar = batchMaxCount >= 2
     ? el(
         'div',
-        { class: 'row', style: { gap: '6px' }, 'data-testid': 'conflict-batch-actions' },
-        el('span', { class: 'muted', style: { fontSize: '11.5px' } }, `Batch (${batchMaxCount}):`),
+        { class: 'row', style: { gap: '6px', flexWrap: 'wrap', justifyContent: 'center' }, 'data-testid': 'conflict-batch-actions' },
         winBatchCount >= 2
-          ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('a', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Apply A to batch')
+          ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('a', /** @type {HTMLElement} */ (ev.currentTarget)) }, winUseLabel)
           : null,
         confBatchCount >= 2
-          ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('b', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Apply B to batch')
+          ? el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('b', /** @type {HTMLElement} */ (ev.currentTarget)) }, confUseLabel)
           : null,
-        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('both', /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep all Both')
+        el('button', { type: 'button', class: 'btn btn-xs', 'data-testid': 'conflict-batch-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveBatchSide('both', /** @type {HTMLElement} */ (ev.currentTarget)) }, `Keep both for ${bothCount} conflicts`)
       )
     : null;
 
+  const leftFooter = el(
+    'div',
+    { class: 'row', style: { justifyContent: 'center', width: '100%' } },
+    el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_a' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep A')
+  );
+  const rightFooter = el(
+    'div',
+    { class: 'row', style: { justifyContent: 'center', width: '100%' } },
+    el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_b' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep B')
+  );
+
   const footerBar = el(
     'div',
-    { class: 'stage-bar row-between', 'data-testid': 'conflict-resolution-bar' },
-    el(
-      'div',
-      { class: 'row', style: { gap: '6px' } },
-      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-a-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_a' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep A'),
-      el('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-testid': 'conflict-keep-b-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_b' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep B'),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'conflict-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_both' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep Both')
-    ),
+    { class: 'stage-bar conflict-footer-center' },
+    el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'conflict-keep-both-btn', onClick: (/** @type {MouseEvent} */ ev) => resolveItems([{ c: conflict, choice: 'keep_both' }], /** @type {HTMLElement} */ (ev.currentTarget)) }, 'Keep Both'),
     batchBar
   );
 
@@ -1057,15 +1100,19 @@ export function renderConflictCompareView(opts) {
     leftAsset: stubAsset,
     rightAsset: stubAsset,
     bridge,
-    title: `Edit Conflict · ${assetName} (${conflict.variant_id || 'master'})`,
+    title: `${assetName} · ${conflict.variant_id || 'master'}`,
     leftLabel: `Variant A (${formatConflictRev(conflict.winning_rev)})`,
     rightLabel: `Variant B (${formatConflictRev(conflict.conflict_rev)})`,
     leftMeta: formatConflictRecipeSummary(conflict.winning_recipe),
     rightMeta: formatConflictRecipeSummary(conflict.conflict_recipe),
     leftSrc: renderRecipeSrc(conflict.winning_recipe),
     rightSrc: renderRecipeSrc(conflict.conflict_recipe),
+    leftFooter,
+    rightFooter,
     headerActions: stepControls,
     footerBar,
+    backLabel: '\u2190 Library',
+    bodyTestId: 'conflict-resolution-bar',
     onClose,
   });
   shell.dataset.testid = 'conflict-compare-view';

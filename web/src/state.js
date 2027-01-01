@@ -1,8 +1,9 @@
 // @ts-check
 
 /**
- * @typedef {'onboarding' | 'io' | 'catalog' | 'edit' | 'people' | 'settings'} ViewId
- * @typedef {'locations' | 'watchers' | 'ingest' | 'cull' | 'repos'} IoSubtab
+ * @typedef {'onboarding' | 'catalog' | 'edit' | 'people'} ViewId
+ * @typedef {'setup' | 'locations' | 'watchers' | 'ingest' | 'repos' | 'settings'} BackOfficeTab
+ * @typedef {'locations' | 'watchers' | 'ingest' | 'repos'} IoSubtab
  */
 
 export const INITIAL_EDIT_DELTA = {
@@ -33,6 +34,10 @@ export class AppStore {
     this.listeners = new Set();
     /** @type {ViewId} */
     this.view = 'catalog';
+    /** @type {boolean} */
+    this.backOfficeOpen = false;
+    /** @type {BackOfficeTab} */
+    this.backOfficeTab = 'settings';
     /** @type {IoSubtab} */
     this.ioSubtab = 'locations';
     /** @type {'dark' | 'light'} */
@@ -54,6 +59,7 @@ export class AppStore {
     /** @type {any[]} */
     this.indexEntries = [];
     this.indexTotal = 0;
+    this.indexQueried = false;
     /** @type {any[]} */
     this.watchers = [];
     /** @type {any[]} */
@@ -106,7 +112,8 @@ export class AppStore {
     this.activeAssetId = null;
     /** @type {Record<string, any>} */
     this.assetDetails = {};
-    this.catalogSurface = /** @type {'grid' | 'loupe' | 'compare' | 'links' | 'conflicts'} */ ('grid');
+    this.catalogSurface = /** @type {'grid' | 'loupe' | 'compare' | 'cull' | 'links' | 'conflicts'} */ ('grid');
+    this.catalogInspectorOpen = false;
     /** @type {string | null} */
     this.activeConflictAssetId = null;
     this.activeConflictIdx = 0;
@@ -244,7 +251,7 @@ export class AppStore {
 
   /** @returns {any[]} */
   getActiveViewAssets() {
-    return this.view === 'io' && this.ioSubtab === 'cull' ? this.getCullAssets() : (this.assets || []);
+    return this.view === 'catalog' && this.catalogSurface === 'cull' ? this.getCullAssets() : (this.assets || []);
   }
 
   /**

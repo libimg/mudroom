@@ -90,8 +90,10 @@ function bumpActivityRail(delta) {
  * @param {string} msg
  * @param {'info' | 'ok' | 'warn' | 'err' | 'working'} [kind]
  * @param {number} [durationMs]
+ * @param {boolean} [allowDuplicate]
  */
-export function toast(msg, kind = 'info', durationMs = 2200, allowDuplicate = false) {
+export function toast(msg, kind = 'info', durationMs = 2400, allowDuplicate = false) {
+  if (kind === 'ok') return null;
   const root = document.getElementById('toast-root');
   if (!root) return null;
   const last = /** @type {HTMLElement | null} */ (root.lastElementChild);
@@ -103,7 +105,7 @@ export function toast(msg, kind = 'info', durationMs = 2200, allowDuplicate = fa
   if (durationMs > 0) {
     window.setTimeout(() => {
       item.remove();
-    }, durationMs);
+    }, kind === 'err' ? Math.max(durationMs, 4200) : durationMs);
   }
   return item;
 }
@@ -134,11 +136,15 @@ export function beginWorking(workingMsg, triggerEl = null) {
     /** @param {string} nextMsg @param {'info' | 'ok' | 'warn' | 'err'} [kind] */
     done(nextMsg, kind = 'ok') {
       settle();
+      if (kind === 'ok') {
+        item?.remove();
+        return;
+      }
       if (item && item.isConnected) {
         item.className = `toast ${kind}`;
         item.dataset.msg = nextMsg;
         item.textContent = nextMsg;
-        window.setTimeout(() => item.remove(), 2200);
+        window.setTimeout(() => item.remove(), kind === 'err' ? 4200 : 2400);
       } else {
         toast(nextMsg, kind);
       }
@@ -151,20 +157,74 @@ export function beginWorking(workingMsg, triggerEl = null) {
   };
 }
 
+/** @type {HTMLElement | null} */
+let prevModalFocus = null;
+/** @type {(() => void) | null} */
+let modalOnClose = null;
+
+/** @param {HTMLElement} container */
+function getFocusables(container) {
+  return /** @type {HTMLElement[]} */ (
+    Array.from(
+      container.querySelectorAll('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])')
+    ).filter((n) => {
+      const h = /** @type {any} */ (n);
+      return !h.disabled && !h.closest('[hidden]') && h.offsetParent !== null;
+    })
+  );
+}
+
 /** @param {KeyboardEvent} e */
-function onModalEscape(e) {
-  if (e.key === 'Escape') closeModal();
+function onModalKeyDown(e) {
+  if (e.key === 'Escape') {
+    e.stopPropagation();
+    closeModal();
+    return;
+  }
+  if (e.key !== 'Tab') return;
+  const root = document.getElementById('modal-root');
+  const card = /** @type {HTMLElement | null} */ (root?.querySelector('.modal-card') || null);
+  if (!card) return;
+  const focusables = getFocusables(card);
+  if (!focusables.length) {
+    e.preventDefault();
+    card.focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !card.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !card.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
 }
 
 /**
- * @param {{ title: string, body: HTMLElement | Node[], testId?: string }} opts
+ * @param {{ title: string, body: HTMLElement | Node[], testId?: string, variant?: 'center' | 'sheet', onClose?: () => void }} opts
  */
 export function openModal(opts) {
   const root = document.getElementById('modal-root');
   if (!root) return;
+  if (root.hidden && document.activeElement instanceof HTMLElement) {
+    prevModalFocus = document.activeElement;
+  }
+  modalOnClose = opts.onClose || null;
+  const isSheet = opts.variant === 'sheet';
   const card = el(
     'div',
-    { class: 'modal-card', role: 'dialog', 'aria-modal': 'true', 'data-testid': opts.testId || 'modal-dialog' },
+    {
+      class: `modal-card ${isSheet ? 'modal-sheet' : ''}`.trim(),
+      role: 'dialog',
+      'aria-modal': 'true',
+      tabindex: '-1',
+      'data-testid': opts.testId || 'modal-dialog',
+    },
     el(
       'div',
       { class: 'row-between' },
@@ -182,22 +242,33 @@ export function openModal(opts) {
     ),
     ...(Array.isArray(opts.body) ? opts.body : [opts.body])
   );
+  root.className = `modal-root modal-backdrop ${isSheet ? 'modal-root-sheet' : ''}`.trim();
   root.onclick = (e) => {
     if (e.target === root) closeModal();
   };
-  window.removeEventListener('keydown', onModalEscape);
-  window.addEventListener('keydown', onModalEscape);
+  window.removeEventListener('keydown', onModalKeyDown);
+  window.addEventListener('keydown', onModalKeyDown);
   root.replaceChildren(card);
   root.hidden = false;
+  const focusables = getFocusables(card);
+  (focusables[0] || card).focus();
 }
 
 export function closeModal() {
   const root = document.getElementById('modal-root');
   if (!root) return;
   root.hidden = true;
+  root.className = 'modal-root modal-backdrop';
   root.onclick = null;
-  window.removeEventListener('keydown', onModalEscape);
+  window.removeEventListener('keydown', onModalKeyDown);
   root.replaceChildren();
+  const cb = modalOnClose;
+  modalOnClose = null;
+  if (cb) cb();
+  if (prevModalFocus && prevModalFocus.isConnected) {
+    prevModalFocus.focus();
+  }
+  prevModalFocus = null;
 }
 
 /**

@@ -738,16 +738,51 @@ def main():
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
         time.sleep(0.2)
 
+        def close_backoffice():
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"backoffice-close-btn\"]'))"):
+                cdp.click('[data-testid="backoffice-close-btn"]')
+                time.sleep(0.15)
+
+        def open_backoffice_tab(tab_testid: str, is_mobile: bool = False):
+            if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"backoffice-sheet\"]'))"):
+                btn = '#mobile-nav [data-testid="mobile-nav-settings"]' if is_mobile else '[data-testid="nav-settings"]'
+                cdp.click(btn)
+                cdp.wait_for('[data-testid="backoffice-sheet"]')
+            cdp.click(f'[data-testid="{tab_testid}"]')
+            time.sleep(0.2)
+
+        def open_view(view_id: str, is_mobile: bool = False):
+            if view_id in ("catalog", "edit", "people"):
+                close_backoffice()
+                sel = f'#mobile-nav [data-testid="mobile-nav-{view_id}"]' if is_mobile else f'[data-testid="nav-{view_id}"]'
+                cdp.click(sel)
+            elif view_id == "onboarding":
+                open_backoffice_tab("bo-tab-setup", is_mobile=is_mobile)
+            elif view_id == "io":
+                open_backoffice_tab("io-subtab-locations", is_mobile=is_mobile)
+            elif view_id == "settings":
+                open_backoffice_tab("bo-tab-settings", is_mobile=is_mobile)
+
         nav_labels = cdp.eval_js("""(() => ({
-            setup: document.querySelector('[data-testid="nav-onboarding"]')?.innerText?.trim() || '',
             library: document.querySelector('[data-testid="nav-catalog"]')?.innerText?.trim() || '',
+            edit: document.querySelector('[data-testid="nav-edit"]')?.innerText?.trim() || '',
+            people: document.querySelector('[data-testid="nav-people"]')?.innerText?.trim() || '',
+            hasGear: Boolean(document.querySelector('[data-testid="nav-settings"]')),
+            hasLegacyIo: Boolean(document.querySelector('[data-testid="nav-io"]')),
+            hasLegacySetup: Boolean(document.querySelector('[data-testid="nav-onboarding"]')),
         }))()""")
-        if nav_labels.get("setup") != "Setup" or nav_labels.get("library") != "Library":
-            raise RuntimeError(f"Top-bar Library/Setup labels mismatch: {nav_labels}")
+        if (
+            nav_labels.get("library") != "Library"
+            or nav_labels.get("edit") != "Edit"
+            or nav_labels.get("people") != "People"
+            or not nav_labels.get("hasGear")
+            or nav_labels.get("hasLegacyIo")
+            or nav_labels.get("hasLegacySetup")
+        ):
+            raise RuntimeError(f"Top-bar collapsed navigation mismatch: {nav_labels}")
 
         # 2. Onboarding: init library if needed and import fixture folder
         lib_path = str(tmp_root / ".mudroom" / "library.sqlite")
-        cdp.click('[data-testid="nav-onboarding"]')
         cdp.wait_for('[data-testid="library-status-card"]')
         if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-init-btn\"]'))"):
             cdp.fill('[data-testid="onboard-library-path"]', lib_path)
@@ -766,12 +801,17 @@ def main():
             if "Imported" not in import_txt:
                 raise RuntimeError(f"onboard-import-btn failed: {import_txt!r}")
             deadline_pill = time.time() + 6.0
+            count1 = 0
             while time.time() < deadline_pill:
-                pill_txt = cdp.eval_js("document.getElementById('library-pill')?.textContent || ''")
+                status_txt = cdp.eval_js("document.querySelector('[data-testid=\"library-status-card\"]')?.innerText || ''") or ""
                 btn_idle = cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-import-btn\"]:not(:disabled)'))")
-                if "4 assets" in pill_txt and btn_idle:
+                m_cnt = re.search(r"(\d+)\s+photos?", status_txt)
+                if m_cnt and int(m_cnt.group(1)) >= 4 and btn_idle:
+                    count1 = int(m_cnt.group(1))
                     break
                 time.sleep(0.1)
+            if count1 < 4:
+                raise RuntimeError(f"Setup status card did not reflect folder import: {status_txt!r}")
             time.sleep(0.15)
             print(f"  ✓ Onboarding folder import: {import_txt}")
 
@@ -791,17 +831,23 @@ def main():
                 time.sleep(0.1)
             if "Imported" not in lr_txt or "lightroom" not in lr_txt:
                 raise RuntimeError(f"Lightroom .lrcat UI import failed: {lr_txt!r}")
-            deadline_pill2 = time.time() + 6.0
+            deadline_pill2 = time.time() + 8.0
+            status_txt2 = ""
+            count2 = 0
             while time.time() < deadline_pill2:
-                pill_txt = cdp.eval_js("document.getElementById('library-pill')?.textContent || ''")
-                if "6 assets" in pill_txt:
+                status_txt2 = cdp.eval_js("document.querySelector('[data-testid=\"library-status-card\"]')?.innerText || ''") or ""
+                btn_idle2 = cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-import-btn\"]:not(:disabled)'))")
+                m_cnt2 = re.search(r"(\d+)\s+photos?", status_txt2)
+                if m_cnt2 and int(m_cnt2.group(1)) > count1 and btn_idle2:
+                    count2 = int(m_cnt2.group(1))
                     break
                 time.sleep(0.1)
-            if "6 assets" not in (cdp.eval_js("document.getElementById('library-pill')?.textContent || ''") or ""):
-                raise RuntimeError("Library pill did not reflect imported .lrcat assets")
+            if count2 <= count1:
+                raise RuntimeError(f"Setup status card did not reflect imported .lrcat assets (before={count1}): {status_txt2!r}")
             print(f"  ✓ Onboarding Lightroom (.lrcat + .lrdata) import: {lr_txt}")
         conflict_hub = tmp_root / "conflict_hub"
         conflict_hub.mkdir(parents=True, exist_ok=True)
+        cdp.eval_js("(() => { const d = document.querySelector('[data-testid=\"onboard-mirror-details\"]'); if (d) d.open = true; })()")
         cdp.fill('[data-testid="onboard-mirror-name"]', "origin")
         cdp.fill('[data-testid="onboard-mirror-uri"]', f"file://{conflict_hub}")
         cdp.eval_js("""(() => {
@@ -811,12 +857,14 @@ def main():
         cdp.click('[data-testid="onboard-connect-mirror-btn"]')
         deadline_mir = time.time() + 6.0
         while time.time() < deadline_mir:
-            if cdp.eval_js("document.body.innerText.includes('Remote mirror connected')"):
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-mirror-result\"]'))"):
                 break
             time.sleep(0.1)
-        cdp.click('[data-testid="nav-io"]')
-        cdp.wait_for('[data-testid="io-subtab-repos"]')
-        cdp.click('[data-testid="io-subtab-repos"]')
+        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-mirror-result\"]'))"):
+            toasts = cdp.eval_js("Array.from(document.querySelectorAll('.toast')).map(e => e.textContent)")
+            raise RuntimeError(f"onboard-connect-mirror-btn did not succeed (toasts={toasts!r})")
+        cdp.snap("01_onboarding_desktop")
+        open_backoffice_tab("io-subtab-repos")
         cdp.wait_for('[data-testid="repos-sync-all-btn"]')
         cdp.click('[data-testid="repos-sync-all-btn"]')
         deadline_push = time.time() + 10.0
@@ -825,40 +873,28 @@ def main():
                 break
             time.sleep(0.1)
         if not ((conflict_hub / "ckpt").exists() or (conflict_hub / "ops").exists()):
-            raise RuntimeError(f"Initial mirror push to {conflict_hub} failed")
-        cdp.click('[data-testid="io-subtab-locations"]')
-        cdp.wait_for('[data-testid="loc-name-input"]')
-        cdp.click('[data-testid="nav-onboarding"]')
-        cdp.wait_for('[data-testid="library-status-card"]')
-        cdp.snap("01_onboarding_desktop")
+            toasts = cdp.eval_js("Array.from(document.querySelectorAll('.toast')).map(e => e.textContent)")
+            repo_txt = cdp.eval_js("document.querySelector('[data-testid=\"backoffice-sheet\"]')?.innerText || ''")
+            raise RuntimeError(f"Initial mirror push to {conflict_hub} failed (toasts={toasts!r}, hub={list(conflict_hub.iterdir())!r}, sheet={repo_txt[:300]!r})")
 
-        # 3. I/O View across all 5 subtabs
-        cdp.click('[data-testid="nav-io"]')
-        cdp.wait_for('[data-testid="loc-name-input"]')
-        cdp.fill('[data-testid="loc-name-input"]', "TestCard")
-        cdp.fill('[data-testid="loc-uri-input"]', f"file://{card_src}")
-        cdp.click('[data-testid="loc-add-btn"]')
-        deadline_tc = time.time() + 8.0
-        while time.time() < deadline_tc:
-            if cdp.eval_js("document.body.innerText.includes('TestCard')"):
-                break
-            time.sleep(0.1)
-        cdp.fill('[data-testid="loc-name-input"]', "TestArchive")
-        cdp.fill('[data-testid="loc-uri-input"]', f"file://{archive_dst}")
-        cdp.click('[data-testid="loc-add-btn"]')
-        deadline_loc = time.time() + 8.0
-        while time.time() < deadline_loc:
-            if cdp.eval_js("document.body.innerText.includes('TestArchive') && document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= 2"):
-                break
-            time.sleep(0.08)
-        cdp.fill('[data-testid="loc-name-input"]', "TestOfflineDest")
-        cdp.fill('[data-testid="loc-uri-input"]', f"file://{offline_dst}")
-        cdp.click('[data-testid="loc-add-btn"]')
-        deadline_loc2 = time.time() + 8.0
-        while time.time() < deadline_loc2:
-            if cdp.eval_js("document.body.innerText.includes('TestOfflineDest') && document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= 3"):
-                break
-            time.sleep(0.08)
+        # 3. Back Office I/O + Library Cull
+        open_backoffice_tab("io-subtab-locations")
+        cdp.wait_for('[data-testid="loc-open-add-btn"]')
+        for loc_name_val, loc_uri_val, min_rows in (
+            ("TestCard", f"file://{card_src}", 1),
+            ("TestArchive", f"file://{archive_dst}", 2),
+            ("TestOfflineDest", f"file://{offline_dst}", 3),
+        ):
+            cdp.click('[data-testid="loc-open-add-btn"]')
+            cdp.wait_for('[data-testid="loc-name-input"]')
+            cdp.fill('[data-testid="loc-name-input"]', loc_name_val)
+            cdp.fill('[data-testid="loc-uri-input"]', loc_uri_val)
+            cdp.click('[data-testid="loc-add-btn"]')
+            deadline_loc = time.time() + 8.0
+            while time.time() < deadline_loc:
+                if cdp.eval_js(f"document.body.innerText.includes({json.dumps(loc_name_val)}) && document.querySelectorAll('[data-testid^=\"location-row-\"]').length >= {min_rows}"):
+                    break
+                time.sleep(0.08)
         cdp.click('[data-testid="loc-probe-all-btn"]')
         time.sleep(0.3)
 
@@ -879,13 +915,13 @@ def main():
         cdp.click('[data-testid="loc-def-save-btn"]')
         deadline_pol = time.time() + 6.0
         while time.time() < deadline_pol:
-            if cdp.eval_js("!document.querySelector('[data-testid=\"loc-policy-modal\"]') && document.body.innerText.includes('semi_trusted')"):
+            if cdp.eval_js("!document.querySelector('[data-testid=\"loc-policy-modal\"]') && document.body.innerText.includes('Semi-trusted')"):
                 break
             time.sleep(0.08)
         if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"loc-policy-modal\"]'))"):
             raise RuntimeError("loc-policy-modal stayed open after clicking Save Synced Policy")
-        if not cdp.eval_js("document.body.innerText.includes('semi_trusted')"):
-            raise RuntimeError("LocationDef semi_trusted policy did not persist to I/O -> Locations table")
+        if not cdp.eval_js("document.body.innerText.includes('Semi-trusted')"):
+            raise RuntimeError("LocationDef semi_trusted policy did not persist to Back Office Locations table")
         cdp.eval_js("document.querySelector('[data-testid^=\"policy-loc-\"]').click()")
         cdp.wait_for('[data-testid="loc-policy-modal"]', timeout=6.0)
         pol_reopen = cdp.eval_js("""(() => ({
@@ -904,18 +940,28 @@ def main():
             raise RuntimeError("loc-policy-modal stayed open after clicking Bind Alias")
         cdp.snap("02_io_locations_desktop")
 
-        # Watchers subtab -> add & run -> auto-handoff to Cull
-        cdp.click('[data-testid="io-subtab-watchers"]')
+        def wait_watcher_handoff():
+            deadline_wh = time.time() + 8.0
+            while time.time() < deadline_wh:
+                if cdp.eval_js("!document.querySelector('[data-testid=\"backoffice-sheet\"]') && Boolean(document.querySelector('[data-testid=\"cull-pick-btn\"]'))"):
+                    return
+                time.sleep(0.08)
+            raise RuntimeError("Timed out waiting for watcher handoff to Library Cull")
+
+        # Watchers subtab -> add & run -> auto-handoff to Library Cull
+        open_backoffice_tab("io-subtab-watchers")
+        cdp.click('[data-testid="watcher-open-add-btn"]')
         cdp.wait_for('[data-testid="watcher-name-input"]')
         cdp.fill('[data-testid="watcher-name-input"]', "E2ECardWatcher")
         cdp.click('[data-testid="watcher-add-btn"]')
         cdp.wait_for('[data-testid^="watcher-run-"]', timeout=8.0)
         cdp.snap("03_io_watchers_desktop")
         cdp.eval_js("document.querySelector('[data-testid^=\"watcher-run-\"]').click()")
-        cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
+        wait_watcher_handoff()
 
-        # Offline -> Online destination sync via UI I/O -> Watchers
-        cdp.click('[data-testid="io-subtab-watchers"]')
+        # Offline -> Online destination sync via Back Office Watchers
+        open_backoffice_tab("io-subtab-watchers")
+        cdp.click('[data-testid="watcher-open-add-btn"]')
         cdp.wait_for('[data-testid="watcher-name-input"]')
         cdp.fill('[data-testid="watcher-name-input"]', "OfflineDestSync")
         cdp.eval_js("""(() => {
@@ -951,16 +997,16 @@ def main():
 
         # Run 1 while offline_dst does NOT exist: must NOT create premature directory
         click_watcher_run("OfflineDestSync")
-        cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
+        wait_watcher_handoff()
         if offline_dst.exists():
             raise RuntimeError(f"UI Watchers created premature stub dir for offline dest: {offline_dst}")
 
         # Mount offline_dst -> Run 2 -> files replicate with exact byte/SHA-256 parity
         offline_dst.mkdir(parents=True, exist_ok=True)
-        cdp.click('[data-testid="io-subtab-watchers"]')
-        cdp.wait_for('[data-testid="watcher-name-input"]')
+        open_backoffice_tab("io-subtab-watchers")
+        cdp.wait_for('[data-testid="watcher-open-add-btn"]')
         click_watcher_run("OfflineDestSync")
-        cdp.wait_for('[data-testid="cull-pick-btn"]', timeout=8.0)
+        wait_watcher_handoff()
         for fname in ("IMG_001.png", "IMG_002.png"):
             src_f = card_src / fname
             dst_f = offline_dst / fname
@@ -971,8 +1017,9 @@ def main():
         print("  ✓ I/O Watchers: offline->online destination sync verified without premature stub dir")
 
         # Ingest subtab -> Plan + Start (verify Mode/Preset survive Planned/Progress SSE ticks)
-        cdp.click('[data-testid="io-subtab-ingest"]')
+        open_backoffice_tab("io-subtab-ingest")
         cdp.wait_for('[data-testid="ingest-plan-btn"]')
+        cdp.eval_js("(() => { const d = document.querySelector('[data-testid=\"ingest-options-details\"]'); if (d) d.open = true; })()")
         cdp.fill('[data-testid="ingest-sources-input"]', f"file://{card_src}")
         cdp.fill('[data-testid="ingest-dests-input"]', f"file://{archive_dst}")
         cdp.eval_js("""(() => {
@@ -999,15 +1046,25 @@ def main():
         time.sleep(0.8)
         cdp.snap("04_io_ingest_desktop")
 
-        # Cull subtab -> Pick + 5* + active/toolbar star sync before & after auto-advance
-        cdp.click('[data-testid="io-subtab-cull"]')
+        # Repos & Sync subtab
+        open_backoffice_tab("io-subtab-repos")
+        cdp.wait_for('[data-testid="cache-prune-btn"]')
+        cdp.click('[data-testid="cache-prune-btn"]')
+        time.sleep(0.25)
+        cdp.snap("06_io_repos_desktop")
+        close_backoffice()
+
+        # Library Cull mode -> Pick + 5* + active/toolbar star sync before & after auto-advance
+        cdp.click('[data-testid="nav-catalog"]')
+        cdp.wait_for('[data-testid="catalog-cull-tab-btn"]')
+        cdp.click('[data-testid="catalog-cull-tab-btn"]')
         cdp.wait_for('[data-testid="cull-pick-btn"]')
 
         def assert_cull_star_sync(stage_label: str):
             sync = cdp.eval_js("""(() => {
                 const strip = document.querySelector('[data-testid="cull-star-strip"]');
                 const toolbarFilled = Array.from(document.querySelectorAll('[data-testid^="cull-star-"].is-filled')).length;
-                const activeTile = document.querySelector('[data-testid="io_cull-contact-grid"] .tile.active');
+                const activeTile = document.querySelector('[data-testid="cull-contact-grid"] .tile.active');
                 const tileTitle = activeTile?.querySelector('.tile-title')?.textContent || '';
                 const tileStars = activeTile ? activeTile.querySelectorAll('.stars svg').length : -1;
                 return {
@@ -1028,18 +1085,14 @@ def main():
         time.sleep(0.25)
         assert_cull_star_sync("after-star5-auto-advance")
         cdp.snap("05_io_cull_desktop")
+        print("  ✓ Back Office I/O + Library Cull verified")
 
-        # Repos & Sync subtab
-        cdp.click('[data-testid="io-subtab-repos"]')
-        cdp.wait_for('[data-testid="cache-prune-btn"]')
-        cdp.click('[data-testid="cache-prune-btn"]')
-        time.sleep(0.25)
-        cdp.snap("06_io_repos_desktop")
-        print("  ✓ I/O View: all 5 subtabs verified")
-
-        # 4. Catalog View: Tag CRUD, Smart Collection, SEARCH_DSL, Inspector, Links, Publish + Reload Persistence
-        cdp.click('[data-testid="nav-catalog"]')
+        # 4. Library View: Grid, Collapsible Inspector, Tag CRUD, Smart Collection, SEARCH_DSL, Publish + Reload Persistence
+        cdp.click('[data-testid="catalog-grid-tab-btn"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
+        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-inspector\"]'))"):
+            cdp.click('[data-testid="catalog-inspector-toggle"]')
+            cdp.wait_for('[data-testid="catalog-inspector"]')
         cdp.click('[data-testid="inspector-rating-4"]')
         time.sleep(0.25)
         cdp.click('[data-testid="inspector-flag-pick"]')
@@ -1089,7 +1142,7 @@ def main():
         time.sleep(0.3)
 
         cdp.fill('[data-testid="catalog-search-input"]', "rating:>=4")
-        cdp.click('[data-testid="catalog-search-btn"]')
+        cdp.eval_js("document.querySelector('[data-testid=\"catalog-search-input\"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
         time.sleep(0.3)
         # Saved View (WorkspaceDoc) creation & reload check
         cdp.click('[data-testid="saved-view-add-btn"]')
@@ -1104,7 +1157,7 @@ def main():
         if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"saved-view-row-selectsfourplus\"]'))"):
             raise RuntimeError("Saved View (WorkspaceDoc) 'SelectsFourPlus' did not render")
         rep_txt = cdp.eval_js("document.querySelector('[data-testid=\"inspector-replica-status\"]')?.innerText || ''")
-        if "Original Known (" not in rep_txt or ("Reachable" not in rep_txt and "Remote / Offline" not in rep_txt):
+        if ("copy" not in rep_txt and "copies" not in rep_txt) or ("Local" not in rep_txt and "Remote" not in rep_txt):
             raise RuntimeError(f"Inspector multi-path replica status badges invalid: {rep_txt!r}")
 
         cdp.click('[data-testid="smart-collection-1click-btn"]')
@@ -1113,7 +1166,7 @@ def main():
         cdp.click('[data-testid="collection-save-btn"]')
         time.sleep(0.4)
         cdp.fill('[data-testid="catalog-search-input"]', "")
-        cdp.click('[data-testid="catalog-search-btn"]')
+        cdp.eval_js("document.querySelector('[data-testid=\"catalog-search-input\"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
         time.sleep(0.3)
         cdp.snap("07_catalog_desktop")
 
@@ -1144,9 +1197,14 @@ def main():
         if not thumb_chk or thumb_chk.get("total", 0) == 0 or thumb_chk.get("broken"):
             raise RuntimeError(f"Broken or missing thumbnails in Catalog grid: {thumb_chk}")
 
-        # Links tab + Loupe + Compare
-        cdp.click('[data-testid="catalog-links-tab-btn"]')
-        time.sleep(0.25)
+        # Loupe + Compare + optional Links
+        cdp.click('[data-testid="catalog-loupe-tab-btn"]')
+        time.sleep(0.2)
+        cdp.click('[data-testid="catalog-compare-tab-btn"]')
+        time.sleep(0.2)
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-links-tab-btn\"]'))"):
+            cdp.click('[data-testid="catalog-links-tab-btn"]')
+            time.sleep(0.25)
         cdp.click('[data-testid="catalog-grid-tab-btn"]')
         time.sleep(0.2)
 
@@ -1186,12 +1244,19 @@ def main():
         if restored_q != "rating:>=4":
             raise RuntimeError(f"Saved View did not restore search query across reload: {restored_q!r}")
         cdp.fill('[data-testid="catalog-search-input"]', "")
-        cdp.click('[data-testid="catalog-search-btn"]')
+        cdp.eval_js("document.querySelector('[data-testid=\"catalog-search-input\"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
         time.sleep(0.25)
-        print("  ✓ Catalog View: Tag tree, Smart Collection, Saved Views (WorkspaceDoc), SEARCH_DSL, Links, Publish & reload persistence verified")
+        print("  ✓ Catalog View: Tag tree, Smart Collection, Saved Views (WorkspaceDoc), SEARCH_DSL, Loupe/Compare, Publish & reload persistence verified")
 
-        # 5. Edit View: Resolve 4-bay horizontal console, 2D Color Balance Wheel sync, RGB Parade, preview, crop, looks & undo
+        # 5. Edit View: Canvas-First 2-Column Darkroom (Stage + 280px Inspector + Pinned Footer)
         cdp.click('[data-testid="nav-edit"]')
+        cdp.wait_for('[data-testid="edit-filmstrip"]')
+        cdp.eval_js("""(() => {
+            const imgs = Array.from(document.querySelectorAll('[data-testid="edit-filmstrip"] .filmstrip-item'));
+            const item = imgs.find(el => (el.querySelector('img')?.alt || '').includes('IMG_005'));
+            item?.click();
+        })()""")
+        time.sleep(0.2)
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.wait_for('[data-testid="edit-color-wheel"]')
         cdp.wait_for('[data-testid="edit-parade"]')
@@ -1203,25 +1268,38 @@ def main():
             const frame = document.querySelector('.edit-workspace .loupe-frame');
             const canvas = document.querySelector('.edit-workspace [data-testid="loupe-canvas"]');
             const consoleEl = document.querySelector('[data-testid="edit-resolve-console"]');
-            const bays = ['edit-bay-balance', 'edit-card-light', 'edit-bay-tools', 'edit-bay-scopes']
+            const footerEl = document.querySelector('[data-testid="edit-footer"]');
+            const filmEl = document.querySelector('[data-testid="edit-filmstrip"]');
+            const bays = ['edit-bay-balance', 'edit-card-light', 'edit-bay-scopes']
                 .map(id => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect());
-            if (!ws || !loupe || !stage || !frame || !canvas || !consoleEl || bays.some(b => !b || b.width < 180 || b.height < 220)) {
-                return 'missing Resolve console bays';
+            if (!ws || !loupe || !stage || !frame || !canvas || !consoleEl || !footerEl || !filmEl || bays.some(b => !b || b.width < 180)) {
+                return 'missing Edit workspace panels';
             }
+            const wr = ws.getBoundingClientRect();
             const lr = loupe.getBoundingClientRect();
             const sr = stage.getBoundingClientRect();
             const fr = frame.getBoundingClientRect();
             const cvr = canvas.getBoundingClientRect();
             const cr = consoleEl.getBoundingClientRect();
+            const ftr = footerEl.getBoundingClientRect();
+            const flm = filmEl.getBoundingClientRect();
             if (lr.height < 460) return `viewer height ${lr.height} < 460`;
+            if (lr.width < wr.width * 0.72) return `stage width ${lr.width} < 72% of ${wr.width}`;
             if (cvr.bottom > sr.bottom + 1.5) return `canvas bottom ${cvr.bottom} overflows stage bottom (${sr.bottom})`;
             if (cvr.height > fr.height + 1.5) return `canvas height ${cvr.height} overflows frame height ${fr.height}`;
-            if (cr.bottom > window.innerHeight + 1) return `console clipped bottom ${cr.bottom} > ${window.innerHeight}`;
+            if (cr.width > 300) return `inspector width ${cr.width} > 300`;
+            if (ftr.bottom > window.innerHeight + 1) return `footer clipped bottom ${ftr.bottom} > ${window.innerHeight}`;
+            if (flm.height > 60) return `filmstrip height ${flm.height} > 60`;
+            if (filmEl.querySelector('[data-testid="edit-apply-batch-btn"]')) return 'Apply button leaked into filmstrip';
+            const h = document.querySelector('[data-testid="edit-histogram"]')?.getBoundingClientRect();
+            const p = document.querySelector('[data-testid="edit-parade"]')?.getBoundingClientRect();
+            if (!h || !p || h.height < 40 || p.height < 40) return `scope canvas collapsed (h=${h?.height}, p=${p?.height})`;
+            if (h.bottom > p.top + 1) return `histogram (${h.bottom}) overlaps parade (${p.top})`;
             if (ws.scrollHeight > ws.clientHeight + 1) return `workspace vertical scroll ${ws.scrollHeight} > ${ws.clientHeight}`;
             return null;
         })()""")
         if console_geom:
-            raise RuntimeError(f"Resolve Console geometry check failed: {console_geom}")
+            raise RuntimeError(f"Edit workspace geometry check failed: {console_geom}")
 
         slop_chk = cdp.eval_js("""(() => {
             if (document.querySelector('.hud-pill, .tile-pill, .pro-reset-dot')) return 'legacy floating pill or reset dot present';
@@ -1268,7 +1346,7 @@ def main():
         time.sleep(0.1)
         rev_wb = cdp.eval_js("""(() => ({
             cx: Number(document.querySelector('.color-wheel-puck')?.getAttribute('cx') || 80),
-            txt: document.querySelector('.color-wheel-readouts')?.textContent || '',
+            txt: document.querySelector('[data-testid="edit-bay-balance"]')?.textContent || '',
         }))()""")
         if rev_wb["cx"] >= 79 or "4200K" not in rev_wb["txt"]:
             raise RuntimeError(f"Slider -> Color Wheel reverse sync failed: {rev_wb}")
@@ -1301,8 +1379,7 @@ def main():
         cdp.fill('[data-testid="edit-slider-shadows"]', "30")
         cdp.fill('[data-testid="edit-slider-whites"]', "15")
         cdp.fill('[data-testid="edit-slider-blacks"]', "-12")
-        cdp.click('[data-testid="edit-preview-btn"]')
-        time.sleep(0.4)
+        time.sleep(0.5)
         parade_ok = cdp.eval_js("""(() => {
             const c = document.querySelector('[data-testid="edit-parade"]');
             if (!c) return false;
@@ -1367,8 +1444,7 @@ def main():
         prev_wh = cdp.eval_js("document.querySelector('[data-testid=\"edit-slider-whites\"]')?.value || '0'")
         cdp.fill('[data-testid="edit-slider-ev_delta"]', "3.50")
         cdp.fill('[data-testid="edit-slider-whites"]', "100")
-        cdp.click('[data-testid="edit-preview-btn"]')
-        time.sleep(0.45)
+        time.sleep(0.5)
         cdp.click('[data-testid="loupe-overlay-hud"] button:nth-child(2)')
         deadline_clip = time.time() + 4.0
         clip_chk = None
@@ -1392,8 +1468,7 @@ def main():
         cdp.click('[data-testid="loupe-overlay-hud"] button:nth-child(2)')
         cdp.fill('[data-testid="edit-slider-ev_delta"]', str(prev_ev))
         cdp.fill('[data-testid="edit-slider-whites"]', str(prev_wh))
-        cdp.click('[data-testid="edit-preview-btn"]')
-        time.sleep(0.35)
+        time.sleep(0.4)
 
         cdp.click('[data-testid="edit-apply-batch-btn"]')
         time.sleep(0.4)
@@ -1409,11 +1484,10 @@ def main():
         cdp.wait_for('[data-testid="edit-card-curve"]')
         cdp.fill('[data-testid="edit-slider-curve_shadow"]', "0.45")
         cdp.fill('[data-testid="edit-slider-curve_highlight"]', "0.88")
-        cdp.click('[data-testid="edit-preview-btn"]')
-        time.sleep(0.35)
+        time.sleep(0.4)
         cdp.click('[data-testid="edit-apply-batch-btn"]')
         time.sleep(0.35)
-        cdp.click('[data-testid="edit-tool-light"]')
+        cdp.click('[data-testid="edit-tool-adjust"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.fill('[data-testid="edit-slider-ev_delta"]', "1.15")
         edit_png_files = run_ui_export(tmp_root / "export_edit_png", "png")
@@ -1474,7 +1548,7 @@ def main():
                 break
             time.sleep(0.1)
         time.sleep(0.15)
-        cdp.click('[data-testid="edit-tool-light"]')
+        cdp.click('[data-testid="edit-tool-adjust"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         cdp.click('[data-testid="edit-reset-btn"]')
         time.sleep(0.35)
@@ -1556,20 +1630,20 @@ def main():
         subprocess.run([MUD_BIN, "edit", "apply", "--library", str(rep_c), "--query", "IMG_005", "--ev", "-1.1", "--wb-temp", "3600", "-y"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         subprocess.run([MUD_BIN, "lib", "--library", str(rep_c), "sync", "--push", "origin"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-        # Sync via I/O -> Repos & Sync (must complete silently with zero modals)
-        cdp.click('[data-testid="nav-io"]')
-        cdp.wait_for('[data-testid="io-subtab-repos"]')
-        cdp.click('[data-testid="io-subtab-repos"]')
+        # Sync via Back Office -> Sync (must complete silently with zero modals)
+        open_backoffice_tab("io-subtab-repos")
         cdp.wait_for('[data-testid="repos-sync-all-btn"]')
         cdp.click('[data-testid="repos-sync-all-btn"]')
+        time.sleep(0.2)
         deadline_sync = time.time() + 10.0
         while time.time() < deadline_sync:
-            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"repos-sync-all-btn\"]:not(:disabled)')) && document.body.innerText.includes('Synced all remotes')"):
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"repos-sync-all-btn\"]:not(:disabled)')) && document.querySelector('#activity-rail')?.hidden"):
                 break
             time.sleep(0.1)
         time.sleep(0.2)
         if cdp.eval_js("Boolean(document.querySelector('.modal-card'))"):
             raise RuntimeError("Sync raised a blocking modal instead of surfacing conflicts calmly")
+        close_backoffice()
 
         # Jump from Edit -> History -> Compare A / B on IMG_005
         cdp.click('[data-testid="nav-edit"]')
@@ -1601,7 +1675,11 @@ def main():
 
         step1 = cdp.eval_js("document.querySelector('[data-testid=\"conflict-step-label\"]')?.textContent || ''")
         if step1 != "1 of 3":
-            raise RuntimeError(f"Expected 3-head+batch conflict step '1 of 3', got {step1!r}")
+            dbg = cdp.eval_js("""(async () => {
+                const r = await fetch('/api/catalog/conflicts');
+                return await r.json();
+            })()""")
+            raise RuntimeError(f"Expected 3-head+batch conflict step '1 of 3', got {step1!r} (conflicts={dbg!r}, var_opts={var_opts!r})")
         cdp.click('[data-testid="conflict-next-btn"]')
         time.sleep(0.25)
         step2 = cdp.eval_js("document.querySelector('[data-testid=\"conflict-step-label\"]')?.textContent || ''")
@@ -1613,11 +1691,12 @@ def main():
         cdp.click('[data-testid="conflict-keep-both-btn"]')
         deadline_kb = time.time() + 6.0
         while time.time() < deadline_kb:
-            if cdp.eval_js("(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]')?.innerText || '').includes('(2)')"):
+            if cdp.eval_js("(document.querySelector('[data-testid=\"conflict-step-label\"]')?.textContent || '').endsWith('of 2')"):
                 break
             time.sleep(0.1)
-        if not cdp.eval_js("(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]')?.innerText || '').includes('(2)')"):
-            raise RuntimeError("Expected Conflicts (2) after Keep Both on non-batch conflict")
+        if not cdp.eval_js("(document.querySelector('[data-testid=\"conflict-step-label\"]')?.textContent || '').endsWith('of 2')"):
+            lbl = cdp.eval_js("document.querySelector('[data-testid=\"conflict-step-label\"]')?.textContent || ''")
+            raise RuntimeError(f"Expected conflict step '... of 2' after Keep Both on non-batch conflict, got {lbl!r}")
 
         # Resolve BOTH remaining actor-b batch conflicts (across IMG_005 & IMG_003) with one batch click
         batch_btn = cdp.eval_js("""(() => {
@@ -1630,11 +1709,11 @@ def main():
         cdp.click(batch_btn)
         deadline_res = time.time() + 8.0
         while time.time() < deadline_res:
-            if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]'))"):
+            if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-search-input\"]')) && !document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]')"):
                 break
             time.sleep(0.1)
-        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]'))"):
-            raise RuntimeError("Conflicts tab remained after single batch-resolve click")
+        if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"catalog-search-input\"]')) && !document.querySelector('[data-testid=\"catalog-conflicts-tab-btn\"]')"):
+            raise RuntimeError("Conflicts view/tab remained after single batch-resolve click")
         print("  ✓ Edit View: live preview, histogram, auto-level, crop, match-look, apply, undo, export-preset & CompareView 3-head/batch conflict resolution verified")
 
         # 6. People View: toggle + Add Face Box, drag face box over overlay, confirm/split
@@ -1685,8 +1764,8 @@ def main():
         cdp.snap("09_people_desktop")
         print("  ✓ People View: face box draw, person creation, split & rename verified")
 
-        # 7. Settings View: theme toggle + TOML editor + Library migrate dry run
-        cdp.click('[data-testid="nav-settings"]')
+        # 7. Back Office Settings: theme toggle + TOML editor + Library migrate dry run
+        open_backoffice_tab("bo-tab-settings")
         cdp.wait_for('[data-testid="settings-theme-btn"]')
         cdp.click('[data-testid="settings-theme-btn"]')
         time.sleep(0.25)
@@ -1695,6 +1774,8 @@ def main():
         meta_light = cdp.eval_js("document.getElementById('theme-color-meta')?.getAttribute('content')")
         if theme_light != "light" or meta_light != "#f6f6f3":
             raise RuntimeError(f"Theme toggle failed: theme={theme_light} meta={meta_light}")
+        cdp.eval_js("(() => { const d = document.querySelector('[data-testid=\"settings-advanced-details\"]'); if (d) d.open = true; })()")
+        time.sleep(0.1)
         # Verify hovered .btn-primary retains visible opaque background (P1-1 regression guard)
         hover_bg = cdp.eval_js("""(() => {
             const btn = document.querySelector('.btn-primary:not([hidden])');
@@ -1711,35 +1792,44 @@ def main():
             })()""")
             if not hover_chk or not hover_chk.get("hovered") or hover_chk.get("bg") in ("", "rgba(0, 0, 0, 0)", "transparent"):
                 raise RuntimeError(f".btn-primary hover check failed: before={hover_bg['normal']} after={hover_chk}")
+        close_backoffice()
         cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
         time.sleep(0.2)
         cdp.snap("10b_catalog_desktop_light")
         cdp.click('[data-testid="nav-edit"]')
+        cdp.wait_for('[data-testid="edit-tool-adjust"]')
+        cdp.click('[data-testid="edit-tool-adjust"]')
         cdp.wait_for('[data-testid="edit-slider-ev_delta"]')
         time.sleep(0.25)
         light_track_contrast = cdp.eval_js("""(() => {
             const t = document.querySelector('.pro-slider-track');
-            if (!t) return null;
+            const loupe = document.querySelector('.edit-workspace > .loupe-shell');
+            if (!t || !loupe) return null;
             const bg = getComputedStyle(t).backgroundColor;
+            const stageBg = getComputedStyle(loupe).backgroundColor;
             const m = bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
-            if (!m) return { bg, contrast: 0 };
+            if (!m) return { bg, stageBg, contrast: 0 };
             const lin = (v) => { const s = Number(v) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
             const lTrack = 0.2126 * lin(m[1]) + 0.7152 * lin(m[2]) + 0.0722 * lin(m[3]);
-            return { bg, contrast: Number(((1.0 + 0.05) / (lTrack + 0.05)).toFixed(2)) };
+            return { bg, stageBg, contrast: Number(((1.0 + 0.05) / (lTrack + 0.05)).toFixed(2)) };
         })()""")
         if not light_track_contrast or light_track_contrast.get("contrast", 0) < 3.0:
             raise RuntimeError(f"Daylight fader track contrast < 3.0:1: {light_track_contrast}")
+        if light_track_contrast.get("stageBg") != "rgb(18, 18, 18)":
+            raise RuntimeError(f"Edit stage did not remain matte dark #121212 in Daylight theme: {light_track_contrast}")
         cdp.snap("10c_edit_desktop_light")
-        cdp.click('[data-testid="nav-settings"]')
+        open_backoffice_tab("bo-tab-settings")
         cdp.wait_for('[data-testid="settings-theme-btn"]')
         cdp.click('[data-testid="settings-theme-btn"]')
+        cdp.eval_js("(() => { const d = document.querySelector('[data-testid=\"settings-advanced-details\"]'); if (d) d.open = true; })()")
         cdp.click('[data-testid="settings-save-btn"]')
         time.sleep(0.3)
         cdp.fill('[data-testid="lib-migrate-target"]', str(tmp_root / "migrated.sqlite"))
         cdp.click('[data-testid="lib-migrate-dry-btn"]')
         time.sleep(0.3)
-        print("  ✓ Settings View: theme-color sync, config save & Library migrate dry-run verified")
+        close_backoffice()
+        print("  ✓ Settings View: theme-color sync, matte #121212 Edit stage in Daylight, config save & Library migrate dry-run verified")
 
         # 8. Multi-view, multi-viewport layout gate: Desktop (1440x900), Tablet (768x1024), Mobile (390x844)
         def assert_layout_invariants(view_id: str, vp_name: str, vp_w: int, is_mobile: bool):
@@ -1799,11 +1889,9 @@ def main():
                     if (view === 'catalog') {{
                         const sr = document.querySelector('.cat-sr');
                         const inp = sr?.querySelector('.search-field')?.getBoundingClientRect();
-                        const btn = sr?.querySelector('[data-testid="catalog-search-btn"]')?.getBoundingClientRect();
-                        if (!inp || !btn || Math.abs(inp.top - btn.top) > 10) return 'mobile catalog search input & Search button not on 1 row';
-                        const mr = document.querySelector('.cat-mr');
-                        const mKids = mr ? Array.from(mr.children).map(c => c.getBoundingClientRect()) : [];
-                        if (mKids.length !== 2 || Math.abs(mKids[0].top - mKids[1].top) > 10) return 'mobile catalog meta + Smart/Publish not on 1 row';
+                        const fbtn = sr?.querySelector('[data-testid="catalog-filters-btn"]')?.getBoundingClientRect();
+                        const ibtn = sr?.querySelector('[data-testid="catalog-info-btn"]')?.getBoundingClientRect();
+                        if (!inp || !fbtn || !ibtn || Math.abs(inp.top - fbtn.top) > 10 || Math.abs(inp.top - ibtn.top) > 10) return 'mobile catalog search + Browse/Info not on 1 row';
                         const tabs = Array.from(document.querySelectorAll('.cat-tr .seg-btn'));
                         if (tabs.length >= 4) {{
                             const y0 = tabs[0].getBoundingClientRect().top;
@@ -1831,7 +1919,7 @@ def main():
                         if (lb && lWrap && lb.width < lWrap.width * 0.9) return 'mobile edit overlay bar not full-width';
                         const ma = document.querySelector('.mobile-edit-actions')?.getBoundingClientRect();
                         const mBtns = Array.from(document.querySelectorAll('.mobile-edit-actions .btn'));
-                        if (!ma || mBtns.length !== 4) return 'missing 4-button .mobile-edit-actions bar';
+                        if (!ma || mBtns.length !== 3) return 'missing 3-button .mobile-edit-actions bar';
                         const y0 = mBtns[0].getBoundingClientRect().top;
                         if (mBtns.some(b => Math.abs(b.getBoundingClientRect().top - y0) > 6)) return 'mobile edit bottom action bar wrapped';
                         const fs = document.querySelector('.edit-workspace-mobile > .filmstrip')?.getBoundingClientRect();
@@ -1847,10 +1935,11 @@ def main():
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
         time.sleep(0.25)
         for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
-            cdp.click(f'[data-testid="nav-{view_id}"]')
+            open_view(view_id, is_mobile=False)
             time.sleep(0.25)
             assert_layout_invariants(view_id, "desktop", 1440, False)
-        print("  ✓ Desktop 1440x900: layout invariants passed across all 6 views")
+        close_backoffice()
+        print("  ✓ Desktop 1440x900: layout invariants passed across all 6 surfaces")
 
         # Tablet 768x1024 all-view sweep
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": 768, "height": 1024, "deviceScaleFactor": 1, "mobile": False})
@@ -1867,11 +1956,12 @@ def main():
         if tablet_hdr_chk:
             raise RuntimeError(f"Tablet 768x1024 header check failed: {tablet_hdr_chk}")
         for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
-            cdp.click(f'[data-testid="nav-{view_id}"]')
+            open_view(view_id, is_mobile=False)
             time.sleep(0.3)
             assert_layout_invariants(view_id, "tablet", 768, False)
             cdp.snap(f"12_tablet_{view_id}")
-        print("  ✓ Tablet 768x1024: zero overflow/overlap across all 6 views")
+        close_backoffice()
+        print("  ✓ Tablet 768x1024: zero overflow/overlap across all 6 surfaces")
 
         # Mobile 390x844 layout & touch targets
         cdp.call(
@@ -1880,10 +1970,10 @@ def main():
         )
         time.sleep(0.3)
         for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
-            cdp.click(f'#mobile-nav [data-testid="mobile-nav-{view_id}"]')
+            open_view(view_id, is_mobile=True)
             time.sleep(0.3)
             if view_id == "io":
-                for sub_id in ("locations", "watchers", "ingest", "cull", "repos"):
+                for sub_id in ("locations", "watchers", "ingest", "repos"):
                     cdp.click(f'[data-testid="io-subtab-{sub_id}"]')
                     time.sleep(0.2)
                     assert_layout_invariants(f"io:{sub_id}", "mobile", 390, True)
@@ -1939,26 +2029,12 @@ def main():
                 })()""")
                 if v_overlap:
                     raise RuntimeError(f"Mobile edit vertical overlap at 390x844: {v_overlap}")
-                wheel_ok = cdp.eval_js("""(() => {
-                    const tabs = Array.from(document.querySelectorAll('[data-testid="mobile-edit-tabs"] button'));
-                    const wb = tabs.find(b => b.textContent === 'Wheel');
-                    if (!wb) return 'missing Wheel tab on mobile Edit';
-                    wb.click();
-                    return null;
-                })()""")
-                if wheel_ok:
-                    raise RuntimeError(wheel_ok)
+                cdp.click('[data-testid="edit-mobile-tab-wheel"]')
                 cdp.wait_for('[data-testid="edit-color-wheel"]')
                 cdp.snap("11b_mobile_edit_wheel")
-                hist_err = cdp.eval_js("""(() => {
-                    const tabs = Array.from(document.querySelectorAll('[data-testid="mobile-edit-tabs"] button'));
-                    const hb = tabs.find(b => b.textContent === 'History');
-                    if (!hb) return 'missing History tab on mobile Edit';
-                    hb.click();
-                    return null;
-                })()""")
-                if hist_err:
-                    raise RuntimeError(hist_err)
+                cdp.click('[data-testid="edit-mobile-tools-btn"]')
+                cdp.wait_for('[data-testid="edit-tool-history"]')
+                cdp.click('[data-testid="edit-tool-history"]')
                 time.sleep(0.15)
                 hist_row_err = cdp.eval_js("""(() => {
                     const row = document.querySelector('.history-row');
@@ -1970,7 +2046,8 @@ def main():
                 })()""")
                 if hist_row_err:
                     raise RuntimeError(hist_row_err)
-                cdp.eval_js("document.querySelector('[data-testid=\"mobile-edit-tabs\"] button')?.click()")
+                cdp.click('[data-testid="edit-mobile-tab-adjust"]')
+        close_backoffice()
         min_touch = cdp.eval_js(
             "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"
         )
@@ -1978,11 +2055,9 @@ def main():
             raise RuntimeError(f"Mobile nav touch target {min_touch}px < 44px")
         hdr_overlap = cdp.eval_js("""(() => {
             const bg = document.querySelector('.brand-group')?.getBoundingClientRect();
-            const pill = document.getElementById('library-pill')?.getBoundingClientRect();
             const act = document.querySelector('.header-actions')?.getBoundingClientRect();
             if (!bg || !act) return null;
             if (bg.right > act.left + 1) return `brand.right=${bg.right} > actions.left=${act.left}`;
-            if (pill && pill.right > act.left + 1) return `pill.right=${pill.right} > actions.left=${act.left}`;
             return null;
         })()""")
         if hdr_overlap:

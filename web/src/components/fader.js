@@ -266,12 +266,6 @@ export function ColorBalanceWheel(opts) {
   svg.appendChild(puckOuter);
   svg.appendChild(puckInner);
 
-  const kReadout = el('span', { class: 'mono num color-wheel-val' }, `${Math.round(tempK)}K`);
-  const tReadout = el('span', { class: 'mono num color-wheel-val' }, `${tint > 0 ? `+${Math.round(tint)}` : Math.round(tint)}`);
-
-  let curK = tempK;
-  let curT = tint;
-
   const paintPuck = (/** @type {number} */ k, /** @type {number} */ t) => {
     curK = k;
     curT = t;
@@ -291,9 +285,6 @@ export function ColorBalanceWheel(opts) {
     puckInner.setAttribute('cy', py);
     const mod = Math.abs(k - 5500) >= 25 || Math.abs(t) >= 1;
     wrap.dataset.modified = mod ? 'true' : 'false';
-    kReadout.textContent = `${Math.round(k)}K`;
-    const rTint = Math.round(t);
-    tReadout.textContent = rTint > 0 ? `+${rTint}` : `${rTint}`;
   };
 
   let dragging = false;
@@ -367,15 +358,11 @@ export function ColorBalanceWheel(opts) {
     svg
   );
 
-  const readouts = el(
-    'div',
-    { class: 'color-wheel-readouts' },
-    el('span', { class: 'color-wheel-chip' }, el('span', { class: 'muted' }, 'T '), kReadout),
-    el('span', { class: 'color-wheel-chip' }, el('span', { class: 'muted' }, 'G/M '), tReadout)
-  );
+  let curK = tempK;
+  let curT = tint;
 
   const wrap = /** @type {HTMLElement & { sync?: (k: number, t: number) => void }} */ (
-    el('div', { class: 'color-wheel-wrap', 'data-modified': 'false' }, wheelHit, readouts)
+    el('div', { class: 'color-wheel-wrap', 'data-modified': 'false' }, wheelHit)
   );
   paintPuck(tempK, tint);
   wrap.sync = paintPuck;

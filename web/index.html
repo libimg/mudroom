@@ -19,21 +19,20 @@
   <div id="app-shell" class="app-shell">
     <header id="app-header" class="app-header" role="banner">
       <div class="brand-group">
-        <img src="./icon.svg" width="20" height="20" alt="Mudroom" class="brand-icon">
+        <img src="./icon.svg" width="18" height="18" alt="Mudroom" class="brand-icon">
         <span class="brand-name">Mudroom</span>
-        <span id="library-pill" class="status-chip status-muted">No Library</span>
       </div>
       <nav id="primary-nav" class="primary-nav" aria-label="Workspace views"></nav>
-      <div id="toast-root" class="toast-root" aria-live="polite"></div>
       <div class="header-actions">
-        <button id="install-btn" type="button" class="btn btn-sm" hidden title="Install Mudroom PWA">Install</button>
-        <span id="sse-indicator" class="status-chip status-muted" title="Server event stream status">Syncing</span>
-        <button id="theme-toggle-btn" type="button" class="btn btn-ghost btn-sm" title="Switch between Darkroom and Daylight theme">Darkroom</button>
+        <span id="sse-indicator" class="status-chip status-muted" hidden title="Server event stream status">Syncing</span>
+        <button id="settings-gear-btn" type="button" class="nav-btn btn-icon" data-testid="nav-settings" title="Settings &amp; Library" aria-label="Settings and Library"></button>
       </div>
       <div id="activity-rail" class="activity-rail" hidden aria-hidden="true"></div>
     </header>
 
     <main id="app-main" class="app-main" role="main"></main>
+
+    <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
     <nav id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation"></nav>
   </div>
@@ -48,6 +47,7 @@
     </div>
   </form>
 
+  <div id="backoffice-root" class="modal-root bo-root" hidden></div>
   <div id="modal-root" class="modal-root modal-backdrop" hidden></div>
 
   <script>
@@ -55,24 +55,23 @@
       navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {});
     }
     let deferredInstallPrompt = null;
-    const installBtn = document.getElementById('install-btn');
+    window.__mudroomCanInstall = () => Boolean(deferredInstallPrompt);
+    window.__mudroomTriggerInstall = async () => {
+      if (!deferredInstallPrompt) return false;
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+      deferredInstallPrompt = null;
+      window.dispatchEvent(new Event('mudroom:install-change'));
+      return true;
+    };
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       deferredInstallPrompt = e;
-      if (installBtn) installBtn.hidden = false;
+      window.dispatchEvent(new Event('mudroom:install-change'));
     });
-    if (installBtn) {
-      installBtn.addEventListener('click', async () => {
-        if (!deferredInstallPrompt) return;
-        deferredInstallPrompt.prompt();
-        await deferredInstallPrompt.userChoice;
-        deferredInstallPrompt = null;
-        installBtn.hidden = true;
-      });
-    }
     window.addEventListener('appinstalled', () => {
       deferredInstallPrompt = null;
-      if (installBtn) installBtn.hidden = true;
+      window.dispatchEvent(new Event('mudroom:install-change'));
     });
   </script>
   <script type="module" src="./src/app.js"></script>

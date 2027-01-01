@@ -5,6 +5,8 @@ import { EdRow, StatusBadge } from '../components/index.js';
 
 /** @type {string} */
 let lastImportSummary = '';
+/** @type {string} */
+let lastMirrorSummary = '';
 
 /**
  * Onboarding & Library Setup view (centered 700px editorial column).
@@ -13,12 +15,15 @@ let lastImportSummary = '';
  *   bridge: import('../bridge.js').TransportBridge,
  *   refreshAll: () => Promise<void>,
  *   onNavigate: (view: import('../state.js').ViewId) => void,
+ *   embedded?: boolean,
  * }} ctx
  * @returns {HTMLElement}
  */
 export function renderOnboardingView(ctx) {
   const { store, bridge, refreshAll, onNavigate } = ctx;
   const st = store.libraryStatus;
+  const photoCount = st?.assets ?? (store.assets || []).length ?? 0;
+  const remoteNames = (store.repoRecords || store.repos || []).map((/** @type {any} */ r) => r.name || r.remote_name).filter(Boolean);
 
   const pathInput = /** @type {HTMLInputElement} */ (
     el('input', {
@@ -95,35 +100,24 @@ export function renderOnboardingView(ctx) {
 
   const headerSection = el(
     'section',
-    { class: 'col', style: { paddingBottom: '18px' }, 'data-testid': 'library-status-card' },
+    { class: 'col', style: { paddingBottom: '16px' }, 'data-testid': 'library-status-card' },
     el(
       'div',
       { class: 'ed-head', style: { paddingBottom: '0' } },
       el('div', null,
-        el('h1', { class: 'ed-h1' }, 'Library Setup'),
-        el('p', { class: 'ed-sub' }, 'Unified I/O, Tags, Collections, Edits & Saved Views backed by a local SQLite checkout.')
+        el('h1', { class: 'ed-h1' }, store.libraryInitialized ? `${photoCount} ${photoCount === 1 ? 'photo' : 'photos'} in this library` : 'Create or Open a Library'),
+        el('p', { class: 'ed-sub' }, store.libraryInitialized
+          ? `${st?.locations_registered ?? (store.locations || []).length} ${(st?.locations_registered ?? (store.locations || []).length) === 1 ? 'location' : 'locations'} \u00b7 ${st?.repo_remotes ?? remoteNames.length} ${(st?.repo_remotes ?? remoteNames.length) === 1 ? 'remote' : 'remotes'}${remoteNames.length ? ` (${remoteNames.join(', ')})` : ''}`
+          : 'Choose a local path or initialize the default library.')
       ),
-      StatusBadge({ text: store.libraryInitialized ? 'Initialized' : 'Not Initialized', tone: store.libraryInitialized ? 'ok' : 'warn' })
+      store.libraryInitialized
+        ? el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'onboard-open-library-btn', onClick: () => onNavigate('catalog') }, 'Open Library')
+        : StatusBadge({ text: 'Not Initialized', tone: 'warn' })
     ),
-    st
-      ? el(
-          'div',
-          { class: 'kpi-strip' },
-          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Library ID'), el('span', { class: 'kpi-val mono truncate' }, st.library_id || '-')),
-          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Assets'), el('span', { class: 'kpi-val num' }, String(st.assets ?? 0))),
-          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Tags / Collections'), el('span', { class: 'kpi-val num' }, `${st.tags ?? 0} / ${st.collections ?? 0}`)),
-          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Locations / Index'), el('span', { class: 'kpi-val num' }, `${st.locations_registered ?? 0} / ${st.location_index_entries ?? 0}`)),
-          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Watchers / Remotes'), el('span', { class: 'kpi-val num' }, `${st.watchers ?? 0} / ${st.repo_remotes ?? 0}`)),
-          el('div', { class: 'kpi-cell' }, el('span', { class: 'kpi-label' }, 'Variants / Events'), el('span', { class: 'kpi-val num' }, `${st.variants ?? 0} / ${st.events ?? 0}`))
-        )
-      : el('div', { class: 'muted', style: { fontSize: '12px' } }, 'No local Library checkout loaded yet. Initialize below for zero-config setup.'),
-    store.libraryPath ? el('div', { class: 'mono muted truncate', style: { fontSize: '11px' } }, `Checkout: ${store.libraryPath}`) : null
+    store.libraryPath ? el('div', { class: 'mono muted truncate', style: { fontSize: '11px' } }, store.libraryPath) : null
   );
 
-  const checkoutSection = el(
-    'section',
-    { class: 'ed-section' },
-    el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Local Checkout')),
+  const checkoutBody = [
     EdRow('Library Path', pathInput),
     EdRow('Library ID', catalogIdInput),
     el(
@@ -177,54 +171,75 @@ export function renderOnboardingView(ctx) {
         },
         'Open Library'
       )
-    )
-  );
+    ),
+  ];
+
+  const checkoutSection = store.libraryInitialized
+    ? el(
+        'details',
+        { class: 'ed-details', 'data-testid': 'onboard-checkout-details' },
+        el('summary', null, 'Storage & Local Checkout'),
+        el('div', { class: 'col', style: { gap: '12px' } }, ...checkoutBody)
+      )
+    : el(
+        'section',
+        { class: 'ed-section' },
+        el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Local Checkout')),
+        ...checkoutBody
+      );
 
   const mirrorSection = el(
-    'section',
-    { class: 'ed-section' },
-    el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Remote Mirror')),
-    EdRow('Remote Name', mirrorName),
-    EdRow('Mirror Kind', mirrorKind),
-    EdRow('Remote URI', mirrorUri),
-    EdRow('Auth Env Var', mirrorEnv),
+    'details',
+    { class: 'ed-details', 'data-testid': 'onboard-mirror-details' },
+    el('summary', null, `Remote Mirrors${remoteNames.length ? ` (${remoteNames.length})` : ''}`),
     el(
       'div',
-      { class: 'ed-actions' },
+      { class: 'col', style: { gap: '12px' } },
+      remoteNames.length ? el('div', { class: 'muted', style: { fontSize: '12px' } }, `Connected: ${remoteNames.join(', ')}`) : null,
+      EdRow('Remote Name', mirrorName),
+      EdRow('Mirror Kind', mirrorKind),
+      EdRow('Remote URI', mirrorUri),
+      EdRow('Auth Env Var', mirrorEnv),
       el(
-        'button',
-        {
-          type: 'button',
-          class: 'btn',
-          'data-testid': 'onboard-connect-mirror-btn',
-          onClick: async (/** @type {MouseEvent} */ ev) => {
-            const w = beginWorking('Connecting remote mirror...', /** @type {HTMLElement} */ (ev.currentTarget));
-            try {
-              await bridge.libraryMirror({
-                action: 'add',
-                name: mirrorName.value.trim() || 'origin',
-                kind: mirrorKind.value,
-                uri: mirrorUri.value.trim(),
-                auth_env: mirrorEnv.value.trim() || undefined,
-                role: 'read_write_mirror',
-              });
-              await refreshAll();
-              w.done('Remote mirror connected', 'ok');
-            } catch (err) {
-              w.fail(err);
-            }
+        'div',
+        { class: 'ed-actions' },
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn',
+            'data-testid': 'onboard-connect-mirror-btn',
+            onClick: async (/** @type {MouseEvent} */ ev) => {
+              const w = beginWorking('Connecting remote mirror...', /** @type {HTMLElement} */ (ev.currentTarget));
+              try {
+                await bridge.libraryMirror({
+                  action: 'add',
+                  name: mirrorName.value.trim() || 'origin',
+                  kind: mirrorKind.value,
+                  uri: mirrorUri.value.trim(),
+                  auth_env: mirrorEnv.value.trim() || undefined,
+                  role: 'read_write_mirror',
+                });
+                lastMirrorSummary = `Connected mirror: ${mirrorName.value.trim() || 'origin'}`;
+                await refreshAll();
+                w.done('Remote mirror connected', 'ok');
+              } catch (err) {
+                w.fail(err);
+              }
+            },
           },
-        },
-        icon('sync', 14),
-        el('span', null, 'Connect Mirror & Sync')
-      )
+          icon('sync', 14),
+          el('span', null, 'Connect Mirror')
+        )
+      ),
+      lastMirrorSummary ? el('div', { class: 'ed-actions' }, el('span', { class: 'muted mono', 'data-testid': 'onboard-mirror-result' }, lastMirrorSummary)) : null
     )
   );
 
   const importSection = el(
     'section',
     { class: 'ed-section' },
-    el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Import Catalog or Folder')),
+    el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Import Photos')),
     EdRow('Source Path', importSrc),
     EdRow('Format', importFmt),
     EdRow('Preview', el('label', { class: 'check' }, importDry, 'Dry run without modifying Library')),
@@ -260,15 +275,19 @@ export function renderOnboardingView(ctx) {
           },
         },
         icon('download', 14),
-        el('span', null, 'Import into Library')
+        el('span', null, 'Import photos')
       ),
     ),
     el('div', { class: 'ed-actions' }, importOut)
   );
 
+  const orderedSections = store.libraryInitialized
+    ? [headerSection, importSection, mirrorSection, checkoutSection]
+    : [headerSection, checkoutSection, importSection, mirrorSection];
+
   return el(
     'div',
     { class: 'editorial-scroll', 'data-testid': 'view-onboarding' },
-    el('div', { class: 'editorial-col' }, headerSection, checkoutSection, mirrorSection, importSection)
+    el('div', { class: 'editorial-col' }, ...orderedSections)
   );
 }

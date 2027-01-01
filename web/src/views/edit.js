@@ -23,7 +23,7 @@ let heldSpeedKey = null;
 /** @type {string | null} */
 let speedHudText = null;
 /** @type {string} */
-let desktopEditTool = 'curve';
+let desktopEditTool = 'adjust';
 /** @type {'split' | 'hist' | 'parade'} */
 let scopeMode = 'split';
 /** @type {string} */
@@ -388,30 +388,24 @@ export function renderEditView(ctx) {
     return { wheelEl, tempFader, tintFader };
   };
 
-  // Bay 2: 2-Column Primaries Console (Tone + Presence)
+  // Bay 2: Collapsible Primaries Console (Tone + Presence)
   const renderPrimariesBay = () => {
     const primaries = ADJUST_PARAMS.filter((p) => p.group === 'tone' || p.group === 'presence');
     const modCount = primaries.filter((p) => Math.abs(Number(store.editDelta[p.key] ?? p.defVal) - p.defVal) > 1e-4).length;
     modCountBadge = el('span', { class: 'muted mono', style: { fontSize: '10px' } }, modCount ? `${modCount} active` : 'Neutral');
     return el(
-      'section',
-      { class: 'resolve-bay', 'data-testid': 'edit-card-light' },
+      'details',
+      { class: 'resolve-bay', open: true, 'data-testid': 'edit-card-light' },
       el(
-        'div',
+        'summary',
         { class: 'resolve-bay-head' },
         el(
-          'button',
+          'span',
           {
-            type: 'button',
-            class: 'resolve-bay-title resolve-bay-btn',
+            class: 'resolve-bay-title',
             'data-testid': 'edit-tool-light',
-            title: 'Focus Primaries Exposure',
-            onClick: () => {
-              const evSlider = /** @type {HTMLElement | null} */ (document.querySelector('[data-testid="edit-slider-ev_delta"]'));
-              evSlider?.focus();
-            },
           },
-          'Primaries'
+          'Light'
         ),
         modCountBadge
       ),
@@ -936,10 +930,7 @@ export function renderEditView(ctx) {
   const makeActionButtons = (/** @type {boolean} */ compact = false) =>
     el(
       'div',
-      compact ? { class: 'mobile-edit-actions' } : { class: 'row', style: { flexShrink: '0', gap: '6px' } },
-      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-primary`, 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('check', 12), el('span', { class: 'num' }, `Apply (${targetIds.length || assets.length})`)),
-      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-preview-btn', onClick: () => fetchPreview(true) }, icon('eye', 12), el('span', null, 'Preview')),
-      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-export-btn', onClick: openExportModal }, icon('upload', 12), el('span', null, 'Export')),
+      compact ? { class: 'mobile-edit-actions' } : { class: 'row', style: { width: '100%', justifyContent: 'space-between', flexWrap: 'nowrap', gap: '6px' } },
       el('button', {
         type: 'button',
         class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-ghost`,
@@ -952,7 +943,9 @@ export function renderEditView(ctx) {
           bakedCanvasDelta = zeroDelta();
           rerender();
         },
-      }, icon('reset', 12), el('span', null, 'Reset'))
+      }, icon('reset', 12), el('span', null, 'Reset')),
+      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-export-btn', onClick: openExportModal }, icon('upload', 12), el('span', null, 'Export')),
+      el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-primary`, 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('check', 12), el('span', { class: 'num' }, `Apply (${targetIds.length || assets.length})`))
     );
 
   const filmstripItems = assets.slice(0, 60).map((a) => {
@@ -963,9 +956,11 @@ export function renderEditView(ctx) {
       fFb.hidden = false;
     });
     return el(
-      'div',
+      'button',
       {
+        type: 'button',
         class: `filmstrip-item ${a.asset_id === active?.asset_id ? 'active' : ''}`,
+        'aria-label': a.primary_filename || a.short_id,
         onClick: () => {
           store.setSingleSelection(a.asset_id);
           rerender();
@@ -1005,22 +1000,58 @@ export function renderEditView(ctx) {
 
   // Mobile Darkroom / Color-Page Deck
   if (store.breakpoint === 'mobile') {
+    const extraTools = [
+      { id: 'curve', label: 'Curve', testId: 'edit-tool-curve' },
+      { id: 'looks', label: 'Looks', testId: 'edit-tool-looks' },
+      { id: 'scopes', label: 'Scopes', testId: 'edit-tool-scopes' },
+      { id: 'history', label: 'History', testId: 'edit-tool-history' },
+    ];
+    const activeExtra = extraTools.find((t) => t.id === mobileEditTab);
+    const openMobileToolsSheet = () => {
+      openModal({
+        title: 'Edit Tools',
+        testId: 'edit-mobile-tools-modal',
+        variant: 'sheet',
+        body: el(
+          'div',
+          { class: 'col', style: { gap: '8px' } },
+          ...extraTools.map((t) =>
+            el(
+              'button',
+              {
+                type: 'button',
+                class: `btn ${mobileEditTab === t.id ? 'btn-primary' : ''}`,
+                'data-testid': t.testId,
+                onClick: () => {
+                  mobileEditTab = t.id;
+                  closeModal();
+                  rerender();
+                },
+              },
+              t.label
+            )
+          )
+        ),
+      });
+    };
+
     const mobileTabs = SegmentedBar({
       role: 'tablist',
       ariaLabel: 'Edit panels',
       className: 'mobile-edit-tabs',
       testId: 'mobile-edit-tabs',
-      value: mobileEditTab,
+      value: activeExtra ? 'tools' : mobileEditTab,
       items: [
-        { id: 'adjust', label: 'Adjust' },
-        { id: 'wheel', label: 'Wheel' },
-        { id: 'curve', label: 'Curve' },
-        { id: 'crop', label: 'Crop' },
-        { id: 'looks', label: 'Looks' },
-        { id: 'scopes', label: 'Scopes' },
-        { id: 'history', label: 'History' },
+        { id: 'adjust', label: 'Adjust', testId: 'edit-mobile-tab-adjust' },
+        { id: 'wheel', label: 'Wheel', testId: 'edit-mobile-tab-wheel' },
+        { id: 'crop', label: 'Crop', testId: 'edit-mobile-tab-crop' },
+        { id: 'tools', label: activeExtra ? `${activeExtra.label} \u25be` : 'Tools \u25be', testId: 'edit-mobile-tools-btn' },
       ],
       onSelect: (id) => {
+        if (id === 'tools') {
+          openMobileToolsSheet();
+          return;
+        }
         mobileEditTab = id;
         rerender();
       },
@@ -1106,15 +1137,19 @@ export function renderEditView(ctx) {
   const filmstrip = el(
     'div',
     { class: 'filmstrip', 'data-testid': 'edit-filmstrip' },
-    makeActionButtons(false),
-    el('div', { class: 'filmstrip-sep', 'aria-hidden': 'true' }),
     ...filmstripItems
   );
 
-  // Desktop DaVinci Resolve Horizontal Multi-Bay Grading Console
+  const editFooter = el(
+    'div',
+    { class: 'edit-footer', 'data-testid': 'edit-footer' },
+    makeActionButtons(false)
+  );
+
+  // Desktop Unified 280px Right Grading Inspector (Tool Switcher at Top + Collapsible Adjust Sections)
   const isNarrowDesktop = (typeof window !== 'undefined' ? window.innerWidth : 1440) <= 1240;
-  if (!isNarrowDesktop && desktopEditTool === 'scopes') desktopEditTool = 'curve';
   const DESKTOP_TOOLS = [
+    { id: 'adjust', label: 'Adjust', icon: 'edit', testId: 'edit-tool-adjust' },
     { id: 'curve', label: 'Curve', icon: 'curve', testId: 'edit-tool-curve' },
     { id: 'crop', label: 'Crop', icon: 'crop', testId: 'edit-tool-crop' },
     { id: 'looks', label: 'Looks', icon: 'sparkles', testId: 'edit-tool-looks' },
@@ -1131,7 +1166,9 @@ export function renderEditView(ctx) {
       'data-testid': 'edit-wb-reset-btn',
       title: 'Reset White Balance (5500K / 0)',
       'aria-label': 'Reset White Balance',
-      onClick: () => {
+      onClick: (/** @type {MouseEvent} */ e) => {
+        e.preventDefault();
+        e.stopPropagation();
         store.editDelta.wb_temp_k = 5500;
         store.editDelta.wb_tint = 0;
         wheelEl.sync?.(5500, 0);
@@ -1144,13 +1181,13 @@ export function renderEditView(ctx) {
     icon('reset', 11)
   );
   const balanceBay = el(
-    'section',
-    { class: 'resolve-bay', 'data-testid': 'edit-bay-balance' },
+    'details',
+    { class: 'resolve-bay', open: true, 'data-testid': 'edit-bay-balance' },
     el(
-      'div',
+      'summary',
       { class: 'resolve-bay-head' },
       el('span', { class: 'resolve-bay-title' }, 'Balance'),
-      el('div', { class: 'row', style: { gap: '4px', flexWrap: 'nowrap' } }, wbResetBtn, makeAutoBtn())
+      el('div', { class: 'row', style: { gap: '4px', flexWrap: 'nowrap' }, onClick: (/** @type {MouseEvent} */ e) => e.stopPropagation() }, wbResetBtn, makeAutoBtn())
     ),
     el(
       'div',
@@ -1162,63 +1199,59 @@ export function renderEditView(ctx) {
 
   const primariesBay = renderPrimariesBay();
 
-  const renderDesktopToolBody = () => {
-    if (desktopEditTool === 'crop') return renderCropPanel();
-    if (desktopEditTool === 'looks') return renderLooksPanel();
-    if (desktopEditTool === 'history') return renderHistoryPanel();
-    if (isNarrowDesktop && desktopEditTool === 'scopes') return renderScopesBody(true);
-    return renderCurvePanel();
-  };
-
-  const toolsBay = el(
-    'section',
-    { class: 'resolve-bay', 'data-testid': 'edit-bay-tools' },
-    ToolTabBar({
-      items: DESKTOP_TOOLS,
-      value: desktopEditTool,
-      ariaLabel: 'Color-page tools',
-      onSelect: (id) => {
-        desktopEditTool = id;
-        rerender();
-      },
-    }),
-    el('div', { class: 'edit-tool-scroll' }, renderDesktopToolBody())
-  );
-
   const scopesBay = !isNarrowDesktop
     ? el(
-        'section',
-        { class: 'resolve-bay resolve-bay-scopes', 'data-testid': 'edit-bay-scopes' },
+        'details',
+        { class: 'resolve-bay resolve-bay-scopes', open: true, 'data-testid': 'edit-bay-scopes' },
         el(
-          'div',
+          'summary',
           { class: 'resolve-bay-head' },
           el('span', { class: 'resolve-bay-title' }, 'Scopes'),
-          SegmentedBar({
-            role: 'group',
-            ariaLabel: 'Scope mode',
-            value: scopeMode,
-            items: [
-              { id: 'split', label: 'Both' },
-              { id: 'hist', label: 'Hist' },
-              { id: 'parade', label: 'Parade' },
-            ],
-            onSelect: (id) => {
-              scopeMode = /** @type {any} */ (id);
-              rerender();
-            },
-          })
+          el(
+            'div',
+            { onClick: (/** @type {MouseEvent} */ e) => e.stopPropagation() },
+            SegmentedBar({
+              role: 'group',
+              ariaLabel: 'Scope mode',
+              value: scopeMode,
+              items: [
+                { id: 'split', label: 'Both' },
+                { id: 'hist', label: 'Hist' },
+                { id: 'parade', label: 'Parade' },
+              ],
+              onSelect: (id) => {
+                scopeMode = /** @type {any} */ (id);
+                rerender();
+              },
+            })
+          )
         ),
         renderScopesBody(false)
       )
     : null;
 
+  const renderDesktopInspectorBody = () => {
+    if (desktopEditTool === 'curve') return el('div', { class: 'edit-tool-scroll' }, renderCurvePanel());
+    if (desktopEditTool === 'crop') return el('div', { class: 'edit-tool-scroll' }, renderCropPanel());
+    if (desktopEditTool === 'looks') return el('div', { class: 'edit-tool-scroll' }, renderLooksPanel());
+    if (desktopEditTool === 'history') return el('div', { class: 'edit-tool-scroll' }, renderHistoryPanel());
+    if (desktopEditTool === 'scopes') return el('div', { class: 'edit-tool-scroll' }, renderScopesBody(true));
+    return el('div', { class: 'col', style: { gap: '0' } }, primariesBay, balanceBay, scopesBay);
+  };
+
   const resolveConsole = el(
     'div',
     { class: 'resolve-console', 'data-testid': 'edit-resolve-console' },
-    scopesBay,
-    balanceBay,
-    primariesBay,
-    toolsBay
+    ToolTabBar({
+      items: DESKTOP_TOOLS,
+      value: desktopEditTool,
+      ariaLabel: 'Edit inspector tools',
+      onSelect: (id) => {
+        desktopEditTool = id;
+        rerender();
+      },
+    }),
+    el('div', { class: 'edit-inspector-scroll' }, renderDesktopInspectorBody())
   );
 
   return el(
@@ -1226,7 +1259,8 @@ export function renderEditView(ctx) {
     { class: 'edit-workspace', 'data-testid': 'view-edit' },
     loupe,
     filmstrip,
-    resolveConsole
+    resolveConsole,
+    editFooter
   );
 }
 

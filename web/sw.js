@@ -22,6 +22,7 @@ const SHELL_ASSETS = [
   './src/components/fader.js',
   './src/loupe.js',
   './src/views/onboarding.js',
+  './src/views/backoffice.js',
   './src/views/io.js',
   './src/views/catalog.js',
   './src/views/edit.js',
