@@ -3819,7 +3819,6 @@ dependencies = [
  "libimg-codec",
  "libimg-core",
  "libimg-ops",
- "libimg-raw",
  "mudroom-api",
  "mudroom-catalog",
  "mudroom-core",

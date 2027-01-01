@@ -27,12 +27,16 @@ async function refreshProposalsInCatalog(ctx) {
     if (ctx.store.stagedProposals.length > 0 && !proposalsModule) {
       proposalsModule = await import('./proposals.js');
     }
-    ctx.rerender();
   } catch {
     // Ignore transient errors.
   } finally {
     proposalsInFlight = false;
   }
+  if (ctx.store._proposalsDirty) {
+    await refreshProposalsInCatalog(ctx);
+    return;
+  }
+  ctx.rerender();
 }
 
 /** @param {import('../state.js').AppStore} store */

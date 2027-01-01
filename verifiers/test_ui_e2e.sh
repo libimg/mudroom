@@ -2407,8 +2407,10 @@ def main():
             const assets = Array.isArray(q?.result) ? q.result : [];
             if (assets.length < 2) return { err: 'need >= 2 assets', q };
             const online = assets.filter(a => a.filename && a.filename.startsWith('IMG_') && a.flag === 'none');
-            const aid0 = (online[0] || assets[0]).id;
-            const aid1 = (online[1] || assets[1]).id;
+            const a0 = online[0] || assets[0];
+            const a1 = online[1] || assets[1];
+            const aid0 = a0.id;
+            const aid1 = a1.id;
             const proxy = await rpc('img.render_proxy', { asset_id: aid0, options: { max_edge: 128 } });
             const cull = await rpc('img.cull_telemetry_batch', { asset_ids: [aid0] });
             const st = await rpc('proposals.stage', {
@@ -2420,7 +2422,7 @@ def main():
                     ]
                 }
             });
-            return { conn, proxy, cull, st, aid0, aid1 };
+            return { conn, proxy, cull, st, aid0, aid1, prev0Flag: a0.flag, prev1Rating: a1.rating };
         })()""")
         if rpc_probe.get("err") or not rpc_probe.get("conn", {}).get("result", {}).get("protocol_version"):
             raise RuntimeError(f"POST /api/rpc mud.connect/mud.query failed: {rpc_probe}")
@@ -2452,13 +2454,36 @@ def main():
         cdp.wait_for('[data-testid="proposal-diff-modal"]')
         cdp.click('[data-testid="proposal-modal-accept-btn"]')
         cdp.wait_for('[data-testid="proposal-undo-banner"]', timeout=8.0)
-        # Verify 1-click Undo reverts the batch and syncs ProposalStatus::Reverted
+        # Verify catalog picks/ratings updated after Accept
+        after_accept = cdp.eval_js("""(async () => {
+            const r = await fetch('/api/rpc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'mud.query', params: { query: '*', options: { limit: 20 } } }),
+            });
+            return r.json();
+        })()""")
+        acc_map = {a["id"]: a for a in (after_accept.get("result") or [])}
+        if acc_map.get(rpc_probe["aid0"], {}).get("flag") != "pick" or acc_map.get(rpc_probe["aid1"], {}).get("rating") != 4:
+            raise RuntimeError(f"Accept did not update aid0 flag='pick' / aid1 rating=4: {acc_map}")
+        # Verify 1-click Undo reverts the batch, restores prior values, and syncs ProposalStatus::Reverted
         cdp.click('[data-testid="proposal-undo-btn"]')
         deadline = time.time() + 8.0
         while time.time() < deadline:
             if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"proposal-undo-banner\"]'))"):
                 break
             time.sleep(0.1)
+        after_undo = cdp.eval_js("""(async () => {
+            const r = await fetch('/api/rpc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'mud.query', params: { query: '*', options: { limit: 20 } } }),
+            });
+            return r.json();
+        })()""")
+        undo_map = {a["id"]: a for a in (after_undo.get("result") or [])}
+        if undo_map.get(rpc_probe["aid0"], {}).get("flag") != rpc_probe["prev0Flag"] or undo_map.get(rpc_probe["aid1"], {}).get("rating") != rpc_probe["prev1Rating"]:
+            raise RuntimeError(f"1-click Undo did not restore prior flag/rating: {undo_map}")
         rev_chk = cdp.eval_js("""(async () => {
             const r = await fetch('/api/proposals?status=reverted');
             return r.json();

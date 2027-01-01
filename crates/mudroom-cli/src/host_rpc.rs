@@ -1,6 +1,6 @@
 //! Minimal Foundation Host JSON-RPC 2.0 dispatcher (`mudroom_api::HostRpcDispatcher`)
 //! backed by `LibraryStore`, `ReadThroughMediaCache` (`512px` proxy), bounded opaque handles,
-//! and in-process `libimg` (`libimg_core` / `libimg_ops` / `libimg_codec` / `libimg_raw`).
+//! and in-process `libimg` (`libimg_core` / `libimg_ops` / `libimg_codec`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, Write};
@@ -33,8 +33,7 @@ use mudroom_api::generated::{
 };
 use mudroom_catalog::edit::{
     DecodedLinearFrame, ExportImageFormat, decode_bytes_to_linear, decode_path_to_linear,
-    encode_linear_frame, libimg_solve_to_mudroom, render_contact_sheet_png,
-    resolve_local_asset_path,
+    encode_linear_frame, render_contact_sheet_png, resolve_local_asset_path,
 };
 use mudroom_catalog::proposal::{
     ProposalConflictOverride, ProposalSource, ProposalStatus as CatProposalStatus, ProposedOp,
@@ -53,8 +52,10 @@ use mudroom_core::{
 use crate::config::load_cfg;
 
 const MAX_IMAGE_HANDLES: usize = 256;
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SHEET_HANDLES: usize = 64;
 const MAX_LOOK_PROFILES: usize = 256;
+const MAX_DAG_NODES: usize = 64;
 const DEFAULT_PROXY_MAX_EDGE: u32 = 512;
 const MAX_PROXY_EDGE: u32 = 16_384;
 const MAX_CONTACT_CELL_PX: u32 = 4096;
@@ -129,6 +130,7 @@ pub(crate) type RpcEventCallback = Arc<dyn Fn(&str, serde_json::Value) + Send + 
 struct CachedImageEntry {
     asset_id: Option<AssetId>,
     frame: Arc<DecodedLinearFrame>,
+    byte_len: usize,
 }
 
 #[derive(Default)]
@@ -136,6 +138,7 @@ struct HandleRegistry {
     next_seq: u64,
     images: HashMap<String, CachedImageEntry>,
     image_order: VecDeque<String>,
+    total_image_bytes: usize,
     sheets: HashMap<String, Vec<u8>>,
     sheet_order: VecDeque<String>,
     profiles: HashMap<String, LibimgLookProfile>,
@@ -146,16 +149,27 @@ impl HandleRegistry {
     fn insert_image(&mut self, asset_id: Option<AssetId>, frame: DecodedLinearFrame) -> String {
         self.next_seq = self.next_seq.saturating_add(1);
         let id = format!("img_{:06}", self.next_seq);
-        while self.image_order.len() >= MAX_IMAGE_HANDLES {
-            if let Some(old) = self.image_order.pop_front() {
-                self.images.remove(&old);
+        let byte_len = frame
+            .rgba_f32
+            .len()
+            .saturating_mul(std::mem::size_of::<[f32; 4]>());
+        while self.image_order.len() >= MAX_IMAGE_HANDLES
+            || (self.total_image_bytes.saturating_add(byte_len) > MAX_IMAGE_BYTES
+                && !self.image_order.is_empty())
+        {
+            if let Some(old) = self.image_order.pop_front()
+                && let Some(evicted) = self.images.remove(&old)
+            {
+                self.total_image_bytes = self.total_image_bytes.saturating_sub(evicted.byte_len);
             }
         }
+        self.total_image_bytes = self.total_image_bytes.saturating_add(byte_len);
         self.images.insert(
             id.clone(),
             CachedImageEntry {
                 asset_id,
                 frame: Arc::new(frame),
+                byte_len,
             },
         );
         self.image_order.push_back(id.clone());
@@ -198,7 +212,8 @@ impl HandleRegistry {
 
     fn release(&mut self, id: &str) -> bool {
         let mut removed = false;
-        if self.images.remove(id).is_some() {
+        if let Some(evicted) = self.images.remove(id) {
+            self.total_image_bytes = self.total_image_bytes.saturating_sub(evicted.byte_len);
             self.image_order.retain(|k| k != id);
             removed = true;
         }
@@ -210,10 +225,19 @@ impl HandleRegistry {
     }
 }
 
+const fn cap_rank(tier: CapabilityLevel) -> u8 {
+    match tier {
+        CapabilityLevel::ReadOnly => 0,
+        CapabilityLevel::StageOnly => 1,
+        CapabilityLevel::CommitWithUndo => 2,
+    }
+}
+
 pub(crate) struct MudHostDispatcher {
     session_id: String,
     default_library_path: Mutex<Option<PathBuf>>,
     config: Mutex<MudroomConfig>,
+    max_capability: CapabilityLevel,
     capability: Mutex<CapabilityLevel>,
     active_library: Mutex<Option<(PathBuf, LibraryStore)>>,
     handles: Mutex<HandleRegistry>,
@@ -231,6 +255,7 @@ impl MudHostDispatcher {
             session_id: format!("sess_{seq:04}"),
             default_library_path: Mutex::new(default_library_path),
             config: Mutex::new(config),
+            max_capability: capability,
             capability: Mutex::new(capability),
             active_library: Mutex::new(None),
             handles: Mutex::new(HandleRegistry::default()),
@@ -244,10 +269,15 @@ impl MudHostDispatcher {
     }
 
     pub(crate) fn set_default_library_path(&self, path: Option<PathBuf>) {
-        *self
+        let mut def_guard = self
             .default_library_path
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *def_guard == path {
+            return;
+        }
+        *def_guard = path;
+        drop(def_guard);
         *self
             .active_library
             .lock()
@@ -749,21 +779,29 @@ fn synthesize_libimg_look(p: &ApiLookProfile) -> Result<LibimgLookProfile, HostR
     Ok(prof)
 }
 
-fn mudroom_delta_to_api(d: &mudroom_catalog::EditDelta) -> ApiEditDelta {
-    ApiEditDelta {
-        exposure_ev: d.ev_delta,
+fn api_delta_to_mudroom_delta(
+    d: &ApiEditDelta,
+) -> Result<mudroom_catalog::EditDelta, HostRpcError> {
+    let extra = match d.params {
+        Some(ref v) => serde_json::from_value(v.clone()).map_err(|e| {
+            HostRpcError::new(
+                HostRpcErrorCode::InvalidArgument,
+                format!("invalid EditDelta params: {e}"),
+            )
+        })?,
+        None => BTreeMap::new(),
+    };
+    Ok(mudroom_catalog::EditDelta {
+        ev_delta: d.exposure_ev,
         contrast: d.contrast,
         highlights: d.highlights,
         shadows: d.shadows,
-        temperature_k: d.wb_temp_k,
-        tint: d.wb_tint,
+        wb_temp_k: d.temperature_k,
+        wb_tint: d.tint,
         saturation: d.saturation,
-        params: if d.extra.is_empty() {
-            None
-        } else {
-            serde_json::to_value(&d.extra).ok()
-        },
-    }
+        extra,
+        ..mudroom_catalog::EditDelta::default()
+    })
 }
 
 fn api_delta_to_libimg_solve(d: &ApiEditDelta) -> SolveResult {
@@ -889,13 +927,10 @@ pub(crate) fn parse_staged_op(op: &StagedOp) -> Result<ProposedOp, HostRpcError>
         })
     };
 
-    if op.value.get("op").is_some() {
-        return serde_json::from_value::<ProposedOp>(op.value.clone()).map_err(|e| {
-            HostRpcError::new(
-                HostRpcErrorCode::InvalidArgument,
-                format!("invalid proposed_op: {e}"),
-            )
-        });
+    if op.value.get("op").is_some()
+        && let Ok(parsed) = serde_json::from_value::<ProposedOp>(op.value.clone())
+    {
+        return Ok(parsed);
     }
 
     match kind.as_str() {
@@ -1175,12 +1210,58 @@ pub(crate) fn parse_staged_op(op: &StagedOp) -> Result<ProposedOp, HostRpcError>
         "upsert_variant" => {
             let asset_id = parse_asset()?;
             let var_val = op.value.get("variant").unwrap_or(&op.value);
-            let variant: Variant = serde_json::from_value(var_val.clone()).map_err(|e| {
-                HostRpcError::new(
+            let variant: Variant = if let Ok(v) = serde_json::from_value::<Variant>(var_val.clone())
+            {
+                v
+            } else if let Some(vid_raw) = var_val
+                .get("variant_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                let id = VariantId::parse(vid_raw).map_err(map_catalog_err)?;
+                let api_delta: ApiEditDelta = var_val
+                    .get("delta")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| {
+                        HostRpcError::new(
+                            HostRpcErrorCode::InvalidArgument,
+                            format!("upsert_variant invalid delta: {e}"),
+                        )
+                    })?
+                    .unwrap_or(ApiEditDelta {
+                        exposure_ev: None,
+                        contrast: None,
+                        highlights: None,
+                        shadows: None,
+                        temperature_k: None,
+                        tint: None,
+                        saturation: None,
+                        params: None,
+                    });
+                let edit_delta = api_delta_to_mudroom_delta(&api_delta)?;
+                let name = var_val
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let look_profile_id = var_val
+                    .get("look_profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                Variant {
+                    is_master: id == VariantId::master(),
+                    id,
+                    name,
+                    look_profile_id,
+                    edit_delta,
+                    foreign_passthrough: BTreeMap::new(),
+                }
+            } else {
+                return Err(HostRpcError::new(
                     HostRpcErrorCode::InvalidArgument,
-                    format!("upsert_variant invalid variant: {e}"),
-                )
-            })?;
+                    "upsert_variant requires a Variant or { variant_id, delta }",
+                ));
+            };
             Ok(ProposedOp::UpsertVariant {
                 asset_id,
                 variant: Box::new(variant),
@@ -1338,7 +1419,23 @@ fn build_libimg_op(op_name: &str, params: &serde_json::Value) -> Result<LibimgOp
 
 impl HostRpcDispatcher for MudHostDispatcher {
     fn mud_connect(&self, options: Option<ConnectOptions>) -> Result<SessionInfo, HostRpcError> {
+        let mut candidate_path: Option<PathBuf> = None;
+        let mut requested_cap: Option<CapabilityLevel> = None;
         if let Some(ref opts) = options {
+            if let Some(cap) = opts.capability {
+                if cap_rank(cap) > cap_rank(self.max_capability) {
+                    return Err(HostRpcError::new(
+                        HostRpcErrorCode::CapabilityDenied,
+                        format!(
+                            "cannot escalate session capability beyond '{}'",
+                            serde_json::to_string(&self.max_capability)
+                                .unwrap_or_default()
+                                .trim_matches('"')
+                        ),
+                    ));
+                }
+                requested_cap = Some(cap);
+            }
             if let Some(ref lp) = opts.library_path {
                 if lp.trim().is_empty() {
                     return Err(HostRpcError::new(
@@ -1346,20 +1443,39 @@ impl HostRpcDispatcher for MudHostDispatcher {
                         "library_path must not be empty",
                     ));
                 }
-                self.set_default_library_path(Some(PathBuf::from(lp.trim())));
-            }
-            if let Some(cap) = opts.capability {
-                *self
-                    .capability
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = cap;
+                candidate_path = Some(PathBuf::from(lp.trim()));
             }
         }
-        let (_, lib) = self.open_library()?;
-        let library_id = lib.catalog_id().map_err(map_catalog_err)?;
+        let lib = if let Some(ref cand_raw) = candidate_path {
+            let cand = if cand_raw.is_dir() {
+                cand_raw.join("library.sqlite")
+            } else {
+                cand_raw.clone()
+            };
+            let opened = LibraryStore::open_existing(&cand).map_err(map_catalog_err)?;
+            let library_id = opened.catalog_id().map_err(map_catalog_err)?;
+            *self
+                .default_library_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cand.clone());
+            *self
+                .active_library
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((cand, opened));
+            library_id
+        } else {
+            let (_, lib) = self.open_library()?;
+            lib.catalog_id().map_err(map_catalog_err)?
+        };
+        if let Some(cap) = requested_cap {
+            *self
+                .capability
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = cap;
+        }
         Ok(SessionInfo {
             session_id: self.session_id.clone(),
-            library_id,
+            library_id: lib,
             capability: self.current_capability(),
             protocol_version: 1,
         })
@@ -1848,6 +1964,12 @@ impl HostRpcDispatcher for MudHostDispatcher {
                 "max_edge must be >= 1",
             ));
         }
+        if max_edge > MAX_PROXY_EDGE {
+            return Err(HostRpcError::new(
+                HostRpcErrorCode::BudgetExceeded,
+                format!("max_edge exceeds host limit ({MAX_PROXY_EDGE})"),
+            ));
+        }
         let (lib_path, lib) = self.open_library()?;
         let state = lib.load_state().map_err(map_catalog_err)?;
         let budget = to_libimg_budget(None)?;
@@ -1887,6 +2009,12 @@ impl HostRpcDispatcher for MudHostDispatcher {
             ));
         }
         let cell_px = options.as_ref().and_then(|o| o.cell_px).unwrap_or(256);
+        if cell_px == 0 {
+            return Err(HostRpcError::new(
+                HostRpcErrorCode::InvalidArgument,
+                "cell_px must be >= 1",
+            ));
+        }
         if cell_px > MAX_CONTACT_CELL_PX {
             return Err(HostRpcError::new(
                 HostRpcErrorCode::BudgetExceeded,
@@ -2030,7 +2158,7 @@ impl HostRpcDispatcher for MudHostDispatcher {
             solved.delta.shadow_lift *= s;
             solved.delta.highlight_protect *= s;
             solved.delta.black_lift *= s;
-            solved.delta.chroma_scale = 1.0 + (solved.delta.chroma_scale - 1.0) * s;
+            solved.delta.chroma_scale = (1.0 + (solved.delta.chroma_scale - 1.0) * s).max(0.0);
             if preserve_wb {
                 solved.delta.wb_temp_delta = 0.0;
                 solved.delta.wb_tint_delta = 0.0;
@@ -2038,13 +2166,12 @@ impl HostRpcDispatcher for MudHostDispatcher {
                 solved.delta.wb_temp_delta *= s;
                 solved.delta.wb_tint_delta *= s;
             }
-            let mud_delta = libimg_solve_to_mudroom(&solved, None);
             let residual_distance = (f64::from(solved.residual_l).powi(2)
                 + f64::from(solved.residual_c).powi(2))
             .sqrt();
             out.push(LookDeltaResult {
                 asset_id: api_id,
-                delta: mudroom_delta_to_api(&mud_delta),
+                delta: libimg_delta_to_api(&solved.delta),
                 residual_distance,
             });
         }
@@ -2097,6 +2224,24 @@ impl HostRpcDispatcher for MudHostDispatcher {
     }
 
     fn img_look_distance(&self, a: ApiLookProfile, b: ApiLookProfile) -> Result<f64, HostRpcError> {
+        if ![
+            a.mean_luma,
+            a.contrast_ratio,
+            a.warmth_bias,
+            a.saturation_mean,
+            b.mean_luma,
+            b.contrast_ratio,
+            b.warmth_bias,
+            b.saturation_mean,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+        {
+            return Err(HostRpcError::new(
+                HostRpcErrorCode::InvalidArgument,
+                "look profile fields must be finite",
+            ));
+        }
         if a.contrast_ratio <= 0.0 || b.contrast_ratio <= 0.0 {
             return Err(HostRpcError::new(
                 HostRpcErrorCode::InvalidArgument,
@@ -2123,13 +2268,19 @@ impl HostRpcDispatcher for MudHostDispatcher {
             .as_ref()
             .and_then(|b| b.max_exposure_ev)
             .unwrap_or(2.0);
-        if min_ev > max_ev {
+        if !min_ev.is_finite() || !max_ev.is_finite() || min_ev > max_ev {
             return Err(HostRpcError::new(
                 HostRpcErrorCode::InvalidArgument,
-                "min_exposure_ev must be <= max_exposure_ev",
+                "min_exposure_ev and max_exposure_ev must be finite with min <= max",
             ));
         }
         let max_c = bounds.as_ref().and_then(|b| b.max_contrast).unwrap_or(1.0);
+        if !max_c.is_finite() || max_c < 0.0 {
+            return Err(HostRpcError::new(
+                HostRpcErrorCode::InvalidArgument,
+                "max_contrast must be finite and >= 0",
+            ));
+        }
         if let Some(ev) = delta.exposure_ev {
             delta.exposure_ev = Some(ev.clamp(min_ev, max_ev));
         }
@@ -2151,6 +2302,13 @@ impl HostRpcDispatcher for MudHostDispatcher {
                 "dag.nodes must not be empty",
             ));
         }
+        if dag.nodes.len() > MAX_DAG_NODES {
+            return Err(HostRpcError::new(
+                HostRpcErrorCode::BudgetExceeded,
+                format!("dag.nodes exceeds host limit ({MAX_DAG_NODES})"),
+            ));
+        }
+        let max_wall_ms = budget.as_ref().and_then(|b| b.max_wall_ms);
         let t0 = Instant::now();
         let img_budget = to_libimg_budget(budget.as_ref())?;
 
@@ -2177,6 +2335,14 @@ impl HostRpcDispatcher for MudHostDispatcher {
         let mut outputs = BTreeMap::new();
 
         for node in &dag.nodes {
+            if let Some(limit_ms) = max_wall_ms
+                && t0.elapsed().as_millis() > u128::from(limit_ms)
+            {
+                return Err(HostRpcError::new(
+                    HostRpcErrorCode::BudgetExceeded,
+                    format!("img.run_dag exceeded max_wall_ms ({limit_ms})"),
+                ));
+            }
             if node.id.trim().is_empty() {
                 return Err(HostRpcError::new(
                     HostRpcErrorCode::InvalidArgument,
@@ -2440,7 +2606,7 @@ impl HostRpcDispatcher for MudHostDispatcher {
                 "proposal_id must not be empty",
             ));
         }
-        self.require_commit_capability("proposals.discard")?;
+        self.require_stage_capability("proposals.discard")?;
         let pid =
             mudroom_catalog::ProposalId::parse(proposal_id.as_ref()).map_err(map_catalog_err)?;
         let (_, lib) = self.open_library()?;
@@ -2480,6 +2646,17 @@ impl HostRpcDispatcher for MudHostDispatcher {
             .undo_edit_batch(now_unix_ms(), &bid, policy)
             .map_err(map_catalog_err)?;
         let catalog_id = lib.catalog_id().unwrap_or_default();
+        if let Some(ref pid) = rep.reverted_proposal_id {
+            self.emit_event(
+                "ProposalReverted",
+                serde_json::json!({
+                    "ProposalReverted": {
+                        "proposal_id": pid.as_str(),
+                        "undo_batch_id": rep.undo_batch_id.as_str(),
+                    }
+                }),
+            );
+        }
         self.emit_event(
             "CatalogMutated",
             serde_json::json!({
@@ -2554,9 +2731,7 @@ pub(crate) fn handle_json_rpc_value(
 
     let has_id = obj.contains_key("id");
     let id_val = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    if let Some(ver) = obj.get("jsonrpc")
-        && ver.as_str() != Some("2.0")
-    {
+    if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
         return Some(serde_json::json!({
             "jsonrpc": "2.0",
             "id": id_val,
@@ -2630,6 +2805,24 @@ mod tests {
                 rgba.push(((x * 4) % 255) as u8);
                 rgba.push(((y * 5) % 255) as u8);
                 rgba.push(140);
+                rgba.push(255);
+            }
+        }
+        let spec = ImageSpec::new(w, h, PixelFormat::RGBA8).unwrap();
+        let bytes = encode_png(&spec, &rgba).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn write_solid_test_png(path: &Path, rgb: [u8; 3]) {
+        let w = 48u32;
+        let h = 48u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let jitter = (((x + y) % 8) as u8).saturating_mul(2);
+                rgba.push(rgb[0].saturating_add(jitter));
+                rgba.push(rgb[1].saturating_add(jitter));
+                rgba.push(rgb[2].saturating_add(jitter));
                 rgba.push(255);
             }
         }
@@ -2714,23 +2907,25 @@ mod tests {
 
     #[test]
     fn host_rpc_full_24_op_smoke_and_capabilities() {
-        let (_tmp, lib_path, aid) = setup_test_library();
+        let (tmp, lib_path, aid) = setup_test_library();
+        let media_dir = tmp.path().join("media");
+        let dir_uri = EndpointUri::parse(&format!("file://{}", media_dir.display())).unwrap();
         let aid_hex = aid.to_hex();
-        let d = MudHostDispatcher::new(
+        // ReadOnly dispatcher rejects escalation to StageOnly / CommitWithUndo
+        let d_ro = MudHostDispatcher::new(
             Some(lib_path.clone()),
             MudroomConfig::default(),
             CapabilityLevel::ReadOnly,
         );
 
-        let sess = d.mud_connect(None).unwrap();
+        let sess = d_ro.mud_connect(None).unwrap();
         assert_eq!(sess.capability, CapabilityLevel::ReadOnly);
 
-        let q = d.mud_query("*".to_owned(), None).unwrap();
+        let q = d_ro.mud_query("*".to_owned(), None).unwrap();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].id.as_ref(), aid_hex);
 
-        // ReadOnly blocks staging
-        let err = d
+        let err = d_ro
             .proposals_stage(StageProposalInput {
                 title: "Denied".to_owned(),
                 ops: vec![StagedOp {
@@ -2743,7 +2938,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, HostRpcErrorCode::CapabilityDenied);
 
-        // Elevate to StageOnly
+        let esc_err = d_ro
+            .mud_connect(Some(ConnectOptions {
+                library_path: None,
+                capability: Some(CapabilityLevel::StageOnly),
+            }))
+            .unwrap_err();
+        assert_eq!(esc_err.code, HostRpcErrorCode::CapabilityDenied);
+
+        // Dispatcher with max_capability=CommitWithUndo can downgrade to StageOnly,
+        // refuses non-existent library_path without poisoning prior library, and can re-elevate <= max_capability.
+        let d = MudHostDispatcher::new(
+            Some(lib_path.clone()),
+            MudroomConfig::default(),
+            CapabilityLevel::CommitWithUndo,
+        );
+        let bad_lib_err = d
+            .mud_connect(Some(ConnectOptions {
+                library_path: Some(tmp.path().join("nonexistent.sqlite").display().to_string()),
+                capability: Some(CapabilityLevel::StageOnly),
+            }))
+            .unwrap_err();
+        assert_eq!(bad_lib_err.code, HostRpcErrorCode::NotFound);
+        assert_eq!(d.mud_query("*".to_owned(), None).unwrap().len(), 1);
+
         let sess = d
             .mud_connect(Some(ConnectOptions {
                 library_path: None,
@@ -2801,6 +3019,148 @@ mod tests {
             )
             .unwrap();
         assert_eq!(clamped.exposure_ev, Some(2.0));
+        // P1-2: invalid negative max_contrast / NaN bounds return InvalidArgument instead of panicking
+        let bad_c = d
+            .img_clamp_safe_headroom(
+                ApiEditDelta {
+                    exposure_ev: None,
+                    contrast: Some(0.2),
+                    highlights: None,
+                    shadows: None,
+                    temperature_k: None,
+                    tint: None,
+                    saturation: None,
+                    params: None,
+                },
+                Some(HeadroomBounds {
+                    min_exposure_ev: None,
+                    max_exposure_ev: None,
+                    max_contrast: Some(-0.5),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad_c.code, HostRpcErrorCode::InvalidArgument);
+        let bad_nan = d
+            .img_clamp_safe_headroom(
+                ApiEditDelta {
+                    exposure_ev: Some(0.1),
+                    contrast: None,
+                    highlights: None,
+                    shadows: None,
+                    temperature_k: None,
+                    tint: None,
+                    saturation: None,
+                    params: None,
+                },
+                Some(HeadroomBounds {
+                    min_exposure_ev: Some(f64::NAN),
+                    max_exposure_ev: Some(1.0),
+                    max_contrast: None,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad_nan.code, HostRpcErrorCode::InvalidArgument);
+
+        // P1-3: multi-frame solve_look_batch -> smooth_edit_deltas -> clamp_safe_headroom shares canonical normalized + Kelvin units
+        let low_sat_path = media_dir.join("low_sat.png");
+        write_solid_test_png(&low_sat_path, [108, 102, 100]);
+        let high_sat_path = media_dir.join("high_sat.png");
+        write_solid_test_png(&high_sat_path, [235, 85, 35]);
+        let aid_low = AssetId(blake3::hash(b"rpc-low-sat"));
+        let aid_high = AssetId(blake3::hash(b"rpc-high-sat"));
+        {
+            let lib = LibraryStore::open(&lib_path).unwrap();
+            let (mut clock, now_ms) = lib.next_clock().unwrap();
+            let evs2 = vec![
+                CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertAsset {
+                        asset_id: aid_low,
+                        byte_len: None,
+                        format: Some("png".to_owned()),
+                        pair_key: None,
+                    },
+                )
+                .unwrap(),
+                CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertLocation {
+                        asset_id: aid_low,
+                        binding: mudroom_catalog::model::LocationBinding {
+                            endpoint_uri: dir_uri.clone(),
+                            rel_path: RelPath::parse("low_sat.png").unwrap(),
+                            role: mudroom_core::LocationRole::Original,
+                            present: true,
+                            byte_len: None,
+                            mtime_ns: None,
+                            sidecar_path: None,
+                            sidecar_blake3: None,
+                        },
+                    },
+                )
+                .unwrap(),
+                CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertAsset {
+                        asset_id: aid_high,
+                        byte_len: None,
+                        format: Some("png".to_owned()),
+                        pair_key: None,
+                    },
+                )
+                .unwrap(),
+                CatalogEvent::new(
+                    clock.tick(now_ms),
+                    CatalogOp::UpsertLocation {
+                        asset_id: aid_high,
+                        binding: mudroom_catalog::model::LocationBinding {
+                            endpoint_uri: dir_uri.clone(),
+                            rel_path: RelPath::parse("high_sat.png").unwrap(),
+                            role: mudroom_core::LocationRole::Original,
+                            present: true,
+                            byte_len: None,
+                            mtime_ns: None,
+                            sidecar_path: None,
+                            sidecar_blake3: None,
+                        },
+                    },
+                )
+                .unwrap(),
+            ];
+            lib.append_events(&evs2).unwrap();
+        }
+        let h_low = d
+            .img_render_proxy(ApiAssetId::from(aid_low.to_hex()), None)
+            .unwrap();
+        let low_prof = d.img_extract_look_profile(h_low.clone(), None).unwrap();
+        let multi_solved = d
+            .img_solve_look_batch(
+                low_prof,
+                vec![
+                    ApiAssetId::from(aid_low.to_hex()),
+                    ApiAssetId::from(aid_high.to_hex()),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(multi_solved.len(), 2);
+        let sat_delta = multi_solved[1].delta.saturation.unwrap_or(0.0);
+        assert!(
+            sat_delta < 0.0,
+            "expected negative saturation delta, got {sat_delta}"
+        );
+        let temp_k = multi_solved[0].delta.temperature_k.unwrap_or(0.0);
+        assert!(
+            (temp_k - 5500.0).abs() < 200.0,
+            "expected temperature_k near 5500K, got {temp_k}"
+        );
+        let multi_smooth = d
+            .img_smooth_edit_deltas(multi_solved.iter().map(|r| r.delta.clone()).collect(), None)
+            .unwrap();
+        assert_eq!(multi_smooth.len(), 2);
+        assert!(multi_smooth[1].saturation.unwrap_or(0.0) < 0.0);
+        assert!(multi_smooth[1].temperature_k.unwrap_or(0.0) > 4000.0);
+        let _ = d.img_release_handle(h_low.0);
 
         let sheet = d
             .img_compose_contact_sheet(vec![ApiAssetId::from(aid_hex.as_str())], None)
@@ -2920,17 +3280,35 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
 
-        // Discard flow on a second proposal
+        // Discard flow on a second proposal works under StageOnly (aligned with mudroom-agent)
         let staged2 = d
             .proposals_stage(StageProposalInput {
                 title: "Discardable".to_owned(),
-                ops: vec![StagedOp {
-                    asset_id: Some(ApiAssetId::from(aid_hex.as_str())),
-                    op_kind: "set_flag".to_owned(),
-                    value: serde_json::json!("reject"),
-                }],
+                ops: vec![
+                    StagedOp {
+                        asset_id: Some(ApiAssetId::from(aid_hex.as_str())),
+                        op_kind: "set_flag".to_owned(),
+                        value: serde_json::json!("reject"),
+                    },
+                    StagedOp {
+                        asset_id: Some(ApiAssetId::from(aid_hex.as_str())),
+                        op_kind: "upsert_variant".to_owned(),
+                        value: serde_json::json!({
+                            "op": "upsert_variant",
+                            "asset_id": aid_hex,
+                            "variant_id": "vc-look",
+                            "delta": { "exposure_ev": 0.25, "contrast": 0.1 }
+                        }),
+                    },
+                ],
                 source_workflow: None,
             })
+            .unwrap();
+        let _ = d
+            .mud_connect(Some(ConnectOptions {
+                library_path: None,
+                capability: Some(CapabilityLevel::StageOnly),
+            }))
             .unwrap();
         let disc = d.proposals_discard(staged2.proposal_id).unwrap();
         assert_eq!(disc.status, ApiProposalStatus::Discarded);

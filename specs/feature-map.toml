@@ -1750,7 +1750,7 @@ owner_ref = "crates/mudroom-cli"
 notes = "24-op Host RPC dispatcher wired to mudroom-api + libimg in-process + local.sqlite proposals."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/host_rpc.rs"]
-l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
+l2_ui = ["crates/mudroom-cli/src/ui_api.rs", "crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 [[feature]]
@@ -1772,7 +1772,7 @@ owner_ref = "crates/mudroom-cli"
 notes = "Proposal staging/diff/accept/discard CLI and HTTP endpoints with ProposalStatus::Reverted sync."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/host_rpc.rs"]
-l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
+l2_ui = ["crates/mudroom-cli/src/ui_api.rs", "crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = ["crates/mudroom-cli/tests/edit_cli.rs"]
 
 [[feature]]

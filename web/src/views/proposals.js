@@ -163,7 +163,7 @@ export async function openProposalDiffModal(ctx, prop, prefetchedDiff = null) {
   const overrides = {};
   for (const entry of entries) {
     if (entry.conflict) {
-      overrides[entry.target_key] = 'take_proposal';
+      overrides[entry.target_key] = 'keep_mine';
     }
   }
 
@@ -182,8 +182,8 @@ export async function openProposalDiffModal(ctx, prop, prefetchedDiff = null) {
               overrides[key] = /** @type {HTMLSelectElement} */ (e.target).value;
             },
           },
-          el('option', { value: 'take_proposal', selected: true }, 'Take Proposal'),
-          el('option', { value: 'keep_mine' }, 'Keep Mine')
+          el('option', { value: 'keep_mine', selected: true }, 'Keep Mine'),
+          el('option', { value: 'take_proposal' }, 'Take Proposal')
         )
       : el('span', { class: 'muted' }, entry.stale_target ? 'Stale' : 'Ready');
 
