@@ -49,43 +49,6 @@ export function SegmentedBar(opts) {
 }
 
 /**
- * Unified machined hardware faceplate panel used across Library, I/O, Settings, and Catalog.
- * @param {{
- *   title?: string,
- *   subtitle?: string,
- *   right?: Node | null,
- *   testId?: string,
- *   className?: string,
- * }} opts
- * @param {...(Node | string | number | null | undefined | false)} children
- * @returns {HTMLElement}
- */
-export function InstrumentPanel(opts, ...children) {
-  const { title, subtitle, right = null, testId, className = '' } = opts || {};
-  const header = title || right
-    ? el(
-        'div',
-        { class: 'panel-header' },
-        title
-          ? el(
-              'div',
-              { class: 'col', style: { gap: '2px' } },
-              el('h3', { class: 'panel-title' }, title),
-              subtitle ? el('div', { class: 'muted', style: { fontSize: '12px' } }, subtitle) : null
-            )
-          : null,
-        right
-      )
-    : null;
-  return el(
-    'div',
-    { class: `tonal-panel col ${className}`.trim(), 'data-testid': testId || undefined },
-    header,
-    ...children
-  );
-}
-
-/**
  * Unified tally LED + status chip.
  * @param {{ text: string, tone?: 'ok' | 'warn' | 'err' | 'accent' | 'muted', className?: string, testId?: string, id?: string }} opts
  * @returns {HTMLElement}
@@ -111,4 +74,30 @@ export function StatusBadge(opts) {
  */
 export function FieldRow(label, control) {
   return el('label', { class: 'field' }, label, control);
+}
+
+let edRowSeq = 0;
+
+/**
+ * Accessible horizontal editorial row (`180px label · control`).
+ * Associates `<label for>` for single form controls or uses `<span>` for composite groups.
+ * @param {string} label
+ * @param {HTMLElement} control
+ * @param {boolean} [top]
+ * @returns {HTMLElement}
+ */
+export function EdRow(label, control, top = false) {
+  const tag = control.tagName;
+  const isFormControl = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+  let labelEl;
+  if (isFormControl) {
+    if (!control.id) control.id = `ed-ctrl-${++edRowSeq}`;
+    labelEl = el('label', { class: 'ed-row-label', for: control.id }, label);
+  } else {
+    labelEl = el('span', { class: 'ed-row-label' }, label);
+  }
+  return el('div', { class: `ed-row ${top ? 'ed-row-top' : ''}`.trim() },
+    labelEl,
+    el('div', { class: 'ed-row-control' }, control)
+  );
 }

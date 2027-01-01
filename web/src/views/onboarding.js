@@ -1,17 +1,10 @@
 // @ts-check
 import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
-import { StatusBadge } from '../components/index.js';
+import { EdRow, StatusBadge } from '../components/index.js';
 
 /** @type {string} */
 let lastImportSummary = '';
-
-/** @param {string} label @param {HTMLElement} control @param {boolean} [top] */
-const edRow = (label, control, top = false) =>
-  el('div', { class: `ed-row ${top ? 'ed-row-top' : ''}`.trim() },
-    el('label', { class: 'ed-row-label' }, label),
-    el('div', { class: 'ed-row-control' }, control)
-  );
 
 /**
  * Onboarding & Library Setup view (centered 700px editorial column).
@@ -131,8 +124,8 @@ export function renderOnboardingView(ctx) {
     'section',
     { class: 'ed-section' },
     el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Local Checkout')),
-    edRow('Library Path', pathInput),
-    edRow('Library ID', catalogIdInput),
+    EdRow('Library Path', pathInput),
+    EdRow('Library ID', catalogIdInput),
     el(
       'div',
       { class: 'ed-actions' },
@@ -191,10 +184,10 @@ export function renderOnboardingView(ctx) {
     'section',
     { class: 'ed-section' },
     el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Remote Mirror')),
-    edRow('Remote Name', mirrorName),
-    edRow('Mirror Kind', mirrorKind),
-    edRow('Remote URI', mirrorUri),
-    edRow('Auth Env Var', mirrorEnv),
+    EdRow('Remote Name', mirrorName),
+    EdRow('Mirror Kind', mirrorKind),
+    EdRow('Remote URI', mirrorUri),
+    EdRow('Auth Env Var', mirrorEnv),
     el(
       'div',
       { class: 'ed-actions' },
@@ -232,9 +225,9 @@ export function renderOnboardingView(ctx) {
     'section',
     { class: 'ed-section' },
     el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Import Catalog or Folder')),
-    edRow('Source Path', importSrc),
-    edRow('Format', importFmt),
-    edRow('Preview', el('label', { class: 'check' }, importDry, 'Dry run without modifying Library')),
+    EdRow('Source Path', importSrc),
+    EdRow('Format', importFmt),
+    EdRow('Preview', el('label', { class: 'check' }, importDry, 'Dry run without modifying Library')),
     el(
       'div',
       { class: 'ed-actions' },
@@ -268,9 +261,9 @@ export function renderOnboardingView(ctx) {
         },
         icon('download', 14),
         el('span', null, 'Import into Library')
-      )
+      ),
     ),
-    lastImportSummary || importOut.textContent ? el('div', { class: 'ed-actions' }, importOut) : el('div', { class: 'ed-actions' }, importOut)
+    el('div', { class: 'ed-actions' }, importOut)
   );
 
   return el(

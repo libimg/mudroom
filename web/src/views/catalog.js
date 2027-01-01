@@ -762,7 +762,7 @@ export function renderCatalogView(ctx) {
     }
   };
 
-  const addTagInput = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Add tag (e.g. Place|Kyoto)', 'data-testid': 'inspector-tag-input' }));
+  const addTagInput = /** @type {HTMLInputElement} */ (el('input', { type: 'text', placeholder: 'Add tag (Place|Kyoto)', 'data-testid': 'inspector-tag-input' }));
   const colAssignSel = /** @type {HTMLSelectElement} */ (
     el('select', { 'data-testid': 'inspector-collection-select' }, ...(store.collections || []).map((c) => el('option', { value: c.id }, c.name)))
   );

@@ -1,13 +1,7 @@
 // @ts-check
 import { beginWorking, el } from '../dom.js';
 import { icon } from '../icons.js';
-
-/** @param {string} label @param {HTMLElement} control @param {boolean} [top] */
-const edRow = (label, control, top = false) =>
-  el('div', { class: `ed-row ${top ? 'ed-row-top' : ''}`.trim() },
-    el('label', { class: 'ed-row-label' }, label),
-    el('div', { class: 'ed-row-control' }, control)
-  );
+import { EdRow } from '../components/index.js';
 
 /**
  * Render the Settings View (centered 700px editorial column).
@@ -86,8 +80,8 @@ export function renderSettingsView(ctx) {
           el('h2', { class: 'ed-section-title' }, 'Configuration'),
           configStatus
         ),
-        edRow('Config File Path', pathIn),
-        edRow('Config JSON', tomlArea, true),
+        EdRow('Config File Path', pathIn),
+        EdRow('Config JSON', tomlArea, true),
         el(
           'div',
           { class: 'ed-actions' },
@@ -137,7 +131,7 @@ export function renderSettingsView(ctx) {
         'section',
         { class: 'ed-section' },
         el('div', { class: 'ed-section-head' }, el('h2', { class: 'ed-section-title' }, 'Library Lifecycle')),
-        edRow('Migrate Library', el('div', { class: 'grid-2' }, migTo, migTarget)),
+        EdRow('Migrate Library', el('div', { class: 'grid-2' }, migTo, migTarget)),
         el('div', { class: 'ed-actions' },
           el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-migrate-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
             const w = beginWorking('Planning migration...', /** @type {HTMLElement} */ (ev.currentTarget));
@@ -157,7 +151,7 @@ export function renderSettingsView(ctx) {
             } catch (err) { w.fail(err); }
           } }, 'Apply Migrate')
         ),
-        edRow('Split Library', el('div', { class: 'grid-2' }, splitQuery, splitOut)),
+        EdRow('Split Library', el('div', { class: 'grid-2' }, splitQuery, splitOut)),
         el('div', { class: 'ed-actions' },
           el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-split-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
             const w = beginWorking('Planning Library split...', /** @type {HTMLElement} */ (ev.currentTarget));
@@ -176,7 +170,7 @@ export function renderSettingsView(ctx) {
             } catch (err) { w.fail(err); }
           } }, 'Split Library')
         ),
-        edRow('Merge Library', mergeOther),
+        EdRow('Merge Library', mergeOther),
         el('div', { class: 'ed-actions' },
           el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'lib-merge-dry-btn', onClick: async (/** @type {MouseEvent} */ ev) => {
             const w = beginWorking('Planning Library merge...', /** @type {HTMLElement} */ (ev.currentTarget));

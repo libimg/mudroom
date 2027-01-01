@@ -503,9 +503,9 @@ export function renderLoupeDetailView(opts) {
     const ctx = canvas.getContext('2d');
     if (ctx) {
       const isLight = document.documentElement.dataset.theme === 'light';
-      ctx.fillStyle = isLight ? '#dcdde1' : '#141416';
+      ctx.fillStyle = isLight ? '#f6f6f3' : '#101012';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = isLight ? '#50525a' : '#9e9ea6';
+      ctx.fillStyle = isLight ? '#52525b' : '#a1a1aa';
       ctx.font = '13px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('Preview unavailable for this item', canvas.width / 2, canvas.height / 2);

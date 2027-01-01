@@ -1,2 +1,2 @@
 // @ts-check
-export { FieldRow, InstrumentPanel, SegmentedBar, StatusBadge } from './controls.js';
+export { EdRow, FieldRow, SegmentedBar, StatusBadge } from './controls.js';
