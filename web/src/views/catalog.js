@@ -552,44 +552,65 @@ export function renderCatalogView(ctx) {
       : []),
   ];
 
-  const searchBar = el(
+  const isMobile = store.breakpoint === 'mobile';
+  const filterBtn = isMobile
+    ? el('button', {
+        type: 'button',
+        class: 'sf-btn',
+        'aria-label': 'Jump to tags and collections',
+        title: 'Tags & Collections',
+        'data-testid': 'catalog-filters-btn',
+        onClick: () => document.querySelector('.catalog-sidebar')?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+      }, icon('tag', 13))
+    : null;
+  const searchField = el(
     'div',
-    { class: 'stage-bar col' },
-    el(
-      'div',
-      { class: 'row', style: { gap: '6px' } },
-      el('div', { class: 'search-field', style: { flex: '1 1 200px', minWidth: '0' } }, icon('search', 14), searchInput),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-search-btn', onClick: () => runSearch(searchInput.value) }, 'Search'),
-      el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 13), el('span', null, 'Smart')),
-      el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 13), el('span', null, 'Publish'))
-    ),
-    el(
-      'div',
-      { class: 'row-between' },
-      el('span', { class: 'muted num', style: { fontSize: '11.5px' } }, `${plural(assets.length, 'photo')} · ${selectedIds.length} selected`),
-      SegmentedBar({
-        role: 'tablist',
-        ariaLabel: 'Library view mode',
-        value: store.catalogSurface,
-        items: conflictTabItems,
-        onSelect: async (id) => {
-          store.catalogSurface = /** @type {any} */ (id);
-          if (id === 'links') {
-            try {
-              const res = await bridge.listLinks();
-              store.links = res.suggestions || res.links || [];
-            } catch {
-              // Keep existing links.
-            }
-          } else if (id === 'conflicts') {
-            store.activeConflictAssetId = null;
-            store.activeConflictIdx = 0;
-          }
-          rerender();
-        },
-      })
-    )
+    { class: 'search-field', style: isMobile ? undefined : { flex: '1 1 200px', minWidth: '0' } },
+    icon('search', 14),
+    searchInput,
+    filterBtn
   );
+  const searchBtn = el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-search-btn', onClick: () => runSearch(searchInput.value) }, 'Search');
+  const smartBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 13), el('span', null, 'Smart'));
+  const publishBtn = el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 13), el('span', null, 'Publish'));
+  const countLabel = el('span', { class: 'muted num', style: { fontSize: '11.5px', whiteSpace: 'nowrap' } }, `${plural(assets.length, 'photo')} · ${selectedIds.length} selected`);
+  const modeTabs = SegmentedBar({
+    full: isMobile,
+    role: 'tablist',
+    ariaLabel: 'Library view mode',
+    value: store.catalogSurface,
+    items: conflictTabItems,
+    onSelect: async (id) => {
+      store.catalogSurface = /** @type {any} */ (id);
+      if (id === 'links') {
+        try {
+          const res = await bridge.listLinks();
+          store.links = res.suggestions || res.links || [];
+        } catch {
+          // Keep existing links.
+        }
+      } else if (id === 'conflicts') {
+        store.activeConflictAssetId = null;
+        store.activeConflictIdx = 0;
+      }
+      rerender();
+    },
+  });
+
+  const searchBar = isMobile
+    ? el(
+        'div',
+        { class: 'stage-bar col' },
+        el('div', { class: 'cat-sr' }, searchField, searchBtn),
+        el('div', { class: 'cat-mr' }, countLabel, el('div', { class: 'cat-ma' }, smartBtn, publishBtn)),
+        el('div', { class: 'cat-tr', 'data-tabs': String(conflictTabItems.length) }, modeTabs)
+      )
+    : el(
+        'div',
+        { class: 'stage-bar col' },
+        el('div', { class: 'row', style: { gap: '6px' } }, searchField, searchBtn, smartBtn, publishBtn),
+        el('div', { class: 'row-between' }, countLabel, modeTabs)
+      );
 
   if (store.activeConflictAssetId && pendingConflicts.length > 0) {
     const matchIdx = pendingConflicts.findIndex((c) => c.asset_id === store.activeConflictAssetId);
@@ -777,7 +798,7 @@ export function renderCatalogView(ctx) {
       active
         ? el(
             'div',
-            { class: 'col', style: { gap: '12px' } },
+            { class: 'col insp-grid', style: { gap: '12px' } },
             el('div', { class: 'col', style: { gap: '2px' } },
               el('div', { class: 'truncate', style: { fontWeight: '600', fontSize: '13px' } }, active.primary_filename || active.short_id),
               el('div', { class: 'muted mono', style: { fontSize: '11px' } }, [active.camera_make, active.camera_model, active.lens].filter(Boolean).join(' · ') || 'No camera EXIF'),

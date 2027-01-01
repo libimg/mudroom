@@ -202,9 +202,9 @@ export function renderSettingsView(ctx) {
           { class: 'table-wrap' },
           el(
             'table',
-            { class: 'data-table' },
+            { class: 'data-table rt' },
             el('tbody', null, ...shortcuts.map(([k, desc]) =>
-              el('tr', null, el('td', { style: { width: '190px' } }, el('kbd', { class: 'kbd' }, k)), el('td', { class: 'muted' }, desc))
+              el('tr', null, el('td', { 'data-label': 'Shortcut' }, el('kbd', { class: 'kbd' }, k)), el('td', { class: 'muted', 'data-label': 'Action' }, desc))
             ))
           )
         )

@@ -918,7 +918,7 @@ export function renderEditView(ctx) {
   const makeActionButtons = (/** @type {boolean} */ compact = false) =>
     el(
       'div',
-      { class: 'row', style: { flexShrink: '0', gap: '6px' } },
+      compact ? { class: 'mobile-edit-actions' } : { class: 'row', style: { flexShrink: '0', gap: '6px' } },
       el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'} btn-primary`, 'data-testid': 'edit-apply-batch-btn', onClick: (/** @type {MouseEvent} */ ev) => applyEditPatch(false, /** @type {HTMLElement} */ (ev.currentTarget)) }, icon('check', 12), el('span', { class: 'num' }, `Apply (${targetIds.length || assets.length})`)),
       el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-preview-btn', onClick: () => fetchPreview(true) }, icon('eye', 12), el('span', null, 'Preview')),
       el('button', { type: 'button', class: `btn ${compact ? 'btn-xs' : 'btn-sm'}`, 'data-testid': 'edit-export-btn', onClick: openExportModal }, icon('upload', 12), el('span', null, 'Export')),
@@ -961,14 +961,6 @@ export function renderEditView(ctx) {
     );
   });
 
-  const filmstrip = el(
-    'div',
-    { class: 'filmstrip', 'data-testid': 'edit-filmstrip' },
-    makeActionButtons(false),
-    el('div', { class: 'filmstrip-sep', 'aria-hidden': 'true' }),
-    ...filmstripItems
-  );
-
   const renderScopesBody = (/** @type {boolean} */ forceBoth = false) => {
     const mode = forceBoth ? 'split' : scopeMode;
     return el(
@@ -1008,7 +1000,6 @@ export function renderEditView(ctx) {
         { id: 'crop', label: 'Crop' },
         { id: 'looks', label: 'Looks' },
         { id: 'scopes', label: 'Scopes' },
-        { id: 'filmstrip', label: 'Film' },
         { id: 'history', label: 'History' },
       ],
       onSelect: (id) => {
@@ -1023,27 +1014,31 @@ export function renderEditView(ctx) {
       { class: 'mobile-adjust-deck col', style: { gap: '8px' } },
       el(
         'div',
-        { class: 'param-carousel', role: 'listbox', 'aria-label': 'Adjustment parameters' },
-        ...ADJUST_PARAMS.map((p) => {
-          const cur = Number(store.editDelta[p.key] ?? p.defVal);
-          const isMod = Math.abs(cur - p.defVal) > 1e-4;
-          return el(
-            'button',
-            {
-              type: 'button',
-              role: 'option',
-              class: `param-pill ${mobileParamKey === p.key ? 'is-active' : ''} ${isMod ? 'is-modified' : ''}`,
-              'aria-selected': mobileParamKey === p.key ? 'true' : 'false',
-              'data-param': p.key,
-              onClick: () => { mobileParamKey = p.key; rerender(); },
-            },
-            el('span', { class: 'param-pill-name' }, p.short),
-            el('span', { class: 'param-pill-val mono' }, isMod ? p.fmt(cur) : '')
-          );
-        })
+        { class: 'mobile-adjust-head' },
+        el(
+          'div',
+          { class: 'param-carousel', role: 'listbox', 'aria-label': 'Adjustment parameters' },
+          ...ADJUST_PARAMS.map((p) => {
+            const cur = Number(store.editDelta[p.key] ?? p.defVal);
+            const isMod = Math.abs(cur - p.defVal) > 1e-4;
+            return el(
+              'button',
+              {
+                type: 'button',
+                role: 'option',
+                class: `param-pill ${mobileParamKey === p.key ? 'is-active' : ''} ${isMod ? 'is-modified' : ''}`,
+                'aria-selected': mobileParamKey === p.key ? 'true' : 'false',
+                'data-param': p.key,
+                onClick: () => { mobileParamKey = p.key; rerender(); },
+              },
+              el('span', { class: 'param-pill-name' }, p.short),
+              el('span', { class: 'param-pill-val mono' }, isMod ? p.fmt(cur) : '')
+            );
+          })
+        ),
+        makeAutoBtn()
       ),
-      makeProSlider(activeSpec, { large: true, showTicks: true }),
-      el('div', { class: 'mobile-deck-actions' }, makeAutoBtn(), makeActionButtons(true))
+      makeProSlider(activeSpec, { large: true, showTicks: true })
     );
 
     const makeMobileWheelDeck = () => {
@@ -1051,10 +1046,10 @@ export function renderEditView(ctx) {
       return el(
         'div',
         { class: 'mobile-deck-body col', style: { gap: '6px' } },
+        el('div', { class: 'row-between' }, el('span', { class: 'resolve-bay-title' }, 'White Balance'), makeAutoBtn()),
         wheelEl,
         tempFader,
-        tintFader,
-        el('div', { class: 'mobile-deck-actions' }, makeAutoBtn(), makeActionButtons(true))
+        tintFader
       );
     };
 
@@ -1063,26 +1058,40 @@ export function renderEditView(ctx) {
         ? makeMobileWheelDeck()
         : mobileEditTab === 'scopes'
           ? el('div', { class: 'mobile-deck-body col', style: { gap: '6px' } }, renderScopesBody(true))
-          : mobileEditTab === 'filmstrip'
-            ? el('div', { class: 'mobile-deck-body' }, filmstrip)
-            : mobileEditTab === 'curve'
-              ? el('div', { class: 'mobile-deck-body' }, renderCurvePanel())
-              : mobileEditTab === 'crop'
-                ? el('div', { class: 'mobile-deck-body' }, renderCropPanel())
-                : mobileEditTab === 'looks'
-                  ? el('div', { class: 'mobile-deck-body' }, renderLooksPanel())
-                  : mobileEditTab === 'history'
-                    ? el('div', { class: 'mobile-deck-body' }, renderHistoryPanel())
-                    : adjustDeck;
+          : mobileEditTab === 'curve'
+            ? el('div', { class: 'mobile-deck-body' }, renderCurvePanel())
+            : mobileEditTab === 'crop'
+              ? el('div', { class: 'mobile-deck-body' }, renderCropPanel())
+              : mobileEditTab === 'looks'
+                ? el('div', { class: 'mobile-deck-body' }, renderLooksPanel())
+                : mobileEditTab === 'history'
+                  ? el('div', { class: 'mobile-deck-body' }, renderHistoryPanel())
+                  : adjustDeck;
+
+    const mobileFilmstrip = el(
+      'div',
+      { class: 'filmstrip', 'data-testid': 'edit-filmstrip' },
+      ...filmstripItems
+    );
 
     return el(
       'div',
       { class: 'edit-workspace edit-workspace-mobile', 'data-testid': 'view-edit' },
       loupe,
+      mobileFilmstrip,
       mobileTabs,
-      el('div', { class: 'mobile-edit-deck' }, mobileDrawer)
+      el('div', { class: 'mobile-edit-deck' }, mobileDrawer),
+      makeActionButtons(true)
     );
   }
+
+  const filmstrip = el(
+    'div',
+    { class: 'filmstrip', 'data-testid': 'edit-filmstrip' },
+    makeActionButtons(false),
+    el('div', { class: 'filmstrip-sep', 'aria-hidden': 'true' }),
+    ...filmstripItems
+  );
 
   // Desktop DaVinci Resolve Horizontal Multi-Bay Grading Console
   const isNarrowDesktop = (typeof window !== 'undefined' ? window.innerWidth : 1440) <= 1240;

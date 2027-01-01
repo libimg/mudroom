@@ -135,8 +135,8 @@ export function renderPeopleView(ctx) {
       ),
       el(
         'div',
-        { class: 'row', style: { gap: '6px' } },
-        el('div', { style: { flex: '1 1 120px', minWidth: '0' } }, nameIn),
+        { class: 'ppl-ca' },
+        nameIn,
         el(
           'button',
           {
@@ -208,8 +208,8 @@ export function renderPeopleView(ctx) {
           ),
           el(
             'div',
-            { class: 'row', style: { gap: '6px' } },
-            el('div', { style: { width: '160px', minWidth: '0' } }, assignPersonIn),
+            { class: 'ppl-bar' },
+            assignPersonIn,
             el(
               'button',
               {

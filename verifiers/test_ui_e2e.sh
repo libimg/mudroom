@@ -1599,7 +1599,139 @@ def main():
         time.sleep(0.3)
         print("  ✓ Settings View: theme-color sync, config save & Library migrate dry-run verified")
 
-        # 8. Mobile 390x844 layout & touch targets
+        # 8. Multi-view, multi-viewport layout gate: Desktop (1440x900), Tablet (768x1024), Mobile (390x844)
+        def assert_layout_invariants(view_id: str, vp_name: str, vp_w: int, is_mobile: bool):
+            err = cdp.eval_js(f"""(() => {{
+                const W = window.innerWidth;
+                if (document.documentElement.scrollWidth > W) {{
+                    return `document scrollWidth=${{document.documentElement.scrollWidth}} > innerWidth=${{W}}`;
+                }}
+                const badBox = Array.from(document.querySelectorAll('#app-main, #app-main .tonal-panel, #app-main .studio-rail, #app-main .studio-stage, #app-main .table-wrap'))
+                    .find(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1);
+                if (badBox) {{
+                    const wide = Array.from(badBox.querySelectorAll('*'))
+                        .map(el => ({{ el, r: el.getBoundingClientRect() }}))
+                        .filter(x => x.r.right > W + 1)
+                        .slice(0, 3)
+                        .map(x => `${{x.el.tagName}}.${{x.el.className}}(${{x.r.left.toFixed(0)}}..${{x.r.right.toFixed(0)}})`)
+                        .join(', ');
+                    return `container overflow (${{badBox.className || badBox.id}}): scrollWidth=${{badBox.scrollWidth}} > clientWidth=${{badBox.clientWidth}} [${{wide}}]`;
+                }}
+                const controls = Array.from(document.querySelectorAll('button, input, select, textarea, [role="tab"]'));
+                for (const el of controls) {{
+                    if (el.closest('[hidden]') || el.closest('.filmstrip') || el.closest('.param-carousel') || el.closest('.subtab-bar .seg-group')) continue;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) continue;
+                    if (r.left < -1 || r.right > W + 1) {{
+                        return `control overflow (${{el.dataset?.testid || el.textContent?.trim() || el.tagName}}): left=${{r.left.toFixed(1)}} right=${{r.right.toFixed(1)}} W=${{W}}`;
+                    }}
+                }}
+                const checkRowNoOverlap = (sel) => {{
+                    for (const box of document.querySelectorAll(sel)) {{
+                        const kids = Array.from(box.querySelectorAll(':scope > button, :scope > .btn, :scope > .seg-btn, :scope > .search-field'))
+                            .filter(k => getComputedStyle(k).display !== 'none' && k.getBoundingClientRect().width > 0);
+                        for (let i = 1; i < kids.length; i++) {{
+                            const a = kids[i - 1].getBoundingClientRect();
+                            const b = kids[i].getBoundingClientRect();
+                            if (Math.abs(a.top - b.top) < 8 && a.right > b.left + 1.5) {{
+                                return `overlapping controls in ${{sel}}: ${{a.right.toFixed(1)}} > ${{b.left.toFixed(1)}}`;
+                            }}
+                        }}
+                    }}
+                    return null;
+                }};
+                const ov = checkRowNoOverlap('.mobile-edit-actions, .act-pair, .ed-actions, .cat-sr, .cat-ma, .seg-group, .loupe-seg, .edit-tool-bar');
+                if (ov) return ov;
+
+                if ({'true' if is_mobile else 'false'}) {{
+                    const view = {json.dumps(view_id)};
+                    if (view === 'io:locations') {{
+                        const itb = document.querySelector('.index-toolbar');
+                        const ik = itb ? Array.from(itb.children).map(c => c.getBoundingClientRect()) : [];
+                        if (ik.length === 4 && (Math.abs(ik[0].top - ik[1].top) > 6 || Math.abs(ik[2].top - ik[3].top) > 6)) {{
+                            return 'mobile .index-toolbar not balanced 2x2 grid';
+                        }}
+                    }}
+                    if (view === 'catalog') {{
+                        const sr = document.querySelector('.cat-sr');
+                        const inp = sr?.querySelector('.search-field')?.getBoundingClientRect();
+                        const btn = sr?.querySelector('[data-testid="catalog-search-btn"]')?.getBoundingClientRect();
+                        if (!inp || !btn || Math.abs(inp.top - btn.top) > 10) return 'mobile catalog search input & Search button not on 1 row';
+                        const mr = document.querySelector('.cat-mr');
+                        const mKids = mr ? Array.from(mr.children).map(c => c.getBoundingClientRect()) : [];
+                        if (mKids.length !== 2 || Math.abs(mKids[0].top - mKids[1].top) > 10) return 'mobile catalog meta + Smart/Publish not on 1 row';
+                        const tabs = Array.from(document.querySelectorAll('.cat-tr .seg-btn'));
+                        if (tabs.length >= 4) {{
+                            const y0 = tabs[0].getBoundingClientRect().top;
+                            if (tabs.some(t => Math.abs(t.getBoundingClientRect().top - y0) > 6)) return 'mobile catalog view tabs wrapped to second row';
+                            const tg = document.querySelector('.cat-tr .seg-group')?.getBoundingClientRect();
+                            const tr = document.querySelector('.cat-tr')?.getBoundingClientRect();
+                            if (tg && tr && tg.width < tr.width * 0.95) return `mobile catalog tabs not full-width (${{tg.width}} < ${{tr.width}})`;
+                        }}
+                    }}
+                    if (view === 'onboarding' || view === 'settings' || view.startsWith('io:')) {{
+                        for (const act of document.querySelectorAll('.ed-actions, .act-pair')) {{
+                            const btns = Array.from(act.querySelectorAll(':scope > .btn')).filter(b => b.getBoundingClientRect().width > 0);
+                            if (btns.length === 2) {{
+                                const r0 = btns[0].getBoundingClientRect();
+                                const r1 = btns[1].getBoundingClientRect();
+                                const ar = act.getBoundingClientRect();
+                                if (Math.abs(r0.top - r1.top) > 6) return `${{view}} 2-button pair wrapped`;
+                                if (r0.width + r1.width < ar.width * 0.88) return `${{view}} 2-button pair left half-empty`;
+                            }}
+                        }}
+                    }}
+                    if (view === 'edit') {{
+                        const lb = document.querySelector('.edit-workspace-mobile .loupe-bottombar .loupe-seg')?.getBoundingClientRect();
+                        const lWrap = document.querySelector('.edit-workspace-mobile .loupe-bottombar')?.getBoundingClientRect();
+                        if (lb && lWrap && lb.width < lWrap.width * 0.9) return 'mobile edit overlay bar not full-width';
+                        const ma = document.querySelector('.mobile-edit-actions')?.getBoundingClientRect();
+                        const mBtns = Array.from(document.querySelectorAll('.mobile-edit-actions .btn'));
+                        if (!ma || mBtns.length !== 4) return 'missing 4-button .mobile-edit-actions bar';
+                        const y0 = mBtns[0].getBoundingClientRect().top;
+                        if (mBtns.some(b => Math.abs(b.getBoundingClientRect().top - y0) > 6)) return 'mobile edit bottom action bar wrapped';
+                        const fs = document.querySelector('.edit-workspace-mobile > .filmstrip')?.getBoundingClientRect();
+                        if (!fs || fs.height > 58) return `mobile edit filmstrip missing or multi-row (h=${{fs?.height}})`;
+                    }}
+                }}
+                return null;
+            }})()""")
+            if err:
+                raise RuntimeError(f"Layout invariant failed ({vp_name} {vp_w}px, view={view_id}): {err}")
+
+        # Desktop 1440x900 all-view sweep
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.25)
+        for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
+            cdp.click(f'[data-testid="nav-{view_id}"]')
+            time.sleep(0.25)
+            assert_layout_invariants(view_id, "desktop", 1440, False)
+        print("  ✓ Desktop 1440x900: layout invariants passed across all 6 views")
+
+        # Tablet 768x1024 all-view sweep
+        cdp.call("Emulation.setDeviceMetricsOverride", {"width": 768, "height": 1024, "deviceScaleFactor": 1, "mobile": False})
+        time.sleep(0.3)
+        tablet_hdr_chk = cdp.eval_js("""(() => {
+            const bg = document.querySelector('.brand-group')?.getBoundingClientRect();
+            const nav = document.getElementById('primary-nav')?.getBoundingClientRect();
+            const act = document.querySelector('.header-actions')?.getBoundingClientRect();
+            if (!bg || !nav || !act) return 'missing header parts';
+            if (Math.abs(bg.top - act.top) > 8) return `header actions wrapped to row 2 (bg.top=${bg.top}, act.top=${act.top})`;
+            if (bg.right > nav.left + 1 || nav.right > act.left + 1) return 'tablet header overlap';
+            return null;
+        })()""")
+        if tablet_hdr_chk:
+            raise RuntimeError(f"Tablet 768x1024 header check failed: {tablet_hdr_chk}")
+        for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
+            cdp.click(f'[data-testid="nav-{view_id}"]')
+            time.sleep(0.3)
+            assert_layout_invariants(view_id, "tablet", 768, False)
+            cdp.snap(f"12_tablet_{view_id}")
+        print("  ✓ Tablet 768x1024: zero overflow/overlap across all 6 views")
+
+        # Mobile 390x844 layout & touch targets
         cdp.call(
             "Emulation.setDeviceMetricsOverride",
             {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
@@ -1608,15 +1740,15 @@ def main():
         for view_id in ("onboarding", "io", "catalog", "edit", "people", "settings"):
             cdp.click(f'#mobile-nav [data-testid="mobile-nav-{view_id}"]')
             time.sleep(0.3)
+            if view_id == "io":
+                for sub_id in ("locations", "watchers", "ingest", "cull", "repos"):
+                    cdp.click(f'[data-testid="io-subtab-{sub_id}"]')
+                    time.sleep(0.2)
+                    assert_layout_invariants(f"io:{sub_id}", "mobile", 390, True)
+                    if sub_id == "locations":
+                        cdp.snap("11_mobile_io_locations")
             cdp.snap(f"11_mobile_{view_id}")
-            overflow = cdp.eval_js("""(() => {
-                if (document.documentElement.scrollWidth > window.innerWidth) return 'document';
-                const bad = Array.from(document.querySelectorAll('#app-main, #app-main .tonal-panel, #app-main .studio-rail, #app-main .studio-stage, #app-main .card'))
-                    .find(e => e.scrollWidth > e.clientWidth + 1);
-                return bad ? (bad.className || bad.id || 'element') : null;
-            })()""")
-            if overflow:
-                raise RuntimeError(f"Horizontal overflow at 390x844 on view={view_id}: {overflow}")
+            assert_layout_invariants(view_id, "mobile", 390, True)
             if view_id == "catalog":
                 c_overlap = cdp.eval_js("""(() => {
                     const c = document.querySelector('.catalog-center')?.getBoundingClientRect();
@@ -1652,6 +1784,26 @@ def main():
                     raise RuntimeError(wheel_ok)
                 cdp.wait_for('[data-testid="edit-color-wheel"]')
                 cdp.snap("11b_mobile_edit_wheel")
+                hist_err = cdp.eval_js("""(() => {
+                    const tabs = Array.from(document.querySelectorAll('[data-testid="mobile-edit-tabs"] button'));
+                    const hb = tabs.find(b => b.textContent === 'History');
+                    if (!hb) return 'missing History tab on mobile Edit';
+                    hb.click();
+                    return null;
+                })()""")
+                if hist_err:
+                    raise RuntimeError(hist_err)
+                time.sleep(0.15)
+                hist_row_err = cdp.eval_js("""(() => {
+                    const row = document.querySelector('.history-row');
+                    if (!row) return null;
+                    const rr = row.getBoundingClientRect();
+                    const btn = row.querySelector('.btn')?.getBoundingClientRect();
+                    if (btn && btn.width > rr.width * 0.5) return `history-row button stretched (${btn.width} > 50% of ${rr.width})`;
+                    return null;
+                })()""")
+                if hist_row_err:
+                    raise RuntimeError(hist_row_err)
                 cdp.eval_js("document.querySelector('[data-testid=\"mobile-edit-tabs\"] button')?.click()")
         min_touch = cdp.eval_js(
             "Math.min(...Array.from(document.querySelectorAll('#mobile-nav .nav-btn')).map(b => b.getBoundingClientRect().height))"
@@ -1669,7 +1821,7 @@ def main():
         })()""")
         if hdr_overlap:
             raise RuntimeError(f"Mobile header overlap at 390x844: {hdr_overlap}")
-        print("  ✓ Mobile 390x844: zero horizontal overflow across all 6 views, touch targets >= 44px")
+        print("  ✓ Mobile 390x844: zero horizontal overflow, zero half-empty rows across all 6 views, touch targets >= 44px")
 
         # 9. Check zero console/runtime/network errors & collect V8 JS + CSS coverage
         cdp.drain()
