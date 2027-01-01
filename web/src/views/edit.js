@@ -1148,6 +1148,7 @@ export function renderEditView(ctx) {
 
   // Desktop Unified 280px Right Grading Inspector (Tool Switcher at Top + Collapsible Adjust Sections)
   const isNarrowDesktop = (typeof window !== 'undefined' ? window.innerWidth : 1440) <= 1240;
+  if (!isNarrowDesktop && desktopEditTool === 'scopes') desktopEditTool = 'adjust';
   const DESKTOP_TOOLS = [
     { id: 'adjust', label: 'Adjust', icon: 'edit', testId: 'edit-tool-adjust' },
     { id: 'curve', label: 'Curve', icon: 'curve', testId: 'edit-tool-curve' },

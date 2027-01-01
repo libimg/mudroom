@@ -8,6 +8,7 @@ import { renderCompareView, renderConflictCompareView, renderContactSheetGrid, r
 let catalogBannerError = null;
 /** @type {number | null} */
 let searchDebounceTimer = null;
+let searchSeq = 0;
 
 /**
  * Render the 3-pane Library Workspace:
@@ -54,6 +55,7 @@ export function renderCatalogView(ctx) {
     }
     const q = qOverride !== undefined ? qOverride : store.searchQuery;
     store.searchQuery = q;
+    const seq = ++searchSeq;
     try {
       const res = await bridge.catalogSearch({
         catalog_path: store.libraryPath || '',
@@ -62,10 +64,12 @@ export function renderCatalogView(ctx) {
         collection: store.selectedCollection || undefined,
         limit: 200,
       });
+      if (seq !== searchSeq) return;
       store.assets = res.hits || [];
       if (res.facets) store.facets = res.facets;
       rerenderKeepSearchFocus();
     } catch (err) {
+      if (seq !== searchSeq) return;
       toast(/** @type {Error} */ (err).message, 'err');
     }
   };
@@ -788,6 +792,7 @@ export function renderCatalogView(ctx) {
                 type: 'button',
                 class: `star-btn ${(active?.rating || 0) >= r ? 'is-filled' : ''}`,
                 'aria-label': `${r} star`,
+                'aria-pressed': (active?.rating || 0) >= r ? 'true' : 'false',
                 'data-testid': `cull-star-${r}`,
                 onClick: () => commitCull({ rating: r }),
               }, icon('star', 14, { filled: (active?.rating || 0) >= r }))
@@ -876,7 +881,12 @@ export function renderCatalogView(ctx) {
         onClose: () => { store.activeConflictAssetId = null; store.catalogSurface = 'grid'; rerender(); },
       });
     } else {
-      centerSurface = el('div', { class: 'empty-state muted' }, 'No pending edit conflicts.');
+      centerSurface = el(
+        'div',
+        { class: 'empty-state col', style: { alignItems: 'center', gap: '10px' } },
+        el('div', { class: 'muted' }, 'No pending edit conflicts.'),
+        el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': 'conflict-back-library-btn', onClick: () => { store.catalogSurface = 'grid'; rerender(); } }, '\u2190 Library')
+      );
     }
   } else if (store.catalogSurface === 'compare') {
     const sel = selectedIds.map((id) => assets.find((a) => a.asset_id === id)).filter(Boolean);
@@ -963,7 +973,7 @@ export function renderCatalogView(ctx) {
       )
     : null;
 
-  const isConflictMode = store.catalogSurface === 'conflicts';
+  const isConflictMode = store.catalogSurface === 'conflicts' && Boolean(activeConflict);
   const centerPane = el(
     'section',
     { class: 'catalog-center studio-stage' },
@@ -1008,7 +1018,7 @@ export function renderCatalogView(ctx) {
     const copies = active ? (active.distinct_non_dead_copies ?? 1) : 1;
     const availText = active
       ? (active.has_known_original
-          ? `${plural(copies, 'copy')} · ${active.is_reachable_here ? 'Local' : 'Remote'}`
+          ? `${plural(copies, 'copy', 'copies')} · ${active.is_reachable_here ? 'Local' : 'Remote'}`
           : `No original · ${active.is_reachable_here ? 'Local' : 'Remote'}`)
       : '';
     return active
@@ -1065,6 +1075,7 @@ export function renderCatalogView(ctx) {
                     class: `star-btn ${(active.rating || 0) >= r ? 'is-filled' : ''}`,
                     title: `${r} star${r > 1 ? 's' : ''} (${r})`,
                     'aria-label': `${r} star`,
+                    'aria-pressed': (active.rating || 0) >= r ? 'true' : 'false',
                     'data-testid': `inspector-rating-${r}`,
                     onClick: () => mutateSelection({ rating: r }),
                   },
@@ -1159,24 +1170,29 @@ export function renderCatalogView(ctx) {
       : el('div', { class: 'muted', style: { fontSize: '12px' } }, 'Select a photo to inspect or rate.');
   };
 
+  const renderInfoSheetContent = () => [
+    el('div', { class: 'row-between' },
+      el('span', { class: 'muted num', style: { fontSize: '12px' } }, plural(viewAssets.length, 'photo')),
+      el('div', { class: 'row', style: { gap: '6px' } },
+        active ? el('button', { type: 'button', class: 'btn btn-xs btn-primary', 'data-testid': 'inspector-open-edit-btn', onClick: () => { closeModal(); onOpenEdit(active.asset_id); } }, icon('edit', 12), el('span', null, 'Edit')) : null,
+        smartBtn,
+        publishBtn
+      )
+    ),
+    buildInspectorBody(),
+  ];
+
+  const liveInfoBody = document.querySelector('[data-testid="catalog-info-sheet-body"]');
+  if (liveInfoBody) {
+    liveInfoBody.replaceChildren(...renderInfoSheetContent());
+  }
+
   openInfoSheet = () => {
     openModal({
       title: active ? (active.primary_filename || 'Photo Info') : 'Photo Info',
       testId: 'catalog-info-sheet',
       variant: 'sheet',
-      body: el(
-        'div',
-        { class: 'col', style: { gap: '12px' } },
-        el('div', { class: 'row-between' },
-          el('span', { class: 'muted num', style: { fontSize: '12px' } }, plural(viewAssets.length, 'photo')),
-          el('div', { class: 'row', style: { gap: '6px' } },
-            active ? el('button', { type: 'button', class: 'btn btn-xs btn-primary', 'data-testid': 'inspector-open-edit-btn', onClick: () => { closeModal(); onOpenEdit(active.asset_id); } }, icon('edit', 12), el('span', null, 'Edit')) : null,
-            smartBtn,
-            publishBtn
-          )
-        ),
-        buildInspectorBody()
-      ),
+      body: el('div', { class: 'col', style: { gap: '12px' }, 'data-testid': 'catalog-info-sheet-body' }, ...renderInfoSheetContent()),
     });
   };
 
@@ -1252,7 +1268,8 @@ export function handleCatalogKeyDown(e, ctx) {
     const prev = assets[Math.max(0, idx - 1)];
     if (prev) { store.setSingleSelection(prev.asset_id); renderApp(); }
   } else if (lower === 'g') {
-    store.catalogSurface = 'grid';
+    if (isCull) store.cullSurface = 'grid';
+    else store.catalogSurface = 'grid';
     renderApp();
   } else if (e.key === ' ' && store.activeAssetId) {
     e.preventDefault();

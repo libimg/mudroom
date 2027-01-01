@@ -23,7 +23,8 @@ export function renderOnboardingView(ctx) {
   const { store, bridge, refreshAll, onNavigate } = ctx;
   const st = store.libraryStatus;
   const photoCount = st?.assets ?? (store.assets || []).length ?? 0;
-  const remoteNames = (store.repoRecords || store.repos || []).map((/** @type {any} */ r) => r.name || r.remote_name).filter(Boolean);
+  const remoteSource = store.repoRecords?.length ? store.repoRecords : (store.repos || []);
+  const remoteNames = remoteSource.map((/** @type {any} */ r) => r.name || r.remote_name).filter(Boolean);
 
   const pathInput = /** @type {HTMLInputElement} */ (
     el('input', {

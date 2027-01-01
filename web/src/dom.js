@@ -177,7 +177,7 @@ function getFocusables(container) {
 /** @param {KeyboardEvent} e */
 function onModalKeyDown(e) {
   if (e.key === 'Escape') {
-    e.stopPropagation();
+    e.stopImmediatePropagation();
     closeModal();
     return;
   }

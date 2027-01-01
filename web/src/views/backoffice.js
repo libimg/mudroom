@@ -116,7 +116,7 @@ export function renderBackOfficeSheet(ctx) {
 
 /** @type {HTMLElement | null} */
 let prevFocus = null;
-/** @type {(() => void) | null} */
+/** @type {((e: KeyboardEvent) => void) | null} */
 let escHandler = null;
 
 /** @param {any} ctx */
@@ -135,7 +135,12 @@ export function closeBackOffice(ctx) {
     escHandler = null;
   }
   renderNav();
-  if (prevFocus && prevFocus.isConnected) prevFocus.focus();
+  const target = (prevFocus && prevFocus.isConnected)
+    ? prevFocus
+    : /** @type {HTMLElement | null} */ (
+        document.querySelector(store.breakpoint === 'mobile' ? '[data-testid="mobile-nav-settings"]' : '#settings-gear-btn')
+      );
+  if (target && target.isConnected) target.focus();
   prevFocus = null;
 }
 
@@ -155,7 +160,7 @@ export async function openBackOffice(ctx, tab) {
   if (activeTab === 'setup') await refreshLibrary();
   else if (activeTab === 'settings') await refreshSettings();
   else await refreshIo();
-  if (store.backOfficeOpen) renderBackOffice(ctx);
+  if (store.backOfficeOpen && store.backOfficeTab === activeTab) renderBackOffice(ctx);
 }
 
 /** @param {any} ctx */
@@ -189,16 +194,17 @@ export function renderBackOffice(ctx) {
   root.onclick = (e) => {
     if (e.target === root) close();
   };
-  if (escHandler) window.removeEventListener('keydown', escHandler);
-  escHandler = (e) => {
-    const modalRoot = document.getElementById('modal-root');
-    if (modalRoot && !modalRoot.hidden) return;
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      close();
-    }
-  };
-  window.addEventListener('keydown', escHandler);
+  if (!escHandler) {
+    escHandler = (e) => {
+      const modalRoot = document.getElementById('modal-root');
+      if (modalRoot && !modalRoot.hidden) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closeBackOffice(ctx);
+      }
+    };
+    window.addEventListener('keydown', escHandler);
+  }
   const wasHidden = root.hidden;
   root.replaceChildren(sheet);
   root.hidden = false;

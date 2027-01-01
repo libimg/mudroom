@@ -111,14 +111,14 @@ input[type="checkbox"]{accent-color:var(--fg)}
 to{opacity:1;transform:scale(1)}
 }
 .auth-error{color:var(--err);font-size:12px;min-height:16px}
-.toast-root{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);z-index:35;pointer-events:none;display:flex;align-items:center;justify-content:center;max-width:min(440px,calc(100vw - 32px))}
+.toast-root{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);z-index:60;pointer-events:none;display:flex;align-items:center;justify-content:center;max-width:min(440px,calc(100vw - 32px))}
 .toast-root:empty{display:none}
 .toast{pointer-events:auto;font-size:12px;font-weight:500;color:var(--fg);background:var(--surface-overlay);border:1px solid var(--hairline-strong);border-radius:8px;box-shadow:var(--shadow-float);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:6px 12px;max-width:100%}
 .toast.ok{color:var(--ok)}
 .toast.warn{color:var(--warn)}
 .toast.err{color:var(--err)}
 .toast.working{color:var(--fg)}
-@media (max-width:1024px){.app-header{padding:0 12px;gap:8px;height:44px}
+@media (max-width:1024px){.app-header{gap:8px}
 .brand-name{font-size:13px}
 .nav-btn{padding:0 8px;gap:5px;font-size:12px}
 .grid-3{grid-template-columns:repeat(2,minmax(0,1fr))}

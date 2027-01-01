@@ -1157,7 +1157,7 @@ def main():
         if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"saved-view-row-selectsfourplus\"]'))"):
             raise RuntimeError("Saved View (WorkspaceDoc) 'SelectsFourPlus' did not render")
         rep_txt = cdp.eval_js("document.querySelector('[data-testid=\"inspector-replica-status\"]')?.innerText || ''")
-        if ("copy" not in rep_txt and "copies" not in rep_txt) or ("Local" not in rep_txt and "Remote" not in rep_txt):
+        if not re.search(r"\b(copy|copies)\b", rep_txt) or ("Local" not in rep_txt and "Remote" not in rep_txt):
             raise RuntimeError(f"Inspector multi-path replica status badges invalid: {rep_txt!r}")
 
         cdp.click('[data-testid="smart-collection-1click-btn"]')
@@ -1838,7 +1838,7 @@ def main():
                 if (document.documentElement.scrollWidth > W) {{
                     return `document scrollWidth=${{document.documentElement.scrollWidth}} > innerWidth=${{W}}`;
                 }}
-                const badBox = Array.from(document.querySelectorAll('#app-main, #app-main .tonal-panel, #app-main .studio-rail, #app-main .studio-stage, #app-main .table-wrap'))
+                const badBox = Array.from(document.querySelectorAll('#app-main, #app-main .tonal-panel, #app-main .studio-rail, #app-main .studio-stage, #app-main .table-wrap, #backoffice-root .bo-sheet, #backoffice-root .bo-body, #backoffice-root .tonal-panel, #backoffice-root .table-wrap'))
                     .find(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1);
                 if (badBox) {{
                     const wide = Array.from(badBox.querySelectorAll('*'))
@@ -1876,6 +1876,11 @@ def main():
                 }};
                 const ov = checkRowNoOverlap('.mobile-edit-actions, .act-pair, .ed-actions, .cat-sr, .cat-ma, .seg-group, .loupe-seg, .edit-tool-bar');
                 if (ov) return ov;
+                for (const tb of document.querySelectorAll('.edit-tool-btn')) {{
+                    if (tb.clientWidth > 0 && tb.scrollWidth > tb.clientWidth + 1) {{
+                        return `clipped .edit-tool-btn (${{tb.textContent?.trim()}}): scrollWidth=${{tb.scrollWidth}} > clientWidth=${{tb.clientWidth}}`;
+                    }}
+                }}
 
                 if ({'true' if is_mobile else 'false'}) {{
                     const view = {json.dumps(view_id)};
@@ -1892,6 +1897,8 @@ def main():
                         const fbtn = sr?.querySelector('[data-testid="catalog-filters-btn"]')?.getBoundingClientRect();
                         const ibtn = sr?.querySelector('[data-testid="catalog-info-btn"]')?.getBoundingClientRect();
                         if (!inp || !fbtn || !ibtn || Math.abs(inp.top - fbtn.top) > 10 || Math.abs(inp.top - ibtn.top) > 10) return 'mobile catalog search + Browse/Info not on 1 row';
+                        const firstTile = document.querySelector('[data-testid$="-contact-grid"] .tile')?.getBoundingClientRect();
+                        if (!firstTile || firstTile.top > 120) return `mobile catalog first tile too low (top=${{firstTile?.top}} > 120)`;
                         const tabs = Array.from(document.querySelectorAll('.cat-tr .seg-btn'));
                         if (tabs.length >= 4) {{
                             const y0 = tabs[0].getBoundingClientRect().top;
@@ -1979,6 +1986,17 @@ def main():
                     assert_layout_invariants(f"io:{sub_id}", "mobile", 390, True)
                     if sub_id == "locations":
                         cdp.snap("11_mobile_io_locations")
+                # Escape on Add Location modal must NOT close Back Office sheet underneath (P2-3 regression guard)
+                cdp.click('[data-testid="io-subtab-locations"]')
+                cdp.wait_for('[data-testid="loc-open-add-btn"]')
+                cdp.click('[data-testid="loc-open-add-btn"]')
+                cdp.wait_for('[data-testid="loc-add-modal"]')
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.15)
+                if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"loc-add-modal\"]'))"):
+                    raise RuntimeError("Escape did not close loc-add-modal")
+                if not cdp.eval_js("Boolean(document.querySelector('[data-testid=\"backoffice-sheet\"]'))"):
+                    raise RuntimeError("Escape on modal double-closed Back Office sheet underneath")
             cdp.snap(f"11_mobile_{view_id}")
             assert_layout_invariants(view_id, "mobile", 390, True)
             if view_id == "edit":
@@ -2013,6 +2031,45 @@ def main():
                 })()""")
                 if c_overlap:
                     raise RuntimeError(f"Mobile catalog vertical overlap at 390x844: {c_overlap}")
+                # Sweep mobile Library Cull + Browse sheet + live Info sheet
+                cdp.click('[data-testid="catalog-cull-tab-btn"]')
+                cdp.wait_for('[data-testid="cull-pick-btn"]')
+                assert_layout_invariants("catalog:cull", "mobile", 390, True)
+                cdp.click('[data-testid="catalog-grid-tab-btn"]')
+                cdp.wait_for('[data-testid="catalog-filters-btn"]')
+                cdp.click('[data-testid="catalog-filters-btn"]')
+                cdp.wait_for('[data-testid="catalog-browse-sheet"]')
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.15)
+                cdp.click('[data-testid="catalog-info-btn"]')
+                cdp.wait_for('[data-testid="catalog-info-sheet-body"]')
+                cdp.click('[data-testid="catalog-info-sheet-body"] [data-testid="inspector-rating-3"]')
+                time.sleep(0.3)
+                info_live = cdp.eval_js("({ r3: document.querySelector('[data-testid=\"catalog-info-sheet-body\"] [data-testid=\"inspector-rating-3\"]')?.getAttribute('aria-pressed'), r4: document.querySelector('[data-testid=\"catalog-info-sheet-body\"] [data-testid=\"inspector-rating-4\"]')?.getAttribute('aria-pressed') })")
+                if info_live != {"r3": "true", "r4": "false"}:
+                    raise RuntimeError(f"Mobile Info sheet did not live-refresh rating buttons: {info_live!r}")
+                cdp.click('[data-testid="catalog-info-sheet-body"] [data-testid="inspector-rating-5"]')
+                time.sleep(0.3)
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.15)
+            if view_id == "people":
+                p_clip = cdp.eval_js("""(() => {
+                    const top = document.querySelector('.loupe-topbar')?.getBoundingClientRect();
+                    const st = document.querySelector('.loupe-stage')?.getBoundingClientRect();
+                    const btn = document.querySelector('[data-testid="people-add-face-toggle"]')?.getBoundingClientRect();
+                    if (!top || !st || !btn) return 'missing people loupe chrome';
+                    if (btn.bottom > top.bottom + 1 || top.bottom > st.top + 1) {
+                        return `people topbar clipped: btn.bottom=${btn.bottom} top.bottom=${top.bottom} stage.top=${st.top}`;
+                    }
+                    return null;
+                })()""")
+                if p_clip:
+                    raise RuntimeError(f"Mobile People topbar overlap at 390x844: {p_clip}")
+                cdp.click('[data-testid="people-directory-btn"]')
+                cdp.wait_for('[data-testid="people-directory-sheet"]')
+                cdp.wait_for('[data-testid="people-sheet-body"]')
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                time.sleep(0.15)
             if view_id == "edit":
                 v_overlap = cdp.eval_js("""(() => {
                     const l = document.querySelector('.edit-workspace > .loupe-shell')?.getBoundingClientRect();
