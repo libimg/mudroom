@@ -1057,7 +1057,21 @@ fn normalize_schema_for_vlm(schema: &Value) -> Value {
                     }
                     continue;
                 }
-                out.insert(k.clone(), normalize_schema_for_vlm(v));
+                if k == "properties"
+                    && let Some(props) = v.as_object()
+                {
+                    let normalized_props = props
+                        .iter()
+                        .map(|(pk, pv)| (pk.clone(), normalize_schema_for_vlm(pv)))
+                        .collect();
+                    out.insert(k.clone(), Value::Object(normalized_props));
+                    continue;
+                }
+                if k == "items" || k == "additionalProperties" {
+                    out.insert(k.clone(), normalize_schema_for_vlm(v));
+                    continue;
+                }
+                out.insert(k.clone(), v.clone());
             }
             if saw_deny && !out.contains_key("additionalProperties") {
                 out.insert("additionalProperties".to_string(), Value::Bool(false));
