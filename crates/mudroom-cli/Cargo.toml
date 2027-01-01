@@ -22,7 +22,6 @@ mudroom-api = { path = "../mudroom-api", default-features = false }
 mudroom-catalog.workspace = true
 mudroom-core.workspace = true
 mudroom-io = { workspace = true, features = ["bench"] }
-mudroom-ui.workspace = true
 mudroom-ui-core.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true

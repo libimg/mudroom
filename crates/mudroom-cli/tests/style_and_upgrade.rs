@@ -817,7 +817,7 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
     fs::create_dir_all(pkg_root.join("bin")).unwrap();
     fs::create_dir_all(pkg_root.join("share/mudroom/web/src/views")).unwrap();
 
-    // Use a tiny canary script inside the tarball so gzip stays fast; we test real `mud ui --web`
+    // Use a tiny canary script inside the tarball so gzip stays fast; we test real `mud ui`
     // against `prefix/share/mudroom/web` before and after via `CARGO_BIN_EXE_mud`.
     let bin_path = pkg_root.join("bin/mud");
     fs::write(&bin_path, "#!/bin/sh\necho 'mud 9.9.9'\n").unwrap();
@@ -939,7 +939,7 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
     )
     .unwrap();
 
-    // Simulate an earlier shadowed `mud` binary in PATH and a live running `mud ui --web`.
+    // Simulate an earlier shadowed `mud` binary in PATH and a live running `mud ui`.
     let shadow_bin = shadow_dir.join("mud");
     fs::write(&shadow_bin, "#!/bin/sh\necho 'mud 0.0.1-shadow'\n").unwrap();
     let mut sp = fs::metadata(&shadow_bin).unwrap().permissions();
@@ -949,7 +949,7 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
     let mut live_ui = KillOnDrop(
         mud_bin()
             .env("XDG_DATA_HOME", &xdg_data)
-            .args(["ui", "--web", "--no-config", "--port", "0", "--json"])
+            .args(["ui", "--no-config", "--port", "0", "--json"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -962,7 +962,7 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
     assert!(live_line.contains("\"url\""), "{live_line}");
     assert!(
         xdg_data.join("mudroom/ui-web.json").is_file(),
-        "mud ui --web must write ui-web.json while running"
+        "mud ui must write ui-web.json while running"
     );
 
     let path_with_shadow = format!(
@@ -1025,8 +1025,8 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
     assert!(
         warnings.iter().any(|w| w
             .as_str()
-            .is_some_and(|s| s.contains("mud ui --web is currently running"))),
-        "expected running mud ui --web warning in {warnings:?}"
+            .is_some_and(|s| s.contains("mud ui is currently running"))),
+        "expected running mud ui warning in {warnings:?}"
     );
     assert!(
         warnings
@@ -1081,7 +1081,7 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
     let st_v: Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(st_v["web_bundle_exists"], true, "{st_v}");
 
-    // 3. Restarting `mud ui --web` now serves the upgraded web/ bundle instead of legacy pwa/
+    // 3. Restarting `mud ui` now serves the upgraded web/ bundle instead of legacy pwa/
     // and ignores any repo CARGO_MANIFEST_DIR fallback.
     let staged_new_bin = install_dir.join(".mud.new.tmp");
     fs::copy(env!("CARGO_BIN_EXE_mud"), &staged_new_bin).unwrap();
@@ -1093,7 +1093,7 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
                 .env("XDG_DATA_HOME", &xdg_data)
                 .env_remove("MUDROOM_PWA_DIR")
                 .env_remove("MUDROOM_WEB_DIR")
-                .args(["ui", "--web", "--no-config", "--port", "0", "--json"])
+                .args(["ui", "--no-config", "--port", "0", "--json"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -1103,7 +1103,7 @@ fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui
                     attempts += 1;
                     thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => panic!("spawn upgraded mud ui --web failed: {e}"),
+                Err(e) => panic!("spawn upgraded mud ui failed: {e}"),
             }
         }
     });

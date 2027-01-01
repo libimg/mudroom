@@ -731,7 +731,7 @@ l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
 [[feature]]
 id = "cli.ui"
-title = "mud ui native wgpu desktop window and --web PWA server command"
+title = "mud ui Web UI & installable PWA server command"
 surface = "cli"
 category = "cli"
 tier = "core_keep"
@@ -741,7 +741,7 @@ paths = ["crates/mudroom-cli/src/ui.rs", "crates/mudroom-cli/src/main.rs"]
 owner_ref = "crates/mudroom-cli"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/ui.rs", "crates/mudroom-cli/tests/ui_web.rs"]
-l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh", "crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
@@ -1119,38 +1119,8 @@ l2_ui = "na"
 l3_e2e = [".github/workflows/ci.yml"]
 
 [[feature]]
-id = "crate.mudroom-ui"
-title = "Pure-Rust wgpu Desktop, Mobile-responsive, and wasm32 PWA UI"
-surface = "web"
-category = "ui_surface"
-tier = "core_keep"
-status = "implemented"
-priority = 1
-paths = [
-  "crates/mudroom-ui",
-  "crates/mudroom-ui/Cargo.toml",
-  "crates/mudroom-ui/README.md",
-  "crates/mudroom-ui/src/lib.rs",
-  "crates/mudroom-ui/src/main.rs",
-  "crates/mudroom-ui/src/app.rs",
-  "crates/mudroom-ui/src/catalog_panel.rs",
-  "crates/mudroom-ui/src/theme.rs",
-  "crates/mudroom-ui/src/web.rs",
-  "crates/mudroom-ui/pwa/index.html",
-  "crates/mudroom-ui/pwa/manifest.webmanifest",
-  "crates/mudroom-ui/pwa/sw.js",
-  "crates/mudroom-ui/pwa/build-wasm.sh",
-  "crates/mudroom-ui/pwa/icon.svg",
-]
-owner_ref = "crates/mudroom-ui"
-[feature.test_layers]
-l1_unit = ["crates/mudroom-ui/src/app.rs"]
-l2_ui = ["crates/mudroom-ui/src/app.rs"]
-l3_e2e = [".github/workflows/ci.yml"]
-
-[[feature]]
 id = "ui.web_server"
-title = "tiny_http PWA static asset server and JSON/SSE I/O + Catalog backend API (mud ui --web)"
+title = "tiny_http Web/PWA static asset server and JSON/SSE I/O + Catalog backend API (mud ui)"
 surface = "web"
 category = "service"
 tier = "core_keep"
@@ -1159,14 +1129,14 @@ priority = 1
 paths = [
   "crates/mudroom-cli/src/ui.rs",
   "crates/mudroom-cli/src/ui_api.rs",
-  "crates/mudroom-ui/src/web.rs",
-  "crates/mudroom-ui/pwa/index.html",
-  "crates/mudroom-ui/pwa/manifest.webmanifest",
-  "crates/mudroom-ui/pwa/sw.js",
+  "web/index.html",
+  "web/manifest.webmanifest",
+  "web/sw.js",
+  "web/src/app.js",
 ]
 owner_ref = "crates/mudroom-cli"
 route = "/"
-notes = "Binds 127.0.0.1:7878 by default; resolves web/ before legacy pwa/dist, jails static reads, omits raw secrets, exposes /api/{auth,capabilities,config,doctor,plan,transfers,events,library/*,io/*,catalog/*,workspace/docs*,edit/*,people/*,settings,media/*}, and streams BackendEvents over GET /api/events SSE."
+notes = "Binds 127.0.0.1:7878 by default; resolves share/mudroom/web -> web/ before legacy pwa/, jails static reads, omits raw secrets, exposes /api/{auth,capabilities,config,doctor,plan,transfers,events,library/*,io/*,catalog/*,workspace/docs*,edit/*,people/*,settings,media/*}, and streams BackendEvents over GET /api/events SSE."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-cli/src/ui.rs"]
 l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
@@ -1174,7 +1144,7 @@ l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
 id = "ui.remote_backend"
-title = "RemoteHttpBackend HTTP + SSE client connecting wasm32 PWA and remote native UI to mud ui --web"
+title = "RemoteHttpBackend HTTP + SSE client connecting remote clients to mud ui"
 surface = "web"
 category = "service"
 tier = "core_keep"
@@ -1182,14 +1152,13 @@ status = "implemented"
 priority = 1
 paths = [
   "crates/mudroom-ui-core/src/remote_backend.rs",
-  "crates/mudroom-ui/src/web.rs",
   "crates/mudroom-ui-core/src/backend.rs",
   "crates/mudroom-ui-core/src/state.rs",
 ]
 owner_ref = "crates/mudroom-ui-core"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
-l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
 l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
@@ -1202,13 +1171,13 @@ status = "implemented"
 priority = 1
 paths = [
   "crates/mudroom-ui-core/src/catalog.rs",
-  "crates/mudroom-ui/src/catalog_panel.rs",
-  "crates/mudroom-ui/src/app.rs",
+  "web/src/views/catalog.js",
+  "web/src/app.js",
 ]
-owner_ref = "crates/mudroom-ui"
+owner_ref = "web"
 [feature.test_layers]
 l1_unit = ["crates/mudroom-ui-core/tests/ui_core.rs"]
-l2_ui = ["crates/mudroom-ui/src/app.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
 l3_e2e = ["crates/mudroom-cli/tests/ui_web.rs"]
 
 [[feature]]
@@ -1240,13 +1209,13 @@ priority = 1
 paths = [
   "specs/catalog-view.md",
   "crates/mudroom-ui-core/src/catalog.rs",
-  "crates/mudroom-ui/src/catalog_panel.rs",
+  "web/src/views/catalog.js",
   "crates/mudroom-catalog/src/apple_photos.rs",
   "crates/mudroom-catalog/src/publish.rs",
   "crates/mudroom-cli/src/library.rs",
   "crates/mudroom-core/src/schema.rs",
 ]
-owner_ref = "crates/mudroom-ui"
+owner_ref = "crates/mudroom-catalog"
 notes = "Specified in specs/catalog-view.md §8; drives mudroom-io WAL + mudroom-edit/libimg render + raw PublishRecord incremental provenance."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-catalog/tests/publish_tests.rs"]
@@ -1423,10 +1392,10 @@ paths = [
   "specs/catalog-view.md",
   "crates/mudroom-ui-core/src/local_backend.rs",
   "crates/mudroom-ui-core/src/catalog.rs",
-  "crates/mudroom-ui/src/catalog_panel.rs",
+  "web/src/views/catalog.js",
   "crates/mudroom-cli/src/ui_api.rs",
 ]
-owner_ref = "crates/mudroom-ui"
+owner_ref = "web"
 notes = "Backend SEARCH_DSL + inline parse-error hints + POST /api/catalog/collections smart_query persistence landed; DSL autocomplete chips & + Smart Collection UI wired in Wave 3B."
 [feature.test_layers]
 l1_unit = "missing"
@@ -1464,11 +1433,11 @@ status = "planned"
 priority = 1
 paths = [
   "specs/catalog-view.md",
-  "crates/mudroom-ui/src/catalog_panel.rs",
+  "web/src/views/catalog.js",
   "crates/mudroom-cli/src/ui.rs",
   "crates/mudroom-cli/src/ui_api.rs",
 ]
-owner_ref = "crates/mudroom-ui"
+owner_ref = "web"
 notes = "Backend /api/catalog/{rate-flag-label,metadata,tag-tree,tags,collections,publish,variants/*} landed in Wave 3A; Web UI inspector wired in Wave 3B."
 [feature.test_layers]
 l1_unit = "missing"

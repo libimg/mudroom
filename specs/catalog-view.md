@@ -17,7 +17,7 @@ updated: 2026-12-31
   - `crates/mudroom-catalog/src/apple_photos.rs` (`ApplePhotosAdapter`, `ApplePhotosManifest`, `ApplePhotosManifestAlbum`, `ApplePhotosManifestAsset`)
   - `crates/mudroom-catalog/src/store.rs` (`SqliteCatalogStore`, `TransportCatalogStore`, `CatalogCheckout`, `CatalogSearchQuery`)
   - `crates/mudroom-ui-core/src/catalog.rs` (`CatalogUiState`, `CatalogAssetRow`, `CatalogFacets`, `CatalogFacetEntry`, `CatalogCheckoutUiStatus`)
-  - `crates/mudroom-ui/src/catalog_panel.rs`, `crates/mudroom-ui/src/app.rs`, `crates/mudroom-ui/src/theme.rs`
+  - `web/src/views/catalog.js`, `web/src/app.js`, `web/styles.css`
   - `crates/mudroom-cli/src/library.rs` (`mud lib`), `crates/mudroom-cli/src/io.rs` (`mud io`), & `crates/mudroom-cli/src/ui.rs` (`/api/catalog/*`)
 
 ---
@@ -47,7 +47,7 @@ Four foundational invariants govern this design:
 | :--- | :--- | :--- |
 | Typed tags (`TagKey`, `TagValue`, `TagPath`, `TypedTagCrdt`), `SmartPredicate`, `CollectionKind::{Static, Smart, Container}`, `CollectionRole` | **Implemented** in `mudroom-catalog` | `crates/mudroom-catalog/src/model.rs` & `crdt.rs` already support `A\|B\|C` hierarchies, typed namespaces, split `auto_reg`/`human_reg` provenance, `SmartPredicate` evaluation parity, and fractional `order_key` static collections. **Gap:** no standalone CRDT register for unassigned/empty vocabulary nodes (`TagVocab`) and no single atomic subtree-rewrite CRDT op. |
 | Zero-I/O `search_dsl` (`parse_query`, `ParsedQuery`, `SearchParseError`) & `SmartPredicate` compilation | **Implemented** in `mudroom-core` & `mudroom-catalog` | `crates/mudroom-core/src/search_dsl.rs` parses queries into `ParsedQuery` identically on native and `wasm32`; `mudroom-catalog` compiles `ParsedQuery` into `SmartPredicate`. **Gap:** `catalog_panel.rs` does not yet surface inline syntax errors, live autocomplete chips, or 1-click "Save Filter as Smart Collection". |
-| Checkout status, 3-way facets, text asset list, Asset Inspector, & 8-format converter | **Implemented** in `mudroom-ui` & `mudroom-ui-core` | `crates/mudroom-ui/src/catalog_panel.rs` currently renders text-only rows capped at `.take(200)` (`facets` at `.take(24)` / `.take(32)`), single-asset selection only, and flat tag strings with no tag CRUD or DnD. |
+| Checkout status, 3-way facets, text asset list, Asset Inspector, & 8-format converter | **Implemented** in `web/` & `mudroom-ui-core` | Implemented in `web/src/views/catalog.js` and `crates/mudroom-ui-core/src/catalog.rs`. |
 | Shared GPU-virtualized `ContactSheetGrid`, Tag Hierarchy Explorer CRUD/DnD, 1-click Smart Collections, & People / `LinkSuggestion` triage | **Implemented** | Shared `ContactSheetGrid`, `LoupeDetailView` / `CompareView` (with synced zoom/pan + `Keep A`/`Keep B`/`Keep Both` EditRecipe conflict triage + batch stepping), Tag Explorer CRUD + DnD, 1-click Smart Collection creation, People cluster triage, and `LinkSuggestion` review are implemented in `web/`. |
 | Synced `WorkspaceDoc` Views & Presets (`Saved Views`, export presets) + Multi-path `LocationDef` availability & alias rebind | **Implemented** | Schema-opaque `WorkspaceDoc` (`<= 256 KiB`, secret-free LWW CRDT per `(namespace, doc_id)`) persists `Saved Views` & `Edit` export presets across devices via `/api/workspace/docs*`; Inspector surfaces `Original Known (N)` vs local `Reachable`/`Offline` status and `I/O -> Locations` supports local mount-alias rebind via `/api/library/locations/alias`. |
 | **Publish from `Catalog` View** (arbitrary groups -> Filesystem/NAS, `gdrive`/Cloud, `Google Photos`, `Apple Photos`, `Flickr`, extensible adapters) | **Partial / Proposed** (`[P1]`–`[P2]`) | **Implemented primitives:** `CloudConfig` (`s3`/`r2`, `gs`, `az`, `gdrive`, `dropbox`, `box`, `onedrive`), `NasConfig` (`sftp`, `smb`), `mudroom-io` WAL (`SeenStore`), & `ApplePhotosAdapter` (`apple_photos_manifest.json`). **Gap:** `Catalog` View `Publish...` sheet (`PublishScope` over selection/collection/tag/`search_dsl`), `libimg` render preset graph, `Google Photos` / `Apple Photos` PhotoKit / `Flickr` / extensible `PublishTargetAdapter`s, `PublishOffline` preflight, and raw `PublishRecord` incremental sync. |
@@ -56,7 +56,7 @@ Four foundational invariants govern this design:
 
 ## 2. Two Shared Canvas Components (`ContactSheetGrid` + `LoupeDetailView`)
 
-To guarantee identical rendering, keyboard/mouse feel, and `120 Hz` responsiveness across **`I/O -> Ingest`**, **`I/O -> Cull`**, **`Catalog`**, and **`Edit`**, Mudroom's unified TS/Web UI (`web/`, backed by pure view-model types in `mudroom-ui-core` and `/api/media/*` + `/api/catalog/*` in `mud ui --web`) factors its media canvases into **exactly two** reusable components:
+To guarantee identical rendering, keyboard/mouse feel, and `120 Hz` responsiveness across **`I/O -> Ingest`**, **`I/O -> Cull`**, **`Catalog`**, and **`Edit`**, Mudroom's unified TS/Web UI (`web/`, backed by pure view-model types in `mudroom-ui-core` and `/api/media/*` + `/api/catalog/*` in `mud ui`) factors its media canvases into **exactly two** reusable components:
 
 | Component | Consumers | Role & Boundary |
 | :--- | :--- | :--- |
@@ -114,7 +114,7 @@ pub struct ContactSheetState {
 
 1. **Zero-Copy Virtualized Grid (`O(visible_rows)`):**
    - `ContactSheetGrid` computes `cols = ((available_width + gap) / (tile_w + gap)).floor().max(1)` deterministically per frame and passes `total_rows = items.len().div_ceil(cols)` to `egui::ScrollArea::vertical().show_rows(ui, row_height, total_rows, ...)`.
-   - For `100,000` assets, only the `~3–6` visible viewport rows (plus `±2` rows prefetch window) allocate UI widgets or issue preview lookups (`<= 2 ms` CPU frame build; strictly eliminates `.take(200)` caps in `crates/mudroom-ui/src/catalog_panel.rs`).
+   - For `100,000` assets, only the `~3–6` visible viewport rows (plus `±2` rows prefetch window) allocate UI widgets or issue preview lookups (`<= 2 ms` CPU frame build; strictly eliminates fixed `.take(200)` caps).
 2. **`< 1 ms` Embedded Preview & `SlabPriority::Priority` Preemption:**
    - Visible tiles request `PreviewTier::EmbeddedPreview` / `SmartProxy512` from `ReadThroughMediaCache` ([`io-view.md`](io-view.md) §4) at `libimg_io::SlabPriority::Priority` with an active `libimg_store::FgGuard`.
    - Native decoding extracts the embedded camera JPEG via `libimg-raw` (`extract_raw_preview`) and scales on DCT blocks via `libimg-codec` (`decode_jpeg_scaled` at `Quarter` / `Eighth` scale) with zero full-frame intermediate buffer.
@@ -287,7 +287,7 @@ When cross-ingest reconciliation encounters ambiguous ties (e.g., rapid burst sh
 
 ### 7.3 Checkout Status, Multi-Repo Sync Link & 8-Format Converter
 
-- The top Checkout strip retains `CatalogCheckoutUiStatus` (`Online` / `Offline · K pending`) from `crates/mudroom-ui/src/catalog_panel.rs`, adding a quick `Sync` trigger and deep-link to **`I/O -> Repos & Sync`** ([`io-view.md`](io-view.md) §3) when multi-repo ahead/behind status needs attention.
+- The top Checkout strip retains `CatalogCheckoutUiStatus` (`Online` / `Offline · K pending`), adding a quick `Sync` trigger and deep-link to **`I/O -> Repos & Sync`** ([`io-view.md`](io-view.md) §3) when multi-repo ahead/behind status needs attention.
 - The collapsible **8-Format Star-Topology Converter** drawer (`Canonical`, `XMP`, `Lightroom`, `Capture One`, `darktable`, `digiKam`, `Photo Mechanic`, `Apple Photos` via `CatalogFormatUi`) remains cleanly accessible without crowding the primary `ContactSheetGrid` canvas.
 
 ---
@@ -383,7 +383,7 @@ To preserve strict `mudroom-catalog` vs. View separation, `mudroom-catalog` stor
 
 ## 9. CLI & `RemoteHttpBackend` (PWA) Parity & Security
 
-| Capability | CLI (`mud lib`) | HTTP/SSE PWA Backend (`mud ui --web`) |
+| Capability | CLI (`mud lib`) | HTTP/SSE PWA Backend (`mud ui`) |
 | :--- | :--- | :--- |
 | **Search & Facets** | `mud lib query "<DSL>" --library <LIBRARY> --json` | `POST /api/catalog/search`, `POST /api/catalog/facets` (returns hierarchical tree counts + `auto_pending_count`) |
 | **Tag & Hierarchy CRUD** | `mud lib query ... --tag ...` / `--list-tags` | `[planned]` `POST /api/catalog/tags/batch` (assign, remove, provenance confirm/reject, atomic rename/re-parent/merge/delete with cycle & collision checks) |
@@ -403,7 +403,7 @@ All HTTP endpoints enforce bearer/cookie auth (`HttpOnly; SameSite=Strict; Path=
 
 - **`[P0]` Shared `ContactSheetGrid`, Scroll Virtualization & Search Bar:**
   - Extract pure `ContactSheetState` / `ContactSheetSelection` in `mudroom-ui-core` and render one shared GPU-virtualized `ContactSheetGrid` (`ScrollArea::show_rows` + `< 1 ms` `libimg` embedded/scaled decode + `SlabPriority::Priority`/`FgGuard`) used identically by `I/O -> Ingest`, `I/O -> Cull`, and `Catalog`.
-  - Eliminate `.take(...)` caps in `crates/mudroom-ui/src/catalog_panel.rs` (`facets` + `assets` + `converter` diagnostics).
+  - Eliminate `.take(...)` caps across `facets`, `assets`, and `converter` diagnostics.
   - Wire `mudroom_core::search_dsl::parse_query` into the `Catalog` search bar with live error spans, filter chips, and 1-click **`+ Smart Collection`** (`CatalogOp::UpsertCollection`).
 - **`[P1]` Tag Hierarchy Explorer CRUD, DnD Matrix, Batch CRDT Ops & Publish Core:**
   - Build the hierarchical `TagExplorerState` tree with recursive deduplicated count rollup, `auto_pending_count` pills, inline Create/Rename/Merge/Delete, and optional `TagVocabCrdt` (`UpsertTagVocab`/`RemoveTagVocab`) for unassigned vocabulary nodes.

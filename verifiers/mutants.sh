@@ -148,7 +148,7 @@ if [[ "${MODE}" == "diff" ]]; then
   fi
   FILTER_ARGS+=(--in-diff "${DIFF_PATH}")
 elif [[ "${MODE}" == "full" ]]; then
-  FILTER_ARGS+=(--workspace --exclude "crates/mudroom-ui/**" --exclude "crates/mudroom-cli/src/ui.rs")
+  FILTER_ARGS+=(--workspace --exclude "crates/mudroom-cli/src/ui.rs")
 else
   if [[ "${#EXTRA_PKGS[@]}" -eq 0 && "${#EXTRA_FILES[@]}" -eq 0 ]]; then
     FILTER_ARGS+=(-p mudroom-core -f "crates/mudroom-core/src/transform.rs" -f "crates/mudroom-core/src/schema.rs")

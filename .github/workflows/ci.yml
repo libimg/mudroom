@@ -69,10 +69,9 @@ jobs:
             exit 1
           fi
 
-      - name: Check UI crates on wasm32-unknown-unknown
+      - name: Check UI core crate on wasm32-unknown-unknown
         run: |
           cargo check --locked -p mudroom-ui-core --target wasm32-unknown-unknown
-          cargo check --locked -p mudroom-ui --target wasm32-unknown-unknown
 
       - name: Run workspace clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

@@ -458,7 +458,7 @@ All panels obey `MudroomPalette` semantic tokens (`Online`/`Synced`, `Offline`, 
 
 ### 8.2 CLI & `RemoteHttpBackend` (PWA) Parity
 
-| Capability | CLI (`mud io` / `mud lib`) | HTTP/SSE PWA Backend (`mud ui --web`) |
+| Capability | CLI (`mud io` / `mud lib`) | HTTP/SSE PWA Backend (`mud ui`) |
 |---|---|---|
 | **Locations CRUD & Index** | `mud io locations {list, add, show, update, remove, probe, scan, tree, where <asset>}` (`--json` / `--agent`) | `GET /api/library/locations`, `POST /api/library/locations/{register,probe,scan,rebind}`, `DELETE /api/library/locations/:id`, `GET /api/io/index` |
 | **Multi-Repo Sync & Cache** | `mud lib remote {ls, add, rm}`, `mud lib sync [--all \| <remote>] [--push \| --pull \| --compact]`, `mud io cache {status, prune, pin, evict}` | `GET /api/io/repo/status`, `POST /api/io/repo/{sync,remotes}`, `DELETE /api/io/repo/remotes/:name`, `POST /api/catalog/sync`, `GET /api/io/cache/status`, `POST /api/io/cache/prune` + SSE events on `/api/events` |

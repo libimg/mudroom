@@ -1365,22 +1365,6 @@ install_from_head() {
     else
       warn "Web UI bundle staging failed; skipping share/mudroom/web install"
     fi
-  elif has_cmd wasm-bindgen && has_cmd rustup && rustup target list --installed 2>/dev/null | grep -qx "wasm32-unknown-unknown"; then
-    if [ -f "${ifh_src_dir}/crates/mudroom-ui/pwa/build-wasm.sh" ]; then
-      ifh_pwa_stage="${MUD_TMP_DIR}/pwa-dist"
-      if (
-        cd "${ifh_src_dir}"
-        bash crates/mudroom-ui/pwa/build-wasm.sh "${ifh_pwa_stage}"
-      ); then
-        stage_and_install_bundle "${ifh_pwa_stage}" "${ifh_install_dir}" "pwa" || warn "PWA bundle install failed"
-      else
-        warn "PWA wasm32 bundle build failed; skipping share/mudroom/pwa install"
-      fi
-    fi
-  elif [ -d "${ifh_src_dir}/crates/mudroom-ui/pwa/dist" ] \
-    && [ -f "${ifh_src_dir}/crates/mudroom-ui/pwa/dist/index.html" ] \
-    && [ -f "${ifh_src_dir}/crates/mudroom-ui/pwa/dist/mudroom_ui_bg.wasm" ]; then
-    stage_and_install_bundle "${ifh_src_dir}/crates/mudroom-ui/pwa/dist" "${ifh_install_dir}" "pwa" || warn "PWA bundle install failed"
   fi
   MUD_RESOLVED_VERSION="${MUD_INSTALLED_VERSION}"
 }

@@ -396,7 +396,7 @@ pub trait TransportUiBackend: Send {
 pub use TransportUiBackend as UiBackend;
 
 /// Pure-Rust `wasm32`-compatible preview backend used by the browser PWA when
-/// running without an active `mud ui --web` HTTP/SSE remote backend.
+/// running without an active `mud ui` HTTP/SSE remote backend.
 #[derive(Debug, Default)]
 pub struct PreviewBackend {
     next_id: u64,

@@ -13,11 +13,10 @@ set of views and workflow coordination:
     storing raw assets, edits, collections, and typed key-value tags (zero
     view/workflow state), lossless `.xmp` sidecars, 6-ecosystem adapters, and
     SQLite WAL+FTS5 search.
--   **Bundled UI & Agent Workbench (`ui`)** — the default set of views shipped
-    with Mudroom (native `wgpu` desktop window and installable `wasm32` PWA
-    `--web`) holding workflow coordination (tag views, smart-preview vs. on-demand
-    full-RAW fetch orchestration), alongside workflow-agnostic `edit` / `--json`
-    / `--agent` CLI primitives.
+-   **Bundled UI & Agent Workbench (`ui`)** — the default Web UI & installable
+    PWA served by `mud ui`, holding workflow coordination (tag views,
+    smart-preview vs. on-demand full-RAW fetch orchestration), alongside
+    workflow-agnostic `edit` / `--json` / `--agent` CLI primitives.
 
 ## Getting started
 
@@ -52,8 +51,7 @@ and `--head` (or run `mud upgrade` anytime).
     XMP, and Canonical.
 -   `mud edit` — non-destructive bulk image editing (`apply`, `match-look`,
     `apply-style`, `auto-level`, `crop`, `variants`, `undo-batch`, `triage`).
--   `mud ui` — launch the bundled default set of views (native `wgpu` desktop
-    workbench or `--web` HTTP/SSE PWA server).
+-   `mud ui` — launch the bundled Web UI (HTTP/SSE server + installable PWA).
 
 ### Maintenance
 
@@ -75,9 +73,9 @@ mud lib convert ./shoot.lrcat --inspect --ignore-locks
 mud lib convert ./shoot.lrcat ./out --to capture-one --dry-run
 mud lib query "rating:>=4 flag:pick" --library ./library.sqlite
 
-# Launch the GPU workbench or web PWA, validate config, and self-update
+# Launch the Web UI, validate config, and self-update
 mud ui --library ./library.sqlite
-mud ui --web --open
+mud ui --open
 mud doctor --json
 mud upgrade --check
 mud upgrade --release

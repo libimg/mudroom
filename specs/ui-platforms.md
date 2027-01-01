@@ -9,7 +9,7 @@ updated: 2026-12-31
 
 - **Status:** `review` — Architecture, Native Rust Core vs. Unified TypeScript/JS Web UI (`web/`) split, 6-target Tauri/PWA/Web shell contract, full REST/SSE `/api/*` contract, and Chrome CDP E2E + V8/CSS coverage enforcement.
 - **Companion specs:** [`architecture.md`](architecture.md) (4-stage workflow & `libimg` boundary), [`adapters.md`](adapters.md) (6-ecosystem catalog interoperability), [`io-view.md`](io-view.md) (`I/O` View, Locations CRUD, offline file index, Git-model multi-repo sync, Watchers, `M -> N` Ingest, `I/O -> Cull`, & shared `Loupe`/`Compare` viewport), [`catalog-view.md`](catalog-view.md) (`Catalog` View, shared virtualized `ContactSheetGrid`, Tag Hierarchy Explorer CRUD/DnD, instant `search_dsl` & Smart Collections, People/`LinkSuggestion` triage, & **Publish from `Catalog` View**), [`edit.md`](edit.md) (bulk/Stock Edit View), [`people-search.md`](people-search.md) (face regions & provenance), [`search-and-tags.md`](search-and-tags.md) (typed tags & Query DSL), [`feature-map.toml`](feature-map.toml) (machine-readable parity inventory).
-- **Grounded codebase surfaces:** `crates/mudroom-ui-core/src/{lib,backend,local_backend,remote_backend,state,layout,catalog,doctor,plan,media}.rs`, `crates/mudroom-cli/src/ui.rs`, `web/{index.html,manifest.webmanifest,sw.js,tsconfig.json,src/*}`, `crates/mudroom-cli/tests/ui_web.rs`, `crates/mudroom-ui-core/tests/ui_core.rs`, `verifiers/{doctor.sh,compile.sh,test.sh,test_ui_e2e.sh}`, `.github/workflows/{ci.yml,release.yml}` (legacy `crates/mudroom-ui/` native/wasm `egui` crate remains as transitional fallback during migration).
+- **Grounded codebase surfaces:** `crates/mudroom-ui-core/src/{lib,backend,local_backend,remote_backend,state,layout,catalog,doctor,plan,media}.rs`, `crates/mudroom-cli/src/ui.rs`, `web/{index.html,manifest.webmanifest,sw.js,tsconfig.json,src/*}`, `crates/mudroom-cli/tests/ui_web.rs`, `crates/mudroom-ui-core/tests/ui_core.rs`, `verifiers/{doctor.sh,compile.sh,test.sh,test_ui_e2e.sh}`, `.github/workflows/{ci.yml,release.yml}`.
 
 ---
 
@@ -26,11 +26,11 @@ Multi-platform UIs rot in predictable ways when they split into per-OS UI codeba
 Mudroom solves all three structurally through the **Native Rust Core + Unified TypeScript/JS Web UI** split:
 
 1. **Native Rust Core (`mud` + `libimg`) owns 100% of heavy compute & persistence:**
-   - Image decoding/RAW/Metal-Vulkan-CUDA rendering (`libimg`), Display-P3 / Gain-Map HDR preview & `/api/edit/preview` generation, tile/preview caching (`ReadThroughMediaCache`), disk/NAS/cloud I/O (`mudroom-io`), Watchers, SQLite + `.ndjson.gz` CRDT Store (`mudroom-catalog`), and the local `mud ui --web` REST + SSE server (`crates/mudroom-cli/src/ui.rs`, serving `share/mudroom/web/` -> `web/` before legacy `pwa/`).
+   - Image decoding/RAW/Metal-Vulkan-CUDA rendering (`libimg`), Display-P3 / Gain-Map HDR preview & `/api/edit/preview` generation, tile/preview caching (`ReadThroughMediaCache`), disk/NAS/cloud I/O (`mudroom-io`), Watchers, SQLite + `.ndjson.gz` CRDT Store (`mudroom-catalog`), and the local `mud ui` REST + SSE server (`crates/mudroom-cli/src/ui.rs`, serving `share/mudroom/web/` -> `web/` before legacy `pwa/`).
 2. **Unified TypeScript/JS Web UI (`web/`, zero-dependency ES2022 + `// @ts-check` JSDoc) owns 100% of views & interaction:**
    - One `< 100 KB` TypeScript-checked Web UI bundle (`web/`) renders all 6 views (`Onboarding`, `I/O`, `Catalog`, `Edit`, `People`, `Settings`), virtualized `ContactSheetGrid` (`<img>` with Display-P3/HDR URLs), and `<canvas>`/WebGL2-WebGPU `Loupe`/`Compare` viewport over `TransportBridge` (`/api/*`, `/api/media/*`, SSE `/api/events`, and Tauri IPC / `mud://` hooks on macOS/Linux/iOS/Android).
 3. **Full Chrome CDP + Real HTTP/SQLite E2E Coverage:**
-   - Because all views live in clean semantic HTML/CSS/TS, the Chrome CDP E2E verifier (added in Wave 3B) exercises every view, subtab, drag-and-drop, edit, and settings flow against a real `mud ui --web` + SQLite `Library` in headless Chrome while collecting live V8 JS + CSS coverage metrics.
+   - Because all views live in clean semantic HTML/CSS/TS, the Chrome CDP E2E verifier (added in Wave 3B) exercises every view, subtab, drag-and-drop, edit, and settings flow against a real `mud ui` + SQLite `Library` in headless Chrome while collecting live V8 JS + CSS coverage metrics.
 
 ### 1.1 Existing Core & Web Foundation
 
@@ -60,7 +60,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
                                     | + Tauri IPC / mud:// custom scheme
                                     v
 +------------------------------------------------------------------------+
-| Native Rust Core (mud ui --web / Tauri Core, #![forbid(unsafe_code)])  |
+| Native Rust Core (mud ui / Tauri Core, #![forbid(unsafe_code)])  |
 |   crates/mudroom-cli/src/ui.rs -> mudroom-ui-core (LocalBackend)       |
 |   crates/mudroom-catalog (LibraryStore, CRDT, Edit, Publish, People)   |
 |   crates/mudroom-io + libimg (RAW/Display-P3/HDR decode, cache, sync)  |
@@ -88,7 +88,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 | **`Edit`** | `mud edit {apply, match-look, apply-style, auto-level, crop, variants, undo-batch, triage}` | `GET /api/edit/batches`, `POST /api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}` (`preview` renders live `EditDelta` JPEG/WebP/PNG + Display-P3 ICC) |
 | **`People`** | `mud lib query {--list-people, --person ...}` | `GET /api/people`, `POST /api/people/{regions,confirm,reject,merge,split}`, `POST /api/people/clusters/{name,dismiss}` |
 | **`Settings` & `Doctor`** | `mud doctor`, `.mudroom.toml` | `GET /api/settings` (alias `/api/settings/config`), `PUT /api/settings` (aliases `POST`/`PUT /api/settings/config`, secret-free TOML + `*_env` bindings), `GET /api/config`, `GET/POST /api/doctor`, `GET /api/auth/status`, `POST /api/auth` |
-| **Media & Events** | `mud ui --web` | `GET /api/media/{detail,thumb,preview,full}/:id` (ETag/304 + Display-P3 + `frame_epoch`), `GET /api/events` (SSE `backend_event`) |
+| **Media & Events** | `mud ui` | `GET /api/media/{detail,thumb,preview,full}/:id` (ETag/304 + Display-P3 + `frame_epoch`), `GET /api/events` (SSE `backend_event`) |
 
 ### 2.3 Typed Responsive & Lifecycle Primitives (`mudroom-ui-core/src/layout.rs`)
 
@@ -105,7 +105,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 
 | Dimension | Web / PWA (`web/`) | macOS (Tauri) | Linux (Tauri) | iOS (Tauri Mobile) | Android (Tauri Mobile) |
 |---|---|---|---|---|---|
-| **UI Bundle** | Same-origin `web/` served by `mud ui --web` | Embedded `web/` in Tauri `WKWebView` | Embedded `web/` in Tauri `WebKitGTK` | Embedded `web/` in Tauri iOS `WKWebView` | Embedded `web/` in Tauri Android `WebView` |
+| **UI Bundle** | Same-origin `web/` served by `mud ui` | Embedded `web/` in Tauri `WKWebView` | Embedded `web/` in Tauri `WebKitGTK` | Embedded `web/` in Tauri iOS `WKWebView` | Embedded `web/` in Tauri Android `WebView` |
 | **Native Core Bridge** | `fetch` + `EventSource` over `/api/*` | Embedded Rust core (`mudroom-ui-core` + `libimg`) via Tauri IPC / `mud://` | Embedded Rust core via Tauri IPC / `mud://` | Embedded Rust core (`staticlib`) + PhotoKit / Files bridge | Embedded Rust core + SAF (`ACTION_OPEN_DOCUMENT_TREE`) bridge |
 | **Color & HDR** | `color(display-p3 ...)` CSS + Display-P3 `<canvas>` + `/api/media/*` & `/api/edit/preview` Display-P3 ICC | Display-P3 + EDR headroom | sRGB / Display-P3 (Wayland color-mgmt) | Display-P3 + EDR headroom | sRGB / P3 (`SurfaceControl`) |
 | **Secret Storage** | `HttpOnly; SameSite=Strict; Path=/api` cookie (plus `; Secure` on HTTPS); **zero** `localStorage` secrets | macOS Keychain (`SecItem`) / `*_env` | Freedesktop Secret Service / `*_env` | iOS Keychain | Android Keystore |
@@ -123,7 +123,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 
 1. **Stage 0 (`verifiers/doctor.sh --strict`):** Enforces `feature-map.toml` sync, zero-I/O `mudroom-core`, `#![forbid(unsafe_code)]`, and zero internal symbols.
 2. **Stage 1 & 2 (`verifiers/compile.sh --full`, `verifiers/test.sh`):** Validates `mudroom-core` `wasm32-unknown-unknown`, full workspace `clippy -D warnings`, Rust unit tests (`mudroom-ui-core/tests/ui_core.rs`), and real HTTP/SQLite API integration tests (`mudroom-cli/tests/ui_web.rs`).
-3. **Browser E2E & V8/CSS Coverage (Wave 3B CDP E2E verifier):** Boots real `mud ui --web` against a temp SQLite `Library` + image fixtures, exercises every view and subtab across Desktop (`1440x900`) and Mobile (`390x844`) in headless Chrome via CDP, verifies zero console/page/HTTP errors, verifies persistence across reload, verifies PWA installability (`Page.getInstallabilityErrors == []`), and reports V8 JS + CSS rule coverage (`Profiler.takePreciseCoverage` & `CSS.stopRuleUsageTracking`).
+3. **Browser E2E & V8/CSS Coverage (Wave 3B CDP E2E verifier):** Boots real `mud ui` against a temp SQLite `Library` + image fixtures, exercises every view and subtab across Desktop (`1440x900`) and Mobile (`390x844`) in headless Chrome via CDP, verifies zero console/page/HTTP errors, verifies persistence across reload, verifies PWA installability (`Page.getInstallabilityErrors == []`), and reports V8 JS + CSS rule coverage (`Profiler.takePreciseCoverage` & `CSS.stopRuleUsageTracking`).
 
 ---
 

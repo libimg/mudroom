@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end headless Chrome CDP UI verification + V8 JS/CSS coverage for `mud ui --web` + `web/`
+# End-to-end headless Chrome CDP UI verification + V8 JS/CSS coverage for `mud ui` + `web/`
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -14,7 +14,7 @@ usage() {
   cat <<'EOF'
 Usage: verifiers/test_ui_e2e.sh [--root <DIR>] [--web-dir <DIR>] [--mud-bin <PATH>] [--json <PATH>] [--save-screenshots <DIR>] [--skip-if-no-chrome] [-h|--help]
 
-Boots `mud ui --web` over an isolated temporary SQLite Library with PNG fixtures,
+Boots `mud ui` over an isolated temporary SQLite Library with PNG fixtures,
 drives headless Chrome via raw CDP WebSockets across all 6 desktop & mobile views,
 verifies PWA installability + < 100 KB initial payload + reload persistence + zero errors,
 and collects V8 JS + CSS coverage metrics.
@@ -515,9 +515,9 @@ def main():
                 encoding="utf-8",
             )
 
-        # Boot `mud ui --web --port 0`
+        # Boot `mud ui --port 0`
         server_proc = subprocess.Popen(
-            [MUD_BIN, "ui", "--web", "--bind", "127.0.0.1", "--port", "0", "--pwa-dir", str(WEB_DIR)],
+            [MUD_BIN, "ui", "--bind", "127.0.0.1", "--port", "0", "--pwa-dir", str(WEB_DIR)],
             cwd=str(tmp_root),
             env=env,
             stdout=subprocess.PIPE,
@@ -532,7 +532,7 @@ def main():
             line = server_proc.stdout.readline()
             if not line:
                 if server_proc.poll() is not None:
-                    raise RuntimeError(f"mud ui --web exited early ({server_proc.returncode}): {''.join(server_logs)}")
+                    raise RuntimeError(f"mud ui exited early ({server_proc.returncode}): {''.join(server_logs)}")
                 time.sleep(0.05)
                 continue
             server_logs.append(line)
@@ -541,8 +541,8 @@ def main():
                 base_url = m.group(0).rstrip("/")
                 break
         if not base_url:
-            raise RuntimeError(f"Timed out waiting for mud ui --web URL. Logs:\n{''.join(server_logs)}")
-        print(f"  ✓ mud ui --web listening at {base_url}")
+            raise RuntimeError(f"Timed out waiting for mud ui URL. Logs:\n{''.join(server_logs)}")
+        print(f"  ✓ mud ui listening at {base_url}")
 
         # Launch headless Chrome
         chrome_profile = tmp_root / "chrome_profile"

@@ -1459,7 +1459,7 @@ fn detect_running_web_ui_warning() -> Option<String> {
         return None;
     }
     Some(format!(
-        "mud ui --web is currently running (pid {}, version {}, {}) — restart it to serve the updated UI and APIs",
+        "mud ui is currently running (pid {}, version {}, {}) — restart it to serve the updated UI and APIs",
         marker.pid, marker.version, marker.url
     ))
 }
@@ -1606,30 +1606,7 @@ fn rollback_binary_after_bundle_failure(
     }
 }
 
-fn has_wasm_pwa_toolchain() -> bool {
-    let wb_ok = Command::new("wasm-bindgen")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !wb_ok {
-        return false;
-    }
-    Command::new("rustup")
-        .args(["target", "list", "--installed"])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|l| l.trim() == "wasm32-unknown-unknown")
-        })
-}
-
-fn install_head_ui_bundle(src_dir: &Path, install_dir: &Path, json: bool) -> Result<()> {
+fn install_head_ui_bundle(src_dir: &Path, install_dir: &Path, _json: bool) -> Result<()> {
     let web_src = src_dir.join("web");
     if let Ok(meta) = fs::symlink_metadata(&web_src)
         && meta.file_type().is_symlink()
@@ -1644,46 +1621,6 @@ fn install_head_ui_bundle(src_dir: &Path, install_dir: &Path, json: bool) -> Res
         let staged_web = tmp_web.path().join("web");
         stage_web_bundle_with_cache_hash(&web_src, &staged_web)?;
         atomic_install_ui_bundle(&staged_web, install_dir, UiBundleKind::Web)?;
-        return Ok(());
-    }
-
-    let dist_cand = src_dir.join("crates/mudroom-ui/pwa/dist");
-    let build_script = src_dir.join("crates/mudroom-ui/pwa/build-wasm.sh");
-    if build_script.is_file() && has_wasm_pwa_toolchain() {
-        let tmp_pwa = TempDir::new().context("create temp PWA build dir")?;
-        let build_out = Command::new("bash")
-            .arg(&build_script)
-            .arg(tmp_pwa.path())
-            .current_dir(src_dir)
-            .stdin(Stdio::null())
-            .output();
-        match build_out {
-            Ok(out)
-                if out.status.success()
-                    && is_valid_ui_bundle(tmp_pwa.path(), UiBundleKind::LegacyPwa)? =>
-            {
-                atomic_install_ui_bundle(tmp_pwa.path(), install_dir, UiBundleKind::LegacyPwa)?;
-            }
-            Ok(out) => {
-                if !json {
-                    eprintln!(
-                        "warning: PWA wasm32 bundle build failed (skipping share/mudroom/pwa install): {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-            }
-            Err(err) => {
-                if !json {
-                    eprintln!(
-                        "warning: failed running build-wasm.sh (skipping share/mudroom/pwa install): {err}"
-                    );
-                }
-            }
-        }
-        return Ok(());
-    }
-    if dist_cand.is_dir() && is_valid_ui_bundle(&dist_cand, UiBundleKind::LegacyPwa)? {
-        atomic_install_ui_bundle(&dist_cand, install_dir, UiBundleKind::LegacyPwa)?;
     }
     Ok(())
 }

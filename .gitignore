@@ -1,5 +1,4 @@
 /target
-/crates/mudroom-ui/pwa/dist/
 .cargo/config.toml
 *.db
 *.db-wal

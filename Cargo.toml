@@ -8,7 +8,6 @@ members = [
     "crates/mudroom-ai",
     "crates/mudroom-cli",
     "crates/mudroom-ui-core",
-    "crates/mudroom-ui",
 ]
 exclude = ["fuzz"]
 
@@ -40,10 +39,7 @@ mudroom-api = { version = "0.1.0", path = "crates/mudroom-api", default-features
 mudroom-catalog = { version = "0.1.0", path = "crates/mudroom-catalog" }
 mudroom-core = { version = "0.1.0", path = "crates/mudroom-core" }
 mudroom-io = { version = "0.1.0", path = "crates/mudroom-io" }
-mudroom-ui = { version = "0.1.0", path = "crates/mudroom-ui" }
 mudroom-ui-core = { version = "0.1.0", path = "crates/mudroom-ui-core" }
-eframe = "0.38.1"
-egui = "0.38.1"
 flate2 = "1.2"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

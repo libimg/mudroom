@@ -14,7 +14,7 @@ updated: 2026-12-31
   - `crates/mudroom-catalog/src/crdt.rs` (`VariantCrdt`, `CatalogOp::{UpsertVariant, RemoveVariant, SetVariantForeignPassthrough}`, `CatalogEvent`, `HlcTimestamp`)
   - `crates/mudroom-catalog/src/xmp.rs` (`XmpSidecar`, `mudroom:EditDelta`, `mudroom:Variant`, `mudroom:LookProfileId`, lossless foreign passthrough)
   - `crates/mudroom-core/src/search_dsl.rs` (`parse_query`, `ParsedQuery`) & `crates/mudroom-core/src/schema.rs` (`ResourcePreset`, `TransportConfig`)
-  - `crates/mudroom-ui-core/src/layout.rs` (`UiMode`, `LayoutMode`, `MOBILE_BREAKPOINT_PX`, `TOUCH_TARGET_MIN_PX`), `crates/mudroom-ui-core/src/catalog.rs`, `crates/mudroom-ui/src/app.rs`, `crates/mudroom-ui/src/catalog_panel.rs`, `crates/mudroom-ui/src/theme.rs`
+  - `crates/mudroom-ui-core/src/layout.rs` (`UiMode`, `LayoutMode`, `MOBILE_BREAKPOINT_PX`, `TOUCH_TARGET_MIN_PX`), `crates/mudroom-ui-core/src/catalog.rs`, `web/src/app.js`, `web/src/views/edit.js`
 
 ---
 
@@ -39,7 +39,7 @@ To keep implementation scoping honest, this document strictly separates **curren
 | Pure-image `libimg` RAW/GPU/Look/Style/Geometry/ContactSheet primitives | **Existing in `libimg`**, **not yet wired** into `Cargo.toml` | Documented in [`architecture.md`](architecture.md) §4 (`libimg-raw`, `libimg-store`, `libimg-wgpu`, `libimg-ops`, `libimg-agent`). Currently `Cargo.toml` wires `libimg-core`, `libimg-io`, and `libimg-codec` only (`rayon` is also not yet in `Cargo.toml`). |
 | Relative `EditPatch` resolver, CRDT `batch_id` / `undo-batch`, `EditDelta.extra` typed keys | **Proposed** (`[P0]`/`[P1]`) | Extends `mudroom-core` / `mudroom-catalog` without breaking existing `EditDelta` or `CatalogEvent` backward compatibility. |
 | `mud edit` CLI, parallel proxy orchestrator, scene clustering, outlier loop | **Proposed** (`[P0]`/`[P1]`) | New subcommand in `crates/mudroom-cli/src/main.rs` (`Cmd::Edit`) + batch orchestrator in `mudroom-catalog` / dedicated edit module. |
-| Stock Mudroom Edit View (`UiMode::Edit`, loupe, scopes, 5 inspector cards, Speed-Edit) | **Proposed** (`[P2]`) | Extends `crates/mudroom-ui-core/src/layout.rs`, `crates/mudroom-ui-core/src/state.rs`, and `crates/mudroom-ui/src/app.rs`. |
+| Stock Mudroom Edit View (`UiMode::Edit`, loupe, scopes, 5 inspector cards, Speed-Edit) | **Implemented** | Uses `crates/mudroom-ui-core/src/layout.rs`, `crates/mudroom-ui-core/src/state.rs`, and `web/src/views/edit.js`. |
 
 ---
 
@@ -407,7 +407,7 @@ Before locking Mudroom's Stock Visual Editor layout, this section surveys the **
 | **Local / Masking Model** | Separate Masking drawer (AI Subject/Sky/Person + brush/grad + intersect) | **Layers + Opacity + Luma Range** across normal tools | **Per-module parametric + drawn masks** + multiple instances | AI Subject/Sky masks (Photomator) or minimal | **U-Point** chroma/luma control points (DxO) | `[P2]` Deferred beyond core global+geometry `EditDelta` (`RegionRect` + `Auto` overlays first; U-Point/Luma layers later) |
 | **Bulk Sync & Variants** | `Sync...` modal + `Auto Sync` + Virtual Copies | **Adjustments Clipboard tree** + **Variants** + Sessions | `.xmp` style apply + **Duplicate Manager** | Basic copy/paste adjustments | Partial `.pp3` profiles (additive/absolute) | **First-class:** `SEARCH_DSL` bulk CLI + **1-to-N Filmstrip Sync bar** + `batch_id` undo + `Variant` switcher |
 | **Keyboard / Speed Ergonomics** | Good (`J`, `\`, `R`, `Tab`, `+`/`-` on active slider) | **Best (`Speed-Edit` hold-key + drag)** | Shortcut-mappable sliders + dynamic key-scroll | Excellent casual & touch scrubbing | Keyboard basic; mouse-heavy | **Capture-One-style `Speed-Edit` hold-key+drag** + full CLI parity |
-| **Mobile / PWA Parity** | Separate Lightroom Mobile app | Separate iPad app | Desktop only | **Best-in-class shared responsive drawer** | Desktop only | **Unified TS/Web UI (`web/`, Tauri-ready across 6 targets) + Native Rust/Display-P3 Core (`mud ui --web`)** switching cleanly at `<720px` |
+| **Mobile / PWA Parity** | Separate Lightroom Mobile app | Separate iPad app | Desktop only | **Best-in-class shared responsive drawer** | Desktop only | **Unified TS/Web UI (`web/`, Tauri-ready across 6 targets) + Native Rust/Display-P3 Core (`mud ui`)** switching cleanly at `<720px` |
 
 ---
 
@@ -482,7 +482,7 @@ Every slider uses double-click-to-reset, numeric entry on click, and right-click
    - Below `MOBILE_BREAKPOINT_PX` (`720.0`, `crates/mudroom-ui-core/src/layout.rs:5`), Mudroom switches automatically to a touch-first single-column workspace inspired by Apple Photos / Photomator / Nitro:
      - **Top 55%:** Pinned Loupe Canvas (pinch-zoom, double-tap `1:1`, two-finger tap `Before|After`, `>= 44px` (`TOUCH_TARGET_MIN_PX`) top pill bar for `Undo`, `Clip`, `Fit`).
      - **Bottom 45% Drawer:** Touch tab strip (`Adjust | Scopes | Filmstrip | Variants`). Under `Adjust`, horizontally scrollable **knob chips** (`Exp`, `Temp`, `Tint`, `Con`, `Hi`, `Sh`, `Sat`, `Crop`) select one active parameter into a full-width, `>= 44px`-tall **scrub slider track** for effortless one-thumb grading.
-   - In the unified Web/Tauri UI (`web/`), heavy RAW decoding, 6-stage `StyleProfile`/`LookProfile` solves, and Display-P3 ICC JPEG/WebP/PNG preview rendering execute in native Rust (`mud ui --web` via `POST /api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}`), while `<canvas>` / WebGL2-WebGPU provides 60–120 Hz local loupe pan/zoom/histogram interaction (`EditPatch` validation stays pure).
+   - In the unified Web/Tauri UI (`web/`), heavy RAW decoding, 6-stage `StyleProfile`/`LookProfile` solves, and Display-P3 ICC JPEG/WebP/PNG preview rendering execute in native Rust (`mud ui` via `POST /api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}`), while `<canvas>` / WebGL2-WebGPU provides 60–120 Hz local loupe pan/zoom/histogram interaction (`EditPatch` validation stays pure).
 
 ---
 

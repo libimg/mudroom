@@ -171,7 +171,7 @@ Store sync (`mud lib sync [--push|--pull|--compact]`) synchronizes a local Store
 
 ### 4.3 CLI & HTTP/PWA Parity
 
-| Lifecycle Operation | CLI (`mud lib` + `mud io`) | HTTP/SSE PWA Backend (`mud ui --web`) |
+| Lifecycle Operation | CLI (`mud lib` + `mud io`) | HTTP/SSE PWA Backend (`mud ui`) |
 | :--- | :--- | :--- |
 | **Init / Open / Clone / Status / Doctor** | `mud lib {init [from-uri], status [--verify]}` (`--json`), `mud doctor` | `GET /api/library/status`, `POST /api/library/{init,open}` |
 | **Onboard Import & Convert** | `mud lib convert <src> --inspect`, `mud lib convert <src> <dst> --dry-run`, `mud lib import <path>` | `POST /api/library/import` (Lightroom/folder/catalog), `POST /api/catalog/{open,convert}` |

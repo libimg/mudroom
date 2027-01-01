@@ -38,28 +38,25 @@ const UI_EXAMPLES: &str = "\
 Examples:
   mud ui
   mud ui --library /path/to/library.sqlite
-  mud ui --web --open
-  mud ui --web --bind 0.0.0.0 --allow-remote --auth-token-env MUDROOM_UI_TOKEN";
+  mud ui --open
+  mud ui --bind 0.0.0.0 --allow-remote --auth-token-env MUDROOM_UI_TOKEN";
 
 #[derive(Args)]
 #[command(after_help = UI_EXAMPLES)]
 pub(crate) struct UiArgs {
-    /// Serve the installable wasm32 PWA + HTTP/SSE backend API instead of opening a native window.
-    #[arg(long)]
-    pub web: bool,
-    /// IP address to bind `--web` to (loopback by default; non-loopback requires --allow-remote).
+    /// IP address to bind the Web UI server to (loopback by default; non-loopback requires --allow-remote).
     #[arg(long, default_value = "127.0.0.1")]
     pub bind: IpAddr,
-    /// TCP port for `--web` (pass 0 to bind an ephemeral port).
+    /// TCP port for the Web UI server (pass 0 to bind an ephemeral port).
     #[arg(long, default_value_t = 7878)]
     pub port: u16,
-    /// Directory containing the built PWA bundle (overrides $MUDROOM_PWA_DIR).
+    /// Directory containing the Web/PWA UI bundle (overrides $MUDROOM_WEB_DIR / $MUDROOM_PWA_DIR).
     #[arg(long)]
     pub pwa_dir: Option<PathBuf>,
-    /// Open the `--web` URL in the default browser once bound.
+    /// Open the Web UI URL in the default browser once bound.
     #[arg(long)]
     pub open: bool,
-    /// Allow binding `--web` to non-loopback addresses or accepting remote/reverse-proxy `Host` headers.
+    /// Allow binding to non-loopback addresses or accepting remote/reverse-proxy `Host` headers.
     #[arg(long)]
     pub allow_remote: bool,
     /// Optional env var holding a bearer token required on `/api/*` requests.
@@ -82,14 +79,9 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
     let default_route = RouteBuilderState::from_mudroom_config(&loaded.config);
     let initial_catalog = args.catalog.map(|p| p.display().to_string());
 
-    if !args.web {
-        return mudroom_ui::run_native_with_route_and_catalog(default_route, initial_catalog)
-            .map_err(|e| anyhow!("mudroom native UI failed: {e}"));
-    }
-
     if !args.bind.is_loopback() && !args.allow_remote {
         bail!(
-            "refusing to bind `mud ui --web` to non-loopback address {} without --allow-remote \
+            "refusing to bind `mud ui` to non-loopback address {} without --allow-remote \
              (default is 127.0.0.1; for LAN/Tailscale pass --allow-remote and optionally --auth-token-env)",
             args.bind
         );
@@ -296,13 +288,6 @@ pub(crate) fn resolve_pwa_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("web"));
     }
-    candidates.push(PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../mudroom-ui/pwa/dist"
-    )));
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("crates/mudroom-ui/pwa/dist"));
-    }
 
     for cand in &candidates {
         if cand.is_dir() && validate_pwa_dir(cand, "default Web/PWA bundle directory").is_ok() {
@@ -312,8 +297,8 @@ pub(crate) fn resolve_pwa_dir(explicit: Option<&Path>) -> Result<PathBuf> {
 
     let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
     bail!(
-        "Mudroom Web/PWA bundle directory not found (searched: {}). \
-         Serve `web/` (`--pwa-dir web`) or build the legacy wasm32 PWA with `bash crates/mudroom-ui/pwa/build-wasm.sh`.",
+        "Mudroom Web UI bundle directory not found (searched: {}). \
+         Serve `web/` (`--pwa-dir web`) or run `mud upgrade` to install `share/mudroom/web`.",
         searched.join(", ")
     );
 }
@@ -339,8 +324,8 @@ fn validate_pwa_dir(dir: &Path, source_label: &str) -> Result<PathBuf> {
         || canonical.join("assets").is_dir();
     if !has_wasm && !has_web_js {
         bail!(
-            "Web/PWA bundle in '{}' ({source_label}) is missing `src/app.js` / `app.js` or `mudroom_ui_bg.wasm`. \
-             Point `--pwa-dir` to `web/` or build the wasm32 PWA bundle with `bash crates/mudroom-ui/pwa/build-wasm.sh`.",
+            "Web/PWA bundle in '{}' ({source_label}) is missing `src/app.js` / `app.js`. \
+             Point `--pwa-dir` to `web/` or run `mud upgrade` to repair `share/mudroom/web`.",
             canonical.display()
         );
     }
@@ -3218,7 +3203,6 @@ mod tests {
 
         let err = cmd_ui(
             UiArgs {
-                web: true,
                 bind: "0.0.0.0".parse().unwrap(),
                 port: 0,
                 pwa_dir: None,

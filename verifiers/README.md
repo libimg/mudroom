@@ -19,7 +19,7 @@ the single machine-readable inventory of every Mudroom capability across:
   `bench`], `catalog`, `ui`, `doctor`, `upgrade`) via the `mud` binary.
 - `crates/mudroom-catalog`: distributed CRDT catalog model, HLC/NDJSON event log,
   lossless `.xmp` sidecar codec, and adapter/fidelity contract.
-- Active/planned waves (`mudroom-ui`) and GitHub Actions
+- Web UI (`web/`, `crates/mudroom-ui-core`) and GitHub Actions
   workflows (`.github/workflows/ci.yml`, `.github/workflows/bench.yml`,
   `.github/workflows/release.yml`), plus `install.sh` (`verifiers/test_install.sh`).
 

@@ -69,7 +69,6 @@ fn spawn_web_ui(
     cmd.current_dir(cwd)
         .env("XDG_DATA_HOME", cwd.join(".xdg-data"))
         .arg("ui")
-        .arg("--web")
         .arg("--no-config")
         .arg("--port")
         .arg("0")
@@ -81,7 +80,7 @@ fn spawn_web_ui(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn mud ui --web");
+    let mut child = cmd.spawn().expect("spawn mud ui");
     let stdout = child.stdout.take().expect("piped stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -93,7 +92,7 @@ fn spawn_web_ui(
         );
         line.clear();
         let n = reader.read_line(&mut line).expect("read stdout line");
-        assert!(n > 0, "mud ui --web exited before printing URL");
+        assert!(n > 0, "mud ui exited before printing URL");
         if let Some(rest) = line.strip_prefix("Mudroom Web UI listening on ") {
             break rest.trim().trim_end_matches('/').to_owned();
         }
@@ -227,7 +226,7 @@ fn cli_ui_web_serves_pwa_assets_redacts_secrets_and_runs_remote_plan_and_transfe
     assert!(doc_body.contains("AWS_SECRET_ACCESS_KEY"));
     assert!(!doc_body.contains(sentinel));
 
-    // 3. Drive RemoteHttpBackend + UiState end-to-end against live mud ui --web.
+    // 3. Drive RemoteHttpBackend + UiState end-to-end against live mud ui.
     let mut backend = RemoteHttpBackend::new(&base_url);
     let mut state = UiState::new(&backend);
     state.set_source(format!("file://{}", src_dir.display()));
@@ -299,17 +298,26 @@ fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
     let tmp = TempDir::new().unwrap();
     let pwa_dir = create_fixture_pwa_dir(tmp.path());
 
+    // 0. `mud ui --web` is removed and `mud ui --help` does not advertise `--web`.
+    let removed_web = Command::new(env!("CARGO_BIN_EXE_mud"))
+        .args(["ui", "--web"])
+        .output()
+        .unwrap();
+    assert_eq!(removed_web.status.code(), Some(2));
+    let ui_help = Command::new(env!("CARGO_BIN_EXE_mud"))
+        .args(["ui", "--help"])
+        .output()
+        .unwrap();
+    assert!(ui_help.status.success());
+    assert!(
+        !String::from_utf8_lossy(&ui_help.stdout).contains("--web"),
+        "mud ui --help must not mention removed --web flag"
+    );
+
     // 1. Non-loopback bind without --allow-remote must fail closed.
     let out = Command::new(env!("CARGO_BIN_EXE_mud"))
         .current_dir(tmp.path())
-        .args([
-            "ui",
-            "--web",
-            "--no-config",
-            "--bind",
-            "0.0.0.0",
-            "--pwa-dir",
-        ])
+        .args(["ui", "--no-config", "--bind", "0.0.0.0", "--pwa-dir"])
         .arg(&pwa_dir)
         .output()
         .unwrap();
@@ -317,20 +325,20 @@ fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--allow-remote"), "stderr: {stderr}");
 
-    // 2. Missing mudroom_ui_bg.wasm fails with actionable build-wasm.sh message.
+    // 2. Missing bundle entrypoint fails with actionable Web UI message.
     let empty_pwa = tmp.path().join("empty-pwa");
     fs::create_dir_all(&empty_pwa).unwrap();
     fs::write(empty_pwa.join("index.html"), "<html></html>").unwrap();
     let out_missing = Command::new(env!("CARGO_BIN_EXE_mud"))
         .current_dir(tmp.path())
-        .args(["ui", "--web", "--no-config", "--pwa-dir"])
+        .args(["ui", "--no-config", "--pwa-dir"])
         .arg(&empty_pwa)
         .output()
         .unwrap();
     assert!(!out_missing.status.success());
     let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
     assert!(
-        stderr_missing.contains("build-wasm.sh"),
+        stderr_missing.contains("src/app.js"),
         "stderr: {stderr_missing}"
     );
 
@@ -490,7 +498,7 @@ fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
     cmd_env
         .current_dir(tmp.path())
         .env("XDG_DATA_HOME", tmp.path().join(".xdg-data-env"))
-        .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
+        .args(["ui", "--json", "--no-config", "--port", "0"])
         .env("MUDROOM_PWA_DIR", &pwa_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1232,7 +1240,7 @@ fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
                 .env("XDG_DATA_HOME", tmp.path().join(".xdg-data-inst"))
                 .env_remove("MUDROOM_PWA_DIR")
                 .env_remove("MUDROOM_WEB_DIR")
-                .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
+                .args(["ui", "--json", "--no-config", "--port", "0"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -2433,15 +2441,7 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
             "OTHER_LIB_REPO_AUTH_ENV",
             "OTHER_LIB_CUSTOM_REPO_SECRET_987",
         )
-        .args([
-            "ui",
-            "--web",
-            "--json",
-            "--no-config",
-            "--port",
-            "0",
-            "--pwa-dir",
-        ])
+        .args(["ui", "--json", "--no-config", "--port", "0", "--pwa-dir"])
         .arg(&pwa_dir)
         .arg("--library")
         .arg(&lib_path)

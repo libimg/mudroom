@@ -303,7 +303,7 @@ require_cdp = sys.argv[4] == "1"
 out_path = pathlib.Path(sys.argv[5])
 
 ui_dir = None
-for cand in ("web", "web/dist", "crates/mudroom-ui/pwa/dist", "crates/mudroom-ui/pwa"):
+for cand in ("web", "web/dist"):
     p = root / cand
     if (p / "index.html").is_file():
         ui_dir = p
@@ -378,9 +378,9 @@ require_cdp = sys.argv[5] == "1"
 scratch = pathlib.Path(sys.argv[6])
 out_path = pathlib.Path(sys.argv[7])
 
-# Prefer web/dist or web/ if present (Wave 3B), otherwise crates/mudroom-ui/pwa/dist or crates/mudroom-ui/pwa/.
+# Serve web/dist or web/.
 ui_dir = None
-for cand in ("web/dist", "web", "crates/mudroom-ui/pwa/dist", "crates/mudroom-ui/pwa"):
+for cand in ("web/dist", "web"):
     p = root / cand
     if (p / "index.html").is_file():
         ui_dir = p
@@ -388,11 +388,11 @@ for cand in ("web/dist", "web", "crates/mudroom-ui/pwa/dist", "crates/mudroom-ui
 
 if ui_dir is None:
     if require_cdp:
-        print("error: no web or pwa index.html directory found and REQUIRE_UI_CDP=1", file=sys.stderr)
+        print("error: no web index.html directory found and REQUIRE_UI_CDP=1", file=sys.stderr)
         sys.exit(1)
     out_path.write_text(json.dumps({
         "status": "skipped",
-        "reason": "no web or pwa index.html directory found",
+        "reason": "no web index.html directory found",
         "ui_e2e_status": ui_e2e_status,
         "v8_js_pct": 0.0,
         "css_pct": 0.0,
@@ -401,15 +401,6 @@ if ui_dir is None:
 
 ui_rel = str(ui_dir.relative_to(root))
 serve_dir = ui_dir
-# If serving unbuilt pwa/ source before Wave 3B lands, stage a minimal stub wasm/js in scratch
-# so `mud ui --web --pwa-dir` passes directory validation without mutating the repo.
-if ui_rel == "crates/mudroom-ui/pwa" and not (ui_dir / "mudroom_ui_bg.wasm").is_file():
-    import shutil
-    serve_dir = scratch / "pwa_stage"
-    shutil.copytree(ui_dir, serve_dir)
-    if not (serve_dir / "mudroom_ui.js").is_file():
-        (serve_dir / "mudroom_ui.js").write_text("export default async function() {}\n", encoding="utf-8")
-    (serve_dir / "mudroom_ui_bg.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
 
 if not chrome_bin:
     if require_cdp:
@@ -539,7 +530,7 @@ class CdpPipe:
                 pass
 
 srv = subprocess.Popen(
-    [mud_bin, "ui", "--web", "--no-config", "--port", "0", "--pwa-dir", str(serve_dir)],
+    [mud_bin, "ui", "--no-config", "--port", "0", "--pwa-dir", str(serve_dir)],
     cwd=str(root),
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -558,7 +549,7 @@ try:
             break
     if not base_url:
         err_msg = srv.stderr.read() if srv.stderr is not None else ""
-        raise RuntimeError(f"mud ui --web did not emit listening URL (stderr: {err_msg.strip()})")
+        raise RuntimeError(f"mud ui did not emit listening URL (stderr: {err_msg.strip()})")
 
     cdp = CdpPipe(chrome_bin, scratch / "chrome_profile")
     try:

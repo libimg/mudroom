@@ -404,7 +404,7 @@ fn next_remote_stream_key() -> String {
     format!("remote-{seed:x}-{seq}")
 }
 
-/// Asynchronous HTTP + Server-Sent Events backend talking to `mud ui --web`.
+/// Asynchronous HTTP + Server-Sent Events backend talking to `mud ui`.
 ///
 /// Works in the browser PWA (`wasm32-unknown-unknown` via `fetch` + `EventSource`)
 /// as well as from native desktop clients (`ureq` + background SSE stream).
@@ -448,7 +448,7 @@ fn serialize_multi_payload<T: serde::Serialize>(
 }
 
 impl RemoteHttpBackend {
-    /// Connects to a `mud ui --web` server at `base_url` (e.g. `http://127.0.0.1:7878` or `""` for same-origin).
+    /// Connects to a `mud ui` server at `base_url` (e.g. `http://127.0.0.1:7878` or `""` for same-origin).
     pub fn new(base_url: impl Into<String>) -> Self {
         Self::build(base_url.into(), None)
     }

@@ -9,7 +9,7 @@ updated: 2026-12-31
 
 - **Status:** `review` — Architecture and CRDT/XMP contract ready for owner sign-off before implementation.
 - **Companion specs:** [`search-and-tags.md`](search-and-tags.md) (unified typed-tag & DSL foundation), [`adapters.md`](adapters.md) (6-ecosystem fidelity & sidecar policies), [`architecture.md`](architecture.md) (`libimg` pure-image boundary).
-- **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs`, `crates/mudroom-catalog/src/crdt.rs`, `crates/mudroom-catalog/src/xmp.rs`, `crates/mudroom-catalog/src/digikam.rs` (`NS_MWG_RS`), `crates/mudroom-catalog/src/store.rs`, and `crates/mudroom-ui/src/catalog_panel.rs`.
+- **Grounded codebase surfaces:** `crates/mudroom-catalog/src/model.rs`, `crates/mudroom-catalog/src/crdt.rs`, `crates/mudroom-catalog/src/xmp.rs`, `crates/mudroom-catalog/src/digikam.rs` (`NS_MWG_RS`), `crates/mudroom-catalog/src/store.rs`, and `web/src/views/catalog.js`.
 
 ---
 
@@ -223,7 +223,7 @@ Accessible under Catalog navigation (`All Assets | People | Review Auto-Tags`):
 
 ### 7.2 Face-Box Inspector & Auto-Tag Editor
 
-Inside the Asset Inspector (`crates/mudroom-ui/src/catalog_panel.rs`):
+Inside the Asset Inspector (`web/src/views/catalog.js`):
 
 - **Overlay toggle (`F`):** Draws normalized `RegionRect` bounding boxes over the preview:
   - Solid accent border = `Human` confirmed.

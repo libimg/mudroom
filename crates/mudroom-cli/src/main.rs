@@ -29,7 +29,7 @@ Examples:
   mud lib init
   mud lib query \"rating:>=4 flag:pick\"
   mud edit apply --query \"tag:Wedding\" --ev-rel +0.35 --dry-run
-  mud ui --web --open
+  mud ui --open
   mud doctor --json
   mud upgrade --release
 
@@ -45,7 +45,7 @@ pub(crate) const CLI_VERSION: &str = match option_env!("MUDROOM_BUILD_VERSION") 
 #[command(
     name = "mud",
     version = CLI_VERSION,
-    about = "Fast, local-first photo ingest, library sync, non-destructive edit, and GPU UI over libimg",
+    about = "Fast, local-first photo ingest, library sync, non-destructive edit, and Web UI over libimg",
     help_template = "{name} {version} - {about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}",
     after_help = ROOT_EXAMPLES
 )]
@@ -80,7 +80,7 @@ enum Cmd {
     /// Run isolated Mudroom JS AI workflows (`burst-cull`, `target-look`, saved or local scripts).
     #[command(display_order = 27)]
     Ai(Box<ai::AiArgs>),
-    /// Launch the Mudroom GPU UI (native wgpu desktop window or --web HTTP/SSE PWA server).
+    /// Launch the Mudroom Web UI (HTTP/SSE server + installable PWA).
     #[command(display_order = 30)]
     Ui(ui::UiArgs),
     /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
