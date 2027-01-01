@@ -205,7 +205,10 @@ export async function openAgentSheet(ctx, opts = {}) {
         runState.runId = res.run_id;
         runState.maxCalls = res.max_oracle_calls || 16;
         if (modalClosed && res.run_id) {
-          ctx.bridge.request('POST', `/api/runs/${encodeURIComponent(res.run_id)}/cancel`, {}).catch(() => {});
+          if (runState.status !== 'finished' && runState.status !== 'error') {
+            ctx.bridge.request('POST', `/api/runs/${encodeURIComponent(res.run_id)}/cancel`, {}).catch(() => {});
+          }
+          work.done('Run closed', 'ok');
           return;
         }
         if (runState.status === 'starting') {

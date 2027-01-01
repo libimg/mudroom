@@ -426,7 +426,7 @@ pub(crate) fn resolve_workflow_by_id(
 }
 
 /// Resolves a workflow by ID (`workflow.saved` / built-in) or local `.js`/`.toml` file (CLI only).
-pub(crate) fn resolve_workflow_bundle_or_path(
+fn resolve_workflow_bundle_or_path(
     id_or_path: &str,
     lib_opt: Option<&LibraryStore>,
 ) -> Result<(WorkflowBundle, bool, bool)> {
