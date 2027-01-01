@@ -1387,7 +1387,7 @@ fn has_installed_web_bundle(install_dir: &Path) -> bool {
 }
 
 fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -1396,13 +1396,14 @@ fn pid_is_alive(pid: u32) -> bool {
         if !proc_dir.exists() {
             return false;
         }
-        if let Ok(cmdline) = fs::read(proc_dir.join("cmdline"))
-            && !cmdline.is_empty()
-        {
-            let text = String::from_utf8_lossy(&cmdline);
-            return text.contains(BIN_NAME) || text.contains("mudroom");
+        let Ok(cmdline) = fs::read(proc_dir.join("cmdline")) else {
+            return false;
+        };
+        if cmdline.is_empty() {
+            return false;
         }
-        true
+        let text = String::from_utf8_lossy(&cmdline);
+        text.contains(BIN_NAME) || text.contains("mudroom")
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
