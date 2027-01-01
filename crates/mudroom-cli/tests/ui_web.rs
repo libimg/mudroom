@@ -67,6 +67,7 @@ fn spawn_web_ui(
 ) -> (ChildGuard, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mud"));
     cmd.current_dir(cwd)
+        .env("XDG_DATA_HOME", cwd.join(".xdg-data"))
         .arg("ui")
         .arg("--web")
         .arg("--no-config")
@@ -488,6 +489,7 @@ fn cli_ui_web_enforces_loopback_guard_auth_token_and_missing_wasm_diagnostic() {
     let mut cmd_env = Command::new(env!("CARGO_BIN_EXE_mud"));
     cmd_env
         .current_dir(tmp.path())
+        .env("XDG_DATA_HOME", tmp.path().join(".xdg-data-env"))
         .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
         .env("MUDROOM_PWA_DIR", &pwa_dir)
         .stdout(Stdio::piped())
@@ -1227,6 +1229,7 @@ fn cli_ui_web_resolves_share_mudroom_pwa_relative_to_installed_binary() {
         loop {
             match Command::new(&installed_bin)
                 .current_dir(&empty_cwd)
+                .env("XDG_DATA_HOME", tmp.path().join(".xdg-data-inst"))
                 .env_remove("MUDROOM_PWA_DIR")
                 .env_remove("MUDROOM_WEB_DIR")
                 .args(["ui", "--web", "--json", "--no-config", "--port", "0"])
@@ -2425,6 +2428,7 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
     other_store.append_events(&other_evs).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_mud"))
+        .env("XDG_DATA_HOME", tmp.path().join(".xdg-data-lib"))
         .env(
             "OTHER_LIB_REPO_AUTH_ENV",
             "OTHER_LIB_CUSTOM_REPO_SECRET_987",

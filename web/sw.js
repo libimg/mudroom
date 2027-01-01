@@ -81,11 +81,9 @@ self.addEventListener('fetch', (event) => {
   }
 
   const netReq =
-    req.cache === 'only-if-cached'
+    req.cache === 'only-if-cached' || req.mode === 'navigate'
       ? req
-      : req.mode === 'navigate'
-        ? new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' })
-        : new Request(req, { cache: 'no-cache' });
+      : new Request(req, { cache: 'no-cache' });
 
   event.respondWith(
     fetch(netReq)

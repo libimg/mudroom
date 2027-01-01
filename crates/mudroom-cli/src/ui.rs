@@ -96,7 +96,24 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
     }
 
     let auth_token = load_auth_token(args.auth_token_env.as_deref())?;
+    let explicit_web_override = args.pwa_dir.is_some()
+        || std::env::var_os("MUDROOM_WEB_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("MUDROOM_PWA_DIR").is_some_and(|v| !v.is_empty());
     let pwa_dir = resolve_pwa_dir(args.pwa_dir.as_deref())?;
+    if !json
+        && !explicit_web_override
+        && pwa_dir.join("mudroom_ui_bg.wasm").is_file()
+        && !pwa_dir.join("src/app.js").is_file()
+    {
+        let t = Theme::stderr();
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}",
+            t.warn_line(
+                "serving legacy wasm32 PWA bundle (`share/mudroom/web` not found); run `mud upgrade` to install the latest Web UI"
+            )
+        );
+    }
 
     let server = WebUiServer::start(WebServerConfig {
         bind: args.bind,

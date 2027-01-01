@@ -258,7 +258,9 @@ fn run_upgrade(args: &UpgradeArgs, json: bool) -> Result<()> {
     }
     if args.check {
         return match channel {
-            InstallChannel::Release => run_check_release(args, json),
+            InstallChannel::Release => {
+                run_check_release(args, &install_dir, receipt.as_ref(), json)
+            }
             InstallChannel::Head => run_check_head(args, &install_dir, receipt.as_ref(), json),
         };
     }
@@ -1355,13 +1357,15 @@ fn atomic_install_ui_bundle(
 
     if kind == UiBundleKind::Web {
         let legacy_pwa = share_dir.join(UiBundleKind::LegacyPwa.dir_name());
+        let legacy_lkg = share_dir.join(UiBundleKind::LegacyPwa.lkg_name());
         if let Ok(meta) = fs::symlink_metadata(&legacy_pwa)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
         {
-            let legacy_lkg = share_dir.join(UiBundleKind::LegacyPwa.lkg_name());
             let _ = fs::remove_dir_all(&legacy_lkg);
             let _ = fs::rename(&legacy_pwa, &legacy_lkg);
+        } else {
+            let _ = fs::remove_dir_all(&legacy_lkg);
         }
     }
 
@@ -1388,11 +1392,21 @@ fn pid_is_alive(pid: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        if let Ok(cmdline) = fs::read(proc_dir.join("cmdline"))
+            && !cmdline.is_empty()
+        {
+            let text = String::from_utf8_lossy(&cmdline);
+            return text.contains(BIN_NAME) || text.contains("mudroom");
+        }
+        true
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        Command::new("kill")
+        Command::new("/bin/kill")
             .args(["-0", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1410,12 +1424,16 @@ fn pid_is_alive(pid: u32) -> bool {
 fn detect_running_web_ui_warning() -> Option<String> {
     let marker_path = ui_web_marker_path().ok()?;
     let raw = fs::read_to_string(&marker_path).ok()?;
-    let marker: RunningWebUiMarker = serde_json::from_str(&raw).ok()?;
+    let Ok(marker) = serde_json::from_str::<RunningWebUiMarker>(&raw) else {
+        let _ = fs::remove_file(&marker_path);
+        return None;
+    };
     if !pid_is_alive(marker.pid) {
+        let _ = fs::remove_file(&marker_path);
         return None;
     }
     Some(format!(
-        "mud ui --web is still running (pid {}, version {}, {}) — restart it to serve the updated UI and APIs",
+        "mud ui --web is currently running (pid {}, version {}, {}) — restart it to serve the updated UI and APIs",
         marker.pid, marker.version, marker.url
     ))
 }
@@ -1856,14 +1874,38 @@ fn run_rollback(
     })
 }
 
-fn run_check_release(args: &UpgradeArgs, json: bool) -> Result<()> {
+fn release_installed_version_matches(
+    install_dir: &Path,
+    receipt: Option<&InstallReceipt>,
+    tag: &str,
+) -> bool {
+    let target_bin = install_dir.join(BIN_NAME);
+    if !target_bin.is_file() {
+        return false;
+    }
+    if let Some(r) = receipt.filter(|r| r.install_dir == install_dir) {
+        r.channel == InstallChannel::Release && versions_match(tag, &r.version)
+    } else {
+        probe_binary_version(&target_bin, false)
+            .ok()
+            .is_some_and(|v| versions_match(tag, &v))
+    }
+}
+
+fn run_check_release(
+    args: &UpgradeArgs,
+    install_dir: &Path,
+    receipt: Option<&InstallReceipt>,
+    json: bool,
+) -> Result<()> {
     let target = current_target_triple()?;
     let base_url = resolve_release_base_url(args)?;
     let sp = Spinner::start_if(!json, "Checking latest mud release...");
     let latest_tag = resolve_latest_release_tag(&base_url, target)?;
     sp.finish_clear();
 
-    let available = !versions_match(&latest_tag, current_version());
+    let available = !release_installed_version_matches(install_dir, receipt, &latest_tag)
+        || !has_installed_web_bundle(install_dir);
     let rep = UpgradeCheckReport {
         ok: true,
         channel: InstallChannel::Release,
@@ -1924,17 +1966,7 @@ fn run_upgrade_release(
     let target_bin = install_dir.join(BIN_NAME);
     let lkg_bin = install_dir.join(LKG_BACKUP_NAME);
     let preserved_src_dir = receipt.and_then(|r| r.src_dir.clone());
-    let installed_matches = if target_bin.is_file() {
-        if let Some(r) = receipt.filter(|r| r.install_dir == install_dir) {
-            r.channel == InstallChannel::Release && versions_match(&tag, &r.version)
-        } else {
-            probe_binary_version(&target_bin, false)
-                .ok()
-                .is_some_and(|v| versions_match(&tag, &v))
-        }
-    } else {
-        false
-    };
+    let installed_matches = release_installed_version_matches(install_dir, receipt, &tag);
 
     if !args.force && installed_matches && has_installed_web_bundle(install_dir) {
         let warnings = collect_upgrade_warnings(install_dir);
@@ -2151,7 +2183,9 @@ fn run_check_head(
     let local_commit = receipt
         .filter(|r| r.channel == InstallChannel::Head && r.install_dir == install_dir)
         .and_then(|r| r.commit.clone());
-    let available = local_commit.as_deref() != Some(remote_sha.as_str()) || !target_bin.is_file();
+    let available = local_commit.as_deref() != Some(remote_sha.as_str())
+        || !target_bin.is_file()
+        || !has_installed_web_bundle(install_dir);
 
     let rep = UpgradeCheckReport {
         ok: true,
@@ -2741,5 +2775,20 @@ mod tests {
         );
         rollback_ui_bundles(&install_dir).unwrap();
         assert!(legacy_pwa.join("mudroom_ui_bg.wasm").is_file());
+
+        // P2-4: Second Web->Web upgrade removes stale .pwa.lkg when legacy pwa is absent.
+        atomic_install_ui_bundle(&web_src, &install_dir, UiBundleKind::Web).unwrap();
+        assert!(prefix.join("share/mudroom/.pwa.lkg").is_dir());
+        atomic_install_ui_bundle(&web_src, &install_dir, UiBundleKind::Web).unwrap();
+        assert!(
+            !prefix.join("share/mudroom/.pwa.lkg").exists(),
+            "stale .pwa.lkg must be cleared on second Web upgrade"
+        );
+        rollback_ui_bundles(&install_dir).unwrap();
+        assert!(!legacy_pwa.exists());
+
+        // P3-1: pid_is_alive rejects 0 and dead PIDs cleanly.
+        assert!(!pid_is_alive(0));
+        assert!(!pid_is_alive(u32::MAX));
     }
 }
