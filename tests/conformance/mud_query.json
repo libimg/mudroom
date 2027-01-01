@@ -1,0 +1,42 @@
+{
+  "op": "mud.query",
+  "cases": [
+    {
+      "name": "pass_limit",
+      "kind": "pass",
+      "args": [
+        "flag:pick",
+        {
+          "limit": 1
+        }
+      ],
+      "expected": [
+        {
+          "id": "asset_01",
+          "filename": "DSC0001.ARW",
+          "capture_time_ms": 1798785600000,
+          "pixel_width": 7008,
+          "pixel_height": 4672,
+          "rating": 4,
+          "flag": "pick"
+        }
+      ]
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        ""
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        "missing:album"
+      ],
+      "expected_error_code": "NOT_FOUND"
+    }
+  ]
+}

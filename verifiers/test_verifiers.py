@@ -28,7 +28,7 @@ def copy_repo_subset(dst: pathlib.Path) -> None:
         src = ROOT / rel
         if src.is_file():
             shutil.copy2(src, dst / rel)
-    for folder in ("crates", "docs", "specs", "verifiers", ".github", "web"):
+    for folder in ("crates", "docs", "specs", "verifiers", ".github", "web", "api", "sdk"):
         if (ROOT / folder).is_dir():
             shutil.copytree(
                 ROOT / folder,

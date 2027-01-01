@@ -1,0 +1,55 @@
+{
+  "op": "mud.workspace_docs_upsert",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        "workflow.saved",
+        "cull_v1",
+        {
+          "version": 1
+        }
+      ],
+      "expected": {
+        "namespace": "workflow.saved",
+        "doc_id": "cull_v1",
+        "version": 2,
+        "payload": {
+          "version": 1
+        },
+        "updated_at_ms": 1798785601000
+      }
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        "",
+        "cull_v1",
+        {}
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_conflict",
+      "kind": "error",
+      "args": [
+        "workflow.saved",
+        "conflict_doc",
+        {}
+      ],
+      "expected_error_code": "CONFLICT"
+    },
+    {
+      "name": "err_cap_denied",
+      "kind": "error",
+      "args": [
+        "denied",
+        "cull_v1",
+        {}
+      ],
+      "expected_error_code": "CAPABILITY_DENIED"
+    }
+  ]
+}

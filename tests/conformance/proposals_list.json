@@ -1,0 +1,33 @@
+{
+  "op": "proposals.list",
+  "cases": [
+    {
+      "name": "pass_staged",
+      "kind": "pass",
+      "args": [
+        {
+          "status": "staged"
+        }
+      ],
+      "expected": [
+        {
+          "proposal_id": "prop_0001",
+          "title": "Cull batch",
+          "status": "staged",
+          "op_count": 2,
+          "created_at_ms": 1798785602000
+        }
+      ]
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        {
+          "limit": 0
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    }
+  ]
+}

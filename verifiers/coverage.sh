@@ -14,6 +14,7 @@ source "${SCRIPT_DIR}/_cargo_env.sh"
 RUN_CODE=0
 RUN_CLI=0
 RUN_UI=0
+RUN_API_MATRIX=0
 JSON_OUT=0
 CHECK_RATCHET=1
 OUT_PATH=""
@@ -27,6 +28,7 @@ MIN_UI_PCT="${COVERAGE_MIN_UI_PCT:-0}"
 MIN_CLI_SURFACE_PCT="${COVERAGE_MIN_CLI_SURFACE_PCT:-100}"
 MIN_V8_JS_PCT="${COVERAGE_MIN_V8_JS_PCT:-0}"
 MIN_CSS_PCT="${COVERAGE_MIN_CSS_PCT:-0}"
+API_PARITY_MIN_PCT="${API_PARITY_MIN_PCT:-100.0}"
 REQUIRE_UI_CDP="${REQUIRE_UI_CDP:-0}"
 
 usage() {
@@ -34,13 +36,15 @@ usage() {
 Usage: verifiers/coverage.sh [OPTIONS]
 
 Multi-layer test coverage & ratchet verifier for Mudroom:
-  --all                    Run all 3 layers: Library, CLI, and UI coverage (default).
+  --all                    Run all 4 layers: Library, CLI, UI, and API Parity Matrix (default).
   --code                   Run Library + CLI + UI Rust coverage (`cargo-llvm-cov` or
                            native `-C instrument-coverage` fallback).
   --cli                    Run CLI `--help` subcommand tree introspection.
   --ui                     Run UI Chrome CDP V8 JS & CSS coverage (and
                            `verifiers/test_ui_e2e.sh` when present).
-  --no-check               Do not enforce `COVERAGE_MIN_*` ratchet thresholds.
+  --api-matrix             Run Rust<->JS Host API parity gate (`api-parity-check --matrix`)
+                           and enforce `API_PARITY_MIN_PCT` (default: 100.0).
+  --no-check               Do not enforce `COVERAGE_MIN_*` / `API_PARITY_MIN_PCT` ratchet thresholds.
   --json                   Emit JSON report to stdout.
   --out <PATH>             Write JSON report to PATH.
   --summary-md <PATH>      Write Markdown summary table to PATH (also appends to
@@ -56,16 +60,18 @@ Ratchet environment variables:
   COVERAGE_MIN_CLI_SURFACE_PCT   Minimum CLI subcommand surface % (default: 100)
   COVERAGE_MIN_V8_JS_PCT         Minimum UI Chrome CDP V8 JS byte % (default: 0)
   COVERAGE_MIN_CSS_PCT           Minimum UI Chrome CDP CSS byte % (default: 0)
+  API_PARITY_MIN_PCT             Minimum Rust<->JS API parity matrix % (default: 100.0)
   REQUIRE_UI_CDP=1               Fail if headless Chrome is unavailable for UI CDP
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --all) RUN_CODE=1; RUN_CLI=1; RUN_UI=1; shift ;;
+    --all) RUN_CODE=1; RUN_CLI=1; RUN_UI=1; RUN_API_MATRIX=1; shift ;;
     --code) RUN_CODE=1; shift ;;
     --cli) RUN_CLI=1; shift ;;
     --ui) RUN_UI=1; shift ;;
+    --api-matrix) RUN_API_MATRIX=1; shift ;;
     --no-check) CHECK_RATCHET=0; shift ;;
     --json) JSON_OUT=1; shift ;;
     --out)
@@ -89,10 +95,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${RUN_CODE}" -eq 0 && "${RUN_CLI}" -eq 0 && "${RUN_UI}" -eq 0 ]]; then
+if [[ "${RUN_CODE}" -eq 0 && "${RUN_CLI}" -eq 0 && "${RUN_UI}" -eq 0 && "${RUN_API_MATRIX}" -eq 0 ]]; then
   RUN_CODE=1
   RUN_CLI=1
   RUN_UI=1
+  RUN_API_MATRIX=1
 fi
 
 if [[ -n "${TARGET_DIR}" ]]; then
@@ -116,6 +123,7 @@ trap 'rm -rf "${SCRATCH_DIR}"' EXIT
 RAW_COV_JSON="${SCRATCH_DIR}/llvm_cov.json"
 CLI_SURFACE_JSON="${SCRATCH_DIR}/cli_surface.json"
 UI_CDP_JSON="${SCRATCH_DIR}/ui_cdp.json"
+API_MATRIX_JSON="${SCRATCH_DIR}/api_matrix.json"
 
 # --- Layer 1 & Rust Code Coverage (cargo-llvm-cov or native llvm-tools-preview) ---
 COV_BACKEND="skipped"
@@ -658,12 +666,56 @@ PY
   fi
 fi
 
+# --- Layer 4: Rust<->JS Host API Parity Matrix (`api-parity-check --matrix`) ---
+if [[ "${RUN_API_MATRIX}" -eq 1 ]]; then
+  echo "=== [Coverage: API Matrix] Running Rust<->JS Host API parity gate ===" >&2
+  cd "${ROOT}"
+  API_PARITY_BIN="$(
+    cargo build ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
+      -p mudroom-api --bin api-parity-check --message-format=json \
+    | "${PYTHON3_BIN:-python3}" -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "api-parity-check":
+        exe = m.get("executable") or ""
+print(exe)
+'
+  )"
+  if [[ -z "${API_PARITY_BIN}" || ! -x "${API_PARITY_BIN}" ]]; then
+    echo "  ✗ Failed to locate built api-parity-check binary" >&2
+    exit 1
+  fi
+  API_MIN_EFF="${API_PARITY_MIN_PCT}"
+  if [[ "${CHECK_RATCHET}" -eq 0 ]]; then
+    API_MIN_EFF="0"
+  fi
+  API_EXTRA_FLAGS=()
+  if [[ "${REQUIRE_UI_CDP}" == "1" ]]; then
+    API_EXTRA_FLAGS+=(--require-chrome)
+  fi
+  if [[ "${JSON_OUT}" -eq 1 ]]; then
+    "${API_PARITY_BIN}" --root "${ROOT}" --matrix --min-pct "${API_MIN_EFF}" ${API_EXTRA_FLAGS[@]+"${API_EXTRA_FLAGS[@]}"} --out "${API_MATRIX_JSON}" >/dev/null || true
+  else
+    "${API_PARITY_BIN}" --root "${ROOT}" --matrix --min-pct "${API_MIN_EFF}" ${API_EXTRA_FLAGS[@]+"${API_EXTRA_FLAGS[@]}"} --out "${API_MATRIX_JSON}" || true
+  fi
+  if [[ ! -s "${API_MATRIX_JSON}" ]]; then
+    echo "  ✗ api-parity-check did not produce ${API_MATRIX_JSON}" >&2
+    exit 1
+  fi
+fi
+
 # --- Aggregate Multi-Layer Report & Enforce Ratchets ---
 "${PYTHON3_BIN:-python3}" - \
   "${ROOT}" \
   "${RAW_COV_JSON}" \
   "${CLI_SURFACE_JSON}" \
   "${UI_CDP_JSON}" \
+  "${API_MATRIX_JSON}" \
   "${COV_BACKEND}" \
   "${CHECK_RATCHET}" \
   "${MIN_LINE_PCT}" \
@@ -673,6 +725,7 @@ fi
   "${MIN_CLI_SURFACE_PCT}" \
   "${MIN_V8_JS_PCT}" \
   "${MIN_CSS_PCT}" \
+  "${API_PARITY_MIN_PCT}" \
   "${JSON_OUT}" \
   "${OUT_PATH}" \
   "${SUMMARY_MD}" <<'PY'
@@ -682,18 +735,20 @@ root = pathlib.Path(sys.argv[1]).resolve()
 raw_cov_path = pathlib.Path(sys.argv[2])
 cli_surf_path = pathlib.Path(sys.argv[3])
 ui_cdp_path = pathlib.Path(sys.argv[4])
-cov_backend = sys.argv[5]
-check_ratchet = sys.argv[6] == "1"
-min_line_pct = float(sys.argv[7])
-min_lib_pct = float(sys.argv[8])
-min_cli_pct = float(sys.argv[9])
-min_ui_pct = float(sys.argv[10])
-min_cli_surf_pct = float(sys.argv[11])
-min_v8_js_pct = float(sys.argv[12])
-min_css_pct = float(sys.argv[13])
-json_out = sys.argv[14] == "1"
-out_path = sys.argv[15]
-summary_md = sys.argv[16]
+api_matrix_path = pathlib.Path(sys.argv[5])
+cov_backend = sys.argv[6]
+check_ratchet = sys.argv[7] == "1"
+min_line_pct = float(sys.argv[8])
+min_lib_pct = float(sys.argv[9])
+min_cli_pct = float(sys.argv[10])
+min_ui_pct = float(sys.argv[11])
+min_cli_surf_pct = float(sys.argv[12])
+min_v8_js_pct = float(sys.argv[13])
+min_css_pct = float(sys.argv[14])
+min_api_parity_pct = float(sys.argv[15])
+json_out = sys.argv[16] == "1"
+out_path = sys.argv[17]
+summary_md = sys.argv[18]
 
 crates_order = [
     ("mudroom-core", "library"),
@@ -743,6 +798,7 @@ ws_pct = pct(ws_cov, ws_tot)
 
 cli_surface = json.loads(cli_surf_path.read_text(encoding="utf-8")) if cli_surf_path.is_file() else None
 ui_cdp = json.loads(ui_cdp_path.read_text(encoding="utf-8")) if ui_cdp_path.is_file() else None
+api_matrix = json.loads(api_matrix_path.read_text(encoding="utf-8")) if api_matrix_path.is_file() else None
 
 failures: list[str] = []
 if check_ratchet:
@@ -768,6 +824,18 @@ if check_ratchet:
                 f"UI Chrome CDP coverage not run ({ui_cdp.get('status')}: {ui_cdp.get('reason', '')}) "
                 f"with min thresholds (v8_js={min_v8_js_pct:.2f}%, css={min_css_pct:.2f}%)"
             )
+    if api_matrix is not None:
+        if float(api_matrix.get("parity_pct", 0.0)) + 1e-9 < min_api_parity_pct:
+            failures.append(
+                f"API parity matrix {api_matrix.get('parity_pct', 0.0):.2f}% < min {min_api_parity_pct:.2f}%"
+            )
+        if api_matrix.get("status") != "passed":
+            am_failures = api_matrix.get("failures") or []
+            if not am_failures:
+                failures.append(f"API parity matrix failed with status {api_matrix.get('status')!r}")
+            for am_fail in am_failures:
+                if am_fail not in failures:
+                    failures.append(f"API parity: {am_fail}")
 
 report = {
     "schema": "mudroom.coverage@v1",
@@ -788,6 +856,7 @@ report = {
             "crate": per_crate["mudroom-ui-core"],
             "cdp": ui_cdp,
         },
+        "api_matrix": api_matrix,
     },
     "workspace_production": {
         "lines_covered": ws_cov,
@@ -802,6 +871,7 @@ report = {
         "COVERAGE_MIN_CLI_SURFACE_PCT": min_cli_surf_pct,
         "COVERAGE_MIN_V8_JS_PCT": min_v8_js_pct,
         "COVERAGE_MIN_CSS_PCT": min_css_pct,
+        "API_PARITY_MIN_PCT": min_api_parity_pct,
     },
     "failures": failures,
 }
@@ -838,6 +908,10 @@ if ui_cdp is not None:
         )
     else:
         md_lines.append(f"| UI Chrome CDP | - | {ui_cdp.get('status')} ({ui_cdp.get('reason','')}) | - | - |")
+if api_matrix is not None:
+    md_lines.append(
+        f"| Host API Parity Matrix (`{api_matrix.get('js_runtime', 'rust')}`) | {api_matrix.get('cells_passed', 0)}/{api_matrix.get('cells_total', 0)} | {api_matrix.get('parity_pct', 0.0):.2f}% | - | - |"
+    )
 
 md_lines.append("")
 md_lines.append(f"**Status:** `{report['status']}` (`backend`: `{cov_backend}`)")

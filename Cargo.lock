@@ -3504,6 +3504,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mudroom-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tiny_http",
+ "toml",
+]
+
+[[package]]
 name = "mudroom-catalog"
 version = "0.1.0"
 dependencies = [

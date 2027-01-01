@@ -123,6 +123,41 @@ l1_unit = ["crates/mudroom-core/src/fingerprint.rs", "crates/mudroom-catalog/tes
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/catalog_cli.rs"]
 
+# --- Host API Spec, Codegen & Parity Gate ---
+
+[[feature]]
+id = "crate.mudroom-api"
+title = "Canonical Host API spec, deterministic Rust/JS SDK codegen, and Rust-JS parity gate"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-api",
+  "crates/mudroom-api/Cargo.toml",
+  "crates/mudroom-api/src/lib.rs",
+  "crates/mudroom-api/src/spec.rs",
+  "crates/mudroom-api/src/codegen.rs",
+  "crates/mudroom-api/src/generated.rs",
+  "crates/mudroom-api/src/mock.rs",
+  "crates/mudroom-api/src/js_conformance.rs",
+  "crates/mudroom-api/src/parity.rs",
+  "crates/mudroom-api/src/bin/mudroom_api_codegen.rs",
+  "crates/mudroom-api/src/bin/api_parity_check.rs",
+  "api/api-spec.toml",
+  "sdk/js/mud.js",
+  "sdk/js/img.js",
+  "sdk/js/mud.d.ts",
+  "sdk/js/img.d.ts",
+]
+owner_ref = "crates/mudroom-api"
+notes = "Minimal foundation Host API spec (24 ops, 6 error codes), deterministic Rust/JS codegen with --check drift gate, syn AST check, and Chrome V8 + Rust conformance parity matrix."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-api/tests/api_parity.rs"]
+l2_ui = "na"
+l3_e2e = ["verifiers/coverage.sh"]
+
 # --- I/O core & engine ---
 
 [[feature]]

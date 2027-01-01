@@ -1,0 +1,77 @@
+{
+  "op": "mud.group_bursts",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        [
+          "asset_01",
+          "asset_02"
+        ],
+        {
+          "asset_01": {
+            "sharpness": {
+              "global_laplacian_var": 0.42,
+              "center_laplacian_var": 0.85
+            },
+            "exposure": {
+              "clipped_highlight_any_pct": 1.5,
+              "crushed_shadow_pct": 0.5,
+              "mean_luma": 0.48
+            },
+            "phash_hex": "0011223344556677",
+            "dhash_hex": "8899aabbccddeeff"
+          },
+          "asset_02": {
+            "sharpness": {
+              "global_laplacian_var": 0.42,
+              "center_laplacian_var": 0.85
+            },
+            "exposure": {
+              "clipped_highlight_any_pct": 1.5,
+              "crushed_shadow_pct": 0.5,
+              "mean_luma": 0.48
+            },
+            "phash_hex": "0011223344556677",
+            "dhash_hex": "8899aabbccddeeff"
+          }
+        },
+        {
+          "window_ms": 1500,
+          "max_hamming": 8
+        }
+      ],
+      "expected": [
+        {
+          "burst_id": "burst_001",
+          "asset_ids": [
+            "asset_01",
+            "asset_02"
+          ],
+          "anchor_asset_id": "asset_01"
+        }
+      ]
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        [],
+        {}
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        [
+          "missing_01"
+        ],
+        {}
+      ],
+      "expected_error_code": "NOT_FOUND"
+    }
+  ]
+}

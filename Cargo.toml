@@ -4,6 +4,7 @@ members = [
     "crates/mudroom-core",
     "crates/mudroom-catalog",
     "crates/mudroom-io",
+    "crates/mudroom-api",
     "crates/mudroom-cli",
     "crates/mudroom-ui-core",
     "crates/mudroom-ui",
@@ -59,6 +60,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 smb = { version = "0.13", default-features = false, features = ["sign", "encrypt", "async"] }
 smb-server = "0.12"
+syn = { version = "2.0.119", features = ["full"] }
 tempfile = "3.27"
 thiserror = "2.0"
 tiny_http = "0.12"

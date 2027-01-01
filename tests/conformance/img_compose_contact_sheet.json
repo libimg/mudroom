@@ -1,0 +1,56 @@
+{
+  "op": "img.compose_contact_sheet",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        [
+          "asset_01",
+          "asset_02"
+        ],
+        {
+          "cols": 2,
+          "cell_px": 256
+        }
+      ],
+      "expected": "sheet_2"
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        [
+          "asset_01"
+        ],
+        {
+          "cols": 0
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        [
+          "missing_01"
+        ]
+      ],
+      "expected_error_code": "NOT_FOUND"
+    },
+    {
+      "name": "err_budget",
+      "kind": "error",
+      "args": [
+        [
+          "asset_01"
+        ],
+        {
+          "cell_px": 8192
+        }
+      ],
+      "expected_error_code": "BUDGET_EXCEEDED"
+    }
+  ]
+}

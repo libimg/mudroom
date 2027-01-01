@@ -1,0 +1,40 @@
+{
+  "op": "mud.connect",
+  "cases": [
+    {
+      "name": "pass_default",
+      "kind": "pass",
+      "args": [
+        {
+          "capability": "stage_only"
+        }
+      ],
+      "expected": {
+        "session_id": "sess_0001",
+        "library_id": "lib_default",
+        "capability": "stage_only",
+        "protocol_version": 1
+      }
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        {
+          "library_path": "  "
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_cap_denied",
+      "kind": "error",
+      "args": [
+        {
+          "library_path": "denied_lib"
+        }
+      ],
+      "expected_error_code": "CAPABILITY_DENIED"
+    }
+  ]
+}

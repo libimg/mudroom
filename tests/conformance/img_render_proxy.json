@@ -1,0 +1,47 @@
+{
+  "op": "img.render_proxy",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        "asset_01",
+        {
+          "max_edge": 512,
+          "format": "webp"
+        }
+      ],
+      "expected": "img_asset_01"
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        "asset_01",
+        {
+          "max_edge": 0
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        "missing_01"
+      ],
+      "expected_error_code": "NOT_FOUND"
+    },
+    {
+      "name": "err_budget",
+      "kind": "error",
+      "args": [
+        "asset_01",
+        {
+          "max_edge": 32768
+        }
+      ],
+      "expected_error_code": "BUDGET_EXCEEDED"
+    }
+  ]
+}

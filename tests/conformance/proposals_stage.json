@@ -1,0 +1,73 @@
+{
+  "op": "proposals.stage",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        {
+          "title": "Cull batch",
+          "ops": [
+            {
+              "asset_id": "asset_01",
+              "op_kind": "set_flag",
+              "value": "pick"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "proposal_id": "prop_0001",
+        "title": "Cull batch",
+        "status": "staged",
+        "op_count": 1,
+        "created_at_ms": 1798785602000
+      }
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        {
+          "title": "",
+          "ops": []
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_cap_denied",
+      "kind": "error",
+      "args": [
+        {
+          "title": "denied_stage",
+          "ops": [
+            {
+              "asset_id": "asset_01",
+              "op_kind": "set_flag",
+              "value": "pick"
+            }
+          ]
+        }
+      ],
+      "expected_error_code": "CAPABILITY_DENIED"
+    },
+    {
+      "name": "err_conflict",
+      "kind": "error",
+      "args": [
+        {
+          "title": "conflict_stage",
+          "ops": [
+            {
+              "asset_id": "asset_01",
+              "op_kind": "set_flag",
+              "value": "pick"
+            }
+          ]
+        }
+      ],
+      "expected_error_code": "CONFLICT"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "op": "mud.workspace_docs_get",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        "workflow.saved",
+        "cull_v1"
+      ],
+      "expected": {
+        "namespace": "workflow.saved",
+        "doc_id": "cull_v1",
+        "version": 1,
+        "payload": {
+          "status": "ok"
+        },
+        "updated_at_ms": 1798785600000
+      }
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        "",
+        "cull_v1"
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        "workflow.saved",
+        "missing_doc"
+      ],
+      "expected_error_code": "NOT_FOUND"
+    }
+  ]
+}

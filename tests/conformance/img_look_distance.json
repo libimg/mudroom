@@ -1,0 +1,47 @@
+{
+  "op": "img.look_distance",
+  "cases": [
+    {
+      "name": "pass_zero",
+      "kind": "pass",
+      "args": [
+        {
+          "profile_id": "look_01",
+          "mean_luma": 0.45,
+          "contrast_ratio": 1.25,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        },
+        {
+          "profile_id": "look_01",
+          "mean_luma": 0.45,
+          "contrast_ratio": 1.25,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        }
+      ],
+      "expected": 0.0
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        {
+          "profile_id": "look_01",
+          "mean_luma": 0.45,
+          "contrast_ratio": 0.0,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        },
+        {
+          "profile_id": "look_01",
+          "mean_luma": 0.45,
+          "contrast_ratio": 1.25,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    }
+  ]
+}

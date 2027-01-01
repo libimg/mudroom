@@ -1,0 +1,844 @@
+# Canonical Mudroom Minimal Foundation Host API specification (Rust <-> JS).
+# Single source of truth for `mudroom-api` codegen (`generated.rs`, `sdk/js/`) and `api-parity-check`.
+
+schema_version = 1
+
+# --- Canonical Error Codes ---
+
+[[error_code]]
+id = "INVALID_ARGUMENT"
+rust = "HostRpcErrorCode::InvalidArgument"
+js = "INVALID_ARGUMENT"
+description = "Malformed parameters, invalid query syntax, or violated domain invariant"
+
+[[error_code]]
+id = "NOT_FOUND"
+rust = "HostRpcErrorCode::NotFound"
+js = "NOT_FOUND"
+description = "Referenced asset, handle, workspace document, proposal, or batch does not exist"
+
+[[error_code]]
+id = "CONFLICT"
+rust = "HostRpcErrorCode::Conflict"
+js = "CONFLICT"
+description = "Register-level or version conflict on proposal accept, doc upsert, or batch undo"
+
+[[error_code]]
+id = "CAPABILITY_DENIED"
+rust = "HostRpcErrorCode::CapabilityDenied"
+js = "CAPABILITY_DENIED"
+description = "Caller capability level does not permit the requested operation"
+
+[[error_code]]
+id = "BUDGET_EXCEEDED"
+rust = "HostRpcErrorCode::BudgetExceeded"
+js = "BUDGET_EXCEEDED"
+description = "Pixel, byte, or wall-time budget exceeded"
+
+[[error_code]]
+id = "INTERNAL_ERROR"
+rust = "HostRpcErrorCode::InternalError"
+js = "INTERNAL_ERROR"
+description = "Unexpected host transport or runtime failure"
+
+# --- Canonical Branded / Shared Types ---
+
+[[type]]
+name = "AssetId"
+kind = "newtype"
+inner = "string"
+description = "BLAKE3 hex content identifier for a catalog asset"
+
+[[type]]
+name = "ImageHandle"
+kind = "newtype"
+inner = "string"
+description = "Opaque host-side decoded image handle"
+
+[[type]]
+name = "SheetHandle"
+kind = "newtype"
+inner = "string"
+description = "Opaque host-side contact sheet handle"
+
+[[type]]
+name = "ProposalId"
+kind = "newtype"
+inner = "string"
+description = "Staged proposal identifier"
+
+[[type]]
+name = "BatchId"
+kind = "newtype"
+inner = "string"
+description = "Catalog edit batch identifier"
+
+[[type]]
+name = "CapabilityLevel"
+kind = "enum"
+variants = ["read_only", "stage_only", "commit_with_undo"]
+description = "Execution capability grant for a host session"
+
+[[type]]
+name = "ConflictPolicy"
+kind = "enum"
+variants = ["abort", "skip", "force"]
+description = "Resolution policy when concurrent edits touch target registers"
+
+[[type]]
+name = "ProposalStatus"
+kind = "enum"
+variants = ["staged", "applied", "discarded", "reverted"]
+description = "Lifecycle state of a staged proposal"
+
+[[type]]
+name = "OverrideAction"
+kind = "enum"
+variants = ["keep_mine", "take_proposal"]
+description = "Per-register conflict override during proposal accept"
+
+[[type]]
+name = "CullFlag"
+kind = "enum"
+variants = ["pick", "reject", "none"]
+description = "Editorial cull flag state"
+
+[[type]]
+name = "ResourceBudget"
+kind = "struct"
+fields = [
+  { name = "max_bytes", type = "u64", optional = true },
+  { name = "max_wall_ms", type = "u64", optional = true },
+  { name = "max_pixels", type = "u64", optional = true },
+]
+
+[[type]]
+name = "ConnectOptions"
+kind = "struct"
+fields = [
+  { name = "library_path", type = "string", optional = true },
+  { name = "capability", type = "CapabilityLevel", optional = true },
+]
+
+[[type]]
+name = "SessionInfo"
+kind = "struct"
+fields = [
+  { name = "session_id", type = "string" },
+  { name = "library_id", type = "string" },
+  { name = "capability", type = "CapabilityLevel" },
+  { name = "protocol_version", type = "u32" },
+]
+
+[[type]]
+name = "QueryOptions"
+kind = "struct"
+fields = [
+  { name = "sort", type = "string", optional = true },
+  { name = "limit", type = "u32", optional = true },
+  { name = "offset", type = "u32", optional = true },
+]
+
+[[type]]
+name = "AssetSummary"
+kind = "struct"
+fields = [
+  { name = "id", type = "AssetId" },
+  { name = "filename", type = "string" },
+  { name = "capture_time_ms", type = "i64" },
+  { name = "pixel_width", type = "u32" },
+  { name = "pixel_height", type = "u32" },
+  { name = "rating", type = "u32" },
+  { name = "flag", type = "CullFlag" },
+]
+
+[[type]]
+name = "BurstGroupOptions"
+kind = "struct"
+fields = [
+  { name = "window_ms", type = "u64", optional = true },
+  { name = "max_hamming", type = "u32", optional = true },
+]
+
+[[type]]
+name = "BurstGroup"
+kind = "struct"
+fields = [
+  { name = "burst_id", type = "string" },
+  { name = "asset_ids", type = "Vec<AssetId>" },
+  { name = "anchor_asset_id", type = "AssetId" },
+]
+
+[[type]]
+name = "ClusterOptions"
+kind = "struct"
+fields = [
+  { name = "gap_hours", type = "f64", optional = true },
+  { name = "max_distance_km", type = "f64", optional = true },
+]
+
+[[type]]
+name = "TimeLocationCluster"
+kind = "struct"
+fields = [
+  { name = "cluster_id", type = "string" },
+  { name = "asset_ids", type = "Vec<AssetId>" },
+  { name = "start_ms", type = "i64" },
+  { name = "end_ms", type = "i64" },
+]
+
+[[type]]
+name = "EditDelta"
+kind = "struct"
+fields = [
+  { name = "exposure_ev", type = "f64", optional = true },
+  { name = "contrast", type = "f64", optional = true },
+  { name = "highlights", type = "f64", optional = true },
+  { name = "shadows", type = "f64", optional = true },
+  { name = "temperature_k", type = "f64", optional = true },
+  { name = "tint", type = "f64", optional = true },
+  { name = "saturation", type = "f64", optional = true },
+  { name = "params", type = "JsonValue", optional = true },
+]
+
+[[type]]
+name = "EditPatch"
+kind = "struct"
+fields = [
+  { name = "variant_id", type = "string" },
+  { name = "delta", type = "EditDelta" },
+  { name = "notes", type = "string", optional = true },
+]
+
+[[type]]
+name = "WorkspaceDocRecord"
+kind = "struct"
+fields = [
+  { name = "namespace", type = "string" },
+  { name = "doc_id", type = "string" },
+  { name = "version", type = "u64" },
+  { name = "payload", type = "JsonValue" },
+  { name = "updated_at_ms", type = "i64" },
+]
+
+[[type]]
+name = "ProxyOptions"
+kind = "struct"
+fields = [
+  { name = "max_edge", type = "u32", optional = true },
+  { name = "format", type = "string", optional = true },
+  { name = "quality", type = "u32", optional = true },
+]
+
+[[type]]
+name = "CullOptions"
+kind = "struct"
+fields = [
+  { name = "max_edge", type = "u32", optional = true },
+  { name = "include_grid", type = "bool", optional = true },
+]
+
+[[type]]
+name = "CullSharpness"
+kind = "struct"
+fields = [
+  { name = "global_laplacian_var", type = "f64" },
+  { name = "center_laplacian_var", type = "f64" },
+]
+
+[[type]]
+name = "CullExposure"
+kind = "struct"
+fields = [
+  { name = "clipped_highlight_any_pct", type = "f64" },
+  { name = "crushed_shadow_pct", type = "f64" },
+  { name = "mean_luma", type = "f64" },
+]
+
+[[type]]
+name = "CullTelemetry"
+kind = "struct"
+fields = [
+  { name = "sharpness", type = "CullSharpness" },
+  { name = "exposure", type = "CullExposure" },
+  { name = "phash_hex", type = "string" },
+  { name = "dhash_hex", type = "string" },
+]
+
+[[type]]
+name = "ContactSheetOptions"
+kind = "struct"
+fields = [
+  { name = "cols", type = "u32", optional = true },
+  { name = "cell_px", type = "u32", optional = true },
+  { name = "labels", type = "string", optional = true },
+]
+
+[[type]]
+name = "LookExtractOptions"
+kind = "struct"
+fields = [
+  { name = "max_edge", type = "u32", optional = true },
+  { name = "sample_count", type = "u32", optional = true },
+]
+
+[[type]]
+name = "LookProfile"
+kind = "struct"
+fields = [
+  { name = "profile_id", type = "string" },
+  { name = "mean_luma", type = "f64" },
+  { name = "contrast_ratio", type = "f64" },
+  { name = "warmth_bias", type = "f64" },
+  { name = "saturation_mean", type = "f64" },
+]
+
+[[type]]
+name = "SolveLookOptions"
+kind = "struct"
+fields = [
+  { name = "strength", type = "f64", optional = true },
+  { name = "preserve_wb", type = "bool", optional = true },
+]
+
+[[type]]
+name = "LookDeltaResult"
+kind = "struct"
+fields = [
+  { name = "asset_id", type = "AssetId" },
+  { name = "delta", type = "EditDelta" },
+  { name = "residual_distance", type = "f64" },
+]
+
+[[type]]
+name = "SmoothDeltasOptions"
+kind = "struct"
+fields = [
+  { name = "window_size", type = "u32", optional = true },
+  { name = "damping", type = "f64", optional = true },
+]
+
+[[type]]
+name = "HeadroomBounds"
+kind = "struct"
+fields = [
+  { name = "max_exposure_ev", type = "f64", optional = true },
+  { name = "min_exposure_ev", type = "f64", optional = true },
+  { name = "max_contrast", type = "f64", optional = true },
+]
+
+[[type]]
+name = "DagNode"
+kind = "struct"
+fields = [
+  { name = "id", type = "string" },
+  { name = "op", type = "string" },
+  { name = "params", type = "JsonValue" },
+]
+
+[[type]]
+name = "DagDocument"
+kind = "struct"
+fields = [
+  { name = "version", type = "string" },
+  { name = "nodes", type = "Vec<DagNode>" },
+]
+
+[[type]]
+name = "DagRunResult"
+kind = "struct"
+fields = [
+  { name = "outputs", type = "Map<string, ImageHandle>" },
+  { name = "elapsed_ms", type = "u64" },
+]
+
+[[type]]
+name = "StagedOp"
+kind = "struct"
+fields = [
+  { name = "asset_id", type = "AssetId", optional = true },
+  { name = "op_kind", type = "string" },
+  { name = "value", type = "JsonValue" },
+]
+
+[[type]]
+name = "StageProposalInput"
+kind = "struct"
+fields = [
+  { name = "title", type = "string" },
+  { name = "ops", type = "Vec<StagedOp>" },
+  { name = "source_workflow", type = "string", optional = true },
+]
+
+[[type]]
+name = "ProposalSummary"
+kind = "struct"
+fields = [
+  { name = "proposal_id", type = "ProposalId" },
+  { name = "title", type = "string" },
+  { name = "status", type = "ProposalStatus" },
+  { name = "op_count", type = "u32" },
+  { name = "created_at_ms", type = "i64" },
+]
+
+[[type]]
+name = "ProposalListFilter"
+kind = "struct"
+fields = [
+  { name = "status", type = "ProposalStatus", optional = true },
+  { name = "limit", type = "u32", optional = true },
+]
+
+[[type]]
+name = "ProposalDiffItem"
+kind = "struct"
+fields = [
+  { name = "asset_id", type = "AssetId", optional = true },
+  { name = "register_key", type = "string" },
+  { name = "before", type = "JsonValue" },
+  { name = "after", type = "JsonValue" },
+  { name = "has_conflict", type = "bool" },
+]
+
+[[type]]
+name = "ProposalDiff"
+kind = "struct"
+fields = [
+  { name = "proposal_id", type = "ProposalId" },
+  { name = "title", type = "string" },
+  { name = "items", type = "Vec<ProposalDiffItem>" },
+  { name = "conflict_count", type = "u32" },
+]
+
+[[type]]
+name = "AcceptProposalOptions"
+kind = "struct"
+fields = [
+  { name = "conflict_policy", type = "ConflictPolicy", optional = true },
+  { name = "overrides", type = "Map<string, OverrideAction>", optional = true },
+]
+
+[[type]]
+name = "AcceptProposalReport"
+kind = "struct"
+fields = [
+  { name = "proposal_id", type = "ProposalId" },
+  { name = "batch_id", type = "BatchId" },
+  { name = "applied_count", type = "u32" },
+  { name = "skipped_count", type = "u32" },
+  { name = "conflict_count", type = "u32" },
+]
+
+[[type]]
+name = "UndoBatchReport"
+kind = "struct"
+fields = [
+  { name = "reverted_batch_id", type = "BatchId" },
+  { name = "undo_batch_id", type = "BatchId" },
+  { name = "restored_variants", type = "u32" },
+  { name = "removed_variants", type = "u32" },
+  { name = "restored_fields", type = "u32" },
+  { name = "conflict_count", type = "u32" },
+  { name = "skipped_count", type = "u32" },
+]
+
+# --- Canonical Host Operations (24 total: Rust <-> JS) ---
+
+# 1. Session / Query / Bursts / Docs (7 ops)
+
+[[op]]
+id = "mud.connect"
+module = "session"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "mud_connect"
+js = "mud.connect"
+params = [
+  { name = "options", type = "ConnectOptions", optional = true },
+]
+returns = "SessionInfo"
+errors = ["INVALID_ARGUMENT", "CAPABILITY_DENIED"]
+conformance = ["tests/conformance/mud_connect.json"]
+
+[[op]]
+id = "mud.query"
+module = "query"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "mud_query"
+js = "mud.query"
+params = [
+  { name = "query", type = "string" },
+  { name = "options", type = "QueryOptions", optional = true },
+]
+returns = "Vec<AssetSummary>"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND"]
+conformance = ["tests/conformance/mud_query.json"]
+
+[[op]]
+id = "mud.group_bursts"
+module = "bursts"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "mud_group_bursts"
+js = "mud.groupBursts"
+params = [
+  { name = "asset_ids", type = "Vec<AssetId>" },
+  { name = "telemetry", type = "Map<AssetId, CullTelemetry>" },
+  { name = "options", type = "BurstGroupOptions", optional = true },
+]
+returns = "Vec<BurstGroup>"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND"]
+conformance = ["tests/conformance/mud_group_bursts.json"]
+
+[[op]]
+id = "mud.cluster_by_time_and_location"
+module = "bursts"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "mud_cluster_by_time_and_location"
+js = "mud.clusterByTimeAndLocation"
+params = [
+  { name = "asset_ids", type = "Vec<AssetId>" },
+  { name = "options", type = "ClusterOptions", optional = true },
+]
+returns = "Vec<TimeLocationCluster>"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND"]
+conformance = ["tests/conformance/mud_cluster_by_time_and_location.json"]
+
+[[op]]
+id = "mud.resolve_edit_patch"
+module = "edit"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "mud_resolve_edit_patch"
+js = "mud.resolveEditPatch"
+params = [
+  { name = "delta", type = "EditDelta" },
+  { name = "patch", type = "EditPatch" },
+]
+returns = "EditPatch"
+errors = ["INVALID_ARGUMENT"]
+conformance = ["tests/conformance/mud_resolve_edit_patch.json"]
+
+[[op]]
+id = "mud.workspace_docs_get"
+module = "docs"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "mud_workspace_docs_get"
+js = "mud.workspaceDocsGet"
+params = [
+  { name = "namespace", type = "string" },
+  { name = "doc_id", type = "string" },
+]
+returns = "WorkspaceDocRecord"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND"]
+conformance = ["tests/conformance/mud_workspace_docs_get.json"]
+
+[[op]]
+id = "mud.workspace_docs_upsert"
+module = "docs"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "mud_workspace_docs_upsert"
+js = "mud.workspaceDocsUpsert"
+params = [
+  { name = "namespace", type = "string" },
+  { name = "doc_id", type = "string" },
+  { name = "payload", type = "JsonValue" },
+]
+returns = "WorkspaceDocRecord"
+errors = ["INVALID_ARGUMENT", "CONFLICT", "CAPABILITY_DENIED"]
+conformance = ["tests/conformance/mud_workspace_docs_upsert.json"]
+
+# 2. Opaque Media & Host libimg ops (11 ops)
+
+[[op]]
+id = "img.render_proxy"
+module = "media"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_render_proxy"
+js = "img.renderProxy"
+params = [
+  { name = "asset_id", type = "AssetId" },
+  { name = "options", type = "ProxyOptions", optional = true },
+]
+returns = "ImageHandle"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "BUDGET_EXCEEDED"]
+conformance = ["tests/conformance/img_render_proxy.json"]
+
+[[op]]
+id = "img.cull_telemetry"
+module = "cull"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_cull_telemetry"
+js = "img.cullTelemetry"
+params = [
+  { name = "image", type = "ImageHandle" },
+  { name = "options", type = "CullOptions", optional = true },
+  { name = "budget", type = "ResourceBudget", optional = true },
+]
+returns = "CullTelemetry"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "BUDGET_EXCEEDED"]
+conformance = ["tests/conformance/img_cull_telemetry.json"]
+
+[[op]]
+id = "img.cull_telemetry_batch"
+module = "cull"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_cull_telemetry_batch"
+js = "img.cullTelemetryBatch"
+params = [
+  { name = "asset_ids", type = "Vec<AssetId>" },
+  { name = "options", type = "CullOptions", optional = true },
+]
+returns = "Map<AssetId, CullTelemetry>"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "BUDGET_EXCEEDED"]
+conformance = ["tests/conformance/img_cull_telemetry_batch.json"]
+
+[[op]]
+id = "img.compose_contact_sheet"
+module = "media"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_compose_contact_sheet"
+js = "img.composeContactSheet"
+params = [
+  { name = "asset_ids", type = "Vec<AssetId>" },
+  { name = "options", type = "ContactSheetOptions", optional = true },
+]
+returns = "SheetHandle"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "BUDGET_EXCEEDED"]
+conformance = ["tests/conformance/img_compose_contact_sheet.json"]
+
+[[op]]
+id = "img.extract_look_profile"
+module = "look"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_extract_look_profile"
+js = "img.extractLookProfile"
+params = [
+  { name = "image", type = "ImageHandle" },
+  { name = "options", type = "LookExtractOptions", optional = true },
+]
+returns = "LookProfile"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "BUDGET_EXCEEDED"]
+conformance = ["tests/conformance/img_extract_look_profile.json"]
+
+[[op]]
+id = "img.solve_look_batch"
+module = "look"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_solve_look_batch"
+js = "img.solveLookBatch"
+params = [
+  { name = "target_profile", type = "LookProfile" },
+  { name = "asset_ids", type = "Vec<AssetId>" },
+  { name = "options", type = "SolveLookOptions", optional = true },
+]
+returns = "Vec<LookDeltaResult>"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "BUDGET_EXCEEDED"]
+conformance = ["tests/conformance/img_solve_look_batch.json"]
+
+[[op]]
+id = "img.smooth_edit_deltas"
+module = "look"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_smooth_edit_deltas"
+js = "img.smoothEditDeltas"
+params = [
+  { name = "deltas", type = "Vec<EditDelta>" },
+  { name = "options", type = "SmoothDeltasOptions", optional = true },
+]
+returns = "Vec<EditDelta>"
+errors = ["INVALID_ARGUMENT"]
+conformance = ["tests/conformance/img_smooth_edit_deltas.json"]
+
+[[op]]
+id = "img.look_distance"
+module = "look"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_look_distance"
+js = "img.lookDistance"
+params = [
+  { name = "a", type = "LookProfile" },
+  { name = "b", type = "LookProfile" },
+]
+returns = "f64"
+errors = ["INVALID_ARGUMENT"]
+conformance = ["tests/conformance/img_look_distance.json"]
+
+[[op]]
+id = "img.clamp_safe_headroom"
+module = "look"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_clamp_safe_headroom"
+js = "img.clampSafeHeadroom"
+params = [
+  { name = "delta", type = "EditDelta" },
+  { name = "bounds", type = "HeadroomBounds", optional = true },
+]
+returns = "EditDelta"
+errors = ["INVALID_ARGUMENT"]
+conformance = ["tests/conformance/img_clamp_safe_headroom.json"]
+
+[[op]]
+id = "img.run_dag"
+module = "dag"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_run_dag"
+js = "img.runDag"
+params = [
+  { name = "dag", type = "DagDocument" },
+  { name = "inputs", type = "Map<string, ImageHandle>" },
+  { name = "budget", type = "ResourceBudget", optional = true },
+]
+returns = "DagRunResult"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "BUDGET_EXCEEDED"]
+conformance = ["tests/conformance/img_run_dag.json"]
+
+[[op]]
+id = "img.release_handle"
+module = "media"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "img_release_handle"
+js = "img.releaseHandle"
+params = [
+  { name = "handle_id", type = "string" },
+]
+returns = "bool"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND"]
+conformance = ["tests/conformance/img_release_handle.json"]
+
+# 3. Proposals & Undo (6 ops)
+
+[[op]]
+id = "proposals.stage"
+module = "proposals"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "proposals_stage"
+js = "mud.proposals.stage"
+params = [
+  { name = "input", type = "StageProposalInput" },
+]
+returns = "ProposalSummary"
+errors = ["INVALID_ARGUMENT", "CAPABILITY_DENIED", "CONFLICT"]
+conformance = ["tests/conformance/proposals_stage.json"]
+
+[[op]]
+id = "proposals.list"
+module = "proposals"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "proposals_list"
+js = "mud.proposals.list"
+params = [
+  { name = "filter", type = "ProposalListFilter", optional = true },
+]
+returns = "Vec<ProposalSummary>"
+errors = ["INVALID_ARGUMENT"]
+conformance = ["tests/conformance/proposals_list.json"]
+
+[[op]]
+id = "proposals.diff"
+module = "proposals"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "proposals_diff"
+js = "mud.proposals.diff"
+params = [
+  { name = "proposal_id", type = "ProposalId" },
+]
+returns = "ProposalDiff"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND"]
+conformance = ["tests/conformance/proposals_diff.json"]
+
+[[op]]
+id = "proposals.accept"
+module = "proposals"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "proposals_accept"
+js = "mud.proposals.accept"
+params = [
+  { name = "proposal_id", type = "ProposalId" },
+  { name = "options", type = "AcceptProposalOptions", optional = true },
+]
+returns = "AcceptProposalReport"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "CAPABILITY_DENIED"]
+conformance = ["tests/conformance/proposals_accept.json"]
+
+[[op]]
+id = "proposals.discard"
+module = "proposals"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "proposals_discard"
+js = "mud.proposals.discard"
+params = [
+  { name = "proposal_id", type = "ProposalId" },
+]
+returns = "ProposalSummary"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "CAPABILITY_DENIED"]
+conformance = ["tests/conformance/proposals_discard.json"]
+
+[[op]]
+id = "edit.undo_batch"
+module = "edit"
+stability = "stable"
+bindings = ["host_rpc"]
+rust = "edit_undo_batch"
+js = "mud.edit.undoBatch"
+params = [
+  { name = "batch_id", type = "BatchId" },
+  { name = "conflict_policy", type = "ConflictPolicy", optional = true },
+]
+returns = "UndoBatchReport"
+errors = ["INVALID_ARGUMENT", "NOT_FOUND", "CONFLICT", "CAPABILITY_DENIED"]
+conformance = ["tests/conformance/edit_undo_batch.json"]
+
+# --- Excluded / Deferred Items ---
+
+[[excluded]]
+rust = "mud.book.create"
+reason = "Deferred Phase 4 Book Layout surface"
+
+[[excluded]]
+rust = "mud.book.solve_spread"
+reason = "Deferred Phase 4 Book Layout surface"
+
+[[excluded]]
+rust = "mud.book.solve_best_fit"
+reason = "Deferred Phase 4 Book Layout surface"
+
+[[excluded]]
+rust = "mud.book.export_pdf"
+reason = "Deferred Phase 4 Book Layout surface"
+
+[[excluded]]
+rust = "ask.invoke"
+reason = "Agentic judgment/VLM surface kept in separate agent runtime repository"
+
+[[excluded]]
+rust = "MudHostClient::new"
+reason = "Generated client constructor taking a HostTransport"
+
+[[excluded]]
+rust = "MudHostClient::transport"
+reason = "Generated client transport accessor"
+
+[[excluded]]
+rust = "MudHostClient::call_op_from_args_json"
+reason = "Generated dynamic JSON bridge invoking typed MudHostClient methods for conformance"

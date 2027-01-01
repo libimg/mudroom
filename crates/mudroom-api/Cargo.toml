@@ -1,0 +1,42 @@
+[package]
+name = "mudroom-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Canonical Mudroom Minimal Foundation Host API spec, deterministic Rust/JS codegen, and Rust-JS parity gate"
+
+[features]
+default = ["cli", "parity"]
+cli = ["dep:clap"]
+parity = ["dep:anyhow", "dep:syn", "dep:tempfile", "dep:tiny_http"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+syn = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+tiny_http = { workspace = true, optional = true }
+toml.workspace = true
+
+[[bin]]
+name = "mudroom-api-codegen"
+path = "src/bin/mudroom_api_codegen.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "api-parity-check"
+path = "src/bin/api_parity_check.rs"
+required-features = ["cli", "parity"]
+
+[[test]]
+name = "api_parity"
+path = "tests/api_parity.rs"
+required-features = ["parity"]
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+{
+  "op": "img.release_handle",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        "img_asset_01"
+      ],
+      "expected": true
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        ""
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        "missing_handle"
+      ],
+      "expected_error_code": "NOT_FOUND"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "op": "proposals.discard",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        "prop_0001"
+      ],
+      "expected": {
+        "proposal_id": "prop_0001",
+        "title": "Cull batch",
+        "status": "discarded",
+        "op_count": 2,
+        "created_at_ms": 1798785602000
+      }
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        ""
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        "missing_prop"
+      ],
+      "expected_error_code": "NOT_FOUND"
+    },
+    {
+      "name": "err_cap_denied",
+      "kind": "error",
+      "args": [
+        "denied_prop"
+      ],
+      "expected_error_code": "CAPABILITY_DENIED"
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "op": "mud.cluster_by_time_and_location",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        [
+          "asset_01",
+          "asset_02"
+        ],
+        {
+          "gap_hours": 6.0
+        }
+      ],
+      "expected": [
+        {
+          "cluster_id": "cluster_001",
+          "asset_ids": [
+            "asset_01",
+            "asset_02"
+          ],
+          "start_ms": 1798785600000,
+          "end_ms": 1798786200000
+        }
+      ]
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        [
+          "asset_01"
+        ],
+        {
+          "gap_hours": 0.0
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        [
+          "missing_01"
+        ]
+      ],
+      "expected_error_code": "NOT_FOUND"
+    }
+  ]
+}

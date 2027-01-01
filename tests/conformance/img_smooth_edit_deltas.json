@@ -1,0 +1,32 @@
+{
+  "op": "img.smooth_edit_deltas",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        [
+          {
+            "exposure_ev": 1.0
+          }
+        ],
+        {
+          "damping": 0.5
+        }
+      ],
+      "expected": [
+        {
+          "exposure_ev": 0.5
+        }
+      ]
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        []
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    }
+  ]
+}

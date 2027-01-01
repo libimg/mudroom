@@ -1,0 +1,86 @@
+{
+  "op": "img.solve_look_batch",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        {
+          "profile_id": "look_01",
+          "mean_luma": 0.45,
+          "contrast_ratio": 1.25,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        },
+        [
+          "asset_01"
+        ],
+        {
+          "strength": 1.0
+        }
+      ],
+      "expected": [
+        {
+          "asset_id": "asset_01",
+          "delta": {
+            "exposure_ev": 0.25,
+            "contrast": 0.1,
+            "temperature_k": 5500.0
+          },
+          "residual_distance": 0.02
+        }
+      ]
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        {
+          "profile_id": "",
+          "mean_luma": 0.45,
+          "contrast_ratio": 1.25,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        },
+        [
+          "asset_01"
+        ]
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        {
+          "profile_id": "look_01",
+          "mean_luma": 0.45,
+          "contrast_ratio": 1.25,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        },
+        [
+          "missing_01"
+        ]
+      ],
+      "expected_error_code": "NOT_FOUND"
+    },
+    {
+      "name": "err_budget",
+      "kind": "error",
+      "args": [
+        {
+          "profile_id": "look_01",
+          "mean_luma": 0.45,
+          "contrast_ratio": 1.25,
+          "warmth_bias": 0.1,
+          "saturation_mean": 0.6
+        },
+        [
+          "oversized_01"
+        ]
+      ],
+      "expected_error_code": "BUDGET_EXCEEDED"
+    }
+  ]
+}

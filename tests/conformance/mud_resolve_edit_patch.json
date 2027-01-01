@@ -1,0 +1,42 @@
+{
+  "op": "mud.resolve_edit_patch",
+  "cases": [
+    {
+      "name": "pass_merge",
+      "kind": "pass",
+      "args": [
+        {
+          "exposure_ev": 0.5,
+          "contrast": 0.2
+        },
+        {
+          "variant_id": "master",
+          "delta": {
+            "exposure_ev": 0.25
+          }
+        }
+      ],
+      "expected": {
+        "variant_id": "master",
+        "delta": {
+          "exposure_ev": 0.75,
+          "contrast": 0.2
+        }
+      }
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        {
+          "exposure_ev": 0.5
+        },
+        {
+          "variant_id": "",
+          "delta": {}
+        }
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    }
+  ]
+}

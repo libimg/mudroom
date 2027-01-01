@@ -1,0 +1,56 @@
+{
+  "op": "img.cull_telemetry",
+  "cases": [
+    {
+      "name": "pass_basic",
+      "kind": "pass",
+      "args": [
+        "img_asset_01",
+        {
+          "max_edge": 512
+        }
+      ],
+      "expected": {
+        "sharpness": {
+          "global_laplacian_var": 0.42,
+          "center_laplacian_var": 0.85
+        },
+        "exposure": {
+          "clipped_highlight_any_pct": 1.5,
+          "crushed_shadow_pct": 0.5,
+          "mean_luma": 0.48
+        },
+        "phash_hex": "0011223344556677",
+        "dhash_hex": "8899aabbccddeeff"
+      }
+    },
+    {
+      "name": "err_invalid_arg",
+      "kind": "error",
+      "args": [
+        ""
+      ],
+      "expected_error_code": "INVALID_ARGUMENT"
+    },
+    {
+      "name": "err_not_found",
+      "kind": "error",
+      "args": [
+        "missing_img"
+      ],
+      "expected_error_code": "NOT_FOUND"
+    },
+    {
+      "name": "err_budget",
+      "kind": "error",
+      "args": [
+        "img_asset_01",
+        null,
+        {
+          "max_bytes": 1
+        }
+      ],
+      "expected_error_code": "BUDGET_EXCEEDED"
+    }
+  ]
+}
