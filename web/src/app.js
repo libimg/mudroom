@@ -454,6 +454,7 @@ function bindGlobalEvents() {
       const applyPatch = (/** @type {Record<string, any>} */ patch) => {
         const ids = store.getSelectedAssetIds().filter((id) => validIds.has(id));
         if (!ids.length) return;
+        const byId = new Map(assets.map((/** @type {any} */ a) => [a.asset_id, a]));
         const snap = store.applyOptimisticAssetPatch(ids, patch);
         advanceIfCull();
         renderApp();
@@ -464,7 +465,7 @@ function bindGlobalEvents() {
                 key: id,
                 asset_id: id,
                 ...patch,
-                copy: patch.flag !== 'reject',
+                copy: (patch.flag !== undefined ? patch.flag : byId.get(id)?.flag) !== 'reject',
               })),
               persist_to_catalog: true,
             })

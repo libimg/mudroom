@@ -222,6 +222,7 @@ export class AppStore {
    */
   restoreAssetsSnapshot(snapshot) {
     if (!snapshot || !snapshot.length) return;
+    this.mutationEpoch++;
     const byId = new Map(snapshot.map((s) => [s.asset_id, s]));
     for (const a of this.assets || []) {
       const prev = byId.get(a.asset_id);

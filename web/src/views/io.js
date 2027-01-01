@@ -901,6 +901,7 @@ function renderCullSubtab(ctx) {
     const valid = new Set(assets.map((/** @type {any} */ a) => a.asset_id));
     const ids = store.getSelectedAssetIds().filter((/** @type {string} */ id) => valid.has(id));
     if (!ids.length) return;
+    const byId = new Map(assets.map((/** @type {any} */ a) => [a.asset_id, a]));
     const snap = store.applyOptimisticAssetPatch(ids, patch);
     if (store.cullAutoAdvance && active) {
       const idx = assets.findIndex((/** @type {any} */ a) => a.asset_id === active.asset_id);
@@ -916,7 +917,7 @@ function renderCullSubtab(ctx) {
           key: id,
           asset_id: id,
           ...patch,
-          copy: patch.flag !== 'reject',
+          copy: (patch.flag !== undefined ? patch.flag : byId.get(id)?.flag) !== 'reject',
         })),
         persist_to_catalog: true,
       });

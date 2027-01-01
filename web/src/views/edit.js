@@ -797,7 +797,15 @@ export function renderEditView(ctx) {
           rerender();
         },
         onImagePainted: (_canvas, img) => {
-          lastPaintedCanvas = _canvas;
+          if (store.editOverlays.clipping) {
+            const snapCanvas = document.createElement('canvas');
+            snapCanvas.width = _canvas.width;
+            snapCanvas.height = _canvas.height;
+            snapCanvas.getContext('2d')?.drawImage(_canvas, 0, 0);
+            lastPaintedCanvas = snapCanvas;
+          } else {
+            lastPaintedCanvas = _canvas;
+          }
           if (store.editOverlays.beforeAfter) {
             bakedCanvasDelta = zeroDelta();
           } else if (activePreviewUrl) {

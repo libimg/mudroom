@@ -81,7 +81,7 @@
 .loupe-frame{position:relative;display:inline-block;line-height:0;max-width:100%;max-height:100%}
 .loupe-canvas{max-width:100%;max-height:100%;display:block;touch-action:none;box-shadow:var(--stage-shadow)}
 .loupe-shell.is-zoomed .loupe-frame,.loupe-shell.is-zoomed .loupe-canvas{max-width:none;max-height:none}
-.loupe-shell.is-zoomed .loupe-stage{cursor:grab;touch-action:none}
+.loupe-shell.is-zoomed .loupe-stage{cursor:grab;touch-action:none;overflow:hidden}
 .loupe-shell.is-zoomed .loupe-stage.is-panning{cursor:grabbing}
 .face-overlay{position:absolute;inset:0;pointer-events:none}
 .face-box{position:absolute;border:1.5px solid var(--fg);border-radius:2px;pointer-events:auto;cursor:pointer}
@@ -118,6 +118,7 @@
 .people-rail{border-bottom:1px solid var(--hairline)}
 .catalog-center{order:-1}
 .studio-stage,.stage-scroll,.loupe-shell,.loupe-stage{flex:none;height:auto;min-height:0;overflow:visible}
+.loupe-shell.is-zoomed .loupe-stage{max-height:60dvh;overflow:hidden}
 .catalog-inspector{max-height:none}
 .people-layout,.catalog-layout{display:flex;flex-direction:column;flex:none;height:auto;overflow:visible}
 .stage-bar{padding:10px 12px 8px}

@@ -423,6 +423,11 @@ export function renderLoupeDetailView(opts) {
       const target = /** @type {HTMLElement | null} */ (e.target);
       if (e.button !== 0 || target?.closest('button, .face-box')) return;
       panning = true;
+      try {
+        stage.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Synthetic pointer events without an active pointerId can skip capture.
+      }
       stage.classList.add('is-panning');
       startX = e.clientX - panX;
       startY = e.clientY - panY;
@@ -433,9 +438,14 @@ export function renderLoupeDetailView(opts) {
       panY = e.clientY - startY;
       frame.style.transform = `translate(${panX}px, ${panY}px)`;
     });
-    const endPan = () => {
+    const endPan = (/** @type {PointerEvent} */ e) => {
       if (!panning) return;
       panning = false;
+      try {
+        if (stage.hasPointerCapture?.(e.pointerId)) stage.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture was already released.
+      }
       stage.classList.remove('is-panning');
       onPanChange?.({ x: panX, y: panY });
     };
@@ -467,12 +477,16 @@ export function renderLoupeDetailView(opts) {
       const ratio = Math.min(880 / nw, 540 / nh, 3);
       cw = Math.max(1, Math.round(nw * ratio));
       ch = Math.max(1, Math.round(nh * ratio));
+      canvas.style.width = '';
+      canvas.style.height = '';
     } else {
       const targetW = nw * scale;
       const targetH = nh * scale;
       const cap = Math.min(1, 4096 / Math.max(targetW, targetH));
       cw = Math.max(1, Math.round(targetW * cap));
       ch = Math.max(1, Math.round(targetH * cap));
+      canvas.style.width = `${targetW}px`;
+      canvas.style.height = `${targetH}px`;
     }
     canvas.width = cw;
     canvas.height = ch;
@@ -505,6 +519,7 @@ export function renderLoupeDetailView(opts) {
           let hi = 0;
           let sh = 0;
           for (let i = 0; i < d.length; i += 4) {
+            if (d[i + 3] === 0) continue;
             const r = d[i];
             const g = d[i + 1];
             const b = d[i + 2];

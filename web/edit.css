@@ -446,7 +446,7 @@ html[data-theme="light"] .color-wheel-axis { stroke: rgba(24, 24, 27, 0.18); }
     overflow: hidden;
   }
   .edit-workspace-mobile > .loupe-shell { flex: 0 0 42dvh; min-height: 308px; max-height: 44dvh; overflow: hidden; }
-  .edit-workspace-mobile .loupe-stage { flex: 1 1 auto; min-height: 0; height: 100%; padding: 6px 8px; }
+  .edit-workspace-mobile .loupe-stage { flex: 1 1 auto; min-height: 0; height: 100%; overflow: hidden; padding: 6px 8px; }
   .edit-workspace-mobile .loupe-bottombar { height: auto; padding: 4px 8px; }
   .edit-workspace-mobile .loupe-bottombar .loupe-seg {
     display: grid;

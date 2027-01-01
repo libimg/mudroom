@@ -1891,6 +1891,30 @@ def main():
                         cdp.snap("11_mobile_io_locations")
             cdp.snap(f"11_mobile_{view_id}")
             assert_layout_invariants(view_id, "mobile", 390, True)
+            if view_id == "edit":
+                cdp.click('[data-testid="loupe-zoom-hud"] [data-zoom="2:1"]')
+                time.sleep(0.35)
+                mob_zoom_err = cdp.eval_js("""(() => {
+                    const st = document.querySelector('.loupe-stage');
+                    const top = document.querySelector('.loupe-topbar');
+                    const bot = document.querySelector('.loupe-bottombar');
+                    if (!st || !top || !bot) return 'missing loupe chrome';
+                    const ov = getComputedStyle(st).overflow;
+                    if (ov !== 'hidden') return `mobile zoomed stage overflow=${ov} != hidden`;
+                    if (st.clientWidth > window.innerWidth + 1) return `mobile zoomed stage clientWidth=${st.clientWidth} > ${window.innerWidth}`;
+                    if (document.documentElement.scrollWidth > window.innerWidth) return `doc overflow ${document.documentElement.scrollWidth}`;
+                    const sr = st.getBoundingClientRect();
+                    const tr = top.getBoundingClientRect();
+                    const br = bot.getBoundingClientRect();
+                    if (tr.height < 20 || br.height < 20 || sr.top < tr.bottom - 1 || br.top < sr.bottom - 1) {
+                        return `mobile zoomed stage overlapped chrome: top=${tr.bottom} stage=${sr.top}..${sr.bottom} bot=${br.top}`;
+                    }
+                    return null;
+                })()""")
+                if mob_zoom_err:
+                    raise RuntimeError(f"Mobile Edit 2:1 zoom failed: {mob_zoom_err}")
+                cdp.click('[data-testid="loupe-zoom-hud"] [data-zoom="fit"]')
+                time.sleep(0.25)
             if view_id == "catalog":
                 c_overlap = cdp.eval_js("""(() => {
                     const c = document.querySelector('.catalog-center')?.getBoundingClientRect();
