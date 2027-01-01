@@ -748,11 +748,14 @@ fn cli_ai_cross_provider_isolation_endpoint_normalization_and_custom_api_key_env
     let oai_ep = format!("http://{oai_addr}/v1/chat/completions");
     let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let seen_auth_srv = std::sync::Arc::clone(&seen_auth);
+    let seen_url = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_url_srv = std::sync::Arc::clone(&seen_url);
     let t_oai = std::thread::spawn(move || {
         let req = oai_srv
             .recv_timeout(std::time::Duration::from_secs(15))
             .expect("recv oai")
             .expect("expected oai req");
+        *seen_url_srv.lock().unwrap() = Some(req.url().to_string());
         let auth = req
             .headers()
             .iter()
@@ -770,7 +773,9 @@ fn cli_ai_cross_provider_isolation_endpoint_normalization_and_custom_api_key_env
         .env("MUDROOM_DISABLE_KEYCHAIN", "1")
         .env_remove("IMP_CONFIG_PATH")
         .env_remove("MUDROOM_VLM_API_KEY")
+        .env_remove("MUDROOM_VLM_MODEL")
         .env("OPENAI_API_KEY", "sk-ambient-must-not-leak-to-loopback")
+        .env("XAI_API_KEY", "xai-ambient-must-not-leak-to-loopback")
         .env("MUDROOM_VLM_ENDPOINT", &oai_ep)
         .env("MUDROOM_VLM_DIALECT", "openai_compatible")
         .args([
@@ -790,6 +795,10 @@ fn cli_ai_cross_provider_isolation_endpoint_normalization_and_custom_api_key_env
         out_loopback.status.success(),
         "{}",
         String::from_utf8_lossy(&out_loopback.stderr)
+    );
+    assert_eq!(
+        seen_url.lock().unwrap().as_deref(),
+        Some("/v1/chat/completions")
     );
     assert!(
         seen_auth.lock().unwrap().is_none(),
@@ -886,6 +895,7 @@ api_key_env = "MUDROOM_TEST_CUSTOM_GEM_KEY"
 
     let bare_key_out = Command::new(bin())
         .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
         .env("MUDROOM_DISABLE_KEYCHAIN", "1")
         .env_remove("IMP_CONFIG_PATH")
         .env_remove("MUDROOM_VLM_ENDPOINT")

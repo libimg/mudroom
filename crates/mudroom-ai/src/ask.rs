@@ -1137,18 +1137,21 @@ impl ImpromptuAskBackend {
                     config.gemini.api_key = None;
                     config.gemini.api_key_env = None;
                     config.gemini.headers.clear();
+                    config.gemini.allow_unauthenticated = false;
                 }
                 ImpromptuProvider::Grok => {
                     config.grok.base_url = Some(normalize_openai_base_url(ep));
                     config.grok.api_key = None;
                     config.grok.api_key_env = None;
                     config.grok.headers.clear();
+                    config.grok.allow_unauthenticated = false;
                 }
                 ImpromptuProvider::OpenAiCompatible => {
                     config.openai.base_url = Some(normalize_openai_base_url(ep));
                     config.openai.api_key = None;
                     config.openai.api_key_env = None;
                     config.openai.headers.clear();
+                    config.openai.allow_unauthenticated = false;
                 }
             }
             if config.provider.is_none() {
@@ -1250,11 +1253,10 @@ fn infer_provider_from_model_spec(spec: &str) -> Option<ImpromptuProvider> {
 
 fn strip_openai_prefix(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 {
-        let (head, tail) = trimmed.split_at(7);
-        if head.eq_ignore_ascii_case("openai/") || head.eq_ignore_ascii_case("openai:") {
-            return tail.trim().to_string();
-        }
+    if let Some((head, tail)) = trimmed.split_at_checked(7)
+        && (head.eq_ignore_ascii_case("openai/") || head.eq_ignore_ascii_case("openai:"))
+    {
+        return tail.trim().to_string();
     }
     trimmed.to_string()
 }
@@ -1360,9 +1362,6 @@ fn run_keychain_lookup(prog: &std::ffi::OsStr, args: &[&str]) -> KeychainProbeRe
         .spawn()
     {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return KeychainProbeResult::ToolUnavailable;
-        }
         Err(_) => return KeychainProbeResult::ToolUnavailable,
     };
     let deadline = Instant::now() + Duration::from_millis(800);
@@ -1407,14 +1406,10 @@ fn resolve_provider_secret(
     enable_keychain: bool,
 ) -> Option<ScopedSecretEnv> {
     if let Some(k) = configured_key.map(str::trim).filter(|s| !s.is_empty()) {
-        register_secret_literal(target_env_var, k);
+        let slot = default_envs.first().copied().unwrap_or(target_env_var);
+        register_secret_literal(slot, k);
         *api_key_env = None;
-        return ScopedSecretEnv::new(
-            format!("mudroom/config/{target_env_var}"),
-            target_env_var,
-            k,
-        )
-        .ok();
+        return ScopedSecretEnv::new(format!("mudroom/config/{slot}"), target_env_var, k).ok();
     }
     if read_ambient_env {
         if let Some(env_name) = api_key_env
@@ -1568,6 +1563,7 @@ fn resolve_active_provider_and_secrets(
 
         if should_probe(ImpromptuProvider::Gemini, gemini_ready_now)
             && !(config.provider.is_none() && (grok_ready_now || openai_ready_now))
+            && config.gemini.api_key_env.is_none()
             && let Some(s) = resolve_provider_secret(
                 None,
                 &mut config.gemini.api_key_env,
@@ -1583,6 +1579,7 @@ fn resolve_active_provider_and_secrets(
         }
         if should_probe(ImpromptuProvider::Grok, grok_ready_now)
             && !(config.provider.is_none() && (gemini_ready_now || openai_ready_now))
+            && config.grok.api_key_env.is_none()
             && let Some(s) = resolve_provider_secret(
                 None,
                 &mut config.grok.api_key_env,
@@ -1598,6 +1595,7 @@ fn resolve_active_provider_and_secrets(
         }
         if should_probe(ImpromptuProvider::OpenAiCompatible, openai_ready_now)
             && !(config.provider.is_none() && (gemini_ready_now || grok_ready_now))
+            && config.openai.api_key_env.is_none()
             && let Some(s) = resolve_provider_secret(
                 None,
                 &mut config.openai.api_key_env,

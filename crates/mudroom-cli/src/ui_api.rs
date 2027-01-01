@@ -9626,8 +9626,8 @@ mod tests {
         );
         assert_eq!(bad_model_code, 400);
 
-        if !mudroom_ai::ImpromptuAskBackend::from_env_and_impromptu(None)
-            .is_ok_and(|b| b.is_configured())
+        if mudroom_ai::ImpromptuAskBackend::from_env_and_impromptu(Some("gemini/gemini-2.5-flash"))
+            .is_ok_and(|b| !b.is_configured())
         {
             let (code, run_auto) = post_json(
                 &agent,
