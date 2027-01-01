@@ -2033,7 +2033,7 @@ impl LibraryStore {
     // -------------------------------------------------------------------------
 
     /// Stages a [`StagedProposal`] strictly in `local.sqlite` without touching `library.sqlite`,
-    /// `catalog_fts`, or CRDT sync logs. Snapshots missing [`BaseRev`] entries from live state
+    /// `catalog_fts`, or CRDT sync logs. Snapshots missing [`crate::proposal::BaseRev`] entries from live state
     /// while preserving any `base_revs` already recorded at first read/query.
     pub fn stage_proposal(&self, mut proposal: StagedProposal) -> Result<StagedProposal> {
         proposal.validate()?;
