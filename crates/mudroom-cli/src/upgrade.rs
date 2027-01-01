@@ -151,6 +151,8 @@ struct UpgradeStatusReport {
     install_dir: PathBuf,
     lkg_path: PathBuf,
     lkg_exists: bool,
+    web_bundle_path: PathBuf,
+    web_bundle_exists: bool,
     receipt_path: PathBuf,
     active_channel: InstallChannel,
     src_dir: PathBuf,
@@ -179,6 +181,17 @@ struct UpgradeActionReport {
     src_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RunningWebUiMarker {
+    pub pid: u32,
+    pub version: String,
+    pub url: String,
+    pub pwa_dir: PathBuf,
+    pub started_at: String,
 }
 
 pub(crate) fn cmd_upgrade(args: UpgradeArgs, json: bool) -> Result<()> {
@@ -288,7 +301,7 @@ fn current_target_triple() -> Result<&'static str> {
     }
 }
 
-fn resolve_mudroom_data_dir() -> Result<PathBuf> {
+pub(crate) fn resolve_mudroom_data_dir() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(xdg);
         if p.is_absolute() {
@@ -302,6 +315,10 @@ fn resolve_mudroom_data_dir() -> Result<PathBuf> {
         return Ok(PathBuf::from(user_profile).join(".local/share/mudroom"));
     }
     bail!("cannot resolve Mudroom data directory (neither XDG_DATA_HOME nor HOME is set)")
+}
+
+pub(crate) fn ui_web_marker_path() -> Result<PathBuf> {
+    Ok(resolve_mudroom_data_dir()?.join("ui-web.json"))
 }
 
 fn install_receipt_path() -> Result<PathBuf> {
@@ -370,7 +387,7 @@ fn write_install_receipt(path: &Path, receipt: &InstallReceipt) -> Result<()> {
     Ok(())
 }
 
-fn now_utc_iso8601() -> String {
+pub(crate) fn now_utc_iso8601() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1336,7 +1353,131 @@ fn atomic_install_ui_bundle(
             .with_context(|| format!("install {} dir '{}'", kind.label(), target_dir.display()));
     }
 
+    if kind == UiBundleKind::Web {
+        let legacy_pwa = share_dir.join(UiBundleKind::LegacyPwa.dir_name());
+        if let Ok(meta) = fs::symlink_metadata(&legacy_pwa)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let legacy_lkg = share_dir.join(UiBundleKind::LegacyPwa.lkg_name());
+            let _ = fs::remove_dir_all(&legacy_lkg);
+            let _ = fs::rename(&legacy_pwa, &legacy_lkg);
+        }
+    }
+
     Ok(target_dir)
+}
+
+fn has_installed_web_bundle(install_dir: &Path) -> bool {
+    let Ok((_share, target_dir, _lkg)) =
+        ui_bundle_paths_for_install_dir(install_dir, UiBundleKind::Web)
+    else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(&target_dir) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && is_valid_ui_bundle(&target_dir, UiBundleKind::Web).unwrap_or(false)
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn detect_running_web_ui_warning() -> Option<String> {
+    let marker_path = ui_web_marker_path().ok()?;
+    let raw = fs::read_to_string(&marker_path).ok()?;
+    let marker: RunningWebUiMarker = serde_json::from_str(&raw).ok()?;
+    if !pid_is_alive(marker.pid) {
+        return None;
+    }
+    Some(format!(
+        "mud ui --web is still running (pid {}, version {}, {}) — restart it to serve the updated UI and APIs",
+        marker.pid, marker.version, marker.url
+    ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn detect_path_shadow_warning(install_dir: &Path) -> Option<String> {
+    let target_bin = install_dir.join(BIN_NAME);
+    let target_canon = fs::canonicalize(&target_bin).ok()?;
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(BIN_NAME);
+        if !is_executable_file(&cand) {
+            continue;
+        }
+        let Ok(cand_canon) = fs::canonicalize(&cand) else {
+            continue;
+        };
+        if cand_canon == target_canon {
+            return None;
+        }
+        return Some(format!(
+            "another `{BIN_NAME}` binary at '{}' precedes '{}' in PATH",
+            cand.display(),
+            target_bin.display()
+        ));
+    }
+    None
+}
+
+fn collect_upgrade_warnings(install_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(w) = detect_running_web_ui_warning() {
+        warnings.push(w);
+    }
+    if let Some(w) = detect_path_shadow_warning(install_dir) {
+        warnings.push(w);
+    }
+    warnings
+}
+
+fn print_upgrade_warnings_human(warnings: &[String]) {
+    let t = Theme::stderr();
+    for w in warnings {
+        eprintln!("{}", t.warn_line(w));
+    }
 }
 
 fn rollback_ui_bundle_kind(install_dir: &Path, kind: UiBundleKind) -> Result<()> {
@@ -1513,6 +1654,8 @@ fn run_status(
 ) -> Result<()> {
     let binary_path = install_dir.join(BIN_NAME);
     let lkg_path = install_dir.join(LKG_BACKUP_NAME);
+    let (_, web_bundle_path, _) = ui_bundle_paths_for_install_dir(install_dir, UiBundleKind::Web)?;
+    let web_bundle_exists = has_installed_web_bundle(install_dir);
     let src_dir = match src_override {
         Some(p) => p.to_path_buf(),
         None => default_src_dir(receipt.as_ref())?,
@@ -1525,6 +1668,8 @@ fn run_status(
         install_dir: install_dir.to_path_buf(),
         lkg_exists: lkg_path.is_file(),
         lkg_path,
+        web_bundle_path,
+        web_bundle_exists,
         receipt_path: receipt_path.to_path_buf(),
         active_channel: channel,
         src_exists: src_dir.join(".git").exists(),
@@ -1559,6 +1704,18 @@ fn run_status(
                         t.dim("none")
                     },
                 ),
+                (
+                    "Web UI",
+                    if rep.web_bundle_exists {
+                        format!("{} {}", t.ok(g.ok), rep.web_bundle_path.display())
+                    } else {
+                        format!(
+                            "{} {} (missing)",
+                            t.warn(g.warn),
+                            rep.web_bundle_path.display()
+                        )
+                    },
+                ),
                 ("Receipt", t.dim(&rep.receipt_path.display().to_string())),
                 (
                     "Source dir",
@@ -1577,13 +1734,15 @@ fn run_status(
             println!("{}", t.card("mud upgrade status", None, &rows));
         } else {
             println!(
-                "upgrade status: version={} channel={} binary={} exists={} lkg={} lkg_exists={} receipt={}",
+                "upgrade status: version={} channel={} binary={} exists={} lkg={} lkg_exists={} web={} web_exists={} receipt={}",
                 rep.current_version,
                 rep.active_channel.as_str(),
                 rep.binary_path.display(),
                 rep.binary_exists,
                 rep.lkg_path.display(),
                 rep.lkg_exists,
+                rep.web_bundle_path.display(),
+                rep.web_bundle_exists,
                 rep.receipt_path.display(),
             );
         }
@@ -1624,6 +1783,7 @@ fn run_rollback(
             receipt_path: receipt_path.to_path_buf(),
             src_dir: receipt.and_then(|r| r.src_dir.clone()),
             source_url: None,
+            warnings: Vec::new(),
         };
         return emit(json, &rep, || {
             let t = Theme::stdout();
@@ -1663,6 +1823,7 @@ fn run_rollback(
     };
     write_install_receipt(receipt_path, &next_receipt)?;
 
+    let warnings = collect_upgrade_warnings(install_dir);
     let rep = UpgradeActionReport {
         ok: true,
         action: "rollback",
@@ -1678,6 +1839,7 @@ fn run_rollback(
         receipt_path: receipt_path.to_path_buf(),
         src_dir: next_receipt.src_dir,
         source_url: None,
+        warnings: warnings.clone(),
     };
     emit(json, &rep, || {
         let t = Theme::stdout();
@@ -1690,6 +1852,7 @@ fn run_rollback(
                 rep.binary_path.display()
             ))
         );
+        print_upgrade_warnings_human(&warnings);
     })
 }
 
@@ -1773,7 +1936,8 @@ fn run_upgrade_release(
         false
     };
 
-    if !args.force && installed_matches {
+    if !args.force && installed_matches && has_installed_web_bundle(install_dir) {
+        let warnings = collect_upgrade_warnings(install_dir);
         let rep = UpgradeActionReport {
             ok: true,
             action: "upgrade",
@@ -1789,6 +1953,7 @@ fn run_upgrade_release(
             receipt_path: receipt_path.to_path_buf(),
             src_dir: preserved_src_dir,
             source_url: Some(base_url),
+            warnings: warnings.clone(),
         };
         return emit(json, &rep, || {
             let t = Theme::stdout();
@@ -1796,6 +1961,7 @@ fn run_upgrade_release(
                 "{}",
                 t.ok_line(&format!("mud is already up-to-date ({})", t.code(&tag)))
             );
+            print_upgrade_warnings_human(&warnings);
         });
     }
 
@@ -1817,6 +1983,7 @@ fn run_upgrade_release(
             source_url: Some(format!(
                 "{base_url}/download/{tag}/mud-{tag}-{target}.tar.gz"
             )),
+            warnings: Vec::new(),
         };
         return emit(json, &rep, || {
             let t = Theme::stdout();
@@ -1891,6 +2058,7 @@ fn run_upgrade_release(
     };
     write_install_receipt(receipt_path, &next_receipt)?;
 
+    let warnings = collect_upgrade_warnings(install_dir);
     let rep = UpgradeActionReport {
         ok: true,
         action: "upgrade",
@@ -1906,6 +2074,7 @@ fn run_upgrade_release(
         receipt_path: receipt_path.to_path_buf(),
         src_dir: preserved_src_dir,
         source_url: Some(base_url),
+        warnings: warnings.clone(),
     };
     emit(json, &rep, || {
         let t = Theme::stdout();
@@ -1921,6 +2090,7 @@ fn run_upgrade_release(
                 t.dim(short_sha(&sha256)),
             ))
         );
+        print_upgrade_warnings_human(&warnings);
     })
 }
 
@@ -2059,6 +2229,7 @@ fn run_upgrade_head(
             receipt_path: receipt_path.to_path_buf(),
             src_dir: Some(src_dir),
             source_url: Some(git_url),
+            warnings: Vec::new(),
         };
         return emit(json, &rep, || {
             let t = Theme::stdout();
@@ -2176,8 +2347,10 @@ fn run_upgrade_head(
         && r.install_dir == install_dir
         && r.commit.as_deref() == Some(head_commit.as_str())
         && target_bin.is_file()
+        && has_installed_web_bundle(install_dir)
     {
         sp.finish_clear();
+        let warnings = collect_upgrade_warnings(install_dir);
         let rep = UpgradeActionReport {
             ok: true,
             action: "upgrade",
@@ -2193,6 +2366,7 @@ fn run_upgrade_head(
             receipt_path: receipt_path.to_path_buf(),
             src_dir: Some(src_dir),
             source_url: Some(git_url),
+            warnings: warnings.clone(),
         };
         return emit(json, &rep, || {
             let t = Theme::stdout();
@@ -2203,6 +2377,7 @@ fn run_upgrade_head(
                     t.code(short_sha(&head_commit))
                 ))
             );
+            print_upgrade_warnings_human(&warnings);
         });
     }
 
@@ -2279,6 +2454,7 @@ fn run_upgrade_head(
     };
     write_install_receipt(receipt_path, &next_receipt)?;
 
+    let warnings = collect_upgrade_warnings(install_dir);
     let rep = UpgradeActionReport {
         ok: true,
         action: "upgrade",
@@ -2294,6 +2470,7 @@ fn run_upgrade_head(
         receipt_path: receipt_path.to_path_buf(),
         src_dir: Some(src_dir),
         source_url: Some(git_url),
+        warnings: warnings.clone(),
     };
     emit(json, &rep, || {
         let t = Theme::stdout();
@@ -2309,6 +2486,7 @@ fn run_upgrade_head(
                 t.dim(short_sha(&head_commit)),
             ))
         );
+        print_upgrade_warnings_human(&warnings);
     })
 }
 
@@ -2544,5 +2722,24 @@ mod tests {
                 && sw_installed.contains("key.startsWith('mudroom-web-shell-')"),
             "expected hashed cache name and intact prefix check in {sw_installed}"
         );
+
+        // Installing Web bundle retires legacy share/mudroom/pwa to .pwa.lkg and restores on rollback.
+        assert!(has_installed_web_bundle(&install_dir));
+        let legacy_pwa = prefix.join("share/mudroom/pwa");
+        fs::create_dir_all(&legacy_pwa).unwrap();
+        fs::write(legacy_pwa.join("index.html"), "<html>old pwa</html>").unwrap();
+        fs::write(legacy_pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        atomic_install_ui_bundle(&web_src, &install_dir, UiBundleKind::Web).unwrap();
+        assert!(
+            !legacy_pwa.exists(),
+            "legacy pwa dir must be retired when Web bundle installs"
+        );
+        assert!(
+            prefix
+                .join("share/mudroom/.pwa.lkg/mudroom_ui_bg.wasm")
+                .is_file()
+        );
+        rollback_ui_bundles(&install_dir).unwrap();
+        assert!(legacy_pwa.join("mudroom_ui_bg.wasm").is_file());
     }
 }

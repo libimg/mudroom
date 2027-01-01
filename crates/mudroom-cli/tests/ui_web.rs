@@ -169,6 +169,13 @@ fn cli_ui_web_serves_pwa_assets_redacts_secrets_and_runs_remote_plan_and_transfe
             .unwrap()
             .starts_with("application/javascript")
     );
+    assert_eq!(
+        resp_js
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-store, must-revalidate")
+    );
 
     let resp_man = agent
         .get(&format!("{base_url}/manifest.webmanifest"))

@@ -39,7 +39,9 @@ self.addEventListener('install', (event) => {
       .open(CACHE_NAME)
       .then((cache) =>
         Promise.allSettled(
-          SHELL_ASSETS.map((url) => cache.add(new Request(url, { credentials: 'include' })))
+          SHELL_ASSETS.map((url) =>
+            cache.add(new Request(url, { credentials: 'include', cache: 'no-cache' }))
+          )
         )
       )
       .then(() => self.skipWaiting())
@@ -53,7 +55,11 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key.startsWith('mudroom-web-shell-') && key !== CACHE_NAME)
+            .filter(
+              (key) =>
+                (key.startsWith('mudroom-web-shell-') && key !== CACHE_NAME) ||
+                key.startsWith('mudroom-ui-shell-')
+            )
             .map((key) => caches.delete(key))
         )
       )
@@ -74,8 +80,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  const netReq =
+    req.cache === 'only-if-cached'
+      ? req
+      : req.mode === 'navigate'
+        ? new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' })
+        : new Request(req, { cache: 'no-cache' });
+
   event.respondWith(
-    fetch(req)
+    fetch(netReq)
       .then((resp) => {
         if (resp && resp.ok && !resp.redirected && resp.type === 'basic') {
           const copy = resp.clone();

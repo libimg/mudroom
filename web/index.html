@@ -51,28 +51,27 @@
   <div id="modal-root" class="modal-root modal-backdrop" hidden></div>
 
   <script>
-    if ('serviceWorker' in navigator && window.isSecureContext) {
-      navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {});
+    {
+      const sw = navigator.serviceWorker, ic = () => dispatchEvent(new Event('mudroom:install-change'));
+      if (sw && isSecureContext) {
+        const had = !!sw.controller;
+        let rel = 0;
+        sw.addEventListener('controllerchange', () => { if (had && !rel) { rel = 1; location.reload(); } });
+        sw.register('./sw.js', { scope: './', updateViaCache: 'none' }).then((r) => r.update().catch(() => {})).catch(() => {});
+      }
+      let dp = null;
+      window.__mudroomCanInstall = () => !!dp;
+      window.__mudroomTriggerInstall = async () => {
+        if (!dp) return false;
+        dp.prompt();
+        await dp.userChoice;
+        dp = null;
+        ic();
+        return true;
+      };
+      addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); dp = e; ic(); });
+      addEventListener('appinstalled', () => { dp = null; ic(); });
     }
-    let deferredInstallPrompt = null;
-    window.__mudroomCanInstall = () => Boolean(deferredInstallPrompt);
-    window.__mudroomTriggerInstall = async () => {
-      if (!deferredInstallPrompt) return false;
-      deferredInstallPrompt.prompt();
-      await deferredInstallPrompt.userChoice;
-      deferredInstallPrompt = null;
-      window.dispatchEvent(new Event('mudroom:install-change'));
-      return true;
-    };
-    window.addEventListener('beforeinstallprompt', (e) => {
-      e.preventDefault();
-      deferredInstallPrompt = e;
-      window.dispatchEvent(new Event('mudroom:install-change'));
-    });
-    window.addEventListener('appinstalled', () => {
-      deferredInstallPrompt = null;
-      window.dispatchEvent(new Event('mudroom:install-change'));
-    });
   </script>
   <script type="module" src="./src/app.js"></script>
 </body>

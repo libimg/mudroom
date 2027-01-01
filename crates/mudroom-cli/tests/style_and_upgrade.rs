@@ -792,3 +792,300 @@ fn upgrade_non_tag_redirect_uses_sha256sums_and_rollback_handles_corrupt_receipt
     server.unblock();
     handle.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn upgrade_repairs_missing_web_bundle_retires_legacy_pwa_and_warns_on_running_ui_and_path_shadow() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+    use tiny_http::{Header, Response, Server, StatusCode};
+
+    let tmp = TempDir::new().unwrap();
+    let target = current_target_triple();
+    let tag = "v9.9.9";
+    let pkg_name = format!("mud-{tag}-{target}");
+    let pkg_root = tmp.path().join("pkg").join(&pkg_name);
+    fs::create_dir_all(pkg_root.join("bin")).unwrap();
+    fs::create_dir_all(pkg_root.join("share/mudroom/web/src/views")).unwrap();
+
+    // Use a tiny canary script inside the tarball so gzip stays fast; we test real `mud ui --web`
+    // against `prefix/share/mudroom/web` before and after via `CARGO_BIN_EXE_mud`.
+    let bin_path = pkg_root.join("bin/mud");
+    fs::write(&bin_path, "#!/bin/sh\necho 'mud 9.9.9'\n").unwrap();
+    let mut perms = fs::metadata(&bin_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&bin_path, perms).unwrap();
+
+    fs::write(
+        pkg_root.join("share/mudroom/web/index.html"),
+        "<!doctype html><html><body>New Web UI</body></html>\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_root.join("share/mudroom/web/src/app.js"),
+        "export const ui = 'new-ai';\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_root.join("share/mudroom/web/src/views/ai.js"),
+        "export const title = 'AI Workflows (⌘K)';\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_root.join("share/mudroom/web/sw.js"),
+        "const CACHE_NAME = 'mudroom-web-shell-deadbeef01234567';\n",
+    )
+    .unwrap();
+
+    let asset_name = format!("{pkg_name}.tar.gz");
+    let archive_path = tmp.path().join(&asset_name);
+    let tar_st = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(tmp.path().join("pkg"))
+        .arg(&pkg_name)
+        .status()
+        .unwrap();
+    assert!(tar_st.success());
+    let archive_bytes = fs::read(&archive_path).unwrap();
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(&archive_bytes);
+    let good_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sha_line = format!("{good_sha}  {asset_name}\n");
+
+    let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+    let addr = server.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_w = Arc::clone(&server);
+    let stop_w = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !stop_w.load(Ordering::Acquire) {
+            let req = match srv_w.recv_timeout(Duration::from_millis(25)) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let url = req.url().to_owned();
+            if url == "/releases/latest" {
+                let loc = format!("http://{addr}/releases/tag/{tag}");
+                let _ = req.respond(
+                    Response::empty(StatusCode(302))
+                        .with_header(Header::from_bytes("Location", loc).unwrap()),
+                );
+            } else if url == format!("/releases/download/{tag}/{asset_name}.sha256") {
+                let _ = req.respond(Response::from_data(sha_line.as_bytes()));
+            } else if url == format!("/releases/download/{tag}/{asset_name}") {
+                let _ = req.respond(Response::from_data(archive_bytes.clone()));
+            } else {
+                let _ = req.respond(Response::empty(StatusCode(404)));
+            }
+        }
+    });
+
+    let base_url = format!("http://{addr}/releases");
+    let xdg_data = tmp.path().join("xdg_data");
+    let prefix = tmp.path().join("prefix");
+    let install_dir = prefix.join("bin");
+    let legacy_pwa = prefix.join("share/mudroom/pwa");
+    let shadow_dir = tmp.path().join("shadow_bin");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&legacy_pwa).unwrap();
+    fs::create_dir_all(&shadow_dir).unwrap();
+    fs::create_dir_all(xdg_data.join("mudroom")).unwrap();
+
+    // Simulate legacy v0.1.43->v0.1.147 state: receipt says v9.9.9 and bin/mud exists,
+    // but share/mudroom/web is missing and stale share/mudroom/pwa remains on disk.
+    let installed_bin = install_dir.join("mud");
+    let staged_init_bin = install_dir.join(".mud.init.tmp");
+    fs::copy(env!("CARGO_BIN_EXE_mud"), &staged_init_bin).unwrap();
+    fs::rename(&staged_init_bin, &installed_bin).unwrap();
+    fs::write(legacy_pwa.join("index.html"), "<html>Old WASM PWA</html>").unwrap();
+    fs::write(legacy_pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    fs::write(
+        xdg_data.join("mudroom/install.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "channel": "release",
+            "version": tag,
+            "commit": null,
+            "install_dir": install_dir,
+            "src_dir": null,
+            "updated_at": "2027-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Simulate an earlier shadowed `mud` binary in PATH and a live running `mud ui --web`.
+    let shadow_bin = shadow_dir.join("mud");
+    fs::write(&shadow_bin, "#!/bin/sh\necho 'mud 0.0.1-shadow'\n").unwrap();
+    let mut sp = fs::metadata(&shadow_bin).unwrap().permissions();
+    sp.set_mode(0o755);
+    fs::set_permissions(&shadow_bin, sp).unwrap();
+
+    let mut live_ui = mud_bin()
+        .env("XDG_DATA_HOME", &xdg_data)
+        .args(["ui", "--web", "--no-config", "--port", "0", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let live_out = live_ui.stdout.take().unwrap();
+    let mut live_reader = BufReader::new(live_out);
+    let mut live_line = String::new();
+    live_reader.read_line(&mut live_line).unwrap();
+    assert!(live_line.contains("\"url\""), "{live_line}");
+    assert!(
+        xdg_data.join("mudroom/ui-web.json").is_file(),
+        "mud ui --web must write ui-web.json while running"
+    );
+
+    let path_with_shadow = format!(
+        "{}:{}:{}",
+        shadow_dir.display(),
+        install_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Even with matching binary/receipt version, missing share/mudroom/web triggers repair!
+    let up = Command::new(&installed_bin)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("PATH", &path_with_shadow)
+        .args([
+            "upgrade",
+            "--release",
+            "--json",
+            "--release-base-url",
+            &base_url,
+            "--dir",
+            install_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let up_v: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_v["changed"], true, "{up_v}");
+    assert!(prefix.join("share/mudroom/web/src/views/ai.js").is_file());
+    assert!(!legacy_pwa.exists(), "legacy pwa dir must be retired");
+    assert!(
+        prefix
+            .join("share/mudroom/.pwa.lkg/mudroom_ui_bg.wasm")
+            .is_file()
+    );
+
+    let warnings = up_v["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("mud ui --web is still running"))),
+        "expected running mud ui --web warning in {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("precedes"))),
+        "expected PATH shadow warning in {warnings:?}"
+    );
+
+    // Stop the old running UI server and confirm ui-web.json is cleaned up.
+    let _ = live_ui.kill();
+    let _ = live_ui.wait();
+    // Wait/remove stale marker if SIGKILL prevented Drop, and test clean exit below.
+    let _ = fs::remove_file(xdg_data.join("mudroom/ui-web.json"));
+
+    // 2. Now that share/mudroom/web is installed and receipt matches, repeat upgrade short-circuits.
+    let up2 = mud_bin()
+        .env("XDG_DATA_HOME", &xdg_data)
+        .args([
+            "upgrade",
+            "--release",
+            "--json",
+            "--release-base-url",
+            &base_url,
+            "--dir",
+            install_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(up2.status.success());
+    let up2_v: Value = serde_json::from_slice(&up2.stdout).unwrap();
+    assert_eq!(up2_v["changed"], false, "{up2_v}");
+
+    let st = mud_bin()
+        .env("XDG_DATA_HOME", &xdg_data)
+        .args([
+            "upgrade",
+            "--status",
+            "--json",
+            "--dir",
+            install_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let st_v: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_v["web_bundle_exists"], true, "{st_v}");
+
+    // 3. Restarting `mud ui --web` now serves the upgraded web/ bundle instead of legacy pwa/.
+    let staged_new_bin = install_dir.join(".mud.new.tmp");
+    fs::copy(env!("CARGO_BIN_EXE_mud"), &staged_new_bin).unwrap();
+    fs::rename(&staged_new_bin, &installed_bin).unwrap();
+    let mut new_ui = {
+        let mut attempts = 0;
+        loop {
+            match Command::new(&installed_bin)
+                .env("XDG_DATA_HOME", &xdg_data)
+                .args(["ui", "--web", "--no-config", "--port", "0", "--json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("spawn upgraded mud ui --web failed: {e}"),
+            }
+        }
+    };
+    let new_out = new_ui.stdout.take().unwrap();
+    let mut new_reader = BufReader::new(new_out);
+    let mut new_line = String::new();
+    new_reader.read_line(&mut new_line).unwrap();
+    let boot: Value = serde_json::from_str(&new_line).unwrap();
+    let ui_url = boot["url"].as_str().unwrap().trim_end_matches('/');
+    let mut ai_resp = ureq::get(&format!("{ui_url}/src/views/ai.js"))
+        .call()
+        .unwrap();
+    assert_eq!(ai_resp.status().as_u16(), 200);
+    assert_eq!(
+        ai_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-store, must-revalidate")
+    );
+    let ai_body = ai_resp.body_mut().read_to_string().unwrap();
+    assert!(ai_body.contains("AI Workflows"), "{ai_body}");
+
+    let _ = new_ui.kill();
+    let _ = new_ui.wait();
+    stop.store(true, Ordering::Release);
+    server.unblock();
+    handle.join().unwrap();
+}

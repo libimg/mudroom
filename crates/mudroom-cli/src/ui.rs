@@ -114,6 +114,7 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
 
     let bound = server.addr();
     let url = browsable_url(bound);
+    let _running_marker = RunningWebUiGuard::acquire(&url, &pwa_dir);
     if json {
         let _ = writeln!(
             std::io::stdout(),
@@ -176,6 +177,46 @@ pub(crate) fn cmd_ui(args: UiArgs, json: bool) -> Result<()> {
 
     server.wait();
     Ok(())
+}
+
+struct RunningWebUiGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl RunningWebUiGuard {
+    fn acquire(url: &str, pwa_dir: &Path) -> Option<Self> {
+        let path = crate::upgrade::ui_web_marker_path().ok()?;
+        let parent = path.parent()?;
+        fs::create_dir_all(parent).ok()?;
+        let pid = std::process::id();
+        let marker = crate::upgrade::RunningWebUiMarker {
+            pid,
+            version: crate::CLI_VERSION.to_owned(),
+            url: url.to_owned(),
+            pwa_dir: pwa_dir.to_path_buf(),
+            started_at: crate::upgrade::now_utc_iso8601(),
+        };
+        let payload = serde_json::to_vec_pretty(&marker).ok()?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).ok()?;
+        tmp.write_all(&payload).ok()?;
+        tmp.as_file().sync_all().ok()?;
+        tmp.persist(&path).ok()?;
+        Some(Self { path, pid })
+    }
+}
+
+impl Drop for RunningWebUiGuard {
+    fn drop(&mut self) {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return;
+        };
+        if let Ok(marker) = serde_json::from_str::<crate::upgrade::RunningWebUiMarker>(&raw)
+            && marker.pid == self.pid
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn browsable_url(addr: SocketAddr) -> String {
@@ -2286,12 +2327,16 @@ fn serve_static_asset(pwa_root: &Path, raw_path: &str) -> Response<Box<dyn Read 
     if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
         resp.add_header(h);
     }
-    if let Ok(h) = Header::from_bytes("Cache-Control", "no-cache") {
+    let is_sw = canon.file_name().and_then(|n| n.to_str()) == Some("sw.js");
+    let cache_control = if is_sw {
+        "no-cache"
+    } else {
+        "no-cache, no-store, must-revalidate"
+    };
+    if let Ok(h) = Header::from_bytes("Cache-Control", cache_control) {
         resp.add_header(h);
     }
-    if canon.file_name().and_then(|n| n.to_str()) == Some("sw.js")
-        && let Ok(h) = Header::from_bytes("Service-Worker-Allowed", "/")
-    {
+    if is_sw && let Ok(h) = Header::from_bytes("Service-Worker-Allowed", "/") {
         resp.add_header(h);
     }
     resp.boxed()
