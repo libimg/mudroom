@@ -713,6 +713,7 @@ function renderWatchersSubtab(ctx) {
       try {
         await bridge.upsertWatcher({ id: w.id, enabled: !w.enabled });
         await refreshIo();
+        rerender();
       } catch (err) {
         toast(/** @type {Error} */ (err).message, 'err');
       }
@@ -721,6 +722,7 @@ function renderWatchersSubtab(ctx) {
       try {
         await bridge.deleteWatcher(w.id);
         await refreshIo();
+        rerender();
       } catch (err) {
         toast(/** @type {Error} */ (err).message, 'err');
       }

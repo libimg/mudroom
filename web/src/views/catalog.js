@@ -338,9 +338,14 @@ export function renderCatalogView(ctx) {
       ...(store.collections || []).map((c) => {
         const isSel = store.selectedCollection === c.name || store.selectedCollection === c.id;
         const delCollection = async () => {
-          await bridge.deleteCollection(c.id);
-          if (store.selectedCollection === c.name) store.selectedCollection = '';
-          await refreshCatalog();
+          try {
+            await bridge.deleteCollection(c.id);
+            if (isSel) store.selectedCollection = '';
+            await refreshCatalog();
+            rerender();
+          } catch (err) {
+            toast(/** @type {Error} */ (err).message, 'err');
+          }
         };
         return el(
           'div',
@@ -732,8 +737,9 @@ export function renderCatalogView(ctx) {
     if (!ids.length) return;
     const byId = new Map(viewAssets.map((/** @type {any} */ a) => [a.asset_id, a]));
     const snap = store.applyOptimisticAssetPatch(ids, patch);
-    if (store.cullAutoAdvance && active) {
-      const idx = viewAssets.findIndex((/** @type {any} */ a) => a.asset_id === active.asset_id);
+    const anchorId = store.activeAssetId || ids[0];
+    if (store.cullAutoAdvance && anchorId) {
+      const idx = viewAssets.findIndex((/** @type {any} */ a) => a.asset_id === anchorId);
       if (idx >= 0 && idx + 1 < viewAssets.length) {
         store.setSingleSelection(viewAssets[idx + 1].asset_id);
       }
@@ -820,6 +826,7 @@ export function renderCatalogView(ctx) {
               el('button', {
                 type: 'button',
                 class: `star-btn ${(active?.rating || 0) >= r ? 'is-filled' : ''}`,
+                title: `${r} star (${r})`,
                 'aria-label': `${r} star`,
                 'aria-pressed': (active?.rating || 0) >= r ? 'true' : 'false',
                 'data-testid': `cull-star-${r}`,
@@ -1035,18 +1042,19 @@ export function renderCatalogView(ctx) {
 
   // --- RIGHT PANE: Batch Asset Inspector ---
   const mutateSelection = async (/** @type {Record<string, any>} */ body) => {
-    if (!selectedIds.length) return;
-    const snap = store.applyOptimisticAssetPatch(selectedIds, body);
+    const targetIds = store.getSelectedAssetIds();
+    if (!targetIds.length) return;
+    const snap = store.applyOptimisticAssetPatch(targetIds, body);
     rerender();
     try {
       if (body.add_tags?.length) {
-        for (const tag of body.add_tags) await bridge.catalogAddTag({ asset_ids: selectedIds, tag });
+        for (const tag of body.add_tags) await bridge.catalogAddTag({ asset_ids: targetIds, tag });
       } else if (body.remove_tags?.length) {
-        for (const tag of body.remove_tags) await bridge.catalogRemoveTag({ asset_ids: selectedIds, tag });
+        for (const tag of body.remove_tags) await bridge.catalogRemoveTag({ asset_ids: targetIds, tag });
       } else if (body.add_collections?.length) {
-        for (const id of body.add_collections) await bridge.mutateCollectionItems({ action: 'add_items', id, asset_ids: selectedIds });
+        for (const id of body.add_collections) await bridge.mutateCollectionItems({ action: 'add_items', id, asset_ids: targetIds });
       } else {
-        await bridge.catalogRateFlagLabel({ asset_ids: selectedIds, ...body });
+        await bridge.catalogRateFlagLabel({ asset_ids: targetIds, ...body });
       }
       await refreshCatalog();
       rerender();

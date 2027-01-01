@@ -1792,23 +1792,30 @@ def main():
             })()""")
             if not hover_chk or not hover_chk.get("hovered") or hover_chk.get("bg") in ("", "rgba(0, 0, 0, 0)", "transparent"):
                 raise RuntimeError(f".btn-primary hover check failed: before={hover_bg['normal']} after={hover_chk}")
-        # Verify Back Office Tab focus trap keeps focus inside .bo-sheet (PR 3)
+        # Verify Back Office Tab & Shift+Tab focus trap wraps cleanly inside .bo-sheet (PR 3)
         bo_trap_res = cdp.eval_js("""(() => {
             const sheet = document.querySelector('#backoffice-root .bo-sheet');
             if (!sheet) return { ok: false, reason: 'missing .bo-sheet' };
             const focusables = Array.from(sheet.querySelectorAll('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])'))
                 .filter(n => !n.disabled && !n.closest('[hidden]') && n.offsetParent !== null);
             if (focusables.length < 2) return { ok: false, reason: 'too few focusables' };
+            focusables[0].dataset.boTrapMark = 'first';
+            focusables[focusables.length - 1].dataset.boTrapMark = 'last';
             focusables[focusables.length - 1].focus();
-            return { ok: true, firstId: focusables[0].dataset?.testid || focusables[0].tagName, lastId: focusables[focusables.length - 1].dataset?.testid || focusables[focusables.length - 1].tagName };
+            return { ok: true };
         })()""")
         if not bo_trap_res or not bo_trap_res.get("ok"):
             raise RuntimeError(f"Back Office Tab trap setup failed: {bo_trap_res}")
         cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9})
         time.sleep(0.05)
-        tab_inside = cdp.eval_js("Boolean(document.querySelector('#backoffice-root .bo-sheet')?.contains(document.activeElement))")
-        if not tab_inside:
-            raise RuntimeError("Back Office Tab focus trap escaped .bo-sheet")
+        tab_mark = cdp.eval_js("document.activeElement?.dataset?.boTrapMark || null")
+        if tab_mark != "first":
+            raise RuntimeError(f"Back Office Tab did not wrap to first focusable: {tab_mark!r}")
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "modifiers": 8})
+        time.sleep(0.05)
+        shift_tab_mark = cdp.eval_js("document.activeElement?.dataset?.boTrapMark || null")
+        if shift_tab_mark != "last":
+            raise RuntimeError(f"Back Office Shift+Tab did not wrap to last focusable: {shift_tab_mark!r}")
         close_backoffice()
         cdp.click('[data-testid="nav-catalog"]')
         cdp.wait_for('[data-testid="catalog-search-input"]')
@@ -1822,12 +1829,21 @@ def main():
         daylight_star_chk = cdp.eval_js("""(() => {
             const st = document.querySelector('[data-testid="catalog-inspector"] .star-btn.is-filled');
             if (!st) return null;
-            const c = getComputedStyle(st).color;
-            const m = c.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
-            if (!m) return { c, contrast: 0 };
-            const lin = (v) => { const s = Number(v) / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
-            const lStar = 0.2126 * lin(m[1]) + 0.7152 * lin(m[2]) + 0.0722 * lin(m[3]);
-            return { c, r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), contrast: Number(((1.0 + 0.05) / (lStar + 0.05)).toFixed(2)) };
+            const parseRgb = (s) => {
+                const m = String(s).match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                return m ? { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) } : null;
+            };
+            const lin = (c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            const lum = (rgb) => 0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b);
+            const fg = parseRgb(getComputedStyle(st).color);
+            let bg = { r: 246, g: 246, b: 243, a: 1 };
+            for (let cur = st; cur; cur = cur.parentElement) {
+                const p = parseRgb(getComputedStyle(cur).backgroundColor);
+                if (p && p.a > 0.9) { bg = p; break; }
+            }
+            if (!fg) return { c: getComputedStyle(st).color, contrast: 0 };
+            const l1 = lum(bg), l2 = lum(fg);
+            return { c: getComputedStyle(st).color, bg, contrast: Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2)) };
         })()""")
         if not daylight_star_chk or daylight_star_chk.get("contrast", 0) < 3.0 or daylight_star_chk.get("c") == "rgb(180, 83, 9)":
             raise RuntimeError(f"Daylight --star contrast/token invalid: {daylight_star_chk}")
@@ -1995,19 +2011,52 @@ def main():
                 time.sleep(0.05)
                 if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"context-menu\"]'))"):
                     raise RuntimeError("Location context menu did not close on Escape")
+                if not cdp.eval_js("Boolean(document.querySelector('#backoffice-root'))"):
+                    raise RuntimeError("Escape on Location context menu should keep #backoffice-root open")
             if view_id == "catalog":
                 tile_ctx = cdp.eval_js("""(() => {
-                    const t = document.querySelector('[data-testid$="-contact-grid"] .tile');
-                    if (!t) return null;
-                    const r = t.getBoundingClientRect();
-                    t.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 24, clientY: r.top + 24 }));
+                    const tiles = Array.from(document.querySelectorAll('[data-testid$="-contact-grid"] .tile'));
+                    if (tiles.length < 2) return null;
+                    tiles[0].click();
+                    const r = tiles[1].getBoundingClientRect();
+                    tiles[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 24, clientY: r.top + 24 }));
                     const m = document.querySelector('[data-testid="context-menu"]');
-                    return m ? m.innerText : null;
+                    return { txt: m ? m.innerText : null, t0: tiles[0].dataset.testid, t1: tiles[1].dataset.testid, t1Active: document.querySelector(`[data-testid="${tiles[1].dataset.testid}"]`)?.classList.contains('active') };
                 })()""")
-                if not tile_ctx or "Pick" not in tile_ctx or "Reject" not in tile_ctx or "Edit" not in tile_ctx:
+                if not tile_ctx or "Pick" not in str(tile_ctx.get("txt")) or "Reject" not in str(tile_ctx.get("txt")) or "Edit" not in str(tile_ctx.get("txt")) or not tile_ctx.get("t1Active"):
                     raise RuntimeError(f"Photo tile context menu invalid: {tile_ctx!r}")
-                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+                # ArrowDown twice inside menu must focus Reject without stepping catalog selection off tile 1
+                for _ in range(2):
+                    cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "ArrowDown", "code": "ArrowDown", "windowsVirtualKeyCode": 40})
                 time.sleep(0.05)
+                menu_nav = cdp.eval_js("""(() => {
+                    const activeEl = document.activeElement?.textContent || '';
+                    const selTestIds = Array.from(document.querySelectorAll('[data-testid$="-contact-grid"] .tile.active')).map(n => n.dataset.testid);
+                    return { activeEl, selTestIds };
+                })()""")
+                if "Reject" not in str(menu_nav.get("activeEl")) or menu_nav.get("selTestIds") != [tile_ctx["t1"]]:
+                    raise RuntimeError(f"Context menu ArrowDown leaked to catalog selection: {menu_nav}")
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "text": "\r", "unmodifiedText": "\r", "windowsVirtualKeyCode": 13})
+                cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+                time.sleep(0.3)
+                after_reject = cdp.eval_js(f"""(() => {{
+                    const t0 = document.querySelector('[data-testid="{tile_ctx["t0"]}"]');
+                    const t1 = document.querySelector('[data-testid="{tile_ctx["t1"]}"]');
+                    return {{ t0Rej: Boolean(t0?.classList.contains('rejected')), t1Rej: Boolean(t1?.classList.contains('rejected')) }};
+                }})()""")
+                if after_reject.get("t0Rej") or not after_reject.get("t1Rej"):
+                    raise RuntimeError(f"Context menu Reject mutated wrong tile (stale closure?): {after_reject}")
+                # Restore tile 1 via Unflag in context menu & reselect tile 0
+                cdp.eval_js(f"""(() => {{
+                    const t1 = document.querySelector('[data-testid="{tile_ctx["t1"]}"]');
+                    const r = t1.getBoundingClientRect();
+                    t1.dispatchEvent(new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: r.left + 24, clientY: r.top + 24 }}));
+                    const unflagBtn = Array.from(document.querySelectorAll('[data-testid="context-menu"] .ctx-item')).find(b => b.textContent?.includes('Unflag'));
+                    if (unflagBtn) unflagBtn.click();
+                }})()""")
+                time.sleep(0.3)
+                cdp.eval_js(f"document.querySelector('[data-testid=\"{tile_ctx['t0']}\"]')?.click()")
+                time.sleep(0.1)
                 col_ctx = cdp.eval_js("""(() => {
                     const row = document.querySelector('[data-testid^="collection-row-"]');
                     if (!row) return null;

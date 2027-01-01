@@ -20,27 +20,38 @@ export function openContextMenu(e, items) {
   const list = items.filter(Boolean);
   if (!list.length) return;
 
+  const prevFocus = /** @type {HTMLElement | null} */ (document.activeElement);
   const menu = el('div', { class: 'ctx-menu', role: 'menu', tabindex: '-1', 'data-testid': 'context-menu' });
-  const close = () => {
+  const close = (restoreFocus = false) => {
     menu.remove();
     window.removeEventListener('pointerdown', onOut, true);
     window.removeEventListener('keydown', onKey, true);
-    window.removeEventListener('blur', close);
-    window.removeEventListener('resize', close);
+    window.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('blur', onBlur);
+    window.removeEventListener('resize', onResize);
     if (activeClose === close) activeClose = null;
+    if (restoreFocus && prevFocus?.isConnected && typeof prevFocus.focus === 'function') prevFocus.focus();
+  };
+  const onBlur = () => close(false);
+  const onResize = () => close(false);
+  /** @param {Event} ev */
+  const onScroll = (ev) => {
+    if (!menu.contains(/** @type {Node} */ (ev.target))) close(false);
   };
   /** @param {Event} ev */
   const onOut = (ev) => {
-    if (!menu.contains(/** @type {Node} */ (ev.target))) close();
+    if (!menu.contains(/** @type {Node} */ (ev.target))) close(false);
   };
   /** @param {KeyboardEvent} ev */
   const onKey = (ev) => {
     const btns = /** @type {HTMLButtonElement[]} */ (Array.from(menu.querySelectorAll('.ctx-item')));
-    if (ev.key === 'Escape') {
+    if (ev.key === 'Escape' || ev.key === 'Tab') {
+      ev.preventDefault();
       ev.stopImmediatePropagation();
-      close();
+      close(true);
     } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
       ev.preventDefault();
+      ev.stopImmediatePropagation();
       if (!btns.length) return;
       const cur = btns.indexOf(/** @type {HTMLButtonElement} */ (document.activeElement));
       const idx = ev.key === 'Home' ? 0 : ev.key === 'End' ? btns.length - 1
@@ -48,6 +59,9 @@ export function openContextMenu(e, items) {
       btns[idx].focus();
     }
   };
+  menu.addEventListener('keydown', (/** @type {KeyboardEvent} */ ev) => {
+    if (ev.key !== 'Tab') ev.stopPropagation();
+  });
 
   for (const it of list) {
     if (it === 'sep') {
@@ -70,7 +84,7 @@ export function openContextMenu(e, items) {
             lbl.textContent = `Confirm ${it.label}?`;
             return;
           }
-          close();
+          close(false);
           await it.onSelect();
         },
       },
@@ -87,8 +101,9 @@ export function openContextMenu(e, items) {
   activeClose = close;
   window.addEventListener('pointerdown', onOut, true);
   window.addEventListener('keydown', onKey, true);
-  window.addEventListener('blur', close);
-  window.addEventListener('resize', close);
+  window.addEventListener('scroll', onScroll, true);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('resize', onResize);
   const firstBtn = /** @type {HTMLElement | null} */ (menu.querySelector('.ctx-item'));
   (firstBtn || menu).focus();
 }

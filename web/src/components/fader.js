@@ -456,7 +456,7 @@ export function drawRgbParade(canvas, source, cssFilter = '') {
   }
 
   // Channel corner tags (R / G / B) with >= 4.5:1 WCAG AA contrast
-  ctx.font = '600 9px ui-monospace, monospace';
+  ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif';
   const tags = [
     ['R', isLight ? '#a82c28' : '#f07870'],
     ['G', isLight ? '#1d633a' : '#6ed090'],
