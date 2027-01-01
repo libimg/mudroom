@@ -894,6 +894,53 @@ impl SqliteCatalogStore {
         Ok(removed)
     }
 
+    /// Executes `f(&mut CatalogState)` inside a `library.sqlite` `BEGIN IMMEDIATE` transaction,
+    /// atomically persisting and materializing any returned [`CatalogEvent`]s.
+    pub(crate) fn run_immediate_with_state<F, R>(&self, f: F) -> Result<(R, Vec<CatalogEvent>)>
+    where
+        F: FnOnce(&mut CatalogState) -> Result<(R, Vec<CatalogEvent>)>,
+    {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = load_state_tx(&tx)?;
+        let (res, events) = f(&mut state)?;
+        if !events.is_empty() {
+            for ev in &events {
+                ev.validate()?;
+            }
+            let newly_inserted = insert_events_tx(&tx, &events, None)?;
+            if !newly_inserted.is_empty() {
+                apply_events_incremental_tx(&tx, &newly_inserted)?;
+            }
+        }
+        tx.commit()?;
+        Ok((res, events))
+    }
+
+    /// Loads recorded [`BatchMeta`] entries from `state_ext_v1` in `library.sqlite`.
+    pub(crate) fn load_batches_ext(&self) -> Result<BTreeMap<BatchId, LwwRegister<BatchMeta>>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let raw: Option<String> = guard
+            .query_row(
+                "SELECT value FROM catalog_meta WHERE key = 'state_ext_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(json) = raw {
+            let ext: CatalogStateExt = serde_json::from_str(&json)?;
+            Ok(ext.batches)
+        } else {
+            Ok(BTreeMap::new())
+        }
+    }
+
     /// Returns counts of `(total_events, unflushed_events)` in `catalog_events`.
     pub fn event_counts(&self) -> Result<(usize, usize)> {
         let guard = self
@@ -2043,6 +2090,18 @@ fn apply_events_incremental_tx(conn: &Connection, events: &[CatalogEvent]) -> Re
                 needs_ext = true;
                 for pv in &meta.prior_variants {
                     raw_assets.insert(pv.asset_id);
+                }
+                for pf in &meta.prior_asset_fields {
+                    raw_assets.insert(pf.asset_id);
+                }
+                for pc in &meta.prior_collections {
+                    collection_ids.insert(pc.collection_id.clone());
+                }
+                for pw in &meta.prior_workspace_docs {
+                    workspace_doc_keys.insert(WorkspaceDocKey {
+                        namespace: pw.namespace.clone(),
+                        doc_id: pw.doc_id.clone(),
+                    });
                 }
             }
             CatalogOp::UpsertPerson {

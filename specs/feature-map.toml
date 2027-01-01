@@ -812,6 +812,7 @@ paths = [
   "crates/mudroom-catalog/src/error.rs",
   "crates/mudroom-catalog/src/edit.rs",
   "crates/mudroom-catalog/src/people.rs",
+  "crates/mudroom-catalog/src/proposal.rs",
   "crates/mudroom-catalog/src/publish.rs",
 ]
 owner_ref = "crates/mudroom-catalog"
@@ -820,6 +821,7 @@ l1_unit = [
   "crates/mudroom-catalog/tests/catalog_tests.rs",
   "crates/mudroom-catalog/tests/edit_tests.rs",
   "crates/mudroom-catalog/tests/people_tests.rs",
+  "crates/mudroom-catalog/tests/proposal_tests.rs",
   "crates/mudroom-catalog/tests/publish_tests.rs",
 ]
 l2_ui = "na"

@@ -37,17 +37,22 @@ use libimg_raw::{
     looks_like_dng,
 };
 use libimg_store::IdleSyncPolicy;
-use mudroom_core::{AssetId, ResourcePreset, parse_query, parse_timestamp_utc_ms};
+use mudroom_core::{AssetId, ResourcePreset, WorkspaceDocKey, parse_query, parse_timestamp_utc_ms};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    crdt::{CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp},
+    crdt::{
+        CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp, TypedTagProvenanceAction,
+    },
     error::{CatalogError, Result},
     model::{
-        Asset, AssetKey, BatchId, BatchMeta, BatchPriorVariant, CollectionId, CollectionKind,
-        CropRect, CurvePoint, EditDelta, SmartPredicate, Variant, VariantId, VariantRef,
+        Asset, AssetKey, BatchId, BatchMeta, BatchPriorAssetField, BatchPriorCollection,
+        BatchPriorVariant, BatchPriorWorkspaceDoc, CollectionId, CollectionKind, CropRect,
+        CurvePoint, EditDelta, Flag, PriorAssetFieldValue, PriorCollectionState, ProposalId,
+        Rating, SmartPredicate, TagProvenance, Variant, VariantId, VariantRef,
     },
+    proposal::TargetRegisterKey,
 };
 
 /// Schema identifier for [`EditPlan`] JSON payloads.
@@ -1356,6 +1361,18 @@ pub struct UndoBatchReport {
     /// Conflicted items skipped under [`ConflictPolicy::Skip`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<VariantRef>,
+    /// Number of non-variant fields (metadata, tags, collections, workspace docs) restored.
+    #[serde(default)]
+    pub restored_fields: usize,
+    /// Linked proposal ID when reverting a proposal-backed batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_proposal_id: Option<ProposalId>,
+    /// All conflicted register keys across variants, asset fields, collections, and workspace docs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub register_conflicts: Vec<TargetRegisterKey>,
+    /// All conflicted register keys skipped under [`ConflictPolicy::Skip`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub register_skipped: Vec<TargetRegisterKey>,
 }
 
 /// Bounded concurrency & memory options for bulk `mud edit` execution.
@@ -2088,6 +2105,10 @@ pub fn commit_edit_plan(
         reverted_batch_id: None,
         target_count: batch_events.len(),
         prior_variants,
+        prior_asset_fields: Vec::new(),
+        prior_collections: Vec::new(),
+        prior_workspace_docs: Vec::new(),
+        proposal_id: None,
     };
     events.push(CatalogEvent::with_batch(
         meta_ts,
@@ -2125,9 +2146,121 @@ pub fn commit_edit_plan(
     Ok((events, report))
 }
 
+fn asset_field_register_key(canon_id: AssetId, val: &PriorAssetFieldValue) -> TargetRegisterKey {
+    match val {
+        PriorAssetFieldValue::Rating { .. } => {
+            TargetRegisterKey::AssetRating { asset_id: canon_id }
+        }
+        PriorAssetFieldValue::Flag { .. } => TargetRegisterKey::AssetFlag { asset_id: canon_id },
+        PriorAssetFieldValue::ColorLabel { .. } => {
+            TargetRegisterKey::AssetColorLabel { asset_id: canon_id }
+        }
+        PriorAssetFieldValue::Title { .. } => TargetRegisterKey::AssetTitle { asset_id: canon_id },
+        PriorAssetFieldValue::Description { .. } => {
+            TargetRegisterKey::AssetDescription { asset_id: canon_id }
+        }
+        PriorAssetFieldValue::Tag { tag, .. } => TargetRegisterKey::AssetTag {
+            asset_id: canon_id,
+            tag: tag.clone(),
+        },
+        PriorAssetFieldValue::TypedTag { key, .. } => TargetRegisterKey::AssetTypedTag {
+            asset_id: canon_id,
+            key: key.clone(),
+        },
+        PriorAssetFieldValue::CollectionItem {
+            collection_id,
+            variant_id,
+            ..
+        } => TargetRegisterKey::CollectionItem {
+            collection_id: collection_id.clone(),
+            item: VariantRef {
+                asset_id: canon_id,
+                variant_id: variant_id.clone(),
+            },
+        },
+    }
+}
+
+fn event_register_keys(state: &CatalogState, op: &CatalogOp) -> Vec<TargetRegisterKey> {
+    match op {
+        CatalogOp::SetRating { asset_id, .. } => vec![TargetRegisterKey::AssetRating {
+            asset_id: state.resolve_alias_id(*asset_id),
+        }],
+        CatalogOp::SetFlag { asset_id, .. } => vec![TargetRegisterKey::AssetFlag {
+            asset_id: state.resolve_alias_id(*asset_id),
+        }],
+        CatalogOp::SetColorLabel { asset_id, .. } => vec![TargetRegisterKey::AssetColorLabel {
+            asset_id: state.resolve_alias_id(*asset_id),
+        }],
+        CatalogOp::SetTitle { asset_id, .. } => vec![TargetRegisterKey::AssetTitle {
+            asset_id: state.resolve_alias_id(*asset_id),
+        }],
+        CatalogOp::SetDescription { asset_id, .. } => vec![TargetRegisterKey::AssetDescription {
+            asset_id: state.resolve_alias_id(*asset_id),
+        }],
+        CatalogOp::AddTag { asset_id, tag } | CatalogOp::RemoveTag { asset_id, tag } => {
+            vec![TargetRegisterKey::AssetTag {
+                asset_id: state.resolve_alias_id(*asset_id),
+                tag: tag.clone(),
+            }]
+        }
+        CatalogOp::SetTypedTag { asset_id, key, .. }
+        | CatalogOp::EditTypedTagProvenance { asset_id, key, .. } => {
+            vec![TargetRegisterKey::AssetTypedTag {
+                asset_id: state.resolve_alias_id(*asset_id),
+                key: key.clone(),
+            }]
+        }
+        CatalogOp::UpsertVariant {
+            asset_id, variant, ..
+        } => vec![TargetRegisterKey::AssetVariant {
+            asset_id: state.resolve_alias_id(*asset_id),
+            variant_id: variant.id.clone(),
+        }],
+        CatalogOp::RemoveVariant {
+            asset_id,
+            variant_id,
+            ..
+        } => vec![TargetRegisterKey::AssetVariant {
+            asset_id: state.resolve_alias_id(*asset_id),
+            variant_id: variant_id.clone(),
+        }],
+        CatalogOp::UpsertCollection { id, .. } | CatalogOp::RemoveCollection { id } => {
+            vec![TargetRegisterKey::Collection {
+                collection_id: id.clone(),
+            }]
+        }
+        CatalogOp::AddCollectionItem {
+            collection_id,
+            item,
+            ..
+        }
+        | CatalogOp::RemoveCollectionItem {
+            collection_id,
+            item,
+        } => vec![TargetRegisterKey::CollectionItem {
+            collection_id: collection_id.clone(),
+            item: VariantRef {
+                asset_id: state.resolve_alias_id(item.asset_id),
+                variant_id: item.variant_id.clone(),
+            },
+        }],
+        CatalogOp::UpsertWorkspaceDoc {
+            namespace, doc_id, ..
+        }
+        | CatalogOp::RemoveWorkspaceDoc { namespace, doc_id } => {
+            vec![TargetRegisterKey::WorkspaceDoc {
+                namespace: namespace.clone(),
+                doc_id: doc_id.clone(),
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Atomically reverts `batch_id` using compensating HLC CRDT events (`undo_batch`), restoring
-/// exact prior per-asset [`EditDelta`]/[`Variant`] state without touching unrelated post-batch
-/// edits on untouched assets and enforcing [`ConflictPolicy`] on conflicted variants.
+/// exact prior per-asset [`EditDelta`]/[`Variant`], metadata, tag, collection, and workspace doc
+/// state without touching unrelated post-batch edits and enforcing [`ConflictPolicy`].
 pub fn undo_batch(
     state: &mut CatalogState,
     events_log: &[CatalogEvent],
@@ -2141,11 +2274,57 @@ pub fn undo_batch(
         .cloned()
         .ok_or_else(|| CatalogError::NotFound(format!("batch '{batch_id}'")))?;
 
-    // Determine the latest HLC timestamp belonging to `batch_id` per `(asset_id, variant_id)`
-    // (or overall batch timestamp) from `events_log`, falling back to `state.batch_max_ts` when
-    // `events_log` was compacted or re-seeded.
-    let mut batch_max_ts_by_target: BTreeMap<(AssetKey, VariantId), HlcTimestamp> = BTreeMap::new();
+    // Determine the latest HLC timestamp belonging to `batch_id` per target register
+    // (or overall batch timestamp) from `events_log`, falling back to `emitted_rev` and
+    // `state.batch_max_ts` when `events_log` was compacted or re-seeded.
+    let mut batch_max_ts_by_key: BTreeMap<TargetRegisterKey, HlcTimestamp> = BTreeMap::new();
     let mut global_batch_max_ts: Option<HlcTimestamp> = state.batch_max_ts.get(batch_id).cloned();
+    for pv in &meta.prior_variants {
+        if let Some(ref er) = pv.emitted_rev {
+            let key = TargetRegisterKey::AssetVariant {
+                asset_id: state.resolve_alias_id(pv.asset_id),
+                variant_id: pv.variant_id.clone(),
+            };
+            batch_max_ts_by_key.insert(key, er.clone());
+            if global_batch_max_ts.as_ref().is_none_or(|cur| er > cur) {
+                global_batch_max_ts = Some(er.clone());
+            }
+        }
+    }
+    for pf in &meta.prior_asset_fields {
+        if let Some(ref er) = pf.emitted_rev {
+            let canon = state.resolve_alias_id(pf.asset_id);
+            let key = asset_field_register_key(canon, &pf.value);
+            batch_max_ts_by_key.insert(key, er.clone());
+            if global_batch_max_ts.as_ref().is_none_or(|cur| er > cur) {
+                global_batch_max_ts = Some(er.clone());
+            }
+        }
+    }
+    for pc in &meta.prior_collections {
+        if let Some(ref er) = pc.emitted_rev {
+            let key = TargetRegisterKey::Collection {
+                collection_id: pc.collection_id.clone(),
+            };
+            batch_max_ts_by_key.insert(key, er.clone());
+            if global_batch_max_ts.as_ref().is_none_or(|cur| er > cur) {
+                global_batch_max_ts = Some(er.clone());
+            }
+        }
+    }
+    for pw in &meta.prior_workspace_docs {
+        if let Some(ref er) = pw.emitted_rev {
+            let key = TargetRegisterKey::WorkspaceDoc {
+                namespace: pw.namespace.clone(),
+                doc_id: pw.doc_id.clone(),
+            };
+            batch_max_ts_by_key.insert(key, er.clone());
+            if global_batch_max_ts.as_ref().is_none_or(|cur| er > cur) {
+                global_batch_max_ts = Some(er.clone());
+            }
+        }
+    }
+
     for ev in events_log {
         if ev.batch_id.as_ref() != Some(batch_id) {
             continue;
@@ -2153,36 +2332,71 @@ pub fn undo_batch(
         if global_batch_max_ts.as_ref().is_none_or(|cur| &ev.ts > cur) {
             global_batch_max_ts = Some(ev.ts.clone());
         }
-        match &ev.op {
-            CatalogOp::UpsertVariant {
-                asset_id, variant, ..
-            } => {
-                let canon = state.resolve_alias_id(*asset_id);
-                batch_max_ts_by_target.insert((AssetKey(canon), variant.id.clone()), ev.ts.clone());
-            }
-            CatalogOp::RemoveVariant {
-                asset_id,
-                variant_id,
-                ..
-            } => {
-                let canon = state.resolve_alias_id(*asset_id);
-                batch_max_ts_by_target.insert((AssetKey(canon), variant_id.clone()), ev.ts.clone());
-            }
-            _ => {}
+        for key in event_register_keys(state, &ev.op) {
+            let entry = batch_max_ts_by_key.entry(key);
+            entry
+                .and_modify(|cur| {
+                    if &ev.ts > cur {
+                        *cur = ev.ts.clone();
+                    }
+                })
+                .or_insert_with(|| ev.ts.clone());
         }
     }
 
-    let mut conflicts: Vec<VariantRef> = Vec::new();
-    let mut touched_keys: BTreeSet<(AssetKey, VariantId)> = BTreeSet::new();
+    let mut variant_conflicts: Vec<VariantRef> = Vec::new();
+    let mut register_conflicts: Vec<TargetRegisterKey> = Vec::new();
+
+    let mut touched_variant_keys: BTreeSet<(AssetKey, VariantId)> = BTreeSet::new();
+    let mut touched_register_keys: BTreeSet<TargetRegisterKey> = BTreeSet::new();
+    let mut created_collection_ids: BTreeSet<CollectionId> = BTreeSet::new();
+
     for pv in &meta.prior_variants {
-        touched_keys.insert((
-            AssetKey(state.resolve_alias_id(pv.asset_id)),
-            pv.variant_id.clone(),
-        ));
+        let canon = state.resolve_alias_id(pv.asset_id);
+        touched_variant_keys.insert((AssetKey(canon), pv.variant_id.clone()));
+        touched_register_keys.insert(TargetRegisterKey::AssetVariant {
+            asset_id: canon,
+            variant_id: pv.variant_id.clone(),
+        });
+    }
+    for pf in &meta.prior_asset_fields {
+        let canon = state.resolve_alias_id(pf.asset_id);
+        touched_register_keys.insert(asset_field_register_key(canon, &pf.value));
+    }
+    for pc in &meta.prior_collections {
+        touched_register_keys.insert(TargetRegisterKey::Collection {
+            collection_id: pc.collection_id.clone(),
+        });
+        if pc.prior.is_none() {
+            created_collection_ids.insert(pc.collection_id.clone());
+        }
+    }
+    for pw in &meta.prior_workspace_docs {
+        touched_register_keys.insert(TargetRegisterKey::WorkspaceDoc {
+            namespace: pw.namespace.clone(),
+            doc_id: pw.doc_id.clone(),
+        });
     }
 
-    // Scan `events_log` for any later event (`ts > batch_ts`) mutating a touched `(asset_id, variant_id)`
-    // or deleting a touched asset.
+    let record_conflict =
+        |key: TargetRegisterKey,
+         variant_conflicts: &mut Vec<VariantRef>,
+         register_conflicts: &mut Vec<TargetRegisterKey>| {
+            if let TargetRegisterKey::AssetVariant {
+                asset_id,
+                ref variant_id,
+            } = key
+            {
+                variant_conflicts.push(VariantRef {
+                    asset_id,
+                    variant_id: variant_id.clone(),
+                });
+            }
+            register_conflicts.push(key);
+        };
+
+    // Scan `events_log` for any later event (`ts > batch_ts`) mutating a touched register,
+    // deleting a touched asset, or removing a touched collection.
     for ev in events_log {
         if ev.batch_id.as_ref() == Some(batch_id) {
             continue;
@@ -2190,102 +2404,259 @@ pub fn undo_batch(
         match &ev.op {
             CatalogOp::DeleteAsset { asset_id } => {
                 let canon = state.resolve_alias_id(*asset_id);
-                for (akey, vid) in &touched_keys {
-                    if akey.0 == canon
-                        && batch_max_ts_by_target
-                            .get(&(*akey, vid.clone()))
+                for key in &touched_register_keys {
+                    let touches_asset = match key {
+                        TargetRegisterKey::AssetRating { asset_id }
+                        | TargetRegisterKey::AssetFlag { asset_id }
+                        | TargetRegisterKey::AssetColorLabel { asset_id }
+                        | TargetRegisterKey::AssetTitle { asset_id }
+                        | TargetRegisterKey::AssetDescription { asset_id }
+                        | TargetRegisterKey::AssetTag { asset_id, .. }
+                        | TargetRegisterKey::AssetTypedTag { asset_id, .. }
+                        | TargetRegisterKey::AssetVariant { asset_id, .. } => *asset_id == canon,
+                        TargetRegisterKey::CollectionItem { item, .. } => item.asset_id == canon,
+                        _ => false,
+                    };
+                    if touches_asset
+                        && batch_max_ts_by_key
+                            .get(key)
                             .or(global_batch_max_ts.as_ref())
                             .is_some_and(|bts| &ev.ts > bts)
                     {
-                        conflicts.push(VariantRef {
-                            asset_id: akey.0,
-                            variant_id: vid.clone(),
-                        });
+                        record_conflict(
+                            key.clone(),
+                            &mut variant_conflicts,
+                            &mut register_conflicts,
+                        );
                     }
                 }
             }
-            CatalogOp::UpsertVariant {
-                asset_id, variant, ..
-            } => {
-                let canon = state.resolve_alias_id(*asset_id);
-                let key = (AssetKey(canon), variant.id.clone());
-                if touched_keys.contains(&key)
-                    && batch_max_ts_by_target
-                        .get(&key)
-                        .or(global_batch_max_ts.as_ref())
-                        .is_some_and(|bts| &ev.ts > bts)
-                {
-                    conflicts.push(VariantRef {
-                        asset_id: canon,
-                        variant_id: variant.id.clone(),
-                    });
+            CatalogOp::RemoveCollection { id } => {
+                for key in &touched_register_keys {
+                    let touches_col = match key {
+                        TargetRegisterKey::Collection { collection_id }
+                        | TargetRegisterKey::CollectionItem { collection_id, .. } => {
+                            collection_id == id
+                        }
+                        _ => false,
+                    };
+                    if touches_col
+                        && batch_max_ts_by_key
+                            .get(key)
+                            .or(global_batch_max_ts.as_ref())
+                            .is_some_and(|bts| &ev.ts > bts)
+                    {
+                        record_conflict(
+                            key.clone(),
+                            &mut variant_conflicts,
+                            &mut register_conflicts,
+                        );
+                    }
                 }
             }
-            CatalogOp::RemoveVariant {
-                asset_id,
-                variant_id,
-                ..
-            } => {
-                let canon = state.resolve_alias_id(*asset_id);
-                let key = (AssetKey(canon), variant_id.clone());
-                if touched_keys.contains(&key)
-                    && batch_max_ts_by_target
-                        .get(&key)
-                        .or(global_batch_max_ts.as_ref())
-                        .is_some_and(|bts| &ev.ts > bts)
+            CatalogOp::AddCollectionItem { collection_id, .. }
+                if created_collection_ids.contains(collection_id) =>
+            {
+                let col_key = TargetRegisterKey::Collection {
+                    collection_id: collection_id.clone(),
+                };
+                if batch_max_ts_by_key
+                    .get(&col_key)
+                    .or(global_batch_max_ts.as_ref())
+                    .is_some_and(|bts| &ev.ts > bts)
                 {
-                    conflicts.push(VariantRef {
-                        asset_id: canon,
-                        variant_id: variant_id.clone(),
-                    });
+                    record_conflict(col_key, &mut variant_conflicts, &mut register_conflicts);
+                }
+                for key in event_register_keys(state, &ev.op) {
+                    if touched_register_keys.contains(&key)
+                        && batch_max_ts_by_key
+                            .get(&key)
+                            .or(global_batch_max_ts.as_ref())
+                            .is_some_and(|bts| &ev.ts > bts)
+                    {
+                        record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
+                    }
                 }
             }
-            _ => {}
+            _ => {
+                for key in event_register_keys(state, &ev.op) {
+                    if touched_register_keys.contains(&key)
+                        && batch_max_ts_by_key
+                            .get(&key)
+                            .or(global_batch_max_ts.as_ref())
+                            .is_some_and(|bts| &ev.ts > bts)
+                    {
+                        record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
+                    }
+                }
+            }
         }
     }
 
-    // Also treat currently tombstoned assets or VariantCrdt registers newer than `batch_max_ts`
+    // Also treat currently tombstoned assets/collections or CRDT registers newer than `batch_ts`
     // (compacted/re-seeded log fallback) as conflicts.
-    for (akey, vid) in &touched_keys {
+    for (akey, vid) in &touched_variant_keys {
+        let key = TargetRegisterKey::AssetVariant {
+            asset_id: akey.0,
+            variant_id: vid.clone(),
+        };
         if state.get_asset(akey.0).is_none() {
-            conflicts.push(VariantRef {
-                asset_id: akey.0,
-                variant_id: vid.clone(),
-            });
+            record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
             continue;
         }
-        if let Some(bts) = batch_max_ts_by_target
-            .get(&(*akey, vid.clone()))
+        if let Some(bts) = batch_max_ts_by_key
+            .get(&key)
             .or(global_batch_max_ts.as_ref())
             && let Some(vc) = state.assets.get(akey).and_then(|ac| ac.variants.get(vid))
             && vc.max_ts().is_some_and(|vts| &vts > bts)
         {
-            conflicts.push(VariantRef {
-                asset_id: akey.0,
-                variant_id: vid.clone(),
-            });
+            record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
         }
     }
-    conflicts.sort_by(|a, b| {
+    for pf in &meta.prior_asset_fields {
+        let canon = state.resolve_alias_id(pf.asset_id);
+        let key = asset_field_register_key(canon, &pf.value);
+        if state.get_asset(canon).is_none() {
+            record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
+            continue;
+        }
+        let Some(bts) = batch_max_ts_by_key
+            .get(&key)
+            .or(global_batch_max_ts.as_ref())
+        else {
+            continue;
+        };
+        let ac = state.assets.get(&AssetKey(canon));
+        let newer = match &pf.value {
+            PriorAssetFieldValue::Rating { .. } => ac
+                .and_then(|a| a.rating.as_ref())
+                .is_some_and(|r| &r.ts > bts),
+            PriorAssetFieldValue::Flag { .. } => ac
+                .and_then(|a| a.flag.as_ref())
+                .is_some_and(|r| &r.ts > bts),
+            PriorAssetFieldValue::ColorLabel { .. } => ac
+                .and_then(|a| a.color_label.as_ref())
+                .is_some_and(|r| &r.ts > bts),
+            PriorAssetFieldValue::Title { .. } => ac
+                .and_then(|a| a.title.as_ref())
+                .is_some_and(|r| &r.ts > bts),
+            PriorAssetFieldValue::Description { .. } => ac
+                .and_then(|a| a.description.as_ref())
+                .is_some_and(|r| &r.ts > bts),
+            PriorAssetFieldValue::Tag { tag, .. } => ac
+                .and_then(|a| a.tags.get(tag))
+                .is_some_and(|r| &r.ts > bts),
+            PriorAssetFieldValue::TypedTag { key: tk, .. } => {
+                ac.and_then(|a| a.typed_tags.get(tk)).is_some_and(|tc| {
+                    tc.auto_reg.as_ref().is_some_and(|r| &r.ts > bts)
+                        || tc.human_reg.as_ref().is_some_and(|r| &r.ts > bts)
+                })
+            }
+            PriorAssetFieldValue::CollectionItem {
+                collection_id,
+                variant_id,
+                ..
+            } => {
+                let vref = VariantRef {
+                    asset_id: canon,
+                    variant_id: variant_id.clone(),
+                };
+                let cc = state.collections.get(collection_id);
+                let restored_in_batch = meta
+                    .prior_collections
+                    .iter()
+                    .any(|pc| &pc.collection_id == collection_id && pc.prior.is_some());
+                let col_deleted_later = !restored_in_batch
+                    && cc.is_some_and(|c| {
+                        c.active.as_ref().is_some_and(|r| !r.value && &r.ts > bts)
+                    });
+                col_deleted_later
+                    || cc
+                        .and_then(|c| c.items.get(&vref))
+                        .is_some_and(|r| &r.ts > bts)
+            }
+        };
+        if newer {
+            record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
+        }
+    }
+    for pc in &meta.prior_collections {
+        let key = TargetRegisterKey::Collection {
+            collection_id: pc.collection_id.clone(),
+        };
+        let Some(bts) = batch_max_ts_by_key
+            .get(&key)
+            .or(global_batch_max_ts.as_ref())
+        else {
+            continue;
+        };
+        let cc = state.collections.get(&pc.collection_id);
+        let active_ts_bound = global_batch_max_ts
+            .as_ref()
+            .filter(|g| *g > bts)
+            .unwrap_or(bts);
+        let col_missing = pc.prior.is_some() && cc.is_none();
+        let meta_newer = cc.is_some_and(|c| {
+            [
+                c.name.as_ref().map(|r| &r.ts),
+                c.parent_id.as_ref().map(|r| &r.ts),
+                c.role.as_ref().map(|r| &r.ts),
+                c.sort_order.as_ref().map(|r| &r.ts),
+                c.smart_query.as_ref().map(|r| &r.ts),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|ts| ts > bts)
+                || c.active.as_ref().is_some_and(|r| &r.ts > active_ts_bound)
+        });
+        if col_missing || meta_newer {
+            record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
+        }
+    }
+    for pw in &meta.prior_workspace_docs {
+        let key = TargetRegisterKey::WorkspaceDoc {
+            namespace: pw.namespace.clone(),
+            doc_id: pw.doc_id.clone(),
+        };
+        let Some(bts) = batch_max_ts_by_key
+            .get(&key)
+            .or(global_batch_max_ts.as_ref())
+        else {
+            continue;
+        };
+        let wk = WorkspaceDocKey {
+            namespace: pw.namespace.clone(),
+            doc_id: pw.doc_id.clone(),
+        };
+        if let Some(wd) = state.workspace_docs.get(&wk) {
+            let newer = wd.active.as_ref().is_some_and(|r| &r.ts > bts)
+                || wd.doc.as_ref().is_some_and(|r| &r.ts > bts);
+            if newer {
+                record_conflict(key, &mut variant_conflicts, &mut register_conflicts);
+            }
+        }
+    }
+
+    variant_conflicts.sort_by(|a, b| {
         a.asset_id
             .0
             .as_bytes()
             .cmp(b.asset_id.0.as_bytes())
             .then_with(|| a.variant_id.cmp(&b.variant_id))
     });
-    conflicts.dedup();
+    variant_conflicts.dedup();
+    register_conflicts.sort();
+    register_conflicts.dedup();
 
-    if !conflicts.is_empty() && conflict_policy == ConflictPolicy::Abort {
+    if !register_conflicts.is_empty() && conflict_policy == ConflictPolicy::Abort {
         return Err(CatalogError::Conflict(format!(
-            "cannot undo batch '{batch_id}': {} conflicted variant(s) modified or deleted after batch",
-            conflicts.len()
+            "cannot undo batch '{batch_id}': {} conflicted register(s) modified or deleted after batch",
+            register_conflicts.len()
         )));
     }
 
-    let conflict_set: BTreeSet<(AssetKey, VariantId)> = conflicts
-        .iter()
-        .map(|c| (AssetKey(c.asset_id), c.variant_id.clone()))
-        .collect();
+    let conflict_reg_set: BTreeSet<TargetRegisterKey> =
+        register_conflicts.iter().cloned().collect();
     let first_ts = clock.tick(now_ms);
     let actor_id = first_ts.actor_id.clone();
     let undo_batch_id = BatchId::generate(
@@ -2294,11 +2665,17 @@ pub fn undo_batch(
         first_ts.logical,
         &format!("undo:{batch_id}"),
     );
+
     let mut undo_prior_variants = Vec::new();
-    let mut ops = Vec::new();
+    let mut undo_prior_asset_fields = Vec::new();
+    let mut undo_prior_collections = Vec::new();
+    let mut undo_prior_workspace_docs = Vec::new();
+    let mut op_events = Vec::new();
     let mut skipped = Vec::new();
+    let mut register_skipped = Vec::new();
     let mut restored_variants = 0usize;
     let mut removed_variants = 0usize;
+    let mut restored_fields = 0usize;
 
     for pv in &meta.prior_variants {
         let canon_id = state.resolve_alias_id(pv.asset_id);
@@ -2306,72 +2683,505 @@ pub fn undo_batch(
             asset_id: canon_id,
             variant_id: pv.variant_id.clone(),
         };
+        let key = TargetRegisterKey::AssetVariant {
+            asset_id: canon_id,
+            variant_id: pv.variant_id.clone(),
+        };
         let asset_inactive = state.get_asset(canon_id).is_none();
         if asset_inactive
-            || (conflict_set.contains(&(AssetKey(canon_id), pv.variant_id.clone()))
-                && conflict_policy == ConflictPolicy::Skip)
+            || (conflict_reg_set.contains(&key) && conflict_policy == ConflictPolicy::Skip)
         {
             skipped.push(vref);
+            register_skipped.push(key);
             continue;
         }
         let current_before_undo = state
             .get_asset(canon_id)
             .and_then(|a| a.variants.get(&pv.variant_id).cloned());
         let prior_rev = state.winning_variant_head(canon_id, &pv.variant_id);
+        let base_revs = if conflict_policy == ConflictPolicy::Force {
+            state
+                .assets
+                .get(&AssetKey(canon_id))
+                .and_then(|ac| ac.variants.get(&pv.variant_id))
+                .map(|vc| vc.recipe.heads.keys().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            state.winning_variant_base_revs(canon_id, &pv.variant_id)
+        };
+        let ts = clock.tick(now_ms);
+        let (op, emitted_rev) = match &pv.prior {
+            Some(prior_var) => {
+                restored_variants += 1;
+                (
+                    CatalogOp::UpsertVariant {
+                        asset_id: canon_id,
+                        variant: prior_var.clone(),
+                        base_revs,
+                    },
+                    Some(ts.clone()),
+                )
+            }
+            None => {
+                removed_variants += 1;
+                (
+                    CatalogOp::RemoveVariant {
+                        asset_id: canon_id,
+                        variant_id: pv.variant_id.clone(),
+                        base_revs,
+                    },
+                    Some(ts.clone()),
+                )
+            }
+        };
         undo_prior_variants.push(BatchPriorVariant {
             asset_id: canon_id,
             variant_id: pv.variant_id.clone(),
             prior: current_before_undo,
             prior_rev,
-            emitted_rev: None,
+            emitted_rev,
         });
-        let overwrite_heads = || -> Vec<HlcTimestamp> {
-            if conflict_policy == ConflictPolicy::Force {
-                state
-                    .assets
-                    .get(&AssetKey(canon_id))
-                    .and_then(|ac| ac.variants.get(&pv.variant_id))
-                    .map(|vc| vc.recipe.heads.keys().cloned().collect())
-                    .unwrap_or_default()
-            } else {
-                state.winning_variant_base_revs(canon_id, &pv.variant_id)
-            }
-        };
-        match &pv.prior {
-            Some(prior_var) => {
-                let restored = prior_var.clone();
-                let base_revs = overwrite_heads();
-                ops.push(CatalogOp::UpsertVariant {
-                    asset_id: canon_id,
-                    variant: restored,
-                    base_revs,
-                });
-                restored_variants += 1;
-            }
-            None => {
-                let base_revs = overwrite_heads();
-                ops.push(CatalogOp::RemoveVariant {
-                    asset_id: canon_id,
-                    variant_id: pv.variant_id.clone(),
-                    base_revs,
-                });
-                removed_variants += 1;
-            }
-        }
-    }
-
-    let meta_ts = clock.tick(now_ms);
-    let mut op_events = Vec::with_capacity(ops.len());
-    for (idx, op) in ops.into_iter().enumerate() {
-        let ts = clock.tick(now_ms);
-        if matches!(op, CatalogOp::UpsertVariant { .. })
-            && let Some(upv) = undo_prior_variants.get_mut(idx)
-        {
-            upv.emitted_rev = Some(ts.clone());
-        }
         op_events.push(CatalogEvent::with_batch(ts, undo_batch_id.clone(), op)?);
     }
 
+    for pf in &meta.prior_asset_fields {
+        let canon_id = state.resolve_alias_id(pf.asset_id);
+        let key = asset_field_register_key(canon_id, &pf.value);
+        let asset_inactive = state.get_asset(canon_id).is_none();
+        if asset_inactive
+            || (conflict_reg_set.contains(&key) && conflict_policy == ConflictPolicy::Skip)
+        {
+            register_skipped.push(key);
+            continue;
+        }
+        let ac = state.assets.get(&AssetKey(canon_id));
+        match &pf.value {
+            PriorAssetFieldValue::Rating { prior } => {
+                let cur_val = ac.and_then(|a| a.rating.as_ref()).map(|r| r.value);
+                let cur_rev = ac.and_then(|a| a.rating.as_ref()).map(|r| r.ts.clone());
+                let ts = clock.tick(now_ms);
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::Rating { prior: cur_val },
+                    prior_rev: cur_rev,
+                    emitted_rev: Some(ts.clone()),
+                });
+                op_events.push(CatalogEvent::with_batch(
+                    ts,
+                    undo_batch_id.clone(),
+                    CatalogOp::SetRating {
+                        asset_id: canon_id,
+                        rating: prior.unwrap_or(Rating::UNRATED),
+                    },
+                )?);
+                restored_fields += 1;
+            }
+            PriorAssetFieldValue::Flag { prior } => {
+                let cur_val = ac.and_then(|a| a.flag.as_ref()).map(|r| r.value);
+                let cur_rev = ac.and_then(|a| a.flag.as_ref()).map(|r| r.ts.clone());
+                let ts = clock.tick(now_ms);
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::Flag { prior: cur_val },
+                    prior_rev: cur_rev,
+                    emitted_rev: Some(ts.clone()),
+                });
+                op_events.push(CatalogEvent::with_batch(
+                    ts,
+                    undo_batch_id.clone(),
+                    CatalogOp::SetFlag {
+                        asset_id: canon_id,
+                        flag: prior.unwrap_or(Flag::None),
+                    },
+                )?);
+                restored_fields += 1;
+            }
+            PriorAssetFieldValue::ColorLabel { prior } => {
+                let cur_val = ac
+                    .and_then(|a| a.color_label.as_ref())
+                    .and_then(|r| r.value.clone());
+                let cur_rev = ac
+                    .and_then(|a| a.color_label.as_ref())
+                    .map(|r| r.ts.clone());
+                let ts = clock.tick(now_ms);
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::ColorLabel { prior: cur_val },
+                    prior_rev: cur_rev,
+                    emitted_rev: Some(ts.clone()),
+                });
+                op_events.push(CatalogEvent::with_batch(
+                    ts,
+                    undo_batch_id.clone(),
+                    CatalogOp::SetColorLabel {
+                        asset_id: canon_id,
+                        label: prior.clone(),
+                    },
+                )?);
+                restored_fields += 1;
+            }
+            PriorAssetFieldValue::Title { prior } => {
+                let cur_val = ac
+                    .and_then(|a| a.title.as_ref())
+                    .and_then(|r| r.value.clone());
+                let cur_rev = ac.and_then(|a| a.title.as_ref()).map(|r| r.ts.clone());
+                let ts = clock.tick(now_ms);
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::Title { prior: cur_val },
+                    prior_rev: cur_rev,
+                    emitted_rev: Some(ts.clone()),
+                });
+                op_events.push(CatalogEvent::with_batch(
+                    ts,
+                    undo_batch_id.clone(),
+                    CatalogOp::SetTitle {
+                        asset_id: canon_id,
+                        title: prior.clone(),
+                    },
+                )?);
+                restored_fields += 1;
+            }
+            PriorAssetFieldValue::Description { prior } => {
+                let cur_val = ac
+                    .and_then(|a| a.description.as_ref())
+                    .and_then(|r| r.value.clone());
+                let cur_rev = ac
+                    .and_then(|a| a.description.as_ref())
+                    .map(|r| r.ts.clone());
+                let ts = clock.tick(now_ms);
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::Description { prior: cur_val },
+                    prior_rev: cur_rev,
+                    emitted_rev: Some(ts.clone()),
+                });
+                op_events.push(CatalogEvent::with_batch(
+                    ts,
+                    undo_batch_id.clone(),
+                    CatalogOp::SetDescription {
+                        asset_id: canon_id,
+                        description: prior.clone(),
+                    },
+                )?);
+                restored_fields += 1;
+            }
+            PriorAssetFieldValue::Tag { tag, prior_present } => {
+                let cur_reg = ac.and_then(|a| a.tags.get(tag));
+                let cur_present = cur_reg.is_some_and(|r| r.value);
+                let cur_rev = cur_reg.map(|r| r.ts.clone());
+                let ts = clock.tick(now_ms);
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::Tag {
+                        tag: tag.clone(),
+                        prior_present: cur_present,
+                    },
+                    prior_rev: cur_rev,
+                    emitted_rev: Some(ts.clone()),
+                });
+                let op = if *prior_present {
+                    CatalogOp::AddTag {
+                        asset_id: canon_id,
+                        tag: tag.clone(),
+                    }
+                } else {
+                    CatalogOp::RemoveTag {
+                        asset_id: canon_id,
+                        tag: tag.clone(),
+                    }
+                };
+                op_events.push(CatalogEvent::with_batch(ts, undo_batch_id.clone(), op)?);
+                restored_fields += 1;
+            }
+            PriorAssetFieldValue::TypedTag {
+                key: tk,
+                prior_active,
+                prior_rejected,
+                touched_human,
+                touched_auto,
+            } => {
+                let tc = ac.and_then(|a| a.typed_tags.get(tk));
+                let (cur_active, cur_rejected) = tc.map_or((None, None), |c| c.resolve(tk));
+                let cur_rev = tc.and_then(|c| {
+                    [
+                        c.auto_reg.as_ref().map(|r| &r.ts),
+                        c.human_reg.as_ref().map(|r| &r.ts),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .max()
+                    .cloned()
+                });
+                let mut undo_touched_human = false;
+                let mut undo_touched_auto = false;
+                let mut last_ts = None;
+
+                if let Some(entry) = prior_active {
+                    match &entry.provenance {
+                        TagProvenance::Human { .. } => {
+                            let ts = clock.tick(now_ms);
+                            last_ts = Some(ts.clone());
+                            undo_touched_human = true;
+                            op_events.push(CatalogEvent::with_batch(
+                                ts,
+                                undo_batch_id.clone(),
+                                CatalogOp::SetTypedTag {
+                                    asset_id: canon_id,
+                                    key: tk.clone(),
+                                    value: Some(entry.value.clone()),
+                                    provenance: entry.provenance.clone(),
+                                },
+                            )?);
+                        }
+                        TagProvenance::Auto { .. } => {
+                            if *touched_human {
+                                let ts_rm = clock.tick(now_ms);
+                                undo_touched_human = true;
+                                op_events.push(CatalogEvent::with_batch(
+                                    ts_rm,
+                                    undo_batch_id.clone(),
+                                    CatalogOp::EditTypedTagProvenance {
+                                        asset_id: canon_id,
+                                        key: tk.clone(),
+                                        action: TypedTagProvenanceAction::Remove,
+                                    },
+                                )?);
+                            }
+                            let ts = clock.tick(now_ms);
+                            last_ts = Some(ts.clone());
+                            undo_touched_auto = true;
+                            op_events.push(CatalogEvent::with_batch(
+                                ts,
+                                undo_batch_id.clone(),
+                                CatalogOp::SetTypedTag {
+                                    asset_id: canon_id,
+                                    key: tk.clone(),
+                                    value: Some(entry.value.clone()),
+                                    provenance: entry.provenance.clone(),
+                                },
+                            )?);
+                        }
+                        TagProvenance::Rejected { .. } => {}
+                    }
+                } else if let Some(rej) = prior_rejected {
+                    let ts = clock.tick(now_ms);
+                    last_ts = Some(ts.clone());
+                    undo_touched_human = true;
+                    op_events.push(CatalogEvent::with_batch(
+                        ts,
+                        undo_batch_id.clone(),
+                        CatalogOp::SetTypedTag {
+                            asset_id: canon_id,
+                            key: tk.clone(),
+                            value: None,
+                            provenance: rej.as_ref().clone(),
+                        },
+                    )?);
+                } else {
+                    if *touched_human {
+                        let ts = clock.tick(now_ms);
+                        last_ts = Some(ts.clone());
+                        undo_touched_human = true;
+                        op_events.push(CatalogEvent::with_batch(
+                            ts,
+                            undo_batch_id.clone(),
+                            CatalogOp::EditTypedTagProvenance {
+                                asset_id: canon_id,
+                                key: tk.clone(),
+                                action: TypedTagProvenanceAction::Remove,
+                            },
+                        )?);
+                    }
+                    if *touched_auto {
+                        let ts = clock.tick(now_ms);
+                        last_ts = Some(ts.clone());
+                        undo_touched_auto = true;
+                        op_events.push(CatalogEvent::with_batch(
+                            ts,
+                            undo_batch_id.clone(),
+                            CatalogOp::SetTypedTag {
+                                asset_id: canon_id,
+                                key: tk.clone(),
+                                value: None,
+                                provenance: TagProvenance::Auto {
+                                    model: "mudroom-undo".to_owned(),
+                                    model_version: "1".to_owned(),
+                                    confidence: 0.0,
+                                },
+                            },
+                        )?);
+                    }
+                }
+
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::TypedTag {
+                        key: tk.clone(),
+                        prior_active: cur_active.map(Box::new),
+                        prior_rejected: cur_rejected.map(Box::new),
+                        touched_human: undo_touched_human,
+                        touched_auto: undo_touched_auto,
+                    },
+                    prior_rev: cur_rev,
+                    emitted_rev: last_ts,
+                });
+                restored_fields += 1;
+            }
+            PriorAssetFieldValue::CollectionItem {
+                collection_id,
+                variant_id,
+                prior_order_key,
+            } => {
+                let norm_item = VariantRef {
+                    asset_id: canon_id,
+                    variant_id: variant_id.clone(),
+                };
+                let cur_reg = state
+                    .collections
+                    .get(collection_id)
+                    .and_then(|c| c.items.get(&norm_item));
+                let cur_order_key = cur_reg.and_then(|r| r.value.as_ref().map(|st| st.order_key));
+                let cur_rev = cur_reg.map(|r| r.ts.clone());
+                let ts = clock.tick(now_ms);
+                undo_prior_asset_fields.push(BatchPriorAssetField {
+                    asset_id: canon_id,
+                    value: PriorAssetFieldValue::CollectionItem {
+                        collection_id: collection_id.clone(),
+                        variant_id: variant_id.clone(),
+                        prior_order_key: cur_order_key,
+                    },
+                    prior_rev: cur_rev,
+                    emitted_rev: Some(ts.clone()),
+                });
+                let op = match prior_order_key {
+                    Some(order_key) => CatalogOp::AddCollectionItem {
+                        collection_id: collection_id.clone(),
+                        item: norm_item,
+                        order_key: *order_key,
+                    },
+                    None => CatalogOp::RemoveCollectionItem {
+                        collection_id: collection_id.clone(),
+                        item: norm_item,
+                    },
+                };
+                op_events.push(CatalogEvent::with_batch(ts, undo_batch_id.clone(), op)?);
+                restored_fields += 1;
+            }
+        }
+    }
+
+    for pc in &meta.prior_collections {
+        let key = TargetRegisterKey::Collection {
+            collection_id: pc.collection_id.clone(),
+        };
+        if conflict_reg_set.contains(&key) && conflict_policy == ConflictPolicy::Skip {
+            register_skipped.push(key);
+            continue;
+        }
+        let cc = state.collections.get(&pc.collection_id);
+        let cur_prior = state.get_collection(&pc.collection_id).map(|c| {
+            let sq = match &c.kind {
+                CollectionKind::Smart { query } => Some(query.clone()),
+                _ => None,
+            };
+            PriorCollectionState {
+                name: c.name,
+                parent_id: c.parent_id,
+                role: c.role,
+                sort_order: c.sort_order,
+                smart_query: sq,
+            }
+        });
+        let cur_rev = cc.and_then(|c| {
+            [
+                c.active.as_ref().map(|r| &r.ts),
+                c.name.as_ref().map(|r| &r.ts),
+                c.parent_id.as_ref().map(|r| &r.ts),
+                c.role.as_ref().map(|r| &r.ts),
+                c.sort_order.as_ref().map(|r| &r.ts),
+                c.smart_query.as_ref().map(|r| &r.ts),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .cloned()
+        });
+        let ts = clock.tick(now_ms);
+        undo_prior_collections.push(BatchPriorCollection {
+            collection_id: pc.collection_id.clone(),
+            prior: cur_prior,
+            prior_rev: cur_rev,
+            emitted_rev: Some(ts.clone()),
+        });
+        let op = match &pc.prior {
+            Some(prev) => CatalogOp::UpsertCollection {
+                id: pc.collection_id.clone(),
+                name: prev.name.clone(),
+                parent_id: prev.parent_id.clone(),
+                role: prev.role,
+                sort_order: prev.sort_order,
+                smart_query: prev.smart_query.clone(),
+            },
+            None => CatalogOp::RemoveCollection {
+                id: pc.collection_id.clone(),
+            },
+        };
+        op_events.push(CatalogEvent::with_batch(ts, undo_batch_id.clone(), op)?);
+        restored_fields += 1;
+    }
+
+    for pw in &meta.prior_workspace_docs {
+        let key = TargetRegisterKey::WorkspaceDoc {
+            namespace: pw.namespace.clone(),
+            doc_id: pw.doc_id.clone(),
+        };
+        if conflict_reg_set.contains(&key) && conflict_policy == ConflictPolicy::Skip {
+            register_skipped.push(key);
+            continue;
+        }
+        let wk = WorkspaceDocKey {
+            namespace: pw.namespace.clone(),
+            doc_id: pw.doc_id.clone(),
+        };
+        let cur_doc = state
+            .get_workspace_doc(&pw.namespace, &pw.doc_id)
+            .map(|(d, _)| d);
+        let cur_rev = state.workspace_docs.get(&wk).and_then(|wd| {
+            [
+                wd.active.as_ref().map(|r| &r.ts),
+                wd.doc.as_ref().map(|r| &r.ts),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .cloned()
+        });
+        let ts = clock.tick(now_ms);
+        undo_prior_workspace_docs.push(BatchPriorWorkspaceDoc {
+            namespace: pw.namespace.clone(),
+            doc_id: pw.doc_id.clone(),
+            prior: cur_doc,
+            prior_rev: cur_rev,
+            emitted_rev: Some(ts.clone()),
+        });
+        let op = match &pw.prior {
+            Some(doc) => CatalogOp::UpsertWorkspaceDoc {
+                namespace: doc.namespace.clone(),
+                doc_id: doc.doc_id.clone(),
+                schema_version: doc.schema_version,
+                payload_json: doc.payload_json.clone(),
+            },
+            None => CatalogOp::RemoveWorkspaceDoc {
+                namespace: pw.namespace.clone(),
+                doc_id: pw.doc_id.clone(),
+            },
+        };
+        op_events.push(CatalogEvent::with_batch(ts, undo_batch_id.clone(), op)?);
+        restored_fields += 1;
+    }
+
+    let meta_ts = clock.tick(now_ms);
     let mut events = Vec::with_capacity(op_events.len() + 1);
     let undo_meta = BatchMeta {
         batch_id: undo_batch_id.clone(),
@@ -2383,6 +3193,10 @@ pub fn undo_batch(
         reverted_batch_id: Some(batch_id.clone()),
         target_count: op_events.len(),
         prior_variants: undo_prior_variants,
+        prior_asset_fields: undo_prior_asset_fields,
+        prior_collections: undo_prior_collections,
+        prior_workspace_docs: undo_prior_workspace_docs,
+        proposal_id: None,
     };
     events.push(CatalogEvent::with_batch(
         meta_ts,
@@ -2400,8 +3214,12 @@ pub fn undo_batch(
             undo_batch_id,
             restored_variants,
             removed_variants,
-            conflicts,
+            conflicts: variant_conflicts,
             skipped,
+            restored_fields,
+            reverted_proposal_id: meta.proposal_id,
+            register_conflicts,
+            register_skipped,
         },
     ))
 }
@@ -2571,6 +3389,14 @@ impl crate::library::LibraryStore {
             conflict_policy,
         )?;
         self.append_events(&events)?;
+        if let Some(ref pid) = report.reverted_proposal_id {
+            self.mark_proposal_reverted(
+                pid,
+                &report.reverted_batch_id,
+                &report.undo_batch_id,
+                now_ms,
+            )?;
+        }
         Ok(report)
     }
 }

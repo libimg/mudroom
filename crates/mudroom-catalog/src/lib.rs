@@ -17,6 +17,7 @@ pub mod matching;
 pub mod model;
 pub mod people;
 pub mod photo_mechanic;
+pub mod proposal;
 pub mod publish;
 pub mod store;
 pub mod sync;
@@ -83,17 +84,18 @@ pub use matching::{
 };
 pub use model::{
     ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, AssetMetadata, BatchId, BatchMeta,
+    BatchPriorAssetField, BatchPriorCollection, BatchPriorVariant, BatchPriorWorkspaceDoc,
     ClusterId, Collection, CollectionId, CollectionKind, CollectionRole, ColorLabel,
     ConflictResolutionChoice, CropRect, CurvePoint, DeleteTagMode, EditDelta, EditRecipe,
     FaceRegion, Flag, GpsCoords, IptcCore, KeywordMatchMode, LinkActionKind, LinkSuggestion,
     LinkSuggestionStatus, LocationBinding, LocationDef, LocationKey, LocationRole, LocationTrust,
     LocationWanted, NumberOp, Orientation, PairKey, PairKind, PersonId, PersonRecord,
-    ProjectedTagSource, ProjectedTypedTag, ProvenanceKind, PublishRecord, PublishSourceTier,
-    PublishStatus, Rating, RegionId, RegionKind, RegionRect, RegionSplit, RegionSubject,
-    RejectReason, ReplicaEntry, ReplicaKey, ReplicaPresence, ReplicaState, SmartPredicate,
-    TagCollisionPolicy, TagKey, TagKind, TagPath, TagProvenance, TagTreeNode, TagValue,
-    TypedTagEntry, Variant, VariantConflict, VariantId, VariantRef, project_asset_typed_tags,
-    sanitize_publish_uri,
+    PriorAssetFieldValue, PriorCollectionState, ProjectedTagSource, ProjectedTypedTag, ProposalId,
+    ProvenanceKind, PublishRecord, PublishSourceTier, PublishStatus, Rating, RegionId, RegionKind,
+    RegionRect, RegionSplit, RegionSubject, RejectReason, ReplicaEntry, ReplicaKey,
+    ReplicaPresence, ReplicaState, SmartPredicate, TagCollisionPolicy, TagKey, TagKind, TagPath,
+    TagProvenance, TagTreeNode, TagValue, TypedTagEntry, Variant, VariantConflict, VariantId,
+    VariantRef, project_asset_typed_tags, sanitize_publish_uri,
 };
 pub use people::{
     PeopleClusterSummary, PeopleOverview, PersonSummary, assign_region_person, dismiss_cluster,
@@ -103,6 +105,12 @@ pub use people::{
 pub use photo_mechanic::{
     NS_PHOTOMECHANIC, PhotoMechanicAdapter, photo_mechanic_color_from_urgency,
     photo_mechanic_urgency_from_color,
+};
+pub use proposal::{
+    AcceptProposalReport, BaseRev, ProposalConflictOverride, ProposalDiff, ProposalDiffCounts,
+    ProposalDiffEntry, ProposalSource, ProposalStatus, ProposedOp, RegisterConflict,
+    StagedProposal, StaleProposalTarget, TargetRegisterKey, capture_base_rev,
+    compute_proposal_diff, plan_accept_proposal,
 };
 pub use publish::{
     ApplePhotosBundlePublisher, LocalDirectoryPublisher, PUBLISH_PLAN_SCHEMA,

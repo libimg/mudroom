@@ -3642,6 +3642,9 @@ impl CatalogState {
                 for pv in &mut normalized.prior_variants {
                     pv.asset_id = self.resolve_alias_id(pv.asset_id);
                 }
+                for pf in &mut normalized.prior_asset_fields {
+                    pf.asset_id = self.resolve_alias_id(pf.asset_id);
+                }
                 let inc = LwwRegister::new(normalized, ts);
                 match self.batches.get_mut(&bid) {
                     Some(cur) => cur.merge(inc),

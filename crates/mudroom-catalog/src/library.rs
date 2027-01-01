@@ -32,22 +32,27 @@ use crate::{
         CatalogEvent, CatalogOp, CatalogState, HlcClock, HlcTimestamp,
         validate_workspace_doc_fields,
     },
+    edit::ConflictPolicy,
     error::{CatalogError, Result, write_atomic},
     matching::{
         IngestActionKind, MatchOptions, MatchOutcome, ProbedMediaFile,
         match_fingerprint_against_state, probe_media_file,
     },
     model::{
-        ActorId, AssetKey, CollectionId, CollectionKind, CollectionRole, ConflictResolutionChoice,
-        LinkActionKind, LinkSuggestion, LinkSuggestionStatus, LocationBinding, LocationKey,
-        LocationRole, ReplicaKey, ReplicaState, SmartPredicate, TagKey, TagProvenance, TagValue,
-        VariantConflict, VariantId, VariantRef,
+        ActorId, AssetKey, BatchId, BatchMeta, CollectionId, CollectionKind, CollectionRole,
+        ConflictResolutionChoice, LinkActionKind, LinkSuggestion, LinkSuggestionStatus,
+        LocationBinding, LocationKey, LocationRole, ProposalId, ReplicaKey, ReplicaState,
+        SmartPredicate, TagKey, TagProvenance, TagValue, VariantConflict, VariantId, VariantRef,
+    },
+    proposal::{
+        AcceptProposalReport, ProposalConflictOverride, ProposalDiff, ProposalStatus, ProposedOp,
+        StagedProposal, TargetRegisterKey, compute_proposal_diff, plan_accept_proposal,
     },
     store::{CatalogStore, SqliteCatalogStore},
     sync::{pull_from_remote, push_to_remote, remote_sync_status_opfile, sync_with_remote},
 };
 
-const LIBRARY_SCHEMA_VERSION: &str = "2";
+const LIBRARY_SCHEMA_VERSION: &str = "3";
 
 const LIBRARY_SQLITE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS library_meta (
@@ -115,6 +120,26 @@ CREATE TABLE IF NOT EXISTS applied_op_files (
     gz_bytes BLOB,
     applied_at_ms INTEGER NOT NULL,
     PRIMARY KEY (actor_id, seq)
+);
+CREATE TABLE IF NOT EXISTS staged_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    created_wall_ms INTEGER NOT NULL,
+    status_kind TEXT NOT NULL,
+    status_json TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    base_revs_json TEXT NOT NULL,
+    notes_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_staged_proposals_status_created
+    ON staged_proposals (status_kind, created_wall_ms DESC);
+CREATE TABLE IF NOT EXISTS staged_proposal_ops (
+    proposal_id TEXT NOT NULL,
+    op_index INTEGER NOT NULL,
+    op_json TEXT NOT NULL,
+    PRIMARY KEY (proposal_id, op_index),
+    FOREIGN KEY (proposal_id) REFERENCES staged_proposals (proposal_id) ON DELETE CASCADE
 );";
 
 /// Cached op-file `(actor_id, seq, blake3_32, gzipped_ndjson_bytes)`.
@@ -647,7 +672,7 @@ impl LibraryStore {
                         [LIBRARY_SCHEMA_VERSION],
                     )?;
                 }
-                Some("1") => {
+                Some("1") | Some("2") => {
                     tx.execute(
                         "INSERT OR REPLACE INTO library_meta (key, value) VALUES ('schema_version', ?1)",
                         [LIBRARY_SCHEMA_VERSION],
@@ -717,14 +742,16 @@ impl LibraryStore {
             }
         }
 
-        Ok(Self {
+        let store = Self {
             path,
             local_path,
             catalog,
             seen,
             conn: local_conn,
             reconcile_lock: Arc::new(Mutex::new(())),
-        })
+        };
+        store.reconcile_staged_proposals()?;
+        Ok(store)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -1997,6 +2024,361 @@ impl LibraryStore {
         )?;
         self.append_events(std::slice::from_ref(&ev))?;
         Ok(ev)
+    }
+
+    // -------------------------------------------------------------------------
+    // Staged Proposals (`local.sqlite` isolated until `accept_proposal`)
+    // -------------------------------------------------------------------------
+
+    /// Stages a [`StagedProposal`] strictly in `local.sqlite` without touching `library.sqlite`,
+    /// `catalog_fts`, or CRDT sync logs. Snapshots missing [`BaseRev`] entries from live state
+    /// while preserving any `base_revs` already recorded at first read/query.
+    pub fn stage_proposal(&self, mut proposal: StagedProposal) -> Result<StagedProposal> {
+        proposal.validate()?;
+        if !matches!(proposal.status, ProposalStatus::Staged) {
+            return Err(CatalogError::invalid_field(
+                "proposal.status",
+                "newly staged proposal must have status Staged",
+            ));
+        }
+        let state = self.load_state()?;
+        proposal.snapshot_missing_base_revs(&state);
+
+        let status_json = serde_json::to_string(&proposal.status)?;
+        let source_json = serde_json::to_string(&proposal.source)?;
+        let base_revs_json = serde_json::to_string(&proposal.base_revs)?;
+        let notes_json = serde_json::to_string(&proposal.notes)?;
+
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM staged_proposals WHERE proposal_id = ?1",
+                [proposal.proposal_id.as_str()],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            return Err(CatalogError::Conflict(format!(
+                "proposal '{}' already exists",
+                proposal.proposal_id
+            )));
+        }
+        tx.execute(
+            "INSERT INTO staged_proposals \
+             (proposal_id, title, actor_id, created_wall_ms, status_kind, status_json, source_json, base_revs_json, notes_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                proposal.proposal_id.as_str(),
+                &proposal.title,
+                proposal.actor_id.as_str(),
+                proposal.created_wall_ms,
+                proposal.status.status_kind(),
+                status_json,
+                source_json,
+                base_revs_json,
+                notes_json,
+            ],
+        )?;
+        {
+            let mut op_stmt = tx.prepare(
+                "INSERT INTO staged_proposal_ops (proposal_id, op_index, op_json) VALUES (?1, ?2, ?3)",
+            )?;
+            for (idx, op) in proposal.ops.iter().enumerate() {
+                let op_json = serde_json::to_string(op)?;
+                op_stmt.execute(params![
+                    proposal.proposal_id.as_str(),
+                    i64::try_from(idx).unwrap_or(i64::MAX),
+                    op_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(proposal)
+    }
+
+    /// Lists proposals stored in `local.sqlite`, optionally filtered by status kind
+    /// (`"staged"`, `"applied"`, `"discarded"`, `"reverted"`), ordered newest-first.
+    pub fn list_proposals(&self, status_kind: Option<&str>) -> Result<Vec<StagedProposal>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut proposals = Vec::new();
+        if let Some(kind) = status_kind {
+            let mut stmt = guard.prepare(
+                "SELECT proposal_id, title, actor_id, created_wall_ms, status_json, source_json, base_revs_json, notes_json \
+                 FROM staged_proposals WHERE status_kind = ?1 ORDER BY created_wall_ms DESC, proposal_id ASC",
+            )?;
+            let rows = stmt.query_map([kind], decode_staged_proposal_header)?;
+            for r in rows {
+                proposals.push(r??);
+            }
+        } else {
+            let mut stmt = guard.prepare(
+                "SELECT proposal_id, title, actor_id, created_wall_ms, status_json, source_json, base_revs_json, notes_json \
+                 FROM staged_proposals ORDER BY created_wall_ms DESC, proposal_id ASC",
+            )?;
+            let rows = stmt.query_map([], decode_staged_proposal_header)?;
+            for r in rows {
+                proposals.push(r??);
+            }
+        }
+        let mut op_stmt = guard.prepare(
+            "SELECT op_json FROM staged_proposal_ops WHERE proposal_id = ?1 ORDER BY op_index ASC",
+        )?;
+        for prop in &mut proposals {
+            let rows = op_stmt.query_map([prop.proposal_id.as_str()], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                let op: ProposedOp = serde_json::from_str(&r?)?;
+                prop.ops.push(op);
+            }
+        }
+        Ok(proposals)
+    }
+
+    /// Fetches a single [`StagedProposal`] by ID from `local.sqlite`.
+    pub fn get_proposal(&self, id: &ProposalId) -> Result<Option<StagedProposal>> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let header = guard
+            .query_row(
+                "SELECT proposal_id, title, actor_id, created_wall_ms, status_json, source_json, base_revs_json, notes_json \
+                 FROM staged_proposals WHERE proposal_id = ?1",
+                [id.as_str()],
+                decode_staged_proposal_header,
+            )
+            .optional()?
+            .transpose()?;
+        let Some(mut prop) = header else {
+            return Ok(None);
+        };
+        let mut op_stmt = guard.prepare(
+            "SELECT op_json FROM staged_proposal_ops WHERE proposal_id = ?1 ORDER BY op_index ASC",
+        )?;
+        let rows = op_stmt.query_map([id.as_str()], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            prop.ops.push(serde_json::from_str(&r?)?);
+        }
+        Ok(Some(prop))
+    }
+
+    /// Computes live [`ProposalDiff`] against `library.sqlite`'s current [`CatalogState`].
+    pub fn diff_proposal(&self, id: &ProposalId) -> Result<ProposalDiff> {
+        let proposal = self
+            .get_proposal(id)?
+            .ok_or_else(|| CatalogError::NotFound(format!("proposal '{id}'")))?;
+        let state = self.load_state()?;
+        Ok(compute_proposal_diff(&state, &proposal))
+    }
+
+    /// Marks a `Staged` proposal as `Discarded` in `local.sqlite` without modifying `library.sqlite`.
+    pub fn discard_proposal(&self, id: &ProposalId) -> Result<StagedProposal> {
+        let now_ms = now_unix_ms();
+        let mut proposal = self
+            .get_proposal(id)?
+            .ok_or_else(|| CatalogError::NotFound(format!("proposal '{id}'")))?;
+        match &proposal.status {
+            ProposalStatus::Staged => {}
+            ProposalStatus::Discarded { .. } => return Ok(proposal),
+            ProposalStatus::Applied { batch_id, .. } => {
+                return Err(CatalogError::Conflict(format!(
+                    "proposal '{id}' already applied as batch '{batch_id}'"
+                )));
+            }
+            ProposalStatus::Reverted { undo_batch_id, .. } => {
+                return Err(CatalogError::Conflict(format!(
+                    "proposal '{id}' already reverted by '{undo_batch_id}'"
+                )));
+            }
+        }
+        let next_status = ProposalStatus::Discarded {
+            discarded_at_ms: now_ms,
+        };
+        self.update_proposal_status(id, &next_status)?;
+        proposal.status = next_status;
+        Ok(proposal)
+    }
+
+    /// Crash-safely accepts a `Staged` proposal into `library.sqlite` inside a `BEGIN IMMEDIATE`
+    /// transaction, then records `ProposalStatus::Applied { batch_id }` in `local.sqlite`.
+    pub fn accept_proposal(
+        &self,
+        id: &ProposalId,
+        policy: ConflictPolicy,
+        overrides: &BTreeMap<TargetRegisterKey, ProposalConflictOverride>,
+    ) -> Result<AcceptProposalReport> {
+        let proposal = self
+            .get_proposal(id)?
+            .ok_or_else(|| CatalogError::NotFound(format!("proposal '{id}'")))?;
+        match &proposal.status {
+            ProposalStatus::Staged => {}
+            ProposalStatus::Applied { batch_id, .. } => {
+                return Ok(AcceptProposalReport {
+                    proposal_id: id.clone(),
+                    batch_id: batch_id.clone(),
+                    applied_ops: 0,
+                    conflicts: Vec::new(),
+                    skipped_conflicts: Vec::new(),
+                    kept_mine: Vec::new(),
+                    stale_targets: Vec::new(),
+                    idempotent_replay: true,
+                });
+            }
+            ProposalStatus::Discarded { .. } => {
+                return Err(CatalogError::Conflict(format!(
+                    "proposal '{id}' was discarded and cannot be accepted"
+                )));
+            }
+            ProposalStatus::Reverted { undo_batch_id, .. } => {
+                return Err(CatalogError::Conflict(format!(
+                    "proposal '{id}' was already reverted by '{undo_batch_id}'"
+                )));
+            }
+        }
+
+        let actor_id = self.actor_id()?;
+        let split_floor = self.split_base_max_hlc()?;
+        let now_ms = now_unix_ms();
+
+        enum AcceptOutcome {
+            AlreadyCommitted(BatchMeta),
+            Committed(AcceptProposalReport),
+        }
+
+        let (outcome, _) = self.catalog.run_immediate_with_state(|state| {
+            if let Some(existing_meta) = find_batch_for_proposal(state, id) {
+                return Ok((AcceptOutcome::AlreadyCommitted(existing_meta), Vec::new()));
+            }
+            let (mut clock, _) =
+                next_clock_for_state_with_floor(state, &actor_id, split_floor.as_ref());
+            let (events, report) = plan_accept_proposal(
+                state, &mut clock, now_ms, &proposal, &actor_id, policy, overrides,
+            )?;
+            Ok((AcceptOutcome::Committed(report), events))
+        })?;
+
+        match outcome {
+            AcceptOutcome::AlreadyCommitted(existing) => {
+                let batches = self.catalog.load_batches_ext()?;
+                let status = if let Some(undo) = find_undo_batch_for(&batches, &existing.batch_id) {
+                    ProposalStatus::Reverted {
+                        batch_id: existing.batch_id.clone(),
+                        undo_batch_id: undo.batch_id,
+                        reverted_at_ms: undo.created_wall_ms,
+                    }
+                } else {
+                    ProposalStatus::Applied {
+                        batch_id: existing.batch_id.clone(),
+                        applied_at_ms: existing.created_wall_ms,
+                    }
+                };
+                self.update_proposal_status(id, &status)?;
+                Ok(AcceptProposalReport {
+                    proposal_id: id.clone(),
+                    batch_id: existing.batch_id,
+                    applied_ops: 0,
+                    conflicts: Vec::new(),
+                    skipped_conflicts: Vec::new(),
+                    kept_mine: Vec::new(),
+                    stale_targets: Vec::new(),
+                    idempotent_replay: true,
+                })
+            }
+            AcceptOutcome::Committed(report) => {
+                let status = ProposalStatus::Applied {
+                    batch_id: report.batch_id.clone(),
+                    applied_at_ms: now_ms,
+                };
+                self.update_proposal_status(id, &status)?;
+                Ok(report)
+            }
+        }
+    }
+
+    pub(crate) fn mark_proposal_reverted(
+        &self,
+        id: &ProposalId,
+        batch_id: &BatchId,
+        undo_batch_id: &BatchId,
+        reverted_at_ms: i64,
+    ) -> Result<()> {
+        let status = ProposalStatus::Reverted {
+            batch_id: batch_id.clone(),
+            undo_batch_id: undo_batch_id.clone(),
+            reverted_at_ms,
+        };
+        self.update_proposal_status(id, &status)
+    }
+
+    fn update_proposal_status(&self, id: &ProposalId, status: &ProposalStatus) -> Result<()> {
+        let status_json = serde_json::to_string(status)?;
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.execute(
+            "UPDATE staged_proposals SET status_kind = ?1, status_json = ?2 WHERE proposal_id = ?3",
+            params![status.status_kind(), status_json, id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Reconciles any `Staged` proposal in `local.sqlite` whose `proposal_id` already exists in
+    /// `library.sqlite` `BatchMeta` (crash recovery after step 1 before step 2).
+    pub fn reconcile_staged_proposals(&self) -> Result<usize> {
+        let staged_ids: Vec<ProposalId> = {
+            let guard = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stmt = guard
+                .prepare("SELECT proposal_id FROM staged_proposals WHERE status_kind = 'staged'")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for r in rows {
+                if let Ok(pid) = ProposalId::parse(&r?) {
+                    ids.push(pid);
+                }
+            }
+            ids
+        };
+        if staged_ids.is_empty() {
+            return Ok(0);
+        }
+        let batches = self.catalog.load_batches_ext()?;
+        let mut reconciled = 0usize;
+        for pid in staged_ids {
+            if let Some(applied_meta) = batches
+                .values()
+                .map(|reg| &reg.value)
+                .find(|meta| meta.proposal_id.as_ref() == Some(&pid))
+            {
+                let next_status = if let Some(undo_meta) =
+                    find_undo_batch_for(&batches, &applied_meta.batch_id)
+                {
+                    ProposalStatus::Reverted {
+                        batch_id: applied_meta.batch_id.clone(),
+                        undo_batch_id: undo_meta.batch_id,
+                        reverted_at_ms: undo_meta.created_wall_ms,
+                    }
+                } else {
+                    ProposalStatus::Applied {
+                        batch_id: applied_meta.batch_id.clone(),
+                        applied_at_ms: applied_meta.created_wall_ms,
+                    }
+                };
+                self.update_proposal_status(&pid, &next_status)?;
+                reconciled += 1;
+            }
+        }
+        Ok(reconciled)
     }
 
     /// Updates the local device mount URI for `location_id` in `local.sqlite` (and optionally
@@ -4969,6 +5351,53 @@ fn decode_repo_remote_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Repo
             remote,
             remote_watermarks,
             last_synced_ms,
+        })
+    })())
+}
+
+fn find_batch_for_proposal(state: &CatalogState, id: &ProposalId) -> Option<BatchMeta> {
+    state
+        .batches
+        .values()
+        .map(|reg| &reg.value)
+        .find(|meta| meta.proposal_id.as_ref() == Some(id))
+        .cloned()
+}
+
+fn find_undo_batch_for(
+    batches: &BTreeMap<BatchId, crate::crdt::LwwRegister<BatchMeta>>,
+    batch_id: &BatchId,
+) -> Option<BatchMeta> {
+    batches
+        .values()
+        .map(|reg| &reg.value)
+        .find(|meta| meta.reverted_batch_id.as_ref() == Some(batch_id))
+        .cloned()
+}
+
+fn decode_staged_proposal_header(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<StagedProposal>> {
+    let pid_str: String = r.get(0)?;
+    let title: String = r.get(1)?;
+    let actor_str: String = r.get(2)?;
+    let created_wall_ms: i64 = r.get(3)?;
+    let status_json: String = r.get(4)?;
+    let source_json: String = r.get(5)?;
+    let base_revs_json: String = r.get(6)?;
+    let notes_json: String = r.get(7)?;
+
+    Ok((|| {
+        Ok(StagedProposal {
+            proposal_id: ProposalId::parse(&pid_str)?,
+            title,
+            actor_id: ActorId::parse(&actor_str)?,
+            created_wall_ms,
+            status: serde_json::from_str(&status_json)?,
+            source: serde_json::from_str(&source_json)?,
+            base_revs: serde_json::from_str(&base_revs_json)?,
+            ops: Vec::new(),
+            notes: serde_json::from_str(&notes_json)?,
         })
     })())
 }

@@ -10,7 +10,7 @@ pub use mudroom_core::{
     ReplicaPresence, ReplicaState,
 };
 use mudroom_core::{
-    AssetId, CmpOp, EndpointUri, ProvenanceQual, RelPath, parse_timestamp_utc_ms,
+    AssetId, CmpOp, EndpointUri, ProvenanceQual, RelPath, WorkspaceDoc, parse_timestamp_utc_ms,
     redact_uri_credentials, strip_uri_credentials, uri_has_inline_password,
 };
 use serde::{Deserialize, Serialize};
@@ -3684,6 +3684,57 @@ impl BatchId {
 }
 validated_str_newtype!(BatchId, BatchId::parse);
 
+/// Stable identifier for a staged proposal (`"prop_<16hex>"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ProposalId(String);
+
+impl ProposalId {
+    /// Validates a proposal identifier (`"prop_<16hex>"`).
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        let Some(hex) = trimmed.strip_prefix("prop_") else {
+            return Err(CatalogError::invalid_field(
+                "proposal_id",
+                "must start with 'prop_' followed by 16 hex digits",
+            ));
+        };
+        if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CatalogError::invalid_field(
+                "proposal_id",
+                "must be 'prop_' followed by 16 ASCII hex digits",
+            ));
+        }
+        Ok(Self(format!("prop_{}", hex.to_ascii_lowercase())))
+    }
+
+    /// Deterministically generates a [`ProposalId`] from `(actor_id, wall_ms, nonce)`.
+    pub fn generate(actor_id: &ActorId, wall_ms: i64, nonce: &str) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"mudroom-proposal-id-v1:");
+        h.update(actor_id.as_str().as_bytes());
+        h.update(&wall_ms.to_le_bytes());
+        h.update(nonce.as_bytes());
+        let hex = h.finalize().to_hex();
+        Self(format!("prop_{}", &hex.as_str()[..16]))
+    }
+
+    /// Deterministically generates a [`ProposalId`] from a seed string.
+    pub fn from_seed(seed: &str) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"mudroom-proposal-id-seed-v1:");
+        h.update(seed.as_bytes());
+        let hex = h.finalize().to_hex();
+        Self(format!("prop_{}", &hex.as_str()[..16]))
+    }
+
+    /// Returns the canonical `"prop_<16hex>"` string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+validated_str_newtype!(ProposalId, ProposalId::parse);
+
 /// Pre-batch state of a single `(asset_id, variant_id)` captured for atomic `undo-batch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchPriorVariant {
@@ -3707,6 +3758,194 @@ impl BatchPriorVariant {
     pub fn validate(&self) -> Result<()> {
         if let Some(v) = &self.prior {
             v.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Pre-batch value of a single non-variant register on an asset (or static collection item).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PriorAssetFieldValue {
+    /// Prior `rating` register (`None` when previously unset).
+    Rating {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior: Option<Rating>,
+    },
+    /// Prior `flag` register (`None` when previously unset).
+    Flag {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior: Option<Flag>,
+    },
+    /// Prior `color_label` register.
+    ColorLabel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior: Option<ColorLabel>,
+    },
+    /// Prior `title` register.
+    Title {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior: Option<String>,
+    },
+    /// Prior `description` register.
+    Description {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior: Option<String>,
+    },
+    /// Prior hierarchical tag membership (`true` = was present, `false` = absent/removed).
+    Tag { tag: TagPath, prior_present: bool },
+    /// Prior typed tag state across `auto_reg` and `human_reg`.
+    TypedTag {
+        key: TagKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_active: Option<Box<TypedTagEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_rejected: Option<Box<TagProvenance>>,
+        #[serde(default)]
+        touched_human: bool,
+        #[serde(default)]
+        touched_auto: bool,
+    },
+    /// Prior membership in a static collection (`None` = not present).
+    CollectionItem {
+        collection_id: CollectionId,
+        variant_id: VariantId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prior_order_key: Option<f64>,
+    },
+}
+
+impl PriorAssetFieldValue {
+    /// Validates nested values.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Title { prior: Some(t) } => check_clean_text("prior.title", t, 4096),
+            Self::Description { prior: Some(d) } => {
+                if d.len() > 65536 || d.contains('\0') {
+                    return Err(CatalogError::invalid_field(
+                        "prior.description",
+                        "exceeds 65536 bytes or contains NUL",
+                    ));
+                }
+                Ok(())
+            }
+            Self::TypedTag {
+                prior_active,
+                prior_rejected,
+                ..
+            } => {
+                if let Some(entry) = prior_active {
+                    entry.validate()?;
+                }
+                if let Some(prov) = prior_rejected {
+                    prov.validate()?;
+                }
+                Ok(())
+            }
+            Self::CollectionItem {
+                prior_order_key: Some(ok),
+                ..
+            } => check_finite("prior.order_key", *ok),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Pre-batch state of a single asset metadata/tag/collection-item register for generalized `undo_batch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchPriorAssetField {
+    /// Target asset ID.
+    pub asset_id: AssetId,
+    /// Pre-batch register kind and value.
+    pub value: PriorAssetFieldValue,
+    /// Pre-batch HLC revision (`None` when previously absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_rev: Option<HlcTimestamp>,
+    /// Emitted HLC revision written by this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_rev: Option<HlcTimestamp>,
+}
+
+impl BatchPriorAssetField {
+    /// Validates nested prior state.
+    pub fn validate(&self) -> Result<()> {
+        self.value.validate()
+    }
+}
+
+/// Pre-batch collection metadata snapshot for `UpsertCollection` undo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriorCollectionState {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<CollectionId>,
+    pub role: CollectionRole,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_query: Option<SmartPredicate>,
+}
+
+impl PriorCollectionState {
+    pub fn validate(&self) -> Result<()> {
+        check_clean_text("prior_collection.name", &self.name, 512)?;
+        if let Some(q) = &self.smart_query {
+            q.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Pre-batch state of a collection node captured for generalized `undo_batch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchPriorCollection {
+    /// Collection ID.
+    pub collection_id: CollectionId,
+    /// Exact pre-batch collection metadata (`None` if the collection did not exist or was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<PriorCollectionState>,
+    /// Pre-batch max HLC revision across collection metadata registers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_rev: Option<HlcTimestamp>,
+    /// Emitted HLC revision written by this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_rev: Option<HlcTimestamp>,
+}
+
+impl BatchPriorCollection {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(p) = &self.prior {
+            p.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Pre-batch state of a [`WorkspaceDoc`] captured for generalized `undo_batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchPriorWorkspaceDoc {
+    /// Document namespace.
+    pub namespace: String,
+    /// Document ID within `namespace`.
+    pub doc_id: String,
+    /// Exact pre-batch document (`None` if absent or tombstoned before the batch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<WorkspaceDoc>,
+    /// Pre-batch max HLC revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_rev: Option<HlcTimestamp>,
+    /// Emitted HLC revision written by this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_rev: Option<HlcTimestamp>,
+}
+
+impl BatchPriorWorkspaceDoc {
+    pub fn validate(&self) -> Result<()> {
+        mudroom_core::WorkspaceDocKey::new(self.namespace.clone(), self.doc_id.clone())
+            .map_err(|e| CatalogError::invalid_field("prior_workspace_doc", e.to_string()))?;
+        if let Some(doc) = &self.prior {
+            doc.validate()
+                .map_err(|e| CatalogError::invalid_field("prior_workspace_doc", e.to_string()))?;
         }
         Ok(())
     }
@@ -3737,6 +3976,18 @@ pub struct BatchMeta {
     /// Pre-batch per-variant state for O(batch_size) conflict-aware `undo-batch`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_variants: Vec<BatchPriorVariant>,
+    /// Pre-batch asset metadata, tag, typed-tag, and collection-item states.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_asset_fields: Vec<BatchPriorAssetField>,
+    /// Pre-batch collection definitions (`UpsertCollection`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_collections: Vec<BatchPriorCollection>,
+    /// Pre-batch workspace documents (`UpsertWorkspaceDoc` / `RemoveWorkspaceDoc`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_workspace_docs: Vec<BatchPriorWorkspaceDoc>,
+    /// Optional staged proposal ID that produced this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<ProposalId>,
 }
 
 impl BatchMeta {
@@ -3751,6 +4002,15 @@ impl BatchMeta {
         }
         for pv in &self.prior_variants {
             pv.validate()?;
+        }
+        for pf in &self.prior_asset_fields {
+            pf.validate()?;
+        }
+        for pc in &self.prior_collections {
+            pc.validate()?;
+        }
+        for pw in &self.prior_workspace_docs {
+            pw.validate()?;
         }
         Ok(())
     }
