@@ -7,6 +7,7 @@ mod edit;
 mod host_rpc;
 mod io;
 mod library;
+mod map;
 mod proposal;
 mod style;
 mod upgrade;
@@ -80,6 +81,9 @@ enum Cmd {
     /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
     #[command(display_order = 40)]
     Doctor(doctor::DoctorArgs),
+    /// Extract UI/API surface map, evaluate direct test coverage, and update coverage ratchets.
+    #[command(display_order = 45)]
+    Map(Box<map::MapArgs>),
     /// Upgrade mud from GitHub Releases or source HEAD, inspect status, or rollback.
     #[command(display_order = 50)]
     Upgrade(upgrade::UpgradeArgs),
@@ -388,6 +392,7 @@ fn main() -> ExitCode {
         Cmd::Rpc(a) => host_rpc::cmd_rpc(*a, json),
         Cmd::Ai(a) => ai::cmd_ai(*a, json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, json),
+        Cmd::Map(a) => map::cmd_map(*a, json),
         Cmd::Upgrade(a) => upgrade::cmd_upgrade(a, json),
     };
     match res {

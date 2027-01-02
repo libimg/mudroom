@@ -1,0 +1,9 @@
+# Monotonic UI & API surface coverage ratchet managed by `mud map --update`.
+# Floors auto-bump upward when coverage improves and never lower unless `--reset-ratchet` is passed.
+schema_version = 1
+min_overall_pct = 55.7
+min_views_pct = 65.9
+min_modals_pct = 66.7
+min_endpoints_pct = 84.1
+min_actions_pct = 44.5
+max_p0_holes = 20

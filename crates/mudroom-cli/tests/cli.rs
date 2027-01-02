@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1523,4 +1524,445 @@ fn cli_io_status_text_prints_filtered_and_limited_rows() {
         .filter(|l| l.trim_start().starts_with('['))
         .collect();
     assert_eq!(row_lines.len(), 1, "expected 1 row line in:\n{lim_txt}");
+}
+
+#[test]
+fn map_extract_coverage_affected_and_ratchet_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    // 1. `mud map --help` exits 0 and advertises extract + coverage.
+    let help = mudroom_bin().args(["map", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(help_txt.contains("extract"), "{help_txt}");
+    assert!(help_txt.contains("coverage"), "{help_txt}");
+
+    // 2. `mud map extract --json` produces valid JSON with views/modals/endpoints/actions.
+    let ext = mudroom_bin()
+        .args([
+            "map",
+            "extract",
+            "--root",
+            repo_root.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ext.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ext.stderr)
+    );
+    let ext_json: serde_json::Value = serde_json::from_slice(&ext.stdout).unwrap();
+    assert!(ext_json["counts"]["views"].as_u64().unwrap() > 10);
+    assert!(ext_json["counts"]["modals"].as_u64().unwrap() > 5);
+    assert!(ext_json["counts"]["endpoints"].as_u64().unwrap() > 50);
+    assert!(ext_json["counts"]["actions"].as_u64().unwrap() > 100);
+
+    // 3. `mud map coverage --checklist --format json --out <tmp>` writes artifacts cleanly.
+    let tmp_dir = TempDir::new().unwrap();
+    let tmp = tmp_dir.path();
+    let cov = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            repo_root.to_str().unwrap(),
+            "--checklist",
+            "--format",
+            "json",
+            "--out",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cov.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cov.stderr)
+    );
+    let cov_json: serde_json::Value = serde_json::from_slice(&cov.stdout).unwrap();
+    assert!(cov_json["total"].as_u64().unwrap() > 0);
+    assert!(tmp.join("map.json").is_file());
+    assert!(tmp.join("coverage.json").is_file());
+    assert!(tmp.join("coverage_holes.md").is_file());
+    assert!(tmp.join("checklist.json").is_file());
+    assert!(tmp.join("checklist.md").is_file());
+
+    // 4. `--affected --files web/src/views/catalog.js` narrows checklist and reports tests.
+    let aff = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            repo_root.to_str().unwrap(),
+            "--affected",
+            "--files",
+            "web/src/views/catalog.js",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        aff.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&aff.stderr)
+    );
+    let aff_json: serde_json::Value = serde_json::from_slice(&aff.stdout).unwrap();
+    let affected_tests = aff_json["affected_tests"].as_array().unwrap();
+    assert!(
+        affected_tests
+            .iter()
+            .any(|v| v.as_str() == Some("verifiers/test_ui_e2e.sh")),
+        "{aff_json:?}"
+    );
+
+    // 5. `--check-ratchet` passes against repo ratchet and fails if floor exceeds current.
+    let chk_ok = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            repo_root.to_str().unwrap(),
+            "--check-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        chk_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&chk_ok.stderr)
+    );
+
+    let fake_dir = TempDir::new().unwrap();
+    let fake_root = fake_dir.path();
+    fs::create_dir_all(fake_root.join("verifiers")).unwrap();
+    fs::create_dir_all(fake_root.join("web/src")).unwrap();
+    fs::create_dir_all(fake_root.join("crates/mudroom-server/src")).unwrap();
+    fs::write(
+        fake_root.join("web/src/app.js"),
+        "el('button', { 'data-testid': 'uncovered-btn' }, 'Click');\n",
+    )
+    .unwrap();
+    fs::write(
+        fake_root.join("verifiers/ui_coverage_ratchet.toml"),
+        "schema_version = 1\nmin_overall_pct = 99.0\nmin_views_pct = 0.0\nmin_modals_pct = 0.0\nmin_endpoints_pct = 0.0\nmin_actions_pct = 0.0\nmax_p0_holes = 99\n",
+    )
+    .unwrap();
+    let chk_fail = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--check-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(!chk_fail.status.success());
+    let fail_err = String::from_utf8_lossy(&chk_fail.stderr);
+    assert!(fail_err.contains("ratchet failed"), "{fail_err}");
+
+    // 6. `--update` preserves monotonic floor (99.0) unless `--reset-ratchet` is passed.
+    let upd_keep = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--update",
+        ])
+        .output()
+        .unwrap();
+    assert!(upd_keep.status.success());
+    let kept = fs::read_to_string(fake_root.join("verifiers/ui_coverage_ratchet.toml")).unwrap();
+    assert!(kept.contains("min_overall_pct = 99.0"), "{kept}");
+
+    let upd_reset = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--update",
+            "--reset-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(upd_reset.status.success());
+    let reset = fs::read_to_string(fake_root.join("verifiers/ui_coverage_ratchet.toml")).unwrap();
+    assert!(reset.contains("min_overall_pct = 0.0"), "{reset}");
+
+    // 7. Mode `0644` persisted on Unix for updated files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(fake_root.join("verifiers/ui_coverage_ratchet.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "unexpected mode {mode:o}");
+    }
+
+    // 8. Guards: --update rejected with --affected/--scope/--live; --check-ratchet fails when missing;
+    //    --viewports validates WxH; extract rejects --check-ratchet.
+    for bad_args in [
+        vec![
+            "map",
+            "coverage",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--affected",
+            "--files",
+            "web/src/app.js",
+            "--update",
+        ],
+        vec![
+            "map",
+            "coverage",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--scope",
+            "web",
+            "--update",
+        ],
+        vec![
+            "map",
+            "coverage",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--live",
+            "--update",
+        ],
+        vec![
+            "map",
+            "extract",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--check-ratchet",
+        ],
+        vec![
+            "map",
+            "extract",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--viewports",
+            ",",
+        ],
+        vec![
+            "map",
+            "extract",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--viewports",
+            "0x800",
+        ],
+    ] {
+        let out = mudroom_bin().args(&bad_args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {bad_args:?}");
+    }
+    fs::remove_file(fake_root.join("verifiers/ui_coverage_ratchet.toml")).unwrap();
+    let missing_ratchet = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            fake_root.to_str().unwrap(),
+            "--check-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_ratchet.status.success());
+
+    // 9. --affected blocks git option injection and nonexistent git refs instead of failing open.
+    let git_dir = TempDir::new().unwrap();
+    let gp = git_dir.path();
+    fs::create_dir_all(gp.join("web/src")).unwrap();
+    fs::create_dir_all(gp.join("crates/mudroom-server/src")).unwrap();
+    fs::write(
+        gp.join("web/src/app.js"),
+        "el('button', { 'data-testid': 'ok' }, 'Ok');\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(gp)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(gp)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(gp)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(gp)
+            .args(["add", "."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(gp)
+            .args(["commit", "--no-gpg-sign", "-m", "init"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let inj_target = gp.join("injected.txt");
+    let inj = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            gp.to_str().unwrap(),
+            &format!("--affected=--output={}", inj_target.display()),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!inj.status.success());
+    assert!(!inj_target.exists());
+
+    let bad_ref = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            gp.to_str().unwrap(),
+            "--affected",
+            "nonexistent-ref-xyz",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_ref.status.success());
+
+    // 10. Accuracy regressions: 2-segment dynamic routes, identifier boundary testid,
+    //     non-substring single-char shortcut, and tauri_ipc != mud://.
+    let acc_dir = TempDir::new().unwrap();
+    let ap = acc_dir.path();
+    fs::create_dir_all(ap.join("web/src")).unwrap();
+    fs::create_dir_all(ap.join("crates/mudroom-server/src")).unwrap();
+    fs::create_dir_all(ap.join("crates/mudroom-desktop/src")).unwrap();
+    fs::create_dir_all(ap.join("crates/mudroom-cli/tests")).unwrap();
+    fs::create_dir_all(ap.join("verifiers")).unwrap();
+    fs::write(
+        ap.join("web/src/app.js"),
+        r#"
+el('button', { 'data-testid': 'a' }, 'Alpha');
+el('button', { 'data-testid': 'compare-view' }, 'Cmp');
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(ap.join("web/src/views")).unwrap();
+    fs::write(
+        ap.join("web/src/views/settings.js"),
+        "const SETTINGS_SHORTCUTS = [['I', 'Toggle Library Info inspector']];\n",
+    )
+    .unwrap();
+    fs::write(
+        ap.join("crates/mudroom-desktop/src/app.rs"),
+        r#"
+#[tauri::command]
+fn pick_dummy_folder() {}
+fn proto() { let _ = "mud://localhost/api/media/"; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ap.join("crates/mudroom-server/src/ui_api.rs"),
+        r#"
+match (method, path) {
+    (ApiMethod::Delete, p) if p.starts_with("/api/catalog/variants/") => Some(handle_catalog_variant_delete()),
+    _ => None,
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ap.join("verifiers/test_ui_e2e.sh"),
+        "echo 'data-testid=\"prefix-a\" conflict-compare-view I am prose'\n",
+    )
+    .unwrap();
+    fs::write(
+        ap.join("crates/mudroom-desktop/src/desktop.rs"),
+        "#[cfg(test)]\nmod tests { #[test] fn t() { let _ = \"mud://localhost/api/media/1\"; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        ap.join("crates/mudroom-server/src/tests.rs"),
+        "#[cfg(test)]\nmod tests { #[test] fn t() { let _ = (ApiMethod::Delete, \"/api/catalog/variants/a1/v1\"); } }\n",
+    )
+    .unwrap();
+    let acc_out = mudroom_bin()
+        .args([
+            "map",
+            "coverage",
+            "--root",
+            ap.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        acc_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&acc_out.stderr)
+    );
+    let acc_json: Value = serde_json::from_slice(&acc_out.stdout).unwrap();
+    let items = acc_json["items"].as_array().unwrap();
+    let find_status = |needle: &str| -> String {
+        items
+            .iter()
+            .find(|it| it["id"].as_str().unwrap().contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} in {items:?}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(find_status("action:control:web:a"), "uncovered");
+    assert_eq!(find_status("view:surface:web:compare-view"), "uncovered");
+    assert_eq!(find_status("action:shortcut:web:i"), "uncovered");
+    assert_eq!(find_status("pick_dummy_folder"), "uncovered");
+    assert_eq!(
+        find_status("/api/catalog/variants/{asset_id}/{variant_id}"),
+        "covered"
+    );
 }

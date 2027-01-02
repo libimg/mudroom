@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -475,6 +476,37 @@ class VerifierDoctorTests(unittest.TestCase):
             )
             self.assertNotEqual(chk.returncode, 0)
             self.assertIn("inconsistent libimg revs", chk.stderr)
+
+    def test_map_verifier_syntax_and_extract(self) -> None:
+        map_sh = ROOT / "verifiers" / "map.sh"
+        self.assertTrue(map_sh.is_file())
+        syntax = subprocess.run(
+            ["bash", "-n", str(map_sh)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+        with tempfile.TemporaryDirectory(prefix="mudroom_map_stub_") as tmp:
+            stub = pathlib.Path(tmp) / "mud"
+            stub.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\"\n", encoding="utf-8")
+            stub.chmod(0o755)
+            env = os.environ.copy()
+            env.pop("MUD_BIN", None)
+            env["MUD_TEST_BIN"] = str(stub)
+            res = subprocess.run(
+                ["bash", str(map_sh), "coverage", "--holes", "--json"],
+                cwd=str(ROOT),
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(
+                res.stdout.strip(),
+                f"map --repo {ROOT} coverage --holes --json",
+            )
 
 
 if __name__ == "__main__":

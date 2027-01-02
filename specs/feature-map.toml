@@ -744,6 +744,30 @@ l1_unit = ["crates/mudroom-cli/src/upgrade.rs", "crates/mudroom-cli/tests/style_
 l2_ui = "na"
 l3_e2e = ["crates/mudroom-cli/tests/style_and_upgrade.rs"]
 
+[[feature]]
+id = "cli.map"
+title = "mud map UI/API surface extractor, coverage evaluator, --affected resolver, --live/--screenshots CDP crawl, and --update ratchet"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-cli/src/map.rs",
+  "crates/mudroom-cli/src/main.rs",
+  "verifiers/map.sh",
+  "verifiers/ui_coverage_ratchet.toml",
+  "specs/ui-map.json",
+  "specs/ui-coverage-holes.md",
+  "specs/ui-checklist.json",
+  "specs/ui-checklist.md",
+]
+owner_ref = "crates/mudroom-cli"
+[feature.test_layers]
+l1_unit = ["crates/mudroom-cli/src/map.rs", "crates/mudroom-cli/tests/cli.rs"]
+l2_ui = "na"
+l3_e2e = ["verifiers/map.sh", "verifiers/test_verifiers.py"]
+
 # --- Maintenance, specs, and CI workflows ---
 
 [[feature]]
