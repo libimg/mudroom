@@ -11,7 +11,7 @@ on:
         required: false
         default: ''
       dry_run:
-        description: 'Run verification without pushing or opening a PR'
+        description: 'Run verification without pushing to main'
         type: boolean
         required: false
         default: false
@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 concurrency:
   group: update-libimg
@@ -40,7 +39,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.AUTO_UPDATE_TOKEN || secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.AUTO_UPDATE_TOKEN || github.token }}
 
       - name: Resolve target libimg revision
         id: resolve
@@ -189,14 +188,13 @@ jobs:
             echo "### Auto-Update libimg: Dry Run Passed"
             echo ""
             echo "- Verified update \`${OLD_REV:0:7}\` -> \`${NEW_REV:0:7}\` across \`doctor.sh --strict\`, \`compile.sh --full\`, and \`test.sh\`."
-            echo "- Skipped push / PR creation because \`dry_run=true\`."
+            echo "- Skipped push to \`main\` because \`dry_run=true\`."
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Publish update (push main or open/update rolling PR)
+      - name: Push update to main
         if: steps.resolve.outputs.changed == 'true' && steps.resolve.outputs.dry_run != 'true'
         env:
-          AUTO_UPDATE_TOKEN: ${{ secrets.AUTO_UPDATE_TOKEN }}
-          GH_TOKEN: ${{ secrets.AUTO_UPDATE_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_AUTO_UPDATE_TOKEN: ${{ secrets.AUTO_UPDATE_TOKEN != '' && 'true' || 'false' }}
           OLD_REV: ${{ steps.resolve.outputs.old_rev }}
           NEW_REV: ${{ steps.resolve.outputs.new_rev }}
           COMPARE_SUMMARY: ${{ steps.bump.outputs.summary }}
@@ -205,7 +203,6 @@ jobs:
 
           old_short="${OLD_REV:0:7}"
           new_short="${NEW_REV:0:7}"
-          pr_branch="chore/auto-update-libimg"
           title="chore(deps): bump libimg from ${old_short} to ${new_short}"
 
           git config user.name "github-actions[bot]"
@@ -219,44 +216,57 @@ jobs:
 
           git commit -m "${title}" -m "Upstream commits (${old_short}..${new_short}):" -m "${COMPARE_SUMMARY}"
 
-          body="$(cat <<EOF
-          Automated \`libimg\` dependency update from \`${old_short}\` (\`${OLD_REV}\`) to \`${new_short}\` (\`${NEW_REV}\`).
-
-          ### Upstream \`libimg/libimg\` Changes
-          ${COMPARE_SUMMARY}
-
-          ### Verification
-          - \`verifiers/doctor.sh --strict\`: passed
-          - \`verifiers/compile.sh --full\`: passed
-          - \`verifiers/test.sh\`: passed
-          EOF
-          )"
-
-          if [[ -n "${AUTO_UPDATE_TOKEN:-}" ]]; then
-            git push origin HEAD:main
-            existing_pr="$(gh pr list --head "${pr_branch}" --base main --state open --json number --jq '.[0].number // empty')"
-            if [[ -n "${existing_pr}" ]]; then
-              gh pr close "${existing_pr}" --comment "Superseded by direct push to \`main\` (${new_short})." --delete-branch || true
+          pushed="false"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              pushed="true"
+              break
             fi
-            {
-              echo "### Auto-Update libimg: Pushed to main"
-              echo ""
-              echo "- Updated \`${old_short}\` -> \`${new_short}\` and pushed to \`main\`."
-            } >> "${GITHUB_STEP_SUMMARY}"
-          else
-            git push --force origin "HEAD:refs/heads/${pr_branch}"
-            existing_pr="$(gh pr list --head "${pr_branch}" --base main --state open --json number --jq '.[0].number // empty')"
-            if [[ -n "${existing_pr}" ]]; then
-              gh pr edit "${existing_pr}" --title "${title}" --body "${body}"
-            else
-              if ! gh pr create --base main --head "${pr_branch}" --title "${title}" --body "${body}"; then
-                echo "::error::Failed to create PR on '${pr_branch}'. Enable 'Allow GitHub Actions to create and approve pull requests' in the libimg org settings or configure secrets.AUTO_UPDATE_TOKEN." >&2
-                exit 1
-              fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              break
             fi
-            {
-              echo "### Auto-Update libimg: Rolling PR Updated"
-              echo ""
-              echo "- Updated \`${old_short}\` -> \`${new_short}\` on branch \`${pr_branch}\`."
-            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "Push to origin/main rejected (attempt ${attempt}); fetching and rebasing onto origin/main..."
+            pre_rebase_base="$(git merge-base HEAD origin/main)"
+            git fetch origin main
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              echo "::error::Failed to rebase libimg update onto updated origin/main; manual rerun required." >&2
+              exit 1
+            fi
+            if [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]]; then
+              {
+                echo "### Auto-Update libimg: Already on main"
+                echo ""
+                echo "- \`main\` already includes \`${new_short}\` after concurrent update; nothing to push."
+              } >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+            python3 verifiers/update_libimg_pins.py --root . --check-current >/dev/null
+            if git diff --name-only "${pre_rebase_base}..origin/main" | grep -qE '(\.rs$|Cargo\.toml$|Cargo\.lock$|verifiers/)'; then
+              echo "origin/main touched Rust/Cargo/verifier files while tests ran; re-verifying after rebase..."
+              REQUIRE_WASM32=1 bash verifiers/doctor.sh --strict
+              bash verifiers/compile.sh --full
+              bash verifiers/test.sh
+            fi
+          done
+
+          if [[ "${pushed}" != "true" ]]; then
+            echo "::error::Failed to push libimg update to origin/main after 3 attempts." >&2
+            exit 1
           fi
+
+          if [[ "${HAS_AUTO_UPDATE_TOKEN}" == "true" ]]; then
+            token_note="Pushed via \`AUTO_UPDATE_TOKEN\` (downstream CI and Release workflows triggered)."
+          else
+            token_note="Pushed via \`GITHUB_TOKEN\` (downstream CI and Release workflows do not auto-trigger on \`GITHUB_TOKEN\` pushes; configure \`secrets.AUTO_UPDATE_TOKEN\` to trigger them automatically)."
+          fi
+
+          {
+            echo "### Auto-Update libimg: Pushed to main"
+            echo ""
+            echo "- Updated \`${old_short}\` -> \`${new_short}\` and pushed directly to \`main\`."
+            echo "- ${token_note}"
+            echo ""
+            echo "#### Upstream \`libimg/libimg\` Changes"
+            echo "${COMPARE_SUMMARY}"
+          } >> "${GITHUB_STEP_SUMMARY}"

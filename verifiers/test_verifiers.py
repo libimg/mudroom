@@ -389,12 +389,24 @@ class VerifierDoctorTests(unittest.TestCase):
         dispatch_inputs = triggers["workflow_dispatch"].get("inputs", {})
         self.assertIn("rev", dispatch_inputs)
         self.assertIn("dry_run", dispatch_inputs)
-        self.assertEqual(
-            doc.get("permissions"),
-            {"contents": "write", "pull-requests": "write"},
-        )
+        self.assertEqual(doc.get("permissions"), {"contents": "write"})
+        self.assertNotIn("gh pr ", raw)
+        self.assertNotIn("chore/auto-update-libimg", raw)
 
         steps = doc["jobs"]["update"]["steps"]
+        checkout_step = next(s for s in steps if s.get("name") == "Checkout repository")
+        self.assertEqual(
+            checkout_step.get("with", {}).get("token"),
+            "${{ secrets.AUTO_UPDATE_TOKEN || github.token }}",
+        )
+        push_step = next(s for s in steps if s.get("name") == "Push update to main")
+        push_run = push_step["run"]
+        self.assertIn("git push origin HEAD:main", push_run)
+        self.assertIn("git fetch origin main", push_run)
+        self.assertIn("git rebase origin/main", push_run)
+        self.assertIn("AUTO_UPDATE_TOKEN", push_run)
+        self.assertIn("GITHUB_TOKEN", push_run)
+        self.assertIn("GITHUB_STEP_SUMMARY", push_run)
         for step in steps:
             run_script = step.get("run")
             if not run_script:
