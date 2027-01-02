@@ -60,6 +60,7 @@ export function getCatalogHeaderContext(store) {
  * @param {{
  *   store: import('../state.js').AppStore,
  *   bridge: import('../bridge.js').TransportBridge,
+ *   refreshAll?: () => Promise<void>,
  *   refreshCatalog: () => Promise<void>,
  *   refreshProposals?: () => Promise<void>,
  *   refreshPeople?: () => Promise<void>,
@@ -73,7 +74,7 @@ export function getCatalogHeaderContext(store) {
  * @returns {HTMLElement}
  */
 export function renderCatalogView(ctx) {
-  const { store, bridge, refreshCatalog, refreshPeople, peopleModule, onOpenPeople, onOpenAgent, rerender, onOpenEdit } = ctx;
+  const { store, bridge, refreshAll, refreshCatalog, refreshPeople, peopleModule, onOpenPeople, onOpenAgent, rerender, onOpenEdit } = ctx;
   const isCullMode = store.catalogSurface === 'cull';
   const assets = store.assets || [];
   const viewAssets = isCullMode ? store.getCullAssets() : assets;
@@ -797,6 +798,15 @@ export function renderCatalogView(ctx) {
     searchInput,
     searchClearBtn
   );
+  const openImportPhotosModal = async () => {
+    const mod = await import('./import.js');
+    mod.openImportModal({
+      store,
+      bridge,
+      refreshAll: refreshAll || (async () => { await refreshCatalog(); rerender(); }),
+    });
+  };
+  const importBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-import-btn', 'aria-label': 'Import photos', title: 'Import photos or catalog', onClick: openImportPhotosModal }, icon('download', 14), isMobile ? null : el('span', null, 'Import'));
   const agentBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-agent-btn', 'aria-label': 'AI Workflows', title: 'AI Workflows (⌘K)', onClick: () => onOpenAgent?.() }, icon('terminal', 14), isMobile ? null : el('span', null, 'AI'));
   const smartBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'smart-collection-1click-btn', title: 'Save search as Smart Collection', onClick: () => openNewCollectionModal('smart', searchInput.value.trim() || '*') }, icon('sparkles', 14), el('span', null, 'Smart'));
   const publishBtn = el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'data-testid': 'catalog-publish-btn', title: 'Export / Publish selection', onClick: openPublishModal }, icon('upload', 14), el('span', null, 'Publish'));
@@ -864,7 +874,7 @@ export function renderCatalogView(ctx) {
         'div',
         { class: 'stage-bar cat-toolbar' },
         el('div', { class: 'cat-toolbar-left' }, searchField, modeTabs),
-        el('div', { class: 'cat-toolbar-right' }, countLabel, agentBtn, smartBtn, publishBtn, inspectorToggleBtn)
+        el('div', { class: 'cat-toolbar-right' }, countLabel, importBtn, agentBtn, smartBtn, publishBtn, inspectorToggleBtn)
       );
 
   if (store.activeConflictAssetId && pendingConflicts.length > 0) {
@@ -1130,6 +1140,7 @@ export function renderCatalogView(ctx) {
       bridge,
       hostMode: 'catalog',
       onOpenLoupe: (asset) => onOpenEdit(asset.asset_id),
+      onImportPhotos: openImportPhotosModal,
       onDropTag: async (tagPath, targetIds) => {
         try {
           await bridge.catalogAddTag({ asset_ids: targetIds, tag: tagPath });
@@ -1230,6 +1241,7 @@ export function renderCatalogView(ctx) {
       el('span', { class: 'muted num', style: { fontSize: '12px' } }, plural(viewAssets.length, 'photo')),
       el('div', { class: 'row', style: { gap: '6px' } },
         active ? el('button', { type: 'button', class: 'btn btn-xs btn-primary', title: 'Edit photo (E)', 'data-testid': 'inspector-open-edit-btn', onClick: () => { closeModal(); onOpenEdit(active.asset_id); } }, icon('edit', 14), el('span', null, 'Edit')) : null,
+        importBtn,
         smartBtn,
         publishBtn
       )

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,14 +28,14 @@ use mudroom_catalog::{
     LibraryMigrateOptions, LibrarySplitOptions, LibraryStore, MigrateTarget, MirrorDirection,
     PersonId, Rating, RegionId, RegionKind, RegionRect, RegionSplit, RegionSubject, RejectReason,
     SidecarNaming, SmartPredicate, SplitMode, TagCollisionPolicy, TagPath, TagProvenance, Variant,
-    VariantId, VariantRef, import_with_format, ingest_paths_into_state, resolve_library_path,
-    sanitize_publish_uri, sidecar_rel_path, validate_workspace_doc_fields,
+    VariantId, VariantRef, import_with_format, ingest_paths_into_state, is_ignored_media_filename,
+    resolve_library_path, sanitize_publish_uri, sidecar_rel_path, validate_workspace_doc_fields,
 };
 use mudroom_core::{
     AssetId, EndpointUri, IngestFilterMode, LocationDef, LocationId, LocationKind, LocationRecord,
     LocationUsageRole, MudroomConfig, PathTransform, PathTransformConfig, ReachabilityState,
-    RepoBackendKind, RepoRemote, RepoRole, ResourcePreset, TransferMode, WatcherId, WatcherSpec,
-    WatcherTriggerMode, WorkspaceDoc, normalize_location_uri_prefix, parse_query,
+    RelPath, RepoBackendKind, RepoRemote, RepoRole, ResourcePreset, TransferMode, WatcherId,
+    WatcherSpec, WatcherTriggerMode, WorkspaceDoc, normalize_location_uri_prefix, parse_query,
     redact_uri_credentials,
 };
 use mudroom_io::{
@@ -54,8 +55,9 @@ use crate::edit::CatalogTarget;
 use crate::library::MudroomIoPublishDest;
 use crate::ui::{
     MAX_JSON_BODY_BYTES, ServerState, broadcast_raw_sse_json, broadcast_sse_event,
-    build_catalog_redactor, decode_url_segment, error_json, json_response, parse_query_params,
-    read_json_body, record_active_catalog_ctx, scrub_catalog_str, validate_no_inline_uri_secrets,
+    build_catalog_redactor, decode_url_segment, error_json, header_value, json_response,
+    parse_query_params, read_json_body, record_active_catalog_ctx, scrub_catalog_str,
+    validate_no_inline_uri_secrets,
 };
 
 #[derive(Debug, Clone)]
@@ -237,6 +239,10 @@ pub(crate) fn dispatch_extended_api(
         }
         (Method::Post, "/api/library/import") => {
             handle_library_import(req, state);
+            None
+        }
+        (Method::Post, "/api/library/import/upload") => {
+            handle_library_import_upload(req, state, raw_url);
             None
         }
         (Method::Get, "/api/library/locations") => {
@@ -547,9 +553,22 @@ fn active_config(state: &ServerState) -> MudroomConfig {
         .clone()
 }
 
+fn expand_tilde_path(s: &str) -> PathBuf {
+    if s == "~" {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = s.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(s)
+}
+
 fn resolve_target_library_path(state: &ServerState, explicit: Option<&str>) -> PathBuf {
     if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(p);
+        return expand_tilde_path(p);
     }
     if let Some(p) = state
         .active_library_path
@@ -567,6 +586,16 @@ fn resolve_target_library_path(state: &ServerState, explicit: Option<&str>) -> P
         && Path::new(&p).is_file()
     {
         return PathBuf::from(p);
+    }
+    if let Some(ref p) = state.default_catalog {
+        let pb = expand_tilde_path(p.trim());
+        if pb.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("sqlite")
+                || e.eq_ignore_ascii_case("sqlite3")
+                || e.eq_ignore_ascii_case("db")
+        }) {
+            return pb;
+        }
     }
     let cfg = active_config(state);
     resolve_library_path(None, Some(&cfg))
@@ -1330,17 +1359,352 @@ fn handle_library_split(mut req: Request, state: &Arc<ServerState>) {
     let _ = req.respond(resp);
 }
 
+const MAX_IMPORT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Deserialize)]
 struct LibraryImportBody {
     #[serde(default)]
     path: Option<String>,
     source_path: String,
     #[serde(default)]
-    format: Option<CatalogFormatUi>,
+    format: Option<String>,
     #[serde(default)]
     ignore_locks: bool,
     #[serde(default)]
     dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportFormatParam {
+    Auto,
+    Folder,
+    Catalog(CatalogFormat),
+}
+
+fn parse_import_format_param(raw: Option<&str>) -> std::result::Result<ImportFormatParam, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ImportFormatParam::Auto);
+    };
+    let lower = val.to_ascii_lowercase();
+    if lower == "auto" || lower == "auto-detect" {
+        return Ok(ImportFormatParam::Auto);
+    }
+    if matches!(lower.as_str(), "folder" | "folder_scan" | "folder-scan") {
+        return Ok(ImportFormatParam::Folder);
+    }
+    if let Ok(ui_fmt) = val.parse::<CatalogFormatUi>() {
+        return Ok(ImportFormatParam::Catalog(to_catalog_format(ui_fmt)));
+    }
+    val.parse::<CatalogFormat>()
+        .map(ImportFormatParam::Catalog)
+        .map_err(|e| e.to_string())
+}
+
+fn normalize_import_source_path(raw: &str) -> std::result::Result<PathBuf, String> {
+    let mut s = raw.trim();
+    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+        && s.len() >= 2
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() {
+        return Err("source_path is required".to_owned());
+    }
+    if s.starts_with("file://") {
+        let u = url::Url::parse(s).map_err(|e| format!("invalid file:// URI '{s}': {e}"))?;
+        return u
+            .to_file_path()
+            .map_err(|()| format!("cannot resolve local path from file:// URI '{s}'"));
+    }
+    Ok(expand_tilde_path(s))
+}
+
+fn ensure_active_library_for_import(
+    state: &ServerState,
+    explicit: Option<&str>,
+    create_if_missing: bool,
+) -> std::result::Result<(PathBuf, Option<LibraryStore>), ApiErr> {
+    let target = resolve_target_library_path(state, explicit);
+    if target.is_file() {
+        return open_active_library(state, Some(&target.to_string_lossy()))
+            .map(|(p, lib)| (p, Some(lib)))
+            .map_err(ApiErr::bad);
+    }
+    if !create_if_missing {
+        return Ok((target, None));
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| ApiErr::bad(e.to_string()))?;
+    }
+    let lib = LibraryStore::open(&target).map_err(ApiErr::from_catalog)?;
+    *state
+        .active_library_path
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(target.clone());
+    state
+        .rpc_dispatcher
+        .set_default_library_path(Some(target.clone()));
+    Ok((target, Some(lib)))
+}
+
+fn is_raw_camera_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "dng"
+            | "arw"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "nrw"
+            | "raf"
+            | "orf"
+            | "rw2"
+            | "pef"
+            | "srw"
+            | "rwl"
+            | "3fr"
+            | "fff"
+            | "iiq"
+            | "mrw"
+            | "x3f"
+            | "erf"
+            | "mef"
+            | "mos"
+            | "kdc"
+            | "dcr"
+    )
+}
+
+fn has_ftyp_brand(head: &[u8], brands: &[&[u8; 4]]) -> bool {
+    if head.len() < 12 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    let major = &head[8..12];
+    if brands.iter().any(|b| *b == major) {
+        return true;
+    }
+    let box_len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    let compat_end = head.len().min(box_len).min(64);
+    if compat_end < 16 {
+        return false;
+    }
+    head[16..compat_end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|chunk| brands.contains(&chunk))
+}
+
+fn validate_import_media_file(path: &Path) -> std::result::Result<(), String> {
+    validate_import_media_file_as(path, path)
+}
+
+fn validate_import_media_file_as(
+    disk_path: &Path,
+    logical_path: &Path,
+) -> std::result::Result<(), String> {
+    let meta = fs::metadata(disk_path)
+        .map_err(|e| format!("cannot read '{}': {e}", logical_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a file", logical_path.display()));
+    }
+    if meta.len() == 0 {
+        return Err(format!("'{}' is empty (0 bytes)", logical_path.display()));
+    }
+    let mut f = fs::File::open(disk_path)
+        .map_err(|e| format!("cannot open '{}': {e}", logical_path.display()))?;
+    let mut header = [0u8; 64];
+    let n = f
+        .read(&mut header)
+        .map_err(|e| format!("cannot read '{}': {e}", logical_path.display()))?;
+    let head = &header[..n];
+    let sniffed = libimg_codec::sniff_container(head);
+    let ext = logical_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let valid = match ext.as_str() {
+        "jpg" | "jpeg" => sniffed == libimg_codec::ContainerKind::Jpeg,
+        "png" => sniffed == libimg_codec::ContainerKind::Png,
+        "tif" | "tiff" => sniffed == libimg_codec::ContainerKind::Tiff,
+        "webp" => sniffed == libimg_codec::ContainerKind::Webp,
+        "jxl" => sniffed == libimg_codec::ContainerKind::Jxl,
+        "avif" => {
+            sniffed == libimg_codec::ContainerKind::Isobmff
+                && has_ftyp_brand(head, &[b"avif", b"avis"])
+        }
+        "heic" | "heif" => {
+            sniffed == libimg_codec::ContainerKind::Isobmff
+                && has_ftyp_brand(
+                    head,
+                    &[
+                        b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"miaf",
+                    ],
+                )
+        }
+        other if is_raw_camera_ext(other) => {
+            sniffed == libimg_codec::ContainerKind::Tiff
+                || sniffed == libimg_codec::ContainerKind::Raw
+                || libimg_raw::has_non_tiff_camera_raw_magic(head)
+                || (other == "x3f" && head.starts_with(b"FOVb"))
+        }
+        _ => false,
+    };
+    if !valid {
+        let fname = logical_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        return Err(format!("'{fname}' is not a valid supported photo file"));
+    }
+    Ok(())
+}
+
+fn collect_validated_media_files(
+    dir: &Path,
+) -> std::result::Result<(Vec<PathBuf>, Vec<String>), String> {
+    let mut valid_files = Vec::new();
+    let mut skipped_names = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = fs::read_dir(&cur)
+            .map_err(|e| format!("cannot read directory '{}': {e}", cur.display()))?;
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for p in children {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if is_ignored_media_filename(&name) {
+                continue;
+            }
+            match validate_import_media_file(&p) {
+                Ok(()) => valid_files.push(p),
+                Err(_) => skipped_names.push(name),
+            }
+        }
+    }
+    valid_files.sort();
+    Ok((valid_files, skipped_names))
+}
+
+struct FolderIngestRequest<'a> {
+    target: &'a Path,
+    lib: &'a LibraryStore,
+    root_dir: &'a Path,
+    media_files: &'a [PathBuf],
+    scan_location: bool,
+    mode_label: &'a str,
+}
+
+fn ingest_validated_folder_into_library(
+    state: &Arc<ServerState>,
+    ingest: FolderIngestRequest<'_>,
+    redactor: &Redactor,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let FolderIngestRequest {
+        target,
+        lib,
+        root_dir,
+        media_files,
+        scan_location,
+        mode_label,
+    } = ingest;
+    let canon_dir = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+    let uri_res = url::Url::from_file_path(&canon_dir)
+        .map_err(|()| {
+            format!(
+                "cannot convert directory to file URI: {}",
+                canon_dir.display()
+            )
+        })
+        .and_then(|u| EndpointUri::parse(u.as_str()).map_err(|e| e.to_string()));
+    let uri = match uri_res {
+        Ok(u) => u,
+        Err(e) => return error_json(400, scrub_catalog_str(redactor, &e)),
+    };
+    let canon_files: Vec<PathBuf> = media_files
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let cfg = active_config(state);
+    match lib
+        .ensure_location_for_uri(&uri, LocationUsageRole::WorkingStore, now_utc_ms())
+        .and_then(|loc| {
+            let scan = if scan_location {
+                Some(lib.scan_location_index(&loc.id, &ScanLocationOptions::default(), &cfg)?)
+            } else {
+                None
+            };
+            let mut cat_state = lib.load_state()?;
+            let actor = lib.actor_id()?;
+            let ingest_opts = IngestOptions {
+                root_dir: Some(canon_dir.clone()),
+                ..Default::default()
+            };
+            let (evs, rep) =
+                ingest_paths_into_state(&mut cat_state, &actor, &canon_files, &ingest_opts)?;
+            let events_emitted = if evs.is_empty() {
+                0
+            } else {
+                lib.append_events(&evs)?
+            };
+            Ok((loc, scan, rep, events_emitted))
+        }) {
+        Ok((mut loc, scan, rep, events_emitted)) => {
+            loc.redacted_uri = scrub_catalog_str(redactor, &loc.redacted_uri);
+            refresh_catalog_from_library(state, target, lib);
+            broadcast_sse_event(
+                state,
+                BackendEvent::LibraryUpdated {
+                    library_path: target.display().to_string(),
+                },
+                redactor,
+            );
+            if let Ok(cid) = lib.catalog_id() {
+                broadcast_sse_event(
+                    state,
+                    BackendEvent::CatalogMutated {
+                        catalog_id: cid,
+                        batch_id: None,
+                        events_emitted,
+                    },
+                    redactor,
+                );
+            }
+            json_response(
+                200,
+                &serde_json::json!({
+                    "dry_run": false,
+                    "mode": mode_label,
+                    "location": loc,
+                    "scan_report": scan,
+                    "ingest_report": rep,
+                    "events_emitted": events_emitted,
+                }),
+            )
+        }
+        Err(e) => api_error_response(ApiErr::from_catalog(e), redactor),
+    }
 }
 
 fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
@@ -1351,83 +1715,224 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                 .catalog_write_lock
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let src_raw = body.source_path.trim();
-            if src_raw.is_empty() {
-                let _ = req.respond(error_json(400, "source_path is required"));
+            let src_path = match normalize_import_source_path(&body.source_path) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                    return;
+                }
+            };
+            if !src_path.exists() {
+                let _ = req.respond(error_json(
+                    400,
+                    scrub_catalog_str(
+                        &redactor,
+                        &format!("source path '{}' does not exist", src_path.display()),
+                    ),
+                ));
                 return;
             }
-            match open_active_library(state, body.path.as_deref()) {
-                Ok((target, lib)) => {
-                    let src_path = Path::new(src_raw);
-                    let is_plain_folder = body.format.is_none()
-                        && src_path.is_dir()
-                        && matches!(
-                            CatalogFormat::infer_from_path(src_path),
+            let format_param = match parse_import_format_param(body.format.as_deref()) {
+                Ok(f) => f,
+                Err(msg) => {
+                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+                    return;
+                }
+            };
+
+            let route_folder = match format_param {
+                ImportFormatParam::Folder => true,
+                ImportFormatParam::Catalog(_) => false,
+                ImportFormatParam::Auto => {
+                    if src_path.is_dir() {
+                        matches!(
+                            CatalogFormat::infer_from_path(&src_path),
                             Ok(CatalogFormat::Xmp) | Err(_)
-                        );
-                    if is_plain_folder {
-                        let canon_dir =
-                            fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
-                        let uri_res = url::Url::from_file_path(&canon_dir)
-                            .map_err(|()| {
-                                format!(
-                                    "cannot convert directory to file URI: {}",
-                                    canon_dir.display()
-                                )
-                            })
-                            .and_then(|u| {
-                                EndpointUri::parse(u.as_str()).map_err(|e| e.to_string())
-                            });
-                        match uri_res {
-                            Ok(uri) => {
-                                let cfg = active_config(state);
-                                if body.dry_run {
-                                    let existing = lib.list_locations().unwrap_or_default();
-                                    json_response(
-                                        200,
-                                        &serde_json::json!({
-                                            "dry_run": true,
-                                            "mode": "folder_scan",
-                                            "source_uri": scrub_catalog_str(&redactor, uri.as_str()),
-                                            "existing_locations": existing.len(),
-                                            "events_emitted": 0,
-                                        }),
-                                    )
-                                } else {
-                                    match lib
-                                        .ensure_location_for_uri(
-                                            &uri,
-                                            LocationUsageRole::WorkingStore,
-                                            now_utc_ms(),
-                                        )
-                                        .and_then(|loc| {
-                                            let scan = lib.scan_location_index(
-                                                &loc.id,
-                                                &ScanLocationOptions::default(),
-                                                &cfg,
-                                            )?;
-                                            let mut cat_state = lib.load_state()?;
-                                            let actor = lib.actor_id()?;
-                                            let ingest_opts = IngestOptions {
-                                                root_dir: Some(canon_dir.clone()),
-                                                ..Default::default()
+                        )
+                    } else {
+                        CatalogFormat::infer_from_path(&src_path).is_err()
+                    }
+                }
+            };
+
+            if route_folder {
+                let is_single_file = src_path.is_file();
+                let (scan_root, valid_files, skipped) = if src_path.is_dir() {
+                    match collect_validated_media_files(&src_path) {
+                        Ok((valid, skipped)) => (src_path.clone(), valid, skipped),
+                        Err(e) => {
+                            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
+                            return;
+                        }
+                    }
+                } else if is_single_file {
+                    if let Err(e) = validate_import_media_file(&src_path) {
+                        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
+                        return;
+                    }
+                    let canon_file =
+                        fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
+                    let parent = canon_file
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf();
+                    (parent, vec![canon_file], Vec::new())
+                } else {
+                    let _ = req.respond(error_json(
+                        400,
+                        scrub_catalog_str(
+                            &redactor,
+                            &format!(
+                                "source path '{}' is neither a file nor a directory",
+                                src_path.display()
+                            ),
+                        ),
+                    ));
+                    return;
+                };
+
+                if valid_files.is_empty() {
+                    let extra = if skipped.is_empty() {
+                        String::new()
+                    } else {
+                        let preview: Vec<&str> =
+                            skipped.iter().take(3).map(String::as_str).collect();
+                        format!(" (skipped invalid/unsupported: {})", preview.join(", "))
+                    };
+                    let _ = req.respond(error_json(
+                        400,
+                        scrub_catalog_str(
+                            &redactor,
+                            &format!(
+                                "no supported photo files found in '{}'{}",
+                                src_path.display(),
+                                extra
+                            ),
+                        ),
+                    ));
+                    return;
+                }
+
+                match ensure_active_library_for_import(state, body.path.as_deref(), !body.dry_run) {
+                    Ok((target, lib_opt)) => {
+                        if body.dry_run {
+                            let canon_dir = fs::canonicalize(&scan_root).unwrap_or(scan_root);
+                            let src_uri = url::Url::from_file_path(&canon_dir)
+                                .map(|u| scrub_catalog_str(&redactor, u.as_str()))
+                                .unwrap_or_else(|()| {
+                                    scrub_catalog_str(&redactor, &canon_dir.display().to_string())
+                                });
+                            let existing = lib_opt
+                                .as_ref()
+                                .and_then(|lib| lib.list_locations().ok())
+                                .map_or(0, |v| v.len());
+                            json_response(
+                                200,
+                                &serde_json::json!({
+                                    "dry_run": true,
+                                    "mode": "folder_scan",
+                                    "source_uri": src_uri,
+                                    "files_found": valid_files.len(),
+                                    "skipped_files": skipped.len(),
+                                    "existing_locations": existing,
+                                    "events_emitted": 0,
+                                }),
+                            )
+                        } else {
+                            let lib = lib_opt.expect("non-dry-run ensures active library");
+                            ingest_validated_folder_into_library(
+                                state,
+                                FolderIngestRequest {
+                                    target: &target,
+                                    lib: &lib,
+                                    root_dir: &scan_root,
+                                    media_files: &valid_files,
+                                    scan_location: !is_single_file,
+                                    mode_label: "folder_scan",
+                                },
+                                &redactor,
+                            )
+                        }
+                    }
+                    Err(e) => api_error_response(e, &redactor),
+                }
+            } else {
+                let fmt_res = match format_param {
+                    ImportFormatParam::Catalog(f) => Ok(f),
+                    ImportFormatParam::Auto => CatalogFormat::infer_from_path(&src_path),
+                    ImportFormatParam::Folder => unreachable!(),
+                };
+                match fmt_res {
+                    Ok(source_format) => {
+                        let preview_actor = ActorId::parse("mudroom-ui").expect("static actor");
+                        let mut preview_opts =
+                            ImportOptions::new(preview_actor, "mudroom".to_owned());
+                        preview_opts.ignore_locks = body.ignore_locks;
+                        if body.dry_run {
+                            match import_with_format(source_format, &src_path, &preview_opts) {
+                                Ok(imported) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "dry_run": true,
+                                        "mode": "catalog_import",
+                                        "source_format": source_format.as_str(),
+                                        "assets_imported": imported.state.active_assets().len(),
+                                        "collections_imported": imported.state.active_collections().len(),
+                                        "events_emitted": 0,
+                                    }),
+                                ),
+                                Err(e) => {
+                                    error_json(400, scrub_catalog_str(&redactor, &e.to_string()))
+                                }
+                            }
+                        } else {
+                            match ensure_active_library_for_import(
+                                state,
+                                body.path.as_deref(),
+                                true,
+                            ) {
+                                Ok((target, Some(lib))) => {
+                                    let actor = lib.actor_id().unwrap_or_else(|_| {
+                                        ActorId::parse("mudroom-ui").expect("static actor")
+                                    });
+                                    let cat_id =
+                                        lib.catalog_id().unwrap_or_else(|_| "mudroom".to_owned());
+                                    let mut opts = ImportOptions::new(actor.clone(), cat_id);
+                                    opts.ignore_locks = body.ignore_locks;
+                                    match import_with_format(source_format, &src_path, &opts) {
+                                        Ok(mut imported) => {
+                                            if let Ok(cur) = lib.load_state() {
+                                                for (aid, wm) in cur.actor_watermarks {
+                                                    imported
+                                                        .state
+                                                        .actor_watermarks
+                                                        .entry(aid)
+                                                        .and_modify(|e| {
+                                                            if wm > *e {
+                                                                *e = wm.clone();
+                                                            }
+                                                        })
+                                                        .or_insert(wm);
+                                                }
+                                            }
+                                            let events_emitted = match imported
+                                                .state
+                                                .to_seed_events_now(&actor)
+                                                .and_then(|evs| lib.append_events(&evs))
+                                            {
+                                                Ok(n) => n,
+                                                Err(e) => {
+                                                    let _ = req.respond(error_json(
+                                                        400,
+                                                        scrub_catalog_str(
+                                                            &redactor,
+                                                            &e.to_string(),
+                                                        ),
+                                                    ));
+                                                    return;
+                                                }
                                             };
-                                            let (evs, rep) = ingest_paths_into_state(
-                                                &mut cat_state,
-                                                &actor,
-                                                std::slice::from_ref(&canon_dir),
-                                                &ingest_opts,
-                                            )?;
-                                            let events_emitted = if evs.is_empty() {
-                                                0
-                                            } else {
-                                                lib.append_events(&evs)?
-                                            };
-                                            Ok((loc, scan, rep, events_emitted))
-                                        }) {
-                                        Ok((mut loc, scan, rep, events_emitted)) => {
-                                            loc.redacted_uri =
-                                                scrub_catalog_str(&redactor, &loc.redacted_uri);
                                             refresh_catalog_from_library(state, &target, &lib);
                                             broadcast_sse_event(
                                                 state,
@@ -1451,10 +1956,10 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                                 200,
                                                 &serde_json::json!({
                                                     "dry_run": false,
-                                                    "mode": "folder_scan",
-                                                    "location": loc,
-                                                    "scan_report": scan,
-                                                    "ingest_report": rep,
+                                                    "mode": "catalog_import",
+                                                    "source_format": source_format.as_str(),
+                                                    "assets_imported": imported.state.active_assets().len(),
+                                                    "collections_imported": imported.state.active_collections().len(),
                                                     "events_emitted": events_emitted,
                                                 }),
                                             )
@@ -1465,111 +1970,275 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                         ),
                                     }
                                 }
+                                Ok((_, None)) => error_json(400, "failed to open library"),
+                                Err(e) => api_error_response(e, &redactor),
                             }
-                            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-                        }
-                    } else {
-                        let fmt_res = match body.format {
-                            Some(f) => Ok(to_catalog_format(f)),
-                            None => CatalogFormat::infer_from_path(src_path),
-                        };
-                        match fmt_res {
-                            Ok(source_format) => {
-                                let actor = lib.actor_id().unwrap_or_else(|_| {
-                                    ActorId::parse("mudroom-ui").expect("static actor")
-                                });
-                                let cat_id =
-                                    lib.catalog_id().unwrap_or_else(|_| "mudroom".to_owned());
-                                let mut opts = ImportOptions::new(actor.clone(), cat_id);
-                                opts.ignore_locks = body.ignore_locks;
-                                match import_with_format(source_format, src_path, &opts) {
-                                    Ok(mut imported) => {
-                                        if !body.dry_run
-                                            && let Ok(cur) = lib.load_state()
-                                        {
-                                            for (aid, wm) in cur.actor_watermarks {
-                                                imported
-                                                    .state
-                                                    .actor_watermarks
-                                                    .entry(aid)
-                                                    .and_modify(|e| {
-                                                        if wm > *e {
-                                                            *e = wm.clone();
-                                                        }
-                                                    })
-                                                    .or_insert(wm);
-                                            }
-                                        }
-                                        let events_emitted = if body.dry_run {
-                                            0
-                                        } else {
-                                            match imported
-                                                .state
-                                                .to_seed_events_now(&actor)
-                                                .and_then(|evs| lib.append_events(&evs))
-                                            {
-                                                Ok(n) => n,
-                                                Err(e) => {
-                                                    let _ = req.respond(error_json(
-                                                        400,
-                                                        scrub_catalog_str(
-                                                            &redactor,
-                                                            &e.to_string(),
-                                                        ),
-                                                    ));
-                                                    return;
-                                                }
-                                            }
-                                        };
-                                        if !body.dry_run {
-                                            refresh_catalog_from_library(state, &target, &lib);
-                                            broadcast_sse_event(
-                                                state,
-                                                BackendEvent::LibraryUpdated {
-                                                    library_path: target.display().to_string(),
-                                                },
-                                                &redactor,
-                                            );
-                                            if let Ok(cid) = lib.catalog_id() {
-                                                broadcast_sse_event(
-                                                    state,
-                                                    BackendEvent::CatalogMutated {
-                                                        catalog_id: cid,
-                                                        batch_id: None,
-                                                        events_emitted,
-                                                    },
-                                                    &redactor,
-                                                );
-                                            }
-                                        }
-                                        json_response(
-                                            200,
-                                            &serde_json::json!({
-                                                "dry_run": body.dry_run,
-                                                "mode": "catalog_import",
-                                                "source_format": source_format.as_str(),
-                                                "assets_imported": imported.state.active_assets().len(),
-                                                "collections_imported": imported.state.active_collections().len(),
-                                                "events_emitted": events_emitted,
-                                            }),
-                                        )
-                                    }
-                                    Err(e) => error_json(
-                                        400,
-                                        scrub_catalog_str(&redactor, &e.to_string()),
-                                    ),
-                                }
-                            }
-                            Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                         }
                     }
+                    Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
                 }
-                Err(e) => api_error_response(e, &redactor),
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     };
     let _ = req.respond(resp);
+}
+
+fn validate_upload_batch_id(raw: &str) -> std::result::Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid batch_id (expected 1..=64 ASCII [A-Za-z0-9_-])".to_owned());
+    }
+    Ok(trimmed)
+}
+
+fn ensure_non_symlink_dir(path: &Path) -> std::result::Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink directory '{}'", path.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("'{}' is not a directory", path.display()));
+        }
+    }
+    fs::create_dir_all(path).map_err(|e| e.to_string())
+}
+
+fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_url: &str) {
+    let params = parse_query_params(raw_url);
+    let lib_param = params.get("path").map(String::as_str);
+    let redactor = build_catalog_redactor(state, None, lib_param);
+
+    let batch_id = match params
+        .get("batch_id")
+        .map(String::as_str)
+        .ok_or_else(|| "batch_id query parameter is required".to_owned())
+        .and_then(validate_upload_batch_id)
+    {
+        Ok(b) => b.to_owned(),
+        Err(e) => {
+            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
+            return;
+        }
+    };
+
+    let finalize = params.get("finalize").is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    });
+    let ct = header_value(&req, "Content-Type")
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .unwrap_or("");
+    if finalize && !ct.eq_ignore_ascii_case("application/json") {
+        let _ = req.respond(error_json(
+            415,
+            "Content-Type must be application/json for finalize=1",
+        ));
+        return;
+    }
+    if !finalize && !ct.eq_ignore_ascii_case("application/octet-stream") {
+        let _ = req.respond(error_json(
+            415,
+            "Content-Type must be application/octet-stream for file upload",
+        ));
+        return;
+    }
+
+    if finalize {
+        let _write_guard = state
+            .catalog_write_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let target = resolve_target_library_path(state, lib_param);
+        let lib_dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let imports_dir = lib_dir.join("imports");
+        let batch_dir = imports_dir.join(&batch_id);
+        let is_symlink_dir =
+            |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let valid_files = if is_symlink_dir(&imports_dir) || is_symlink_dir(&batch_dir) {
+            let _ = req.respond(error_json(400, "refusing symlink upload directory"));
+            return;
+        } else if !batch_dir.is_dir() {
+            let _ = req.respond(error_json(400, "no uploaded files found for batch"));
+            return;
+        } else {
+            match collect_validated_media_files(&batch_dir) {
+                Ok((files, _)) if !files.is_empty() => files,
+                Ok(_) => {
+                    let _ = req.respond(error_json(
+                        400,
+                        "no valid supported photo files in upload batch",
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
+                    return;
+                }
+            }
+        };
+        let resp = match ensure_active_library_for_import(state, lib_param, true) {
+            Ok((lib_target, Some(lib))) => ingest_validated_folder_into_library(
+                state,
+                FolderIngestRequest {
+                    target: &lib_target,
+                    lib: &lib,
+                    root_dir: &batch_dir,
+                    media_files: &valid_files,
+                    scan_location: true,
+                    mode_label: "browser_upload",
+                },
+                &redactor,
+            ),
+            Ok((_, None)) => error_json(400, "failed to open library"),
+            Err(e) => api_error_response(e, &redactor),
+        };
+        let _ = req.respond(resp);
+        return;
+    }
+
+    let raw_rel = params
+        .get("rel_path")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim()
+        .replace('\\', "/");
+    let rel_clean = raw_rel.trim_start_matches('/');
+    let rel = match RelPath::parse(rel_clean) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = req.respond(error_json(
+                400,
+                scrub_catalog_str(&redactor, &e.to_string()),
+            ));
+            return;
+        }
+    };
+    if rel.components().any(|c| c.starts_with('.')) || is_ignored_media_filename(rel.file_name()) {
+        let _ = req.respond(error_json(400, "unsupported or hidden filename in upload"));
+        return;
+    }
+
+    let target = resolve_target_library_path(state, lib_param);
+    let lib_dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let imports_dir = lib_dir.join("imports");
+    let batch_dir = imports_dir.join(&batch_id);
+    if let Err(e) = fs::create_dir_all(lib_dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| ensure_non_symlink_dir(&imports_dir))
+        .and_then(|()| ensure_non_symlink_dir(&batch_dir))
+    {
+        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
+        return;
+    }
+    let canon_batch_dir = match fs::canonicalize(&batch_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = req.respond(error_json(
+                400,
+                scrub_catalog_str(&redactor, &e.to_string()),
+            ));
+            return;
+        }
+    };
+
+    let mut cur_dir = batch_dir.clone();
+    let comps: Vec<&str> = rel.components().collect();
+    for dir_comp in &comps[..comps.len().saturating_sub(1)] {
+        cur_dir = cur_dir.join(dir_comp);
+        if let Err(e) = ensure_non_symlink_dir(&cur_dir) {
+            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
+            return;
+        }
+    }
+    let canon_parent = match fs::canonicalize(&cur_dir) {
+        Ok(c) if c.starts_with(&canon_batch_dir) => c,
+        Ok(_) => {
+            let _ = req.respond(error_json(400, "upload path escapes batch directory"));
+            return;
+        }
+        Err(e) => {
+            let _ = req.respond(error_json(
+                400,
+                scrub_catalog_str(&redactor, &e.to_string()),
+            ));
+            return;
+        }
+    };
+    let dest_path = canon_parent.join(rel.file_name());
+    if let Ok(meta) = fs::symlink_metadata(&dest_path)
+        && meta.file_type().is_symlink()
+    {
+        let _ = req.respond(error_json(400, "refusing symlink target path"));
+        return;
+    }
+
+    let mut tmp_file = match tempfile::NamedTempFile::new_in(&canon_parent) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = req.respond(error_json(
+                400,
+                scrub_catalog_str(&redactor, &e.to_string()),
+            ));
+            return;
+        }
+    };
+    let copy_res = (|| -> std::result::Result<u64, (u16, String)> {
+        let mut writer = BufWriter::new(tmp_file.as_file_mut());
+        let mut limited = req.as_reader().take(MAX_IMPORT_UPLOAD_BYTES + 1);
+        let written = std::io::copy(&mut limited, &mut writer).map_err(|e| (400, e.to_string()))?;
+        writer.flush().map_err(|e| (400, e.to_string()))?;
+        if written > MAX_IMPORT_UPLOAD_BYTES {
+            return Err((413, "uploaded file exceeds 256 MiB limit".to_owned()));
+        }
+        if written == 0 {
+            return Err((400, format!("'{}' is empty (0 bytes)", rel.file_name())));
+        }
+        Ok(written)
+    })();
+
+    let written = match copy_res {
+        Ok(n) => n,
+        Err((code, msg)) => {
+            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &msg)));
+            return;
+        }
+    };
+
+    if let Err(msg) = validate_import_media_file_as(tmp_file.path(), Path::new(rel.file_name())) {
+        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
+        return;
+    }
+
+    if let Err(e) = tmp_file.persist(&dest_path) {
+        let _ = req.respond(error_json(
+            400,
+            scrub_catalog_str(&redactor, &e.error.to_string()),
+        ));
+        return;
+    }
+
+    let _ = req.respond(json_response(
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "batch_id": batch_id,
+            "rel_path": rel.as_str(),
+            "byte_len": written,
+        }),
+    ));
 }
 
 fn handle_library_locations_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
@@ -7880,7 +8549,6 @@ fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
     use std::net::{IpAddr, Ipv4Addr};
 
     use mudroom_catalog::LibraryInitOptions;

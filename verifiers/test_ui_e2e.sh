@@ -850,21 +850,37 @@ def main():
         ):
             raise RuntimeError(f"Zero-tab top-bar check failed: {nav_labels}")
 
-        # 2. Onboarding: init library if needed and import fixture folder
+        # 2. Onboarding: validate empty path inline error, then import fixture folder directly (auto-init + format='folder')
         lib_path = str(tmp_root / ".mudroom" / "library.sqlite")
         cdp.wait_for('[data-testid="library-status-card"]')
-        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-init-btn\"]'))"):
+        if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-library-path\"]'))"):
             cdp.fill('[data-testid="onboard-library-path"]', lib_path)
-            cdp.click('[data-testid="onboard-init-btn"]')
-            time.sleep(0.5)
         if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"onboard-import-path\"]'))"):
+            # Verify empty source path surfaces an actionable inline error without HTTP errors
+            cdp.fill('[data-testid="onboard-import-path"]', "")
+            cdp.click('[data-testid="onboard-import-btn"]')
+            deadline_err = time.time() + 4.0
+            err_txt = ""
+            while time.time() < deadline_err:
+                err_txt = cdp.eval_js("document.querySelector('[data-testid=\"onboard-import-result\"]')?.innerText || ''") or ""
+                if err_txt.startswith("Error:"):
+                    break
+                time.sleep(0.08)
+            if not err_txt.startswith("Error:"):
+                raise RuntimeError(f"Empty source path did not show inline error: {err_txt!r}")
+
+            # Select explicit Folder Scan ('folder') on fresh/uninitialized library
+            cdp.eval_js("""(() => {
+                const s = document.querySelector('[data-testid="onboard-import-format"]');
+                if (s) { s.value = 'folder'; s.dispatchEvent(new Event('change', { bubbles: true })); }
+            })()""")
             cdp.fill('[data-testid="onboard-import-path"]', str(import_src))
             cdp.click('[data-testid="onboard-import-btn"]')
             deadline_imp = time.time() + 6.0
             import_txt = ""
             while time.time() < deadline_imp:
-                import_txt = cdp.eval_js("document.querySelector('[data-testid=\"onboard-import-result\"]')?.innerText || ''")
-                if "Imported" in import_txt or "Error" in import_txt:
+                import_txt = cdp.eval_js("document.querySelector('[data-testid=\"onboard-import-result\"]')?.innerText || ''") or ""
+                if import_txt != err_txt and ("Imported" in import_txt or "Error" in import_txt):
                     break
                 time.sleep(0.1)
             if "Imported" not in import_txt:
@@ -1319,7 +1335,75 @@ def main():
         cdp.fill('[data-testid="catalog-search-input"]', "")
         cdp.eval_js("document.querySelector('[data-testid=\"catalog-search-input\"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")
         time.sleep(0.25)
-        print("  ✓ Catalog View: Tag tree, Smart Collection, Saved Views (WorkspaceDoc), SEARCH_DSL, Loupe/Compare, Publish & reload persistence verified")
+
+        # Verify Catalog Import modal: picker (empty-dir error + AbortError cancel + valid file) and drop upload-and-ingest render new photo + thumbnail
+        pre_import_count = cdp.eval_js("document.querySelectorAll('[data-testid=\"catalog-contact-grid\"] .tile').length") or 0
+        cdp.click('[data-testid="catalog-import-btn"]')
+        cdp.wait_for('[data-testid="import-modal"]', timeout=6.0)
+        drop_png_b64 = base64.b64encode(make_scenic_png(121, 81, "landscape")).decode()
+
+        # Exercise pickAndImport empty-folder error and AbortError cancel cleanly without HTTP errors
+        cdp.eval_js("""(() => {
+            window.__origShowDirPicker = window.showDirectoryPicker;
+            const fakeInput = HTMLInputElement.prototype;
+            window.__origWebkitDesc = Object.getOwnPropertyDescriptor(fakeInput, 'webkitdirectory');
+            delete fakeInput.webkitdirectory;
+            let step = 0;
+            window.showDirectoryPicker = async () => {
+                step += 1;
+                if (step === 1) {
+                    return { entries: async function* () {} };
+                }
+                const err = new Error('user canceled');
+                err.name = 'AbortError';
+                throw err;
+            };
+        })()""")
+        cdp.click('[data-testid="import-modal-choose-folder-btn"]')
+        deadline_pick_err = time.time() + 4.0
+        pick_err_txt = ""
+        while time.time() < deadline_pick_err:
+            pick_err_txt = cdp.eval_js("document.querySelector('[data-testid=\"import-modal-result\"]')?.innerText || ''") or ""
+            if pick_err_txt.startswith("Error: No supported photo files"):
+                break
+            time.sleep(0.08)
+        if not pick_err_txt.startswith("Error: No supported photo files"):
+            raise RuntimeError(f"Empty picked folder did not show inline error: {pick_err_txt!r}")
+        cdp.click('[data-testid="import-modal-choose-folder-btn"]')
+        time.sleep(0.15)
+        cdp.eval_js("""(() => {
+            if (window.__origWebkitDesc) Object.defineProperty(HTMLInputElement.prototype, 'webkitdirectory', window.__origWebkitDesc);
+            if (window.__origShowDirPicker) window.showDirectoryPicker = window.__origShowDirPicker;
+            else delete window.showDirectoryPicker;
+        })()""")
+
+        cdp.eval_js(f"""(() => {{
+            const b64 = {json.dumps(drop_png_b64)};
+            const raw = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+            const file = new File([raw], 'DROP_UPLOAD_001.png', {{ type: 'image/png' }});
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            const dz = document.querySelector('[data-testid="import-modal-dropzone"]');
+            dz.dispatchEvent(new DragEvent('drop', {{ bubbles: true, cancelable: true, dataTransfer: dt }}));
+        }})()""")
+        deadline_up = time.time() + 8.0
+        thumb_ok = False
+        while time.time() < deadline_up:
+            has_tile = cdp.eval_js("Boolean(Array.from(document.querySelectorAll('[data-testid=\"catalog-contact-grid\"] .tile-title')).find(el => el.textContent?.includes('DROP_UPLOAD_001.png')))")
+            modal_closed = cdp.eval_js("!document.querySelector('[data-testid=\"import-modal\"]')")
+            thumb_ok = bool(cdp.eval_js("""(() => {
+                const tile = Array.from(document.querySelectorAll('[data-testid="catalog-contact-grid"] .tile')).find(t => t.innerText.includes('DROP_UPLOAD_001.png'));
+                const img = tile?.querySelector('img');
+                return Boolean(img && img.complete && img.naturalWidth > 0);
+            })()"""))
+            if has_tile and modal_closed and thumb_ok:
+                break
+            time.sleep(0.1)
+        post_import_count = cdp.eval_js("document.querySelectorAll('[data-testid=\"catalog-contact-grid\"] .tile').length") or 0
+        if post_import_count <= pre_import_count or not thumb_ok:
+            raise RuntimeError(f"Catalog browser upload import failed: pre={pre_import_count}, post={post_import_count}, thumb_ok={thumb_ok}")
+
+        print("  ✓ Catalog View: Tag tree, Smart Collection, Saved Views (WorkspaceDoc), SEARCH_DSL, Import modal, Loupe/Compare, Publish & reload persistence verified")
 
         # 5. Detail / Edit View: Canvas-First 2-Column Darkroom (← Library + Stage + 280px Inspector + Pinned Footer)
         open_view("edit")

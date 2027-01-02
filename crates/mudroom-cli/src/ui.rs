@@ -1012,7 +1012,7 @@ fn handle_request(mut req: Request, state: &Arc<ServerState>) {
 
     if path.starts_with("/api/") {
         if let Err((status, msg)) =
-            check_api_security(&req, &method, state.bound_addr, state.allow_remote)
+            check_api_security(&req, &method, path, state.bound_addr, state.allow_remote)
         {
             let _ = req.respond(error_json(status, msg));
             return;
@@ -1443,7 +1443,7 @@ fn validate_doctor_request(req: &DoctorRequest) -> std::result::Result<(), Strin
     validate_endpoint_configs(&req.cloud, &req.nas, req.bearer_token_env.as_deref())
 }
 
-fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+pub(crate) fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
     req.headers()
         .iter()
         .find(|h| h.field.equiv(name))
@@ -1552,6 +1552,7 @@ fn authorities_match(
 fn check_api_security(
     req: &Request,
     method: &Method,
+    path: &str,
     bound_addr: SocketAddr,
     allow_remote: bool,
 ) -> std::result::Result<(), (u16, String)> {
@@ -1597,7 +1598,10 @@ fn check_api_security(
             .and_then(|v| v.split(';').next())
             .map(str::trim)
             .unwrap_or("");
-        if !ct.eq_ignore_ascii_case("application/json") {
+        let allow_octet = path == "/api/library/import/upload"
+            && *method == Method::Post
+            && ct.eq_ignore_ascii_case("application/octet-stream");
+        if !ct.eq_ignore_ascii_case("application/json") && !allow_octet {
             return Err((415, "Content-Type must be application/json".to_owned()));
         }
     }

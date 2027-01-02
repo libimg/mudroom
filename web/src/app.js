@@ -356,6 +356,7 @@ function renderApp() {
     viewNode = mod.renderCatalogView({
       store,
       bridge,
+      refreshAll,
       refreshCatalog,
       refreshPeople,
       peopleModule: viewModules.people,

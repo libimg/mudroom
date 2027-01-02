@@ -237,6 +237,25 @@ export function renderOnboardingView(ctx) {
     )
   );
 
+  const runOnboardImport = async (/** @type {MouseEvent} */ ev, /** @type {'path' | 'folder' | 'files'} */ kind) => {
+    const triggerEl = /** @type {HTMLElement} */ (ev.currentTarget);
+    const mod = await import('./import.js');
+    const common = {
+      store,
+      bridge,
+      refreshAll,
+      libraryPath: pathInput.value.trim() || undefined,
+      resultEl: importOut,
+      triggerEl,
+      onResult: (/** @type {string} */ s) => { lastImportSummary = s; },
+    };
+    if (kind === 'path') {
+      await mod.runImportFromPath({ ...common, sourcePath: importSrc.value, format: importFmt.value, dryRun: importDry.checked });
+    } else {
+      await mod.pickAndImport({ ...common, mode: kind });
+    }
+  };
+
   const importSection = el(
     'section',
     { class: 'ed-section' },
@@ -247,37 +266,9 @@ export function renderOnboardingView(ctx) {
     el(
       'div',
       { class: 'ed-actions' },
-      el(
-        'button',
-        {
-          type: 'button',
-          class: store.libraryInitialized ? 'btn btn-primary' : 'btn',
-          'data-testid': 'onboard-import-btn',
-          onClick: async (/** @type {MouseEvent} */ ev) => {
-            const w = beginWorking('Importing catalog into Library...', /** @type {HTMLElement} */ (ev.currentTarget));
-            importOut.textContent = 'Scanning & importing...';
-            try {
-              const res = await bridge.libraryImport({
-                source_path: importSrc.value.trim(),
-                format: importFmt.value,
-                dry_run: importDry.checked,
-              });
-              const count = res.assets_migrated ?? res.assets_imported ?? res.ingest_report?.assets_created ?? 0;
-              const cols = res.collections_migrated ?? res.collections_imported ?? 0;
-              lastImportSummary = `${res.dry_run ? '[DRY RUN] ' : ''}Imported ${count} assets (${cols} collections) via ${res.source_format || res.mode || 'auto'}`;
-              importOut.textContent = lastImportSummary;
-              await refreshAll();
-              w.done('Import finished', 'ok');
-            } catch (err) {
-              lastImportSummary = `Error: ${/** @type {Error} */ (err).message}`;
-              importOut.textContent = lastImportSummary;
-              w.fail(err);
-            }
-          },
-        },
-        icon('download', 14),
-        el('span', null, 'Import photos')
-      ),
+      el('button', { type: 'button', class: store.libraryInitialized ? 'btn btn-primary' : 'btn', 'data-testid': 'onboard-import-btn', onClick: (/** @type {MouseEvent} */ ev) => runOnboardImport(ev, 'path') }, icon('download', 14), el('span', null, 'Import photos')),
+      el('button', { type: 'button', class: 'btn', 'data-testid': 'onboard-choose-folder-btn', onClick: (/** @type {MouseEvent} */ ev) => runOnboardImport(ev, 'folder') }, icon('folder', 14), el('span', null, 'Choose Folder\u2026')),
+      el('button', { type: 'button', class: 'btn', 'data-testid': 'onboard-choose-files-btn', onClick: (/** @type {MouseEvent} */ ev) => runOnboardImport(ev, 'files') }, icon('upload', 14), el('span', null, 'Choose Photos\u2026'))
     ),
     el('div', { class: 'ed-actions' }, importOut)
   );

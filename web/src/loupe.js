@@ -10,6 +10,7 @@ import { icon } from './icons.js';
  *   bridge: import('./bridge.js').TransportBridge,
  *   hostMode: 'io_cull' | 'catalog',
  *   onOpenLoupe?: (asset: any) => void,
+ *   onImportPhotos?: () => void,
  *   onDropTag?: (tagPath: string, assetIds: string[]) => void,
  *   onSelectionChange?: () => void,
  *   onTileContextMenu?: (e: MouseEvent, asset: any) => void,
@@ -17,14 +18,18 @@ import { icon } from './icons.js';
  * @returns {HTMLElement}
  */
 export function renderContactSheetGrid(opts) {
-  const { assets, store, bridge, hostMode, onOpenLoupe, onDropTag, onSelectionChange, onTileContextMenu } = opts;
+  const { assets, store, bridge, hostMode, onOpenLoupe, onImportPhotos, onDropTag, onSelectionChange, onTileContextMenu } = opts;
   if (!assets.length) {
+    const isUnfilteredCatalog = hostMode === 'catalog' && !store.searchQuery && !store.selectedTag && !store.selectedCollection && !store.selectedPersonId;
     return el(
       'div',
-      { class: 'empty-state muted', 'data-testid': `${hostMode}-empty-grid` },
-      hostMode === 'io_cull'
+      { class: 'empty-state col', style: { alignItems: 'center', gap: '10px' }, 'data-testid': `${hostMode}-empty-grid` },
+      el('div', { class: 'muted' }, hostMode === 'io_cull'
         ? 'No items queued for culling. Run a Watcher or open Library assets.'
-        : 'No photos match the current filter or search query.'
+        : (isUnfilteredCatalog ? 'No photos in this library yet.' : 'No photos match the current filter or search query.')),
+      isUnfilteredCatalog && onImportPhotos
+        ? el('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-testid': 'catalog-empty-import-btn', onClick: onImportPhotos }, icon('download', 14), el('span', null, 'Import Photos'))
+        : null
     );
   }
 

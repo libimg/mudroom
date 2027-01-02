@@ -78,9 +78,9 @@ pub use lightroom::{LightroomAdapter, NS_CRS};
 pub use matching::{
     IngestActionKind, IngestItemReport, IngestOptions, IngestReport, MatchCandidate, MatchOptions,
     MatchOutcome, ProbedMediaFile, RelinkOptions, effective_asset_fingerprint,
-    enrich_fingerprint_from_xmp, ingest_paths_into_state, match_fingerprint_against_state,
-    probe_media_file, promote_asset_in_state, relink_catalog_paths, resolve_link_suggestion,
-    score_candidate,
+    enrich_fingerprint_from_xmp, ingest_paths_into_state, is_ignored_media_filename,
+    match_fingerprint_against_state, probe_media_file, promote_asset_in_state,
+    relink_catalog_paths, resolve_link_suggestion, score_candidate,
 };
 pub use model::{
     ActorId, Asset, AssetAlias, AssetFieldKind, AssetKey, AssetMetadata, BatchId, BatchMeta,

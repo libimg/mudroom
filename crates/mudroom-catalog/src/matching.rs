@@ -945,7 +945,8 @@ pub(crate) fn missing_fingerprint_fields(
     out
 }
 
-fn is_ignored_media_filename(name: &str) -> bool {
+/// Returns `true` for hidden files, `.xmp` sidecars, and catalog database files ignored during folder ingest.
+pub fn is_ignored_media_filename(name: &str) -> bool {
     if name.starts_with('.') {
         return true;
     }

@@ -3499,3 +3499,395 @@ fn cli_ui_web_wave_3a_r1_security_cycles_nulls_library_io_edit_and_people_covera
         Err(e) => panic!("unexpected error: {e}"),
     }
 }
+
+#[test]
+fn web_ui_library_import_edge_cases_and_browser_upload() {
+    use mudroom_ui_core::encode_rgba8_to_png_with_icc;
+
+    let tmp = TempDir::new().unwrap();
+    let pwa_dir = create_fixture_pwa_dir(tmp.path());
+    let lib_path = tmp.path().join("fresh").join("library.sqlite");
+    let media_dir = tmp.path().join("media_folder");
+    let single_dir = tmp.path().join("single_dir");
+    let empty_dir = tmp.path().join("empty_dir");
+    let corrupt_dir = tmp.path().join("corrupt_dir");
+    for d in [&media_dir, &single_dir, &empty_dir, &corrupt_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let png_a =
+        encode_rgba8_to_png_with_icc(32, 24, &vec![210u8; 32 * 24 * 4], false, None).unwrap();
+    let png_b =
+        encode_rgba8_to_png_with_icc(32, 24, &vec![120u8; 32 * 24 * 4], false, None).unwrap();
+    let png_c =
+        encode_rgba8_to_png_with_icc(32, 24, &vec![50u8; 32 * 24 * 4], false, None).unwrap();
+    fs::write(media_dir.join("a.png"), &png_a).unwrap();
+    fs::write(single_dir.join("single.png"), &png_b).unwrap();
+    fs::write(corrupt_dir.join("bad.jpg"), b"not-a-valid-jpeg-payload").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mud"))
+        .env("XDG_DATA_HOME", tmp.path().join(".xdg-data"))
+        .args(["ui", "--json", "--no-config", "--port", "0", "--pwa-dir"])
+        .arg(&pwa_dir)
+        .arg("--library")
+        .arg(&lib_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let boot: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let _guard = ChildGuard(child);
+    let base_url = boot["url"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches('/')
+        .to_owned();
+    let agent = http_agent();
+
+    let read_status_and_json =
+        |resp: ureq::http::Response<ureq::Body>| -> (u16, serde_json::Value) {
+            let code = resp.status().as_u16();
+            let text = resp.into_body().read_to_string().unwrap();
+            let val = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("bad JSON ({code}): {e}: {text}"));
+            (code, val)
+        };
+
+    // 0. Failing imports before library exists MUST NOT create library.sqlite or mutate active_library_path.
+    assert!(!lib_path.exists());
+    let (code, err_empty_pre) = read_status_and_json(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": empty_dir.display().to_string(),
+                    "format": "folder",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(code, 400, "empty folder must return 400: {err_empty_pre}");
+    assert!(
+        !lib_path.exists(),
+        "empty folder failure must not auto-create library.sqlite"
+    );
+
+    let (code, err_missing_batch) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=missing_batch&finalize=1"
+            ))
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .unwrap(),
+    );
+    assert_eq!(
+        code, 400,
+        "missing upload batch must return 400: {err_missing_batch}"
+    );
+    assert!(
+        !lib_path.exists(),
+        "missing upload batch finalize must not auto-create library.sqlite"
+    );
+
+    // 1. Fresh/uninitialized library + explicit format="folder" auto-initializes and imports.
+    let (code, imp_fresh) = read_status_and_json(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": media_dir.display().to_string(),
+                    "format": "folder",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(code, 200, "fresh format=folder import failed: {imp_fresh}");
+    assert_eq!(imp_fresh["mode"], "folder_scan");
+    assert!(imp_fresh["events_emitted"].as_u64().unwrap_or(0) >= 1);
+    assert!(lib_path.is_file(), "library should be auto-initialized");
+
+    // 2. Single photo file (including symlinked file) + file:// URI succeed without scanning sibling files.
+    fs::write(single_dir.join("sibling_unwanted.png"), &png_a).unwrap();
+    #[cfg(unix)]
+    let single_target = {
+        let link_path = tmp.path().join("single_link.png");
+        std::os::unix::fs::symlink(single_dir.join("single.png"), &link_path).unwrap();
+        link_path
+    };
+    #[cfg(not(unix))]
+    let single_target = single_dir.join("single.png");
+
+    let (code, imp_single) = read_status_and_json(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": format!("file://{}", single_target.display()),
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(code, 200, "single file URI import failed: {imp_single}");
+    assert_eq!(imp_single["mode"], "folder_scan");
+    assert!(
+        imp_single["scan_report"].is_null(),
+        "single-file import must not scan sibling files in parent folder: {imp_single}"
+    );
+    assert_eq!(imp_single["ingest_report"]["files_scanned"], 1);
+    assert!(imp_single["events_emitted"].as_u64().unwrap_or(0) >= 1);
+
+    // 3. Non-existent, empty, and invalid-image folders return actionable 400 errors.
+    let (code, err_missing) = read_status_and_json(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": tmp.path().join("does_not_exist").display().to_string(),
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(code, 400);
+    assert!(
+        err_missing["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not exist"),
+        "expected 'does not exist', got: {err_missing}"
+    );
+
+    let (code, err_empty) = read_status_and_json(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": empty_dir.display().to_string(),
+                    "format": "folder",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        code, 400,
+        "empty folder must not silently succeed: {err_empty}"
+    );
+
+    let (code, err_corrupt) = read_status_and_json(
+        agent
+            .post(&format!("{base_url}/api/library/import"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "source_path": corrupt_dir.display().to_string(),
+                    "format": "folder",
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(code, 400, "corrupt folder must return 400: {err_corrupt}");
+
+    // 4. Browser upload-and-ingest endpoint (/api/library/import/upload) security & end-to-end thumbnail check.
+    let bad_ct = agent
+        .post(&format!(
+            "{base_url}/api/library/import/upload?batch_id=batch1&rel_path=up.png"
+        ))
+        .header("Content-Type", "text/plain")
+        .send(&png_c[..])
+        .unwrap();
+    assert_eq!(bad_ct.status().as_u16(), 415);
+
+    let (code, _) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch1&rel_path=../escape.png"
+            ))
+            .header("Content-Type", "application/octet-stream")
+            .send(&png_c[..])
+            .unwrap(),
+    );
+    assert_eq!(code, 400);
+
+    let (code, _) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch1&rel_path=bad.jpg"
+            ))
+            .header("Content-Type", "application/octet-stream")
+            .send(&b"not-a-jpeg"[..])
+            .unwrap(),
+    );
+    assert_eq!(code, 400);
+
+    // Spoofed MP4 container renamed to .heic/.jxl/.dng must be rejected, while real RAF/CR3/AVIF headers pass.
+    let mp4_fake = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+    for bad_name in ["clip.heic", "clip.jxl", "clip.dng", "doc.pdf"] {
+        let (code, spoof_err) = read_status_and_json(
+            agent
+                .post(&format!(
+                    "{base_url}/api/library/import/upload?batch_id=batch1&rel_path={bad_name}"
+                ))
+                .header("Content-Type", "application/octet-stream")
+                .send(&mp4_fake[..])
+                .unwrap(),
+        );
+        assert_eq!(code, 400, "spoofed {bad_name} must fail: {spoof_err}");
+    }
+
+    // Valid upload succeeds, and a subsequent corrupt re-upload to the same rel_path must NOT delete/clobber it.
+    let (code, up_ok) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch1&rel_path=Sub/up.png"
+            ))
+            .header("Content-Type", "application/octet-stream")
+            .send(&png_c[..])
+            .unwrap(),
+    );
+    assert_eq!(code, 200, "upload file failed: {up_ok}");
+    let uploaded_file = lib_path
+        .parent()
+        .unwrap()
+        .join("imports")
+        .join("batch1")
+        .join("Sub")
+        .join("up.png");
+    assert_eq!(fs::read(&uploaded_file).unwrap(), png_c);
+
+    let (code, clobber_err) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch1&rel_path=Sub/up.png"
+            ))
+            .header("Content-Type", "application/octet-stream")
+            .send(&b"corrupt-png-payload"[..])
+            .unwrap(),
+    );
+    assert_eq!(code, 400, "corrupt overwrite must fail: {clobber_err}");
+    assert_eq!(
+        fs::read(&uploaded_file).unwrap(),
+        png_c,
+        "corrupt re-upload must not delete or clobber existing valid file"
+    );
+
+    // Mismatched Content-Type (application/octet-stream on finalize=1, application/json on upload) must return 415.
+    let bad_fin_ct = agent
+        .post(&format!(
+            "{base_url}/api/library/import/upload?batch_id=batch1&finalize=1"
+        ))
+        .header("Content-Type", "application/octet-stream")
+        .send("{}")
+        .unwrap();
+    assert_eq!(bad_fin_ct.status().as_u16(), 415);
+    let bad_up_ct = agent
+        .post(&format!(
+            "{base_url}/api/library/import/upload?batch_id=batch1&rel_path=up2.png"
+        ))
+        .header("Content-Type", "application/json")
+        .send(&png_c[..])
+        .unwrap();
+    assert_eq!(bad_up_ct.status().as_u16(), 415);
+
+    // Valid RAF / CR3 / AVIF headers are accepted by upload validation (removed before finalize).
+    let (code, raf_ok) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch_raw&rel_path=sample.raf"
+            ))
+            .header("Content-Type", "application/octet-stream")
+            .send(&b"FUJIFILMCCD-RAW 0201"[..])
+            .unwrap(),
+    );
+    assert_eq!(code, 200, "valid RAF header rejected: {raf_ok}");
+    let (code, cr3_ok) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch_raw&rel_path=sample.cr3"
+            ))
+            .header("Content-Type", "application/octet-stream")
+            .send(&b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01crx isom"[..])
+            .unwrap(),
+    );
+    assert_eq!(code, 200, "valid CR3 header rejected: {cr3_ok}");
+    let (code, avif_ok) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch_raw&rel_path=sample.avif"
+            ))
+            .header("Content-Type", "application/octet-stream")
+            .send(&b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1"[..])
+            .unwrap(),
+    );
+    assert_eq!(code, 200, "valid AVIF header rejected: {avif_ok}");
+
+    #[cfg(unix)]
+    {
+        let escape_dir = tmp.path().join("outside_escape");
+        fs::create_dir_all(&escape_dir).unwrap();
+        let sym_batch = lib_path.parent().unwrap().join("imports").join("sym_batch");
+        std::os::unix::fs::symlink(&escape_dir, &sym_batch).unwrap();
+        let (code, sym_err) = read_status_and_json(
+            agent
+                .post(&format!(
+                    "{base_url}/api/library/import/upload?batch_id=sym_batch&rel_path=x.png"
+                ))
+                .header("Content-Type", "application/octet-stream")
+                .send(&png_c[..])
+                .unwrap(),
+        );
+        assert_eq!(code, 400, "symlink batch dir must be rejected: {sym_err}");
+    }
+
+    let (code, fin_ok) = read_status_and_json(
+        agent
+            .post(&format!(
+                "{base_url}/api/library/import/upload?batch_id=batch1&finalize=1"
+            ))
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .unwrap(),
+    );
+    assert_eq!(code, 200, "upload finalize failed: {fin_ok}");
+    assert_eq!(fin_ok["mode"], "browser_upload");
+    assert!(fin_ok["events_emitted"].as_u64().unwrap_or(0) >= 1);
+
+    let (code, search) = read_status_and_json(
+        agent
+            .post(&format!("{base_url}/api/catalog/search"))
+            .header("Content-Type", "application/json")
+            .send(
+                serde_json::json!({
+                    "catalog_path": lib_path.display().to_string(),
+                    "query": ""
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(code, 200);
+    let hits = search["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3, "expected 3 imported photos, got {hits:?}");
+    for hit in hits {
+        let aid = hit["asset_id"].as_str().unwrap();
+        let thumb = agent
+            .get(&format!("{base_url}/api/media/thumb/{aid}"))
+            .call()
+            .unwrap();
+        assert_eq!(thumb.status().as_u16(), 200, "thumb missing for {aid}");
+    }
+}
