@@ -499,7 +499,7 @@ export function renderLoupeDetailView(opts) {
   const tier = zoomMode === 'fit' ? 'preview' : 'full';
   const imgUrl = !beforeAfter && previewSrcOverride ? previewSrcOverride : bridge.mediaUrl(tier, asset.asset_id);
   const img = new Image();
-  img.crossOrigin = 'same-origin';
+  img.crossOrigin = 'anonymous';
   img.onload = () => {
     const scale = zoomMode === '2:1' ? 2 : 1;
     const nw = Math.max(1, img.naturalWidth);

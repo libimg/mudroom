@@ -18,4 +18,7 @@ pub use host_rpc::{
     handle_json_rpc_value,
 };
 pub use redact::Redactor;
-pub use ui::{WebServerConfig, WebUiServer, browsable_url, resolve_pwa_dir};
+pub use ui::{
+    ApiMethod, ApiRequest, ApiResponse, EventSink, MAX_IMPORT_UPLOAD_BYTES, MudroomRuntime,
+    RuntimeConfig, WebServerConfig, WebUiServer, browsable_url, resolve_pwa_dir,
+};

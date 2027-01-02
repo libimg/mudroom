@@ -216,6 +216,40 @@ run_verifier_self_tests() {
   fi
 }
 
+run_test_pkg() {
+  local pkg="$1"
+  local test_bin="${2:-}"
+  local feat_args=()
+  if [[ "${pkg}" == "mudroom-desktop" ]] && ! desktop_sys_deps_available; then
+    if [[ "${REQUIRE_DESKTOP:-0}" == "1" || "${CI:-}" == "true" ]]; then
+      echo "  ✗ Linux desktop WebKitGTK deps (webkit2gtk-4.1, gtk+-3.0) not found (required in CI / REQUIRE_DESKTOP=1)" >&2
+      exit 1
+    fi
+    echo "  ⚠ webkit2gtk-4.1 / gtk+-3.0 dev headers absent; testing mudroom-desktop with --no-default-features"
+    feat_args=(--no-default-features)
+  fi
+  if [[ -n "${test_bin}" ]]; then
+    echo "  [test] Running cargo test -p ${pkg} ${feat_args[*]:-} --test ${test_bin}"
+    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p "${pkg}" ${feat_args[@]+"${feat_args[@]}"} --test "${test_bin}" --no-fail-fast
+  else
+    echo "  [test] Running cargo test -p ${pkg} ${feat_args[*]:-}"
+    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p "${pkg}" ${feat_args[@]+"${feat_args[@]}"} --no-fail-fast
+  fi
+}
+
+run_test_workspace() {
+  if desktop_sys_deps_available; then
+    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --no-fail-fast
+  elif [[ "${REQUIRE_DESKTOP:-0}" == "1" || "${CI:-}" == "true" ]]; then
+    echo "  ✗ Linux desktop WebKitGTK deps (webkit2gtk-4.1, gtk+-3.0) not found (required in CI / REQUIRE_DESKTOP=1)" >&2
+    exit 1
+  else
+    echo "  ⚠ webkit2gtk-4.1 / gtk+-3.0 dev headers absent; testing workspace excluding mudroom-desktop native-webview"
+    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --exclude mudroom-desktop --no-fail-fast
+    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p mudroom-desktop --no-default-features --no-fail-fast
+  fi
+}
+
 echo "=== [Stage 2: Test] XDG_STATE_HOME isolated to ${XDG_STATE_HOME} ==="
 
 if [[ "${#POSITIONAL[@]}" -gt 0 ]]; then
@@ -239,19 +273,17 @@ if [[ "${#POSITIONAL[@]}" -gt 0 ]]; then
   IFS='|' read -r KIND PKG TEST_BIN <<< "${RESOLVED}"
   cd "${ROOT}"
   if [[ "${KIND}" == "pkg" && -n "${PKG}" ]]; then
-    if [[ -n "${TEST_BIN}" ]]; then
-      echo "  [test] Running cargo test -p ${PKG} --test ${TEST_BIN}"
-      cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p "${PKG}" --test "${TEST_BIN}" --no-fail-fast
-    else
-      echo "  [test] Running cargo test -p ${PKG}"
-      cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p "${PKG}" --no-fail-fast
-    fi
+    run_test_pkg "${PKG}" "${TEST_BIN}"
   elif cargo metadata --no-deps --format-version 1 2>/dev/null | "${PYTHON3_BIN:-python3}" -c "import json,sys; names={p['name'] for p in json.load(sys.stdin)['packages']}; sys.exit(0 if sys.argv[1] in names else 1)" "${TARGET}"; then
-    echo "  [test] Running cargo test -p ${TARGET}"
-    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p "${TARGET}" --no-fail-fast
+    run_test_pkg "${TARGET}"
   else
     echo "  [test] Running cargo test --workspace -- ${TARGET}"
-    cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace -- "${TARGET}"
+    if desktop_sys_deps_available; then
+      cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace -- "${TARGET}"
+    else
+      cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --exclude mudroom-desktop -- "${TARGET}"
+      cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p mudroom-desktop --no-default-features -- "${TARGET}"
+    fi
   fi
   echo "  ✓ Stage 2 targeted test passed"
   exit 0
@@ -273,8 +305,7 @@ if [[ "${FAST}" == "1" ]]; then
   cd "${ROOT}"
   if [[ "${#AFFECTED_PKGS[@]}" -gt 0 && "${ROOT_MANIFEST}" == "0" ]]; then
     for pkg in "${AFFECTED_PKGS[@]}"; do
-      echo "  [fast] Running cargo test -p ${pkg}"
-      cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p "${pkg}" --no-fail-fast
+      run_test_pkg "${pkg}"
     done
     if [[ "${HAS_VERIFIERS}" == "1" ]]; then
       run_verifier_self_tests
@@ -284,7 +315,7 @@ if [[ "${FAST}" == "1" ]]; then
   fi
 
   echo "  [fast] Running full workspace cargo test + fuzz corpus replay"
-  cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --no-fail-fast
+  run_test_workspace
   run_verifier_self_tests
   bash "${SCRIPT_DIR}/fuzz.sh" --replay
   echo "  ✓ Stage 2 (--fast) passed"
@@ -293,6 +324,6 @@ fi
 
 cd "${ROOT}"
 run_verifier_self_tests
-cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --no-fail-fast
+run_test_workspace
 bash "${SCRIPT_DIR}/fuzz.sh" --replay
 echo "  ✓ Stage 2 full test suite passed"

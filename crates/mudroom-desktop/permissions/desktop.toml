@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-desktop-bridge"
+description = "Allows Mudroom desktop in-process API dispatch, binary upload, and native file/folder picker commands."
+commands.allow = [
+  "api_request",
+  "api_upload",
+  "pick_import_folder",
+  "pick_import_files",
+]

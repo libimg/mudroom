@@ -1155,7 +1155,7 @@ paths = [
   "crates/mudroom-server/src/ui_api.rs",
 ]
 owner_ref = "crates/mudroom-server"
-notes = "Library crate shared by `mud ui` CLI and desktop hosts (`WebUiServer`, `/api/*`, SSE `/api/events`, `/api/media/*`, Host JSON-RPC 2.0)."
+notes = "Library crate shared by `mud ui` CLI (`WebUiServer` + SSE) and desktop hosts (`MudroomRuntime` in-process dispatch + `EventSink`), exposing `/api/*`, `/api/media/*`, and Host JSON-RPC 2.0."
 [feature.test_layers]
 l1_unit = ["crates/mudroom-server/src/ui.rs", "crates/mudroom-server/src/ui_api.rs", "crates/mudroom-server/src/host_rpc.rs"]
 l2_ui = ["crates/mudroom-cli/tests/ui_web.rs"]
@@ -1744,6 +1744,58 @@ notes = "Unified web/ PWA bundle staged in release.yml, installed to share/mudro
 l1_unit = ["crates/mudroom-cli/src/upgrade.rs"]
 l2_ui = ["verifiers/test_install.sh", "verifiers/test_ui_e2e.sh"]
 l3_e2e = ["verifiers/test_install.sh", "verifiers/test_ui_e2e.sh"]
+
+[[feature]]
+id = "crate.mudroom-desktop"
+title = "Tauri 2 desktop shell crate running MudroomRuntime in-process over embedded web/"
+surface = "web"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "crates/mudroom-desktop",
+  "crates/mudroom-desktop/Cargo.toml",
+  "crates/mudroom-desktop/build.rs",
+  "crates/mudroom-desktop/tauri.conf.json",
+  "crates/mudroom-desktop/capabilities/default.json",
+  "crates/mudroom-desktop/permissions/desktop.toml",
+  "crates/mudroom-desktop/src/lib.rs",
+  "crates/mudroom-desktop/src/main.rs",
+  "crates/mudroom-desktop/src/desktop.rs",
+  "crates/mudroom-desktop/src/app.rs",
+]
+owner_ref = "crates/mudroom-desktop"
+notes = "Zero-duplication Tauri 2 shell (`frontendDist = ../../web`) running `mudroom_server::MudroomRuntime` in-process (zero HTTP server / zero TCP port), exposing `api_request` / `api_upload`, `mud://` custom media URI protocol, `mudroom-event` push sink, and native file/folder dialog IPC."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-desktop/src/desktop.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = [".github/workflows/ci.yml", ".github/workflows/release.yml"]
+
+[[feature]]
+id = "ui.desktop_shell"
+title = "Zero-duplication Tauri 2 macOS & Linux desktop app + native OS import pickers & release bundles"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [
+  "specs/ui-platforms.md",
+  "crates/mudroom-desktop/tauri.conf.json",
+  "crates/mudroom-desktop/src/app.rs",
+  "crates/mudroom-desktop/src/desktop.rs",
+  "web/src/bridge.js",
+  "web/src/app.js",
+  "web/src/views/import.js",
+  ".github/workflows/release.yml",
+]
+owner_ref = "crates/mudroom-desktop"
+notes = "Desktop WebviewWindow embeds `web/` via Tauri `frontendDist` (zero HTTP server / zero TCP port / zero auth token), dispatches `/api/*` in-process via `mudroom_server::MudroomRuntime` (`api_request` / `api_upload`), serves `/api/media/*` via `mud://`, emits live `mudroom-event` updates, and opens native `pick_import_folder`/`pick_import_files` dialogs; macOS `.dmg`/`.app.tar.gz` and Linux `.deb`/tarball packaged alongside `mud` CLI tarballs."
+[feature.test_layers]
+l1_unit = ["crates/mudroom-desktop/src/desktop.rs"]
+l2_ui = ["verifiers/test_ui_e2e.sh"]
+l3_e2e = [".github/workflows/ci.yml", ".github/workflows/release.yml"]
 
 [[feature]]
 id = "cli.rpc"

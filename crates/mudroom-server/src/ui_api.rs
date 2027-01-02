@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufWriter, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,15 +48,15 @@ use mudroom_ui_core::{
     encode_base64,
 };
 use serde::{Deserialize, Serialize};
-use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 use crate::catalog_target::{CatalogTarget, MudroomIoPublishDest};
 use crate::redact::Redactor;
 use crate::ui::{
-    MAX_JSON_BODY_BYTES, ServerState, broadcast_raw_sse_json, broadcast_sse_event,
-    build_catalog_redactor, decode_url_segment, error_json, header_value, json_response,
-    parse_query_params, read_json_body, record_active_catalog_ctx, scrub_catalog_str,
-    validate_no_inline_uri_secrets,
+    ApiBodyInput, ApiMethod, ApiResponse, MAX_IMPORT_UPLOAD_BYTES, MAX_JSON_BODY_BYTES,
+    ServerState, broadcast_raw_sse_json, broadcast_sse_event, build_catalog_redactor,
+    decode_url_segment, error_json, input_content_type, json_response, parse_query_params,
+    read_json_body, read_optional_json_body, record_active_catalog_ctx, scrub_catalog_str,
+    validate_no_inline_uri_secrets, write_upload_body,
 };
 
 #[derive(Debug, Clone)]
@@ -133,10 +133,7 @@ impl From<String> for ApiErr {
     }
 }
 
-fn api_error_response(
-    err: impl Into<ApiErr>,
-    redactor: &Redactor,
-) -> Response<std::io::Cursor<Vec<u8>>> {
+fn api_error_response(err: impl Into<ApiErr>, redactor: &Redactor) -> ApiResponse {
     let err = err.into();
     let clean = scrub_catalog_str(redactor, &err.message);
     json_response(
@@ -156,16 +153,6 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Some(Option::<T>::deserialize(deserializer)?))
-}
-
-fn read_optional_json_body<T: serde::de::DeserializeOwned + Default>(
-    req: &mut Request,
-    max_bytes: usize,
-) -> std::result::Result<T, (u16, String)> {
-    if req.body_length() == Some(0) {
-        return Ok(T::default());
-    }
-    read_json_body::<T>(req, max_bytes)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,340 +188,175 @@ pub(crate) struct CullSessionState {
 }
 
 pub(crate) fn dispatch_extended_api(
-    req: Request,
     state: &Arc<ServerState>,
-    method: &Method,
+    method: ApiMethod,
     path: &str,
     raw_url: &str,
-) -> Option<Request> {
+    body: &mut ApiBodyInput<'_>,
+) -> Option<ApiResponse> {
     match (method, path) {
-        (Method::Get, "/api/capabilities") => {
-            handle_capabilities(req, state);
-            None
+        (ApiMethod::Get, "/api/capabilities") => Some(handle_capabilities(state)),
+        (ApiMethod::Get, "/api/library/status") => Some(handle_library_status(state, raw_url)),
+        (ApiMethod::Post, "/api/library/init") => Some(handle_library_init(body, state)),
+        (ApiMethod::Post, "/api/library/open") => Some(handle_library_open(body, state)),
+        (ApiMethod::Post, "/api/library/migrate") => Some(handle_library_migrate(body, state)),
+        (ApiMethod::Post, "/api/library/merge") => Some(handle_library_merge(body, state)),
+        (ApiMethod::Post, "/api/library/split") => Some(handle_library_split(body, state)),
+        (ApiMethod::Post, "/api/library/import") => Some(handle_library_import(body, state)),
+        (ApiMethod::Post, "/api/library/import/upload") => {
+            Some(handle_library_import_upload(body, state, raw_url))
         }
-        (Method::Get, "/api/library/status") => {
-            handle_library_status(req, state, raw_url);
-            None
+        (ApiMethod::Get, "/api/library/locations") => {
+            Some(handle_library_locations_list(state, raw_url))
         }
-        (Method::Post, "/api/library/init") => {
-            handle_library_init(req, state);
-            None
+        (ApiMethod::Get, "/api/library/locations/defs") => {
+            Some(handle_library_location_defs_list(state, raw_url))
         }
-        (Method::Post, "/api/library/open") => {
-            handle_library_open(req, state);
-            None
+        (ApiMethod::Post, "/api/library/locations/defs") => {
+            Some(handle_library_location_defs_upsert(body, state))
         }
-        (Method::Post, "/api/library/migrate") => {
-            handle_library_migrate(req, state);
-            None
+        (ApiMethod::Post, "/api/library/locations/alias") => {
+            Some(handle_library_locations_alias(body, state))
         }
-        (Method::Post, "/api/library/merge") => {
-            handle_library_merge(req, state);
-            None
+        (ApiMethod::Post, "/api/library/locations/register") => {
+            Some(handle_library_locations_register(body, state))
         }
-        (Method::Post, "/api/library/split") => {
-            handle_library_split(req, state);
-            None
+        (ApiMethod::Post, "/api/library/locations/probe") => {
+            Some(handle_library_locations_probe(body, state))
         }
-        (Method::Post, "/api/library/import") => {
-            handle_library_import(req, state);
-            None
+        (ApiMethod::Post, "/api/library/locations/rebind") => {
+            Some(handle_library_locations_rebind(body, state))
         }
-        (Method::Post, "/api/library/import/upload") => {
-            handle_library_import_upload(req, state, raw_url);
-            None
+        (ApiMethod::Post, "/api/library/locations/scan") => {
+            Some(handle_library_locations_scan(body, state))
         }
-        (Method::Get, "/api/library/locations") => {
-            handle_library_locations_list(req, state, raw_url);
-            None
+        (ApiMethod::Delete, p) if p.starts_with("/api/library/locations/") => {
+            Some(handle_library_locations_delete(state, p, raw_url))
         }
-        (Method::Get, "/api/library/locations/defs") => {
-            handle_library_location_defs_list(req, state, raw_url);
-            None
+        (ApiMethod::Get, "/api/workspace/docs") => Some(handle_workspace_docs_list(state, raw_url)),
+        (ApiMethod::Get, p) if p.starts_with("/api/workspace/docs/") => {
+            Some(handle_workspace_doc_get(state, p, raw_url))
         }
-        (Method::Post, "/api/library/locations/defs") => {
-            handle_library_location_defs_upsert(req, state);
-            None
+        (ApiMethod::Put, p) if p.starts_with("/api/workspace/docs/") => {
+            Some(handle_workspace_doc_put(body, state, p))
         }
-        (Method::Post, "/api/library/locations/alias") => {
-            handle_library_locations_alias(req, state);
-            None
+        (ApiMethod::Delete, p) if p.starts_with("/api/workspace/docs/") => {
+            Some(handle_workspace_doc_delete(state, p, raw_url))
         }
-        (Method::Post, "/api/library/locations/register") => {
-            handle_library_locations_register(req, state);
-            None
+        (ApiMethod::Get, "/api/io/index") => Some(handle_io_index_list(state, raw_url)),
+        (ApiMethod::Get, "/api/library/link-suggestions") => {
+            Some(handle_link_suggestions_list(state, raw_url))
         }
-        (Method::Post, "/api/library/locations/probe") => {
-            handle_library_locations_probe(req, state);
-            None
-        }
-        (Method::Post, "/api/library/locations/rebind") => {
-            handle_library_locations_rebind(req, state);
-            None
-        }
-        (Method::Post, "/api/library/locations/scan") => {
-            handle_library_locations_scan(req, state);
-            None
-        }
-        (Method::Delete, p) if p.starts_with("/api/library/locations/") => {
-            handle_library_locations_delete(req, state, p, raw_url);
-            None
-        }
-        (Method::Get, "/api/workspace/docs") => {
-            handle_workspace_docs_list(req, state, raw_url);
-            None
-        }
-        (Method::Get, p) if p.starts_with("/api/workspace/docs/") => {
-            handle_workspace_doc_get(req, state, p, raw_url);
-            None
-        }
-        (Method::Put, p) if p.starts_with("/api/workspace/docs/") => {
-            handle_workspace_doc_put(req, state, p);
-            None
-        }
-        (Method::Delete, p) if p.starts_with("/api/workspace/docs/") => {
-            handle_workspace_doc_delete(req, state, p, raw_url);
-            None
-        }
-        (Method::Get, "/api/io/index") => {
-            handle_io_index_list(req, state, raw_url);
-            None
-        }
-        (Method::Get, "/api/library/link-suggestions") => {
-            handle_link_suggestions_list(req, state, raw_url);
-            None
-        }
-        (Method::Post, p)
+        (ApiMethod::Post, p)
             if p.starts_with("/api/library/link-suggestions/")
                 && (p.ends_with("/confirm") || p.ends_with("/reject")) =>
         {
-            handle_link_suggestion_resolve(req, state, p);
-            None
+            Some(handle_link_suggestion_resolve(body, state, p))
         }
-        (Method::Get, "/api/io/watchers") => {
-            handle_watchers_list(req, state, raw_url);
-            None
-        }
-        (Method::Post, "/api/io/watchers") => {
-            handle_watchers_upsert(req, state);
-            None
-        }
-        (Method::Post, p)
+        (ApiMethod::Get, "/api/io/watchers") => Some(handle_watchers_list(state, raw_url)),
+        (ApiMethod::Post, "/api/io/watchers") => Some(handle_watchers_upsert(body, state)),
+        (ApiMethod::Post, p)
             if p.starts_with("/api/io/watchers/")
                 && (p.ends_with("/enable")
                     || p.ends_with("/disable")
                     || p.ends_with("/run-once")) =>
         {
-            handle_watcher_action(req, state, p);
-            None
+            Some(handle_watcher_action(body, state, p))
         }
-        (Method::Delete, p) if p.starts_with("/api/io/watchers/") => {
-            handle_watcher_delete(req, state, p, raw_url);
-            None
+        (ApiMethod::Delete, p) if p.starts_with("/api/io/watchers/") => {
+            Some(handle_watcher_delete(state, p, raw_url))
         }
-        (Method::Get, "/api/io/cull/sessions") => {
-            handle_cull_sessions_list(req, state, raw_url);
-            None
+        (ApiMethod::Get, "/api/io/cull/sessions") => {
+            Some(handle_cull_sessions_list(state, raw_url))
         }
-        (Method::Post, "/api/io/cull/decide") => {
-            handle_cull_decide(req, state);
-            None
+        (ApiMethod::Post, "/api/io/cull/decide") => Some(handle_cull_decide(body, state)),
+        (ApiMethod::Post, "/api/io/cull/commit") => Some(handle_cull_commit(body, state)),
+        (ApiMethod::Get, "/api/io/cache/status") => Some(handle_cache_status(state, raw_url)),
+        (ApiMethod::Post, "/api/io/cache/prune") => Some(handle_cache_prune(body, state)),
+        (ApiMethod::Get, "/api/io/repo/status") => Some(handle_repo_status(state, raw_url)),
+        (ApiMethod::Post, "/api/io/repo/sync") => Some(handle_repo_sync(body, state)),
+        (ApiMethod::Post, "/api/io/repo/remotes") => Some(handle_repo_remote_upsert(body, state)),
+        (ApiMethod::Delete, p) if p.starts_with("/api/io/repo/remotes/") => {
+            Some(handle_repo_remote_delete(state, p, raw_url))
         }
-        (Method::Post, "/api/io/cull/commit") => {
-            handle_cull_commit(req, state);
-            None
+        (ApiMethod::Post, "/api/catalog/rate-flag-label") => {
+            Some(handle_catalog_rate_flag_label(body, state))
         }
-        (Method::Get, "/api/io/cache/status") => {
-            handle_cache_status(req, state, raw_url);
-            None
+        (ApiMethod::Post, "/api/catalog/metadata") => Some(handle_catalog_metadata(body, state)),
+        (ApiMethod::Get, "/api/catalog/tag-tree") => Some(handle_catalog_tag_tree(state, raw_url)),
+        (ApiMethod::Post, "/api/catalog/tags") => Some(handle_catalog_tags_mutate(body, state)),
+        (ApiMethod::Get, "/api/catalog/collections") => {
+            Some(handle_catalog_collections_list(state, raw_url))
         }
-        (Method::Post, "/api/io/cache/prune") => {
-            handle_cache_prune(req, state);
-            None
+        (ApiMethod::Post, "/api/catalog/collections") => {
+            Some(handle_catalog_collections_mutate(body, state))
         }
-        (Method::Get, "/api/io/repo/status") => {
-            handle_repo_status(req, state, raw_url);
-            None
+        (ApiMethod::Post, "/api/catalog/publish") => Some(handle_catalog_publish(body, state)),
+        (ApiMethod::Post, "/api/catalog/variants/fork") => {
+            Some(handle_catalog_variant_fork(body, state))
         }
-        (Method::Post, "/api/io/repo/sync") => {
-            handle_repo_sync(req, state);
-            None
+        (ApiMethod::Get, "/api/catalog/conflicts") => {
+            Some(handle_catalog_conflicts_list(state, raw_url))
         }
-        (Method::Post, "/api/io/repo/remotes") => {
-            handle_repo_remote_upsert(req, state);
-            None
+        (ApiMethod::Post, "/api/catalog/conflicts/resolve") => {
+            Some(handle_catalog_conflicts_resolve(body, state))
         }
-        (Method::Delete, p) if p.starts_with("/api/io/repo/remotes/") => {
-            handle_repo_remote_delete(req, state, p, raw_url);
-            None
+        (ApiMethod::Delete, p) if p.starts_with("/api/catalog/variants/") => {
+            Some(handle_catalog_variant_delete(state, p, raw_url))
         }
-        (Method::Post, "/api/catalog/rate-flag-label") => {
-            handle_catalog_rate_flag_label(req, state);
-            None
+        (ApiMethod::Get, "/api/edit/batches") => Some(handle_edit_batches(state, raw_url)),
+        (ApiMethod::Post, "/api/edit/apply") => Some(handle_edit_apply(body, state)),
+        (ApiMethod::Post, "/api/edit/match-look") => Some(handle_edit_match_look(body, state)),
+        (ApiMethod::Post, "/api/edit/auto-level") => Some(handle_edit_auto_level(body, state)),
+        (ApiMethod::Post, "/api/edit/crop") => Some(handle_edit_crop(body, state)),
+        (ApiMethod::Post, "/api/edit/undo-batch") => Some(handle_edit_undo_batch(body, state)),
+        (ApiMethod::Post, "/api/edit/preview") => Some(handle_edit_preview(body, state)),
+        (ApiMethod::Post, "/api/rpc") => Some(handle_host_rpc(body, state)),
+        (ApiMethod::Get, "/api/proposals") => Some(handle_proposals_list(state, raw_url)),
+        (ApiMethod::Post, "/api/proposals") => Some(handle_proposals_stage(body, state)),
+        (ApiMethod::Get, p) if p.starts_with("/api/proposals/") && p.ends_with("/diff") => {
+            Some(handle_proposal_diff(state, p, raw_url))
         }
-        (Method::Post, "/api/catalog/metadata") => {
-            handle_catalog_metadata(req, state);
-            None
+        (ApiMethod::Post, p) if p.starts_with("/api/proposals/") && p.ends_with("/accept") => {
+            Some(handle_proposal_accept(body, state, p))
         }
-        (Method::Get, "/api/catalog/tag-tree") => {
-            handle_catalog_tag_tree(req, state, raw_url);
-            None
+        (ApiMethod::Post, p) if p.starts_with("/api/proposals/") && p.ends_with("/discard") => {
+            Some(handle_proposal_discard(body, state, p))
         }
-        (Method::Post, "/api/catalog/tags") => {
-            handle_catalog_tags_mutate(req, state);
-            None
+        (ApiMethod::Get, p) if p.starts_with("/api/proposals/") && !p[15..].contains('/') => {
+            Some(handle_proposal_get(state, p, raw_url))
         }
-        (Method::Get, "/api/catalog/collections") => {
-            handle_catalog_collections_list(req, state, raw_url);
-            None
+        (ApiMethod::Get, "/api/ai/workflows") => Some(handle_agent_workflows_list(state, raw_url)),
+        (ApiMethod::Post, "/api/ai/workflows/save") => {
+            Some(handle_agent_workflow_save(body, state))
         }
-        (Method::Post, "/api/catalog/collections") => {
-            handle_catalog_collections_mutate(req, state);
-            None
+        (ApiMethod::Post, "/api/ai/run") => Some(handle_agent_run(body, state)),
+        (ApiMethod::Post, p) if p.starts_with("/api/runs/") && p.contains("/oracle/") => {
+            Some(handle_agent_run_oracle(body, state, p))
         }
-        (Method::Post, "/api/catalog/publish") => {
-            handle_catalog_publish(req, state);
-            None
+        (ApiMethod::Post, p) if p.starts_with("/api/runs/") && p.ends_with("/cancel") => {
+            Some(handle_agent_run_cancel(state, p))
         }
-        (Method::Post, "/api/catalog/variants/fork") => {
-            handle_catalog_variant_fork(req, state);
-            None
+        (ApiMethod::Get, "/api/people") => Some(handle_people_list(state, raw_url)),
+        (ApiMethod::Post, "/api/people/regions") => Some(handle_people_upsert_region(body, state)),
+        (ApiMethod::Post, "/api/people/confirm") => Some(handle_people_confirm(body, state)),
+        (ApiMethod::Post, "/api/people/reject") => Some(handle_people_reject(body, state)),
+        (ApiMethod::Post, "/api/people/clusters/name") => {
+            Some(handle_people_name_cluster(body, state))
         }
-        (Method::Get, "/api/catalog/conflicts") => {
-            handle_catalog_conflicts_list(req, state, raw_url);
-            None
+        (ApiMethod::Post, "/api/people/clusters/dismiss") => {
+            Some(handle_people_dismiss_cluster(body, state))
         }
-        (Method::Post, "/api/catalog/conflicts/resolve") => {
-            handle_catalog_conflicts_resolve(req, state);
-            None
+        (ApiMethod::Post, "/api/people/merge") => Some(handle_people_merge(body, state)),
+        (ApiMethod::Post, "/api/people/split") => Some(handle_people_split(body, state)),
+        (ApiMethod::Post, "/api/people/rename") => Some(handle_people_rename(body, state)),
+        (ApiMethod::Get, "/api/settings") | (ApiMethod::Get, "/api/settings/config") => {
+            Some(handle_settings_get(state))
         }
-        (Method::Delete, p) if p.starts_with("/api/catalog/variants/") => {
-            handle_catalog_variant_delete(req, state, p, raw_url);
-            None
-        }
-        (Method::Get, "/api/edit/batches") => {
-            handle_edit_batches(req, state, raw_url);
-            None
-        }
-        (Method::Post, "/api/edit/apply") => {
-            handle_edit_apply(req, state);
-            None
-        }
-        (Method::Post, "/api/edit/match-look") => {
-            handle_edit_match_look(req, state);
-            None
-        }
-        (Method::Post, "/api/edit/auto-level") => {
-            handle_edit_auto_level(req, state);
-            None
-        }
-        (Method::Post, "/api/edit/crop") => {
-            handle_edit_crop(req, state);
-            None
-        }
-        (Method::Post, "/api/edit/undo-batch") => {
-            handle_edit_undo_batch(req, state);
-            None
-        }
-        (Method::Post, "/api/edit/preview") => {
-            handle_edit_preview(req, state);
-            None
-        }
-        (Method::Post, "/api/rpc") => {
-            handle_host_rpc(req, state);
-            None
-        }
-        (Method::Get, "/api/proposals") => {
-            handle_proposals_list(req, state, raw_url);
-            None
-        }
-        (Method::Post, "/api/proposals") => {
-            handle_proposals_stage(req, state);
-            None
-        }
-        (Method::Get, p) if p.starts_with("/api/proposals/") && p.ends_with("/diff") => {
-            handle_proposal_diff(req, state, p, raw_url);
-            None
-        }
-        (Method::Post, p) if p.starts_with("/api/proposals/") && p.ends_with("/accept") => {
-            handle_proposal_accept(req, state, p);
-            None
-        }
-        (Method::Post, p) if p.starts_with("/api/proposals/") && p.ends_with("/discard") => {
-            handle_proposal_discard(req, state, p);
-            None
-        }
-        (Method::Get, p) if p.starts_with("/api/proposals/") && !p[15..].contains('/') => {
-            handle_proposal_get(req, state, p, raw_url);
-            None
-        }
-        (Method::Get, "/api/ai/workflows") => {
-            handle_agent_workflows_list(req, state, raw_url);
-            None
-        }
-        (Method::Post, "/api/ai/workflows/save") => {
-            handle_agent_workflow_save(req, state);
-            None
-        }
-        (Method::Post, "/api/ai/run") => {
-            handle_agent_run(req, state);
-            None
-        }
-        (Method::Post, p) if p.starts_with("/api/runs/") && p.contains("/oracle/") => {
-            handle_agent_run_oracle(req, state, p);
-            None
-        }
-        (Method::Post, p) if p.starts_with("/api/runs/") && p.ends_with("/cancel") => {
-            handle_agent_run_cancel(req, state, p);
-            None
-        }
-        (Method::Get, "/api/people") => {
-            handle_people_list(req, state, raw_url);
-            None
-        }
-        (Method::Post, "/api/people/regions") => {
-            handle_people_upsert_region(req, state);
-            None
-        }
-        (Method::Post, "/api/people/confirm") => {
-            handle_people_confirm(req, state);
-            None
-        }
-        (Method::Post, "/api/people/reject") => {
-            handle_people_reject(req, state);
-            None
-        }
-        (Method::Post, "/api/people/clusters/name") => {
-            handle_people_name_cluster(req, state);
-            None
-        }
-        (Method::Post, "/api/people/clusters/dismiss") => {
-            handle_people_dismiss_cluster(req, state);
-            None
-        }
-        (Method::Post, "/api/people/merge") => {
-            handle_people_merge(req, state);
-            None
-        }
-        (Method::Post, "/api/people/split") => {
-            handle_people_split(req, state);
-            None
-        }
-        (Method::Post, "/api/people/rename") => {
-            handle_people_rename(req, state);
-            None
-        }
-        (Method::Get, "/api/settings") | (Method::Get, "/api/settings/config") => {
-            handle_settings_get(req, state);
-            None
-        }
-        (Method::Put, "/api/settings")
-        | (Method::Post, "/api/settings/config")
-        | (Method::Put, "/api/settings/config") => {
-            handle_settings_put(req, state);
-            None
-        }
-        _ => Some(req),
+        (ApiMethod::Put, "/api/settings")
+        | (ApiMethod::Post, "/api/settings/config")
+        | (ApiMethod::Put, "/api/settings/config") => Some(handle_settings_put(body, state)),
+        _ => None,
     }
 }
 
@@ -760,7 +582,7 @@ fn resolve_one_asset_id(state: &CatalogState, raw: &str) -> std::result::Result<
     Ok(resolve_asset_ids(state, &[raw.to_owned()])?[0])
 }
 
-fn handle_capabilities(req: Request, state: &Arc<ServerState>) {
+fn handle_capabilities(state: &Arc<ServerState>) -> ApiResponse {
     let active_lib = state
         .active_library_path
         .lock()
@@ -782,39 +604,39 @@ fn handle_capabilities(req: Request, state: &Arc<ServerState>) {
     let caps = PlatformCapabilities {
         touch_only: false,
         coarse_pointer: false,
-        has_directory_picker: false,
+        has_directory_picker: state.is_desktop,
         has_share_sheet: false,
         has_local_backend: true,
         supports_hdr_edr: false,
     };
-    let _ = req.respond(json_response(
+    json_response(
         200,
         &serde_json::json!({
-            "platform": "web",
+            "platform": if state.is_desktop { "desktop" } else { "web" },
             "capabilities": caps,
             "active_library_path": active_lib,
             "active_catalog_path": active_cat,
             "active_config_path": cfg_path,
             "auth_required": state.auth_token.is_some(),
         }),
-    ));
+    )
 }
 
-fn handle_library_status(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_library_status(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let target = resolve_target_library_path(state, params.get("path").map(String::as_str));
     if !target.is_file() {
-        let _ = req.respond(json_response(
+        return json_response(
             200,
             &serde_json::json!({
                 "exists": false,
                 "library_path": target.display().to_string(),
             }),
-        ));
-        return;
+        );
     }
-    let resp = match LibraryStore::open_existing(&target) {
+
+    match LibraryStore::open_existing(&target) {
         Ok(lib) => match lib.status() {
             Ok(status) => {
                 let mut locations = lib.list_locations().unwrap_or_default();
@@ -841,8 +663,7 @@ fn handle_library_status(req: Request, state: &Arc<ServerState>, raw_url: &str) 
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -859,19 +680,16 @@ struct LibraryInitBody {
     force: bool,
 }
 
-fn handle_library_init(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_init(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LibraryInitBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LibraryInitBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let target = resolve_target_library_path(state, body.path.as_deref());
             if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
                 && let Err(e) = fs::create_dir_all(parent)
             {
-                let _ = req.respond(error_json(
-                    400,
-                    scrub_catalog_str(&redactor, &e.to_string()),
-                ));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
             }
             let actor = match body
                 .actor_id
@@ -882,11 +700,7 @@ fn handle_library_init(mut req: Request, state: &Arc<ServerState>) {
                 Some(a) => match ActorId::parse(a) {
                     Ok(v) => Some(v),
                     Err(e) => {
-                        let _ = req.respond(error_json(
-                            400,
-                            scrub_catalog_str(&redactor, &e.to_string()),
-                        ));
-                        return;
+                        return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
                     }
                 },
                 None => None,
@@ -906,11 +720,7 @@ fn handle_library_init(mut req: Request, state: &Arc<ServerState>) {
                     let status = match lib.status() {
                         Ok(s) => s,
                         Err(e) => {
-                            let _ = req.respond(error_json(
-                                400,
-                                scrub_catalog_str(&redactor, &e.to_string()),
-                            ));
-                            return;
+                            return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
                         }
                     };
                     let handle = {
@@ -939,8 +749,7 @@ fn handle_library_init(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -949,9 +758,10 @@ struct LibraryOpenBody {
     path: Option<String>,
 }
 
-fn handle_library_open(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_open(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LibraryOpenBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LibraryOpenBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => match open_active_library(state, body.path.as_deref()) {
             Ok((target, lib)) => match lib.status() {
                 Ok(status) => {
@@ -982,8 +792,7 @@ fn handle_library_open(mut req: Request, state: &Arc<ServerState>) {
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
         },
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -1019,9 +828,10 @@ fn to_catalog_format(fmt: CatalogFormatUi) -> CatalogFormat {
     }
 }
 
-fn handle_library_migrate(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_migrate(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LibraryMigrateBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LibraryMigrateBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -1061,14 +871,13 @@ fn handle_library_migrate(mut req: Request, state: &Arc<ServerState>) {
                                             {
                                                 Ok(n) => n,
                                                 Err(e) => {
-                                                    let _ = req.respond(error_json(
+                                                    return error_json(
                                                         400,
                                                         scrub_catalog_str(
                                                             &redactor,
                                                             &e.to_string(),
                                                         ),
-                                                    ));
-                                                    return;
+                                                    );
                                                 }
                                             }
                                         };
@@ -1086,14 +895,13 @@ fn handle_library_migrate(mut req: Request, state: &Arc<ServerState>) {
                                                         events_emitted += reb_rep.events_emitted;
                                                     }
                                                     Err(e) => {
-                                                        let _ = req.respond(error_json(
+                                                        return error_json(
                                                             400,
                                                             scrub_catalog_str(
                                                                 &redactor,
                                                                 &e.to_string(),
                                                             ),
-                                                        ));
-                                                        return;
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1176,8 +984,7 @@ fn handle_library_migrate(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -1193,9 +1000,10 @@ struct LibraryMergeBody {
     dry_run: bool,
 }
 
-fn handle_library_merge(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_merge(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LibraryMergeBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LibraryMergeBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -1260,8 +1068,7 @@ fn handle_library_merge(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -1283,9 +1090,10 @@ struct LibrarySplitBody {
     dry_run: bool,
 }
 
-fn handle_library_split(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_split(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LibrarySplitBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LibrarySplitBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -1314,8 +1122,7 @@ fn handle_library_split(mut req: Request, state: &Arc<ServerState>) {
             };
             let dest_trim = body.target_path.trim();
             if dest_trim.is_empty() {
-                let _ = req.respond(error_json(400, "target_path is required"));
-                return;
+                return error_json(400, "target_path is required");
             }
             match (
                 mode_res,
@@ -1354,11 +1161,8 @@ fn handle_library_split(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
-
-const MAX_IMPORT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct LibraryImportBody {
@@ -1619,7 +1423,7 @@ fn ingest_validated_folder_into_library(
     state: &Arc<ServerState>,
     ingest: FolderIngestRequest<'_>,
     redactor: &Redactor,
-) -> Response<std::io::Cursor<Vec<u8>>> {
+) -> ApiResponse {
     let FolderIngestRequest {
         target,
         lib,
@@ -1706,9 +1510,10 @@ fn ingest_validated_folder_into_library(
     }
 }
 
-fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_import(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LibraryImportBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LibraryImportBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -1717,25 +1522,22 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
             let src_path = match normalize_import_source_path(&body.source_path) {
                 Ok(p) => p,
                 Err(msg) => {
-                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                    return;
+                    return error_json(400, scrub_catalog_str(&redactor, &msg));
                 }
             };
             if !src_path.exists() {
-                let _ = req.respond(error_json(
+                return error_json(
                     400,
                     scrub_catalog_str(
                         &redactor,
                         &format!("source path '{}' does not exist", src_path.display()),
                     ),
-                ));
-                return;
+                );
             }
             let format_param = match parse_import_format_param(body.format.as_deref()) {
                 Ok(f) => f,
                 Err(msg) => {
-                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                    return;
+                    return error_json(400, scrub_catalog_str(&redactor, &msg));
                 }
             };
 
@@ -1760,14 +1562,12 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                     match collect_validated_media_files(&src_path) {
                         Ok((valid, skipped)) => (src_path.clone(), valid, skipped),
                         Err(e) => {
-                            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
-                            return;
+                            return error_json(400, scrub_catalog_str(&redactor, &e));
                         }
                     }
                 } else if is_single_file {
                     if let Err(e) = validate_import_media_file(&src_path) {
-                        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
-                        return;
+                        return error_json(400, scrub_catalog_str(&redactor, &e));
                     }
                     let canon_file =
                         fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
@@ -1778,7 +1578,7 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                         .to_path_buf();
                     (parent, vec![canon_file], Vec::new())
                 } else {
-                    let _ = req.respond(error_json(
+                    return error_json(
                         400,
                         scrub_catalog_str(
                             &redactor,
@@ -1787,8 +1587,7 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                 src_path.display()
                             ),
                         ),
-                    ));
-                    return;
+                    );
                 };
 
                 if valid_files.is_empty() {
@@ -1799,7 +1598,7 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                             skipped.iter().take(3).map(String::as_str).collect();
                         format!(" (skipped invalid/unsupported: {})", preview.join(", "))
                     };
-                    let _ = req.respond(error_json(
+                    return error_json(
                         400,
                         scrub_catalog_str(
                             &redactor,
@@ -1809,8 +1608,7 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                 extra
                             ),
                         ),
-                    ));
-                    return;
+                    );
                 }
 
                 match ensure_active_library_for_import(state, body.path.as_deref(), !body.dry_run) {
@@ -1922,14 +1720,13 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
                                             {
                                                 Ok(n) => n,
                                                 Err(e) => {
-                                                    let _ = req.respond(error_json(
+                                                    return error_json(
                                                         400,
                                                         scrub_catalog_str(
                                                             &redactor,
                                                             &e.to_string(),
                                                         ),
-                                                    ));
-                                                    return;
+                                                    );
                                                 }
                                             };
                                             refresh_catalog_from_library(state, &target, &lib);
@@ -1979,8 +1776,7 @@ fn handle_library_import(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn validate_upload_batch_id(raw: &str) -> std::result::Result<&str, String> {
@@ -2008,7 +1804,11 @@ fn ensure_non_symlink_dir(path: &Path) -> std::result::Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())
 }
 
-fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_library_import_upload(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+    raw_url: &str,
+) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let lib_param = params.get("path").map(String::as_str);
     let redactor = build_catalog_redactor(state, None, lib_param);
@@ -2021,8 +1821,7 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
     {
         Ok(b) => b.to_owned(),
         Err(e) => {
-            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
-            return;
+            return error_json(400, scrub_catalog_str(&redactor, &e));
         }
     };
 
@@ -2030,23 +1829,20 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
         let t = v.trim();
         t == "1" || t.eq_ignore_ascii_case("true")
     });
-    let ct = header_value(&req, "Content-Type")
-        .and_then(|v| v.split(';').next())
-        .map(str::trim)
-        .unwrap_or("");
-    if finalize && !ct.eq_ignore_ascii_case("application/json") {
-        let _ = req.respond(error_json(
-            415,
-            "Content-Type must be application/json for finalize=1",
-        ));
-        return;
-    }
-    if !finalize && !ct.eq_ignore_ascii_case("application/octet-stream") {
-        let _ = req.respond(error_json(
-            415,
-            "Content-Type must be application/octet-stream for file upload",
-        ));
-        return;
+    if matches!(body, ApiBodyInput::Http(_)) {
+        let ct = input_content_type(body)
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            .unwrap_or("");
+        if finalize && !ct.eq_ignore_ascii_case("application/json") {
+            return error_json(415, "Content-Type must be application/json for finalize=1");
+        }
+        if !finalize && !ct.eq_ignore_ascii_case("application/octet-stream") {
+            return error_json(
+                415,
+                "Content-Type must be application/octet-stream for file upload",
+            );
+        }
     }
 
     if finalize {
@@ -2064,24 +1860,17 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
         let is_symlink_dir =
             |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
         let valid_files = if is_symlink_dir(&imports_dir) || is_symlink_dir(&batch_dir) {
-            let _ = req.respond(error_json(400, "refusing symlink upload directory"));
-            return;
+            return error_json(400, "refusing symlink upload directory");
         } else if !batch_dir.is_dir() {
-            let _ = req.respond(error_json(400, "no uploaded files found for batch"));
-            return;
+            return error_json(400, "no uploaded files found for batch");
         } else {
             match collect_validated_media_files(&batch_dir) {
                 Ok((files, _)) if !files.is_empty() => files,
                 Ok(_) => {
-                    let _ = req.respond(error_json(
-                        400,
-                        "no valid supported photo files in upload batch",
-                    ));
-                    return;
+                    return error_json(400, "no valid supported photo files in upload batch");
                 }
                 Err(e) => {
-                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
-                    return;
+                    return error_json(400, scrub_catalog_str(&redactor, &e));
                 }
             }
         };
@@ -2101,8 +1890,7 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
             Ok((_, None)) => error_json(400, "failed to open library"),
             Err(e) => api_error_response(e, &redactor),
         };
-        let _ = req.respond(resp);
-        return;
+        return resp;
     }
 
     let raw_rel = params
@@ -2115,16 +1903,11 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
     let rel = match RelPath::parse(rel_clean) {
         Ok(r) => r,
         Err(e) => {
-            let _ = req.respond(error_json(
-                400,
-                scrub_catalog_str(&redactor, &e.to_string()),
-            ));
-            return;
+            return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
         }
     };
     if rel.components().any(|c| c.starts_with('.')) || is_ignored_media_filename(rel.file_name()) {
-        let _ = req.respond(error_json(400, "unsupported or hidden filename in upload"));
-        return;
+        return error_json(400, "unsupported or hidden filename in upload");
     }
 
     let target = resolve_target_library_path(state, lib_param);
@@ -2139,17 +1922,12 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
         .and_then(|()| ensure_non_symlink_dir(&imports_dir))
         .and_then(|()| ensure_non_symlink_dir(&batch_dir))
     {
-        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
-        return;
+        return error_json(400, scrub_catalog_str(&redactor, &e));
     }
     let canon_batch_dir = match fs::canonicalize(&batch_dir) {
         Ok(c) => c,
         Err(e) => {
-            let _ = req.respond(error_json(
-                400,
-                scrub_catalog_str(&redactor, &e.to_string()),
-            ));
-            return;
+            return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
         }
     };
 
@@ -2158,78 +1936,56 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
     for dir_comp in &comps[..comps.len().saturating_sub(1)] {
         cur_dir = cur_dir.join(dir_comp);
         if let Err(e) = ensure_non_symlink_dir(&cur_dir) {
-            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
-            return;
+            return error_json(400, scrub_catalog_str(&redactor, &e));
         }
     }
     let canon_parent = match fs::canonicalize(&cur_dir) {
         Ok(c) if c.starts_with(&canon_batch_dir) => c,
         Ok(_) => {
-            let _ = req.respond(error_json(400, "upload path escapes batch directory"));
-            return;
+            return error_json(400, "upload path escapes batch directory");
         }
         Err(e) => {
-            let _ = req.respond(error_json(
-                400,
-                scrub_catalog_str(&redactor, &e.to_string()),
-            ));
-            return;
+            return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
         }
     };
     let dest_path = canon_parent.join(rel.file_name());
     if let Ok(meta) = fs::symlink_metadata(&dest_path)
         && meta.file_type().is_symlink()
     {
-        let _ = req.respond(error_json(400, "refusing symlink target path"));
-        return;
+        return error_json(400, "refusing symlink target path");
     }
 
     let mut tmp_file = match tempfile::NamedTempFile::new_in(&canon_parent) {
         Ok(f) => f,
         Err(e) => {
-            let _ = req.respond(error_json(
-                400,
-                scrub_catalog_str(&redactor, &e.to_string()),
-            ));
-            return;
+            return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
         }
     };
-    let copy_res = (|| -> std::result::Result<u64, (u16, String)> {
-        let mut writer = BufWriter::new(tmp_file.as_file_mut());
-        let mut limited = req.as_reader().take(MAX_IMPORT_UPLOAD_BYTES + 1);
-        let written = std::io::copy(&mut limited, &mut writer).map_err(|e| (400, e.to_string()))?;
-        writer.flush().map_err(|e| (400, e.to_string()))?;
-        if written > MAX_IMPORT_UPLOAD_BYTES {
-            return Err((413, "uploaded file exceeds 256 MiB limit".to_owned()));
-        }
-        if written == 0 {
-            return Err((400, format!("'{}' is empty (0 bytes)", rel.file_name())));
-        }
-        Ok(written)
-    })();
+    let copy_res = write_upload_body(body, tmp_file.as_file_mut(), MAX_IMPORT_UPLOAD_BYTES)
+        .and_then(|written| {
+            if written == 0 {
+                Err((400, format!("'{}' is empty (0 bytes)", rel.file_name())))
+            } else {
+                Ok(written)
+            }
+        });
 
     let written = match copy_res {
         Ok(n) => n,
         Err((code, msg)) => {
-            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &msg)));
-            return;
+            return error_json(code, scrub_catalog_str(&redactor, &msg));
         }
     };
 
     if let Err(msg) = validate_import_media_file_as(tmp_file.path(), Path::new(rel.file_name())) {
-        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-        return;
+        return error_json(400, scrub_catalog_str(&redactor, &msg));
     }
 
     if let Err(e) = tmp_file.persist(&dest_path) {
-        let _ = req.respond(error_json(
-            400,
-            scrub_catalog_str(&redactor, &e.error.to_string()),
-        ));
-        return;
+        return error_json(400, scrub_catalog_str(&redactor, &e.error.to_string()));
     }
 
-    let _ = req.respond(json_response(
+    json_response(
         200,
         &serde_json::json!({
             "ok": true,
@@ -2237,13 +1993,14 @@ fn handle_library_import_upload(mut req: Request, state: &Arc<ServerState>, raw_
             "rel_path": rel.as_str(),
             "byte_len": written,
         }),
-    ));
+    )
 }
 
-fn handle_library_locations_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_library_locations_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => match lib.list_locations() {
             Ok(mut locs) => {
                 for l in &mut locs {
@@ -2260,14 +2017,14 @@ fn handle_library_locations_list(req: Request, state: &Arc<ServerState>, raw_url
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_library_location_defs_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_library_location_defs_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => match lib.list_location_defs() {
             Ok(defs) => json_response(
                 200,
@@ -2279,8 +2036,7 @@ fn handle_library_location_defs_list(req: Request, state: &Arc<ServerState>, raw
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -2290,15 +2046,18 @@ struct LocationDefUpsertBody {
     def: LocationDef,
 }
 
-fn handle_library_location_defs_upsert(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_location_defs_upsert(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LocationDefUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LocationDefUpsertBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             if let Some(ref uri) = body.def.canonical_uri
                 && let Err(msg) = validate_no_inline_uri_secrets(uri.trim())
             {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &msg));
             }
             let _write_guard = state
                 .catalog_write_lock
@@ -2340,8 +2099,7 @@ fn handle_library_location_defs_upsert(mut req: Request, state: &Arc<ServerState
             }
         }
         Err((code, e)) => error_json(code, e),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -2352,17 +2110,20 @@ struct LocationAliasBody {
     uri: String,
 }
 
-fn handle_library_locations_alias(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_locations_alias(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
     let _write_guard = state
         .catalog_write_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let resp = match read_json_body::<LocationAliasBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LocationAliasBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             if let Err(msg) = validate_no_inline_uri_secrets(body.uri.trim()) {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &msg));
             }
             let cfg_path = state
                 .config_path
@@ -2415,8 +2176,7 @@ fn handle_library_locations_alias(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, e)) => error_json(code, e),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -2434,13 +2194,16 @@ struct LocationRegisterBody {
     scan: bool,
 }
 
-fn handle_library_locations_register(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_locations_register(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LocationRegisterBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LocationRegisterBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             if let Err(msg) = validate_no_inline_uri_secrets(body.uri.trim()) {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &msg));
             }
             let _write_guard = state
                 .catalog_write_lock
@@ -2516,11 +2279,10 @@ fn handle_library_locations_register(mut req: Request, state: &Arc<ServerState>)
                                 ) {
                                     Ok(r) => Some(r),
                                     Err(e) => {
-                                        let _ = req.respond(error_json(
+                                        return error_json(
                                             400,
                                             scrub_catalog_str(&redactor, &e.to_string()),
-                                        ));
-                                        return;
+                                        );
                                     }
                                 }
                             } else {
@@ -2549,8 +2311,7 @@ fn handle_library_locations_register(mut req: Request, state: &Arc<ServerState>)
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -2560,9 +2321,13 @@ struct LocationProbeBody {
     location_id: String,
 }
 
-fn handle_library_locations_probe(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_locations_probe(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LocationProbeBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LocationProbeBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -2594,16 +2359,14 @@ fn handle_library_locations_probe(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn handle_library_locations_delete(
-    req: Request,
     state: &Arc<ServerState>,
     path: &str,
     raw_url: &str,
-) {
+) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let raw_id = decode_url_segment(path.strip_prefix("/api/library/locations/").unwrap_or(""));
@@ -2611,7 +2374,8 @@ fn handle_library_locations_delete(
         .catalog_write_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let resp = match (
+
+    match (
         LocationId::parse(raw_id.trim()),
         open_active_library(state, params.get("path").map(String::as_str)),
     ) {
@@ -2636,8 +2400,7 @@ fn handle_library_locations_delete(
         },
         (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn parse_workspace_doc_route(path: &str) -> std::result::Result<(String, String), ApiErr> {
@@ -2668,14 +2431,15 @@ fn workspace_doc_to_json(doc: &WorkspaceDoc, updated_at_ms: i64) -> serde_json::
     })
 }
 
-fn handle_workspace_docs_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_workspace_docs_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let ns_filter = params
         .get("namespace")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => match lib.list_workspace_docs(ns_filter) {
             Ok(docs) => {
                 let rows: Vec<serde_json::Value> = docs
@@ -2694,21 +2458,20 @@ fn handle_workspace_docs_list(req: Request, state: &Arc<ServerState>, raw_url: &
             Err(e) => api_error_response(e, &redactor),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_workspace_doc_get(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+fn handle_workspace_doc_get(state: &Arc<ServerState>, path: &str, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let (ns, doc_id) = match parse_workspace_doc_route(path) {
         Ok(pair) => pair,
         Err(e) => {
-            let _ = req.respond(api_error_response(e, &redactor));
-            return;
+            return api_error_response(e, &redactor);
         }
     };
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((_, lib)) => match lib.get_workspace_doc(&ns, &doc_id) {
             Ok(Some((doc, ts))) => json_response(200, &workspace_doc_to_json(&doc, ts)),
             Ok(None) => api_error_response(
@@ -2718,8 +2481,7 @@ fn handle_workspace_doc_get(req: Request, state: &Arc<ServerState>, path: &str, 
             Err(e) => api_error_response(e, &redactor),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 const fn default_workspace_doc_schema_version() -> u32 {
@@ -2738,70 +2500,59 @@ struct WorkspaceDocUpsertBody {
     payload: Option<serde_json::Value>,
 }
 
-fn handle_workspace_doc_put(mut req: Request, state: &Arc<ServerState>, path: &str) {
+fn handle_workspace_doc_put(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+    path: &str,
+) -> ApiResponse {
     let initial_redactor = build_catalog_redactor(state, None, None);
     let (ns, doc_id) = match parse_workspace_doc_route(path) {
         Ok(pair) => pair,
         Err(e) => {
-            let _ = req.respond(api_error_response(e, &initial_redactor));
-            return;
+            return api_error_response(e, &initial_redactor);
         }
     };
-    let body = match read_json_body::<WorkspaceDocUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
+    let body = match read_json_body::<WorkspaceDocUpsertBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(b) => b,
         Err((code, e)) => {
-            let _ = req.respond(error_json(code, scrub_catalog_str(&initial_redactor, &e)));
-            return;
+            return error_json(code, scrub_catalog_str(&initial_redactor, &e));
         }
     };
     let redactor = build_catalog_redactor(state, None, body.path.as_deref());
     let (payload_json, payload_val) = match (body.payload_json, body.payload) {
         (Some(_), Some(_)) => {
-            let _ = req.respond(error_json(
+            return error_json(
                 400,
                 "provide either payload_json or payload, not both".to_owned(),
-            ));
-            return;
+            );
         }
         (Some(raw), None) => match serde_json::from_str::<serde_json::Value>(&raw) {
             Ok(v) => (raw, v),
             Err(e) => {
-                let _ = req.respond(error_json(
-                    400,
-                    scrub_catalog_str(&redactor, &e.to_string()),
-                ));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
             }
         },
         (None, Some(val)) => match serde_json::to_string(&val) {
             Ok(s) => (s, val),
             Err(e) => {
-                let _ = req.respond(error_json(
-                    400,
-                    scrub_catalog_str(&redactor, &e.to_string()),
-                ));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
             }
         },
         (None, None) => {
-            let _ = req.respond(error_json(
-                400,
-                "payload_json or payload is required".to_owned(),
-            ));
-            return;
+            return error_json(400, "payload_json or payload is required".to_owned());
         }
     };
     if let Err(e) = validate_workspace_doc_fields(&ns, &doc_id, body.schema_version, &payload_json)
     {
-        let _ = req.respond(api_error_response(e, &redactor));
-        return;
+        return api_error_response(e, &redactor);
     }
 
     let _write_guard = state
         .catalog_write_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let resp = match open_active_library(state, body.path.as_deref()) {
+
+    match open_active_library(state, body.path.as_deref()) {
         Ok((target, lib)) => match lib.upsert_workspace_doc(WorkspaceDoc {
             namespace: ns.clone(),
             doc_id: doc_id.clone(),
@@ -2831,25 +2582,24 @@ fn handle_workspace_doc_put(mut req: Request, state: &Arc<ServerState>, path: &s
             Err(e) => api_error_response(e, &redactor),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_workspace_doc_delete(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+fn handle_workspace_doc_delete(state: &Arc<ServerState>, path: &str, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let (ns, doc_id) = match parse_workspace_doc_route(path) {
         Ok(pair) => pair,
         Err(e) => {
-            let _ = req.respond(api_error_response(e, &redactor));
-            return;
+            return api_error_response(e, &redactor);
         }
     };
     let _write_guard = state
         .catalog_write_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => match lib.remove_workspace_doc(&ns, &doc_id) {
             Ok(_) => {
                 broadcast_sse_event(
@@ -2872,8 +2622,7 @@ fn handle_workspace_doc_delete(req: Request, state: &Arc<ServerState>, path: &st
             Err(e) => api_error_response(e, &redactor),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn preview_uri_prefix_matches(raw: &str, from_norm: &str) -> bool {
@@ -2935,17 +2684,20 @@ struct LocationRebindBody {
     dry_run: bool,
 }
 
-fn handle_library_locations_rebind(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_locations_rebind(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LocationRebindBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LocationRebindBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let from_trim = body.from_prefix.trim();
             let to_trim = body.to_prefix.trim();
             if let Err(msg) = validate_no_inline_uri_secrets(from_trim)
                 .and_then(|()| validate_no_inline_uri_secrets(to_trim))
             {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &msg));
             }
             let _write_guard = state
                 .catalog_write_lock
@@ -2999,8 +2751,7 @@ fn handle_library_locations_rebind(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -3010,9 +2761,13 @@ struct LocationScanBody {
     location_id: String,
 }
 
-fn handle_library_locations_scan(mut req: Request, state: &Arc<ServerState>) {
+fn handle_library_locations_scan(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<LocationScanBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<LocationScanBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -3043,14 +2798,14 @@ fn handle_library_locations_scan(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_io_index_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_io_index_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => {
             let files_res = match params
                 .get("location_id")
@@ -3098,14 +2853,14 @@ fn handle_io_index_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
             }
         }
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_link_suggestions_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_link_suggestions_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
+
+    match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => {
                 let mut suggestions = cat_state.link_suggestions();
@@ -3136,8 +2891,7 @@ fn handle_link_suggestions_list(req: Request, state: &Arc<ServerState>, raw_url:
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -3146,7 +2900,11 @@ struct OptionalPathBody {
     path: Option<String>,
 }
 
-fn handle_link_suggestion_resolve(mut req: Request, state: &Arc<ServerState>, path: &str) {
+fn handle_link_suggestion_resolve(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+    path: &str,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
     let rest = path
         .strip_prefix("/api/library/link-suggestions/")
@@ -3156,17 +2914,16 @@ fn handle_link_suggestion_resolve(mut req: Request, state: &Arc<ServerState>, pa
     } else if let Some(s) = rest.strip_suffix("/reject") {
         (decode_url_segment(s).trim().to_owned(), false)
     } else {
-        let _ = req.respond(error_json(404, "unknown link-suggestion action"));
-        return;
+        return error_json(404, "unknown link-suggestion action");
     };
-    let body = match read_optional_json_body::<OptionalPathBody>(&mut req, MAX_JSON_BODY_BYTES) {
+    let body = match read_optional_json_body::<OptionalPathBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(b) => b,
         Err((code, msg)) => {
-            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &msg)));
-            return;
+            return error_json(code, scrub_catalog_str(&redactor, &msg));
         }
     };
-    let resp = match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, _| {
+
+    match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, _| {
         let actor = clock.last().actor_id.clone();
         let evs = resolve_link_suggestion(cat_state, &actor, &id, confirm)
             .map_err(ApiErr::from_catalog)?;
@@ -3193,14 +2950,14 @@ fn handle_link_suggestion_resolve(mut req: Request, state: &Arc<ServerState>, pa
             )
         }
         Err(e) => api_error_response(e, &redactor),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_watchers_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_watchers_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => match lib.list_watchers() {
             Ok(watchers) => json_response(
                 200,
@@ -3212,8 +2969,7 @@ fn handle_watchers_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -3254,9 +3010,10 @@ const fn default_poll_ms() -> u64 {
     2000
 }
 
-fn handle_watchers_upsert(mut req: Request, state: &Arc<ServerState>) {
+fn handle_watchers_upsert(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<WatcherUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<WatcherUpsertBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -3268,11 +3025,10 @@ fn handle_watchers_upsert(mut req: Request, state: &Arc<ServerState>) {
                         Some(raw) => match WatcherId::parse(raw) {
                             Ok(w) => w,
                             Err(e) => {
-                                let _ = req.respond(error_json(
+                                return error_json(
                                     400,
                                     scrub_catalog_str(&redactor, &e.to_string()),
-                                ));
-                                return;
+                                );
                             }
                         },
                         None => {
@@ -3298,11 +3054,10 @@ fn handle_watchers_upsert(mut req: Request, state: &Arc<ServerState>) {
                             match WatcherId::parse(&id_str) {
                                 Ok(w) => w,
                                 Err(e) => {
-                                    let _ = req.respond(error_json(
+                                    return error_json(
                                         400,
                                         scrub_catalog_str(&redactor, &e.to_string()),
-                                    ));
-                                    return;
+                                    );
                                 }
                             }
                         }
@@ -3328,14 +3083,13 @@ fn handle_watchers_upsert(mut req: Request, state: &Arc<ServerState>) {
                         }
                         Some("immediate") => IngestFilterMode::Immediate,
                         Some(other) => {
-                            let _ = req.respond(error_json(
+                            return error_json(
                                 400,
                                 scrub_catalog_str(
                                     &redactor,
                                     &format!("invalid filter_mode '{other}'"),
                                 ),
-                            ));
-                            return;
+                            );
                         }
                     };
                     let spec = WatcherSpec {
@@ -3378,11 +3132,14 @@ fn handle_watchers_upsert(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_watcher_action(mut req: Request, state: &Arc<ServerState>, path: &str) {
+fn handle_watcher_action(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+    path: &str,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
     let rest = path.strip_prefix("/api/io/watchers/").unwrap_or("");
     let (raw_id, action) = if let Some(id) = rest.strip_suffix("/enable") {
@@ -3392,21 +3149,20 @@ fn handle_watcher_action(mut req: Request, state: &Arc<ServerState>, path: &str)
     } else if let Some(id) = rest.strip_suffix("/run-once") {
         (decode_url_segment(id), "run-once")
     } else {
-        let _ = req.respond(error_json(404, "unknown watcher action"));
-        return;
+        return error_json(404, "unknown watcher action");
     };
-    let body = match read_optional_json_body::<OptionalPathBody>(&mut req, MAX_JSON_BODY_BYTES) {
+    let body = match read_optional_json_body::<OptionalPathBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(b) => b,
         Err((code, msg)) => {
-            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &msg)));
-            return;
+            return error_json(code, scrub_catalog_str(&redactor, &msg));
         }
     };
     let _write_guard = state
         .catalog_write_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let resp = match (
+
+    match (
         WatcherId::parse(raw_id.trim()),
         open_active_library(state, body.path.as_deref()),
     ) {
@@ -3444,8 +3200,7 @@ fn handle_watcher_action(mut req: Request, state: &Arc<ServerState>, path: &str)
         },
         (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn run_watcher_once_inner(
@@ -3600,7 +3355,7 @@ fn run_watcher_once_inner(
     Ok(res)
 }
 
-fn handle_watcher_delete(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+fn handle_watcher_delete(state: &Arc<ServerState>, path: &str, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let raw_id = decode_url_segment(path.strip_prefix("/api/io/watchers/").unwrap_or(""));
@@ -3608,7 +3363,8 @@ fn handle_watcher_delete(req: Request, state: &Arc<ServerState>, path: &str, raw
         .catalog_write_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let resp = match (
+
+    match (
         WatcherId::parse(raw_id.trim()),
         open_active_library(state, params.get("path").map(String::as_str)),
     ) {
@@ -3633,11 +3389,10 @@ fn handle_watcher_delete(req: Request, state: &Arc<ServerState>, path: &str, raw
         },
         (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_cull_sessions_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_cull_sessions_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, None);
     let mut sessions: Vec<CullSessionState> = state
@@ -3654,8 +3409,7 @@ fn handle_cull_sessions_list(req: Request, state: &Arc<ServerState>, raw_url: &s
         .filter(|s| !s.is_empty())
     {
         if let Err(msg) = validate_no_inline_uri_secrets(src_raw) {
-            let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-            return;
+            return error_json(400, scrub_catalog_str(&redactor, &msg));
         }
         let cfg = active_config(state);
         match EndpointUri::parse(src_raw)
@@ -3701,15 +3455,11 @@ fn handle_cull_sessions_list(req: Request, state: &Arc<ServerState>, raw_url: &s
                 }
             }
             Err(e) => {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &e)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &e));
             }
         }
     }
-    let _ = req.respond(json_response(
-        200,
-        &serde_json::json!({ "sessions": sessions }),
-    ));
+    json_response(200, &serde_json::json!({ "sessions": sessions }))
 }
 
 #[derive(Deserialize)]
@@ -3731,13 +3481,13 @@ fn default_cull_session_id() -> String {
     "default".to_owned()
 }
 
-fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
+fn handle_cull_decide(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<CullDecideBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<CullDecideBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             if let Err(msg) = validate_no_inline_uri_secrets(body.session_id.trim()) {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &msg));
             }
             let clean_session_id = scrub_catalog_str(&redactor, body.session_id.trim());
             let clean_source_uri = match body
@@ -3748,17 +3498,15 @@ fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
             {
                 Some(raw) => {
                     if let Err(msg) = validate_no_inline_uri_secrets(raw) {
-                        let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                        return;
+                        return error_json(400, scrub_catalog_str(&redactor, &msg));
                     }
                     match EndpointUri::parse(raw) {
                         Ok(ep) => Some(scrub_catalog_str(&redactor, ep.as_str())),
                         Err(e) => {
-                            let _ = req.respond(error_json(
+                            return error_json(
                                 400,
                                 scrub_catalog_str(&redactor, &format!("invalid source_uri: {e}")),
-                            ));
-                            return;
+                            );
                         }
                     }
                 }
@@ -3768,17 +3516,15 @@ fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
             for raw in &body.destinations {
                 let trimmed = raw.trim();
                 if let Err(msg) = validate_no_inline_uri_secrets(trimmed) {
-                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                    return;
+                    return error_json(400, scrub_catalog_str(&redactor, &msg));
                 }
                 match EndpointUri::parse(trimmed) {
                     Ok(ep) => clean_destinations.push(scrub_catalog_str(&redactor, ep.as_str())),
                     Err(e) => {
-                        let _ = req.respond(error_json(
+                        return error_json(
                             400,
                             scrub_catalog_str(&redactor, &format!("invalid destination URI: {e}")),
-                        ));
-                        return;
+                        );
                     }
                 }
             }
@@ -3855,8 +3601,7 @@ fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
                         }
                     }
                     Err(e) => {
-                        let _ = req.respond(api_error_response(e, &redactor));
-                        return;
+                        return api_error_response(e, &redactor);
                     }
                 }
             }
@@ -3897,8 +3642,7 @@ fn handle_cull_decide(mut req: Request, state: &Arc<ServerState>) {
             json_response(200, &serde_json::json!({ "session": sess_snapshot }))
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -3919,9 +3663,10 @@ struct CullCommitBody {
     resume: bool,
 }
 
-fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
+fn handle_cull_commit(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<CullCommitBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<CullCommitBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let clean_session_id = scrub_catalog_str(&redactor, body.session_id.trim());
             let sess = {
@@ -3933,14 +3678,13 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                     .cloned()
             };
             let Some(sess) = sess else {
-                let _ = req.respond(error_json(
+                return error_json(
                     404,
                     scrub_catalog_str(
                         &redactor,
                         &format!("cull session '{clean_session_id}' not found"),
                     ),
-                ));
-                return;
+                );
             };
             let src_raw = body
                 .source_uri
@@ -3954,24 +3698,17 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
                 sess.destinations.clone()
             };
             let Some(src_str) = src_raw else {
-                let _ = req.respond(error_json(
-                    400,
-                    "source_uri is required to commit cull session",
-                ));
-                return;
+                return error_json(400, "source_uri is required to commit cull session");
             };
             if let Err(msg) = validate_no_inline_uri_secrets(src_str) {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &msg));
             }
             if dest_raws.is_empty() {
-                let _ = req.respond(error_json(400, "at least one destination URI is required"));
-                return;
+                return error_json(400, "at least one destination URI is required");
             }
             for d in &dest_raws {
                 if let Err(msg) = validate_no_inline_uri_secrets(d.trim()) {
-                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                    return;
+                    return error_json(400, scrub_catalog_str(&redactor, &msg));
                 }
             }
             let _write_guard = state
@@ -4173,8 +3910,7 @@ fn handle_cull_commit(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn resolve_cache_dir_for(lib_path: &Path, explicit: Option<&str>) -> PathBuf {
@@ -4187,10 +3923,11 @@ fn resolve_cache_dir_for(lib_path: &Path, explicit: Option<&str>) -> PathBuf {
         .join("cache")
 }
 
-fn handle_cache_status(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_cache_status(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((target, lib)) => {
             let cfg = active_config(state);
             let cache_dir =
@@ -4222,8 +3959,7 @@ fn handle_cache_status(req: Request, state: &Arc<ServerState>, raw_url: &str) {
             }
         }
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -4236,9 +3972,10 @@ struct CachePruneBody {
     target_bytes: Option<u64>,
 }
 
-fn handle_cache_prune(mut req: Request, state: &Arc<ServerState>) {
+fn handle_cache_prune(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<CachePruneBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<CachePruneBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => match open_active_library(state, body.path.as_deref()) {
             Ok((target, lib)) => {
                 let cfg = active_config(state);
@@ -4267,14 +4004,14 @@ fn handle_cache_prune(mut req: Request, state: &Arc<ServerState>) {
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
         },
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_repo_status(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_repo_status(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((_, lib)) => {
             let cfg = active_config(state);
             match (
@@ -4310,8 +4047,7 @@ fn handle_repo_status(req: Request, state: &Arc<ServerState>, raw_url: &str) {
             }
         }
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -4330,9 +4066,10 @@ fn default_sync_dir() -> String {
     "sync".to_owned()
 }
 
-fn handle_repo_sync(mut req: Request, state: &Arc<ServerState>) {
+fn handle_repo_sync(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let base_redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<RepoSyncBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<RepoSyncBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -4347,14 +4084,13 @@ fn handle_repo_sync(mut req: Request, state: &Arc<ServerState>) {
                         "pull" => MirrorDirection::Pull,
                         "sync" | "" => MirrorDirection::Sync,
                         other => {
-                            let _ = req.respond(error_json(
+                            return error_json(
                                 400,
                                 scrub_catalog_str(
                                     &redactor,
                                     &format!("invalid direction '{other}'"),
                                 ),
-                            ));
-                            return;
+                            );
                         }
                     };
                     let cfg = active_config(state);
@@ -4402,8 +4138,7 @@ fn handle_repo_sync(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -4429,15 +4164,15 @@ const fn default_remote_priority() -> u16 {
     100
 }
 
-fn handle_repo_remote_upsert(mut req: Request, state: &Arc<ServerState>) {
+fn handle_repo_remote_upsert(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let base_redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<RepoRemoteUpsertBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<RepoRemoteUpsertBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let mut redactor =
                 build_catalog_redactor(state, body.auth_env.as_deref(), body.path.as_deref());
             if let Err(msg) = validate_no_inline_uri_secrets(body.uri.trim()) {
-                let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &msg));
             }
             let _write_guard = state
                 .catalog_write_lock
@@ -4488,11 +4223,10 @@ fn handle_repo_remote_upsert(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&base_redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_repo_remote_delete(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+fn handle_repo_remote_delete(state: &Arc<ServerState>, path: &str, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let decoded = decode_url_segment(path.strip_prefix("/api/io/repo/remotes/").unwrap_or(""));
@@ -4501,7 +4235,8 @@ fn handle_repo_remote_delete(req: Request, state: &Arc<ServerState>, path: &str,
         .catalog_write_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((_, lib)) => match lib.remove_repo_remote(name) {
             Ok(removed) => {
                 broadcast_sse_event(
@@ -4522,8 +4257,7 @@ fn handle_repo_remote_delete(req: Request, state: &Arc<ServerState>, path: &str,
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -4539,9 +4273,13 @@ struct RateFlagLabelBody {
     color_label: Option<Option<String>>,
 }
 
-fn handle_catalog_rate_flag_label(mut req: Request, state: &Arc<ServerState>) {
+fn handle_catalog_rate_flag_label(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<RateFlagLabelBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<RateFlagLabelBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let ids = resolve_asset_ids(cat_state, &body.asset_ids).map_err(ApiErr::bad)?;
@@ -4617,8 +4355,7 @@ fn handle_catalog_rate_flag_label(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -4636,9 +4373,10 @@ struct CatalogMetadataBody {
     rights: Option<Option<String>>,
 }
 
-fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
+fn handle_catalog_metadata(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<CatalogMetadataBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<CatalogMetadataBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let ids = resolve_asset_ids(cat_state, &body.asset_ids).map_err(ApiErr::bad)?;
@@ -4733,14 +4471,14 @@ fn handle_catalog_metadata(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_catalog_tag_tree(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_catalog_tag_tree(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
+
+    match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => json_response(
                 200,
@@ -4752,8 +4490,7 @@ fn handle_catalog_tag_tree(req: Request, state: &Arc<ServerState>, raw_url: &str
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -4805,9 +4542,13 @@ fn parse_tag_collision_policy(
     }
 }
 
-fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
+fn handle_catalog_tags_mutate(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<CatalogTagsMutateBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<CatalogTagsMutateBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let mut evs = Vec::new();
@@ -4949,8 +4690,7 @@ fn handle_catalog_tags_mutate(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Serialize)]
@@ -4997,10 +4737,11 @@ fn summarize_collections(cat_state: &CatalogState) -> Vec<CollectionSummaryRow> 
         .collect()
 }
 
-fn handle_catalog_collections_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_catalog_collections_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
+
+    match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => json_response(
                 200,
@@ -5012,8 +4753,7 @@ fn handle_catalog_collections_list(req: Request, state: &Arc<ServerState>, raw_u
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -5039,9 +4779,13 @@ struct CollectionsMutateBody {
     variant_id: Option<String>,
 }
 
-fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>) {
+fn handle_catalog_collections_mutate(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<CollectionsMutateBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<CollectionsMutateBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let mut evs = Vec::new();
@@ -5201,8 +4945,7 @@ fn handle_catalog_collections_mutate(mut req: Request, state: &Arc<ServerState>)
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -5251,9 +4994,10 @@ const fn default_jpeg_quality() -> u8 {
     90
 }
 
-fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
+fn handle_catalog_publish(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<CatalogPublishBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<CatalogPublishBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -5433,8 +5177,7 @@ fn handle_catalog_publish(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -5450,9 +5193,13 @@ struct VariantForkBody {
     fork_from: Option<String>,
 }
 
-fn handle_catalog_variant_fork(mut req: Request, state: &Arc<ServerState>) {
+fn handle_catalog_variant_fork(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<VariantForkBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<VariantForkBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let aid = resolve_one_asset_id(cat_state, &body.asset_id).map_err(ApiErr::bad)?;
@@ -5552,29 +5299,27 @@ fn handle_catalog_variant_fork(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn handle_catalog_variant_delete(
-    req: Request,
     state: &Arc<ServerState>,
     path: &str,
     raw_url: &str,
-) {
+) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let rest = path.strip_prefix("/api/catalog/variants/").unwrap_or("");
     let Some((raw_aid, raw_vid)) = rest.split_once('/') else {
-        let _ = req.respond(error_json(
+        return error_json(
             400,
             "expected /api/catalog/variants/{asset_id}/{variant_id}",
-        ));
-        return;
+        );
     };
     let aid_decoded = decode_url_segment(raw_aid);
     let vid_decoded = decode_url_segment(raw_vid);
-    let resp = match run_catalog_mutation(
+
+    match run_catalog_mutation(
         state,
         params.get("path").map(String::as_str),
         |cat_state, clock, ms| {
@@ -5618,14 +5363,14 @@ fn handle_catalog_variant_delete(
             )
         }
         Err(e) => api_error_response(e, &redactor),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_catalog_conflicts_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_catalog_conflicts_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
+
+    match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => {
                 let conflicts = cat_state.variant_conflicts();
@@ -5641,8 +5386,7 @@ fn handle_catalog_conflicts_list(req: Request, state: &Arc<ServerState>, raw_url
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -5659,16 +5403,19 @@ struct ResolveConflictBody {
     copy_name: Option<String>,
 }
 
-fn handle_catalog_conflicts_resolve(mut req: Request, state: &Arc<ServerState>) {
+fn handle_catalog_conflicts_resolve(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let body = match read_json_body::<ResolveConflictBody>(&mut req, MAX_JSON_BODY_BYTES) {
+    let body = match read_json_body::<ResolveConflictBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(b) => b,
         Err((code, e)) => {
-            let _ = req.respond(error_json(code, e));
-            return;
+            return error_json(code, e);
         }
     };
-    let resp = match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
+
+    match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
         let aid = resolve_one_asset_id(cat_state, &body.asset_id).map_err(ApiErr::bad)?;
         let vid = match body.variant_id.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
@@ -5713,14 +5460,14 @@ fn handle_catalog_conflicts_resolve(mut req: Request, state: &Arc<ServerState>) 
             )
         }
         Err(e) => api_error_response(e, &redactor),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_edit_batches(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_edit_batches(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
+
+    match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => {
                 let mut batches = cat_state.list_batches();
@@ -5736,8 +5483,7 @@ fn handle_edit_batches(req: Request, state: &Arc<ServerState>, raw_url: &str) {
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn build_edit_selector(
@@ -5779,9 +5525,10 @@ struct EditApplyBody {
     dry_run: bool,
 }
 
-fn handle_edit_apply(mut req: Request, state: &Arc<ServerState>) {
+fn handle_edit_apply(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<EditApplyBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<EditApplyBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -5859,8 +5606,7 @@ fn handle_edit_apply(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -5889,9 +5635,10 @@ struct EditMatchLookBody {
     dry_run: bool,
 }
 
-fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
+fn handle_edit_match_look(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<EditMatchLookBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<EditMatchLookBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -6006,8 +5753,7 @@ fn handle_edit_match_look(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6032,9 +5778,10 @@ struct EditAutoLevelBody {
     dry_run: bool,
 }
 
-fn handle_edit_auto_level(mut req: Request, state: &Arc<ServerState>) {
+fn handle_edit_auto_level(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<EditAutoLevelBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<EditAutoLevelBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -6117,8 +5864,7 @@ fn handle_edit_auto_level(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6140,9 +5886,10 @@ struct EditCropBody {
     dry_run: bool,
 }
 
-fn handle_edit_crop(mut req: Request, state: &Arc<ServerState>) {
+fn handle_edit_crop(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<EditCropBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<EditCropBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -6224,8 +5971,7 @@ fn handle_edit_crop(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6237,9 +5983,10 @@ struct EditUndoBatchBody {
     conflict_policy: Option<String>,
 }
 
-fn handle_edit_undo_batch(mut req: Request, state: &Arc<ServerState>) {
+fn handle_edit_undo_batch(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<EditUndoBatchBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<EditUndoBatchBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -6332,8 +6079,7 @@ fn handle_edit_undo_batch(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6351,9 +6097,9 @@ struct EditPreviewBody {
     proxy_only: bool,
 }
 
-fn handle_edit_preview(mut req: Request, state: &Arc<ServerState>) {
+fn handle_edit_preview(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    match read_json_body::<EditPreviewBody>(&mut req, MAX_JSON_BODY_BYTES) {
+    match read_json_body::<EditPreviewBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let raw_fmt = body.format.as_deref().map(str::trim).unwrap_or("jpeg");
             let want_json = raw_fmt.eq_ignore_ascii_case("json");
@@ -6363,14 +6109,13 @@ fn handle_edit_preview(mut req: Request, state: &Arc<ServerState>) {
                 match PreviewOutputFormat::from_query_param(raw_fmt) {
                     Some(f) => f,
                     None => {
-                        let _ = req.respond(error_json(
+                        return error_json(
                             400,
                             scrub_catalog_str(
                                 &redactor,
                                 &format!("invalid preview format '{raw_fmt}'"),
                             ),
-                        ));
-                        return;
+                        );
                     }
                 }
             };
@@ -6388,7 +6133,7 @@ fn handle_edit_preview(mut req: Request, state: &Arc<ServerState>) {
             ) {
                 Ok(rendered) => {
                     if want_json {
-                        let _ = req.respond(json_response(
+                        json_response(
                             200,
                             &serde_json::json!({
                                 "asset_id": rendered.asset_id,
@@ -6400,40 +6145,19 @@ fn handle_edit_preview(mut req: Request, state: &Arc<ServerState>) {
                                 "data_b64": encode_base64(&rendered.bytes),
                                 "histogram": rendered.histogram,
                             }),
-                        ));
+                        )
                     } else {
                         let mut resp =
-                            Response::from_data(rendered.bytes).with_status_code(StatusCode(200));
-                        if let Ok(h) = Header::from_bytes("Content-Type", rendered.content_type) {
-                            resp.add_header(h);
+                            ApiResponse::bytes(200, rendered.content_type, rendered.bytes)
+                                .with_header("Cache-Control", "no-store")
+                                .with_header("X-Content-Type-Options", "nosniff")
+                                .with_header("X-Mudroom-Color-Space", rendered.color_space)
+                                .with_header("X-Mudroom-Width", rendered.width.to_string())
+                                .with_header("X-Mudroom-Height", rendered.height.to_string());
+                        if let Ok(hist_json) = serde_json::to_string(&rendered.histogram) {
+                            resp.add_header("X-Mudroom-Histogram", hist_json);
                         }
-                        if let Ok(h) = Header::from_bytes("Cache-Control", "no-store") {
-                            resp.add_header(h);
-                        }
-                        if let Ok(h) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
-                            resp.add_header(h);
-                        }
-                        if let Ok(h) =
-                            Header::from_bytes("X-Mudroom-Color-Space", rendered.color_space)
-                        {
-                            resp.add_header(h);
-                        }
-                        if let Ok(h) =
-                            Header::from_bytes("X-Mudroom-Width", rendered.width.to_string())
-                        {
-                            resp.add_header(h);
-                        }
-                        if let Ok(h) =
-                            Header::from_bytes("X-Mudroom-Height", rendered.height.to_string())
-                        {
-                            resp.add_header(h);
-                        }
-                        if let Ok(hist_json) = serde_json::to_string(&rendered.histogram)
-                            && let Ok(h) = Header::from_bytes("X-Mudroom-Histogram", hist_json)
-                        {
-                            resp.add_header(h);
-                        }
-                        let _ = req.respond(resp);
+                        resp
                     }
                 }
                 Err(err) => {
@@ -6442,13 +6166,11 @@ fn handle_edit_preview(mut req: Request, state: &Arc<ServerState>) {
                     } else {
                         400
                     };
-                    let _ = req.respond(error_json(status, scrub_catalog_str(&redactor, &err)));
+                    error_json(status, scrub_catalog_str(&redactor, &err))
                 }
             }
         }
-        Err((code, msg)) => {
-            let _ = req.respond(error_json(code, scrub_catalog_str(&redactor, &msg)));
-        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
     }
 }
 
@@ -6479,10 +6201,11 @@ fn people_overview_json(cat_state: &mudroom_catalog::CatalogState) -> serde_json
     })
 }
 
-fn handle_people_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_people_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
+
+    match open_writable_catalog_target(state, params.get("path").map(String::as_str)) {
         Ok((cat, _, _)) => match cat.load_state_and_events() {
             Ok((cat_state, _)) => {
                 let overview = people_overview_json(&cat_state);
@@ -6491,8 +6214,7 @@ fn handle_people_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
             Err(e) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         },
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6512,9 +6234,13 @@ struct PeopleUpsertRegionBody {
     sync_xmp: bool,
 }
 
-fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_upsert_region(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleUpsertRegionBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleUpsertRegionBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let aid = resolve_one_asset_id(cat_state, &body.asset_id).map_err(ApiErr::bad)?;
@@ -6628,8 +6354,7 @@ fn handle_people_upsert_region(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6641,9 +6366,10 @@ struct PeopleConfirmBody {
     person_id: String,
 }
 
-fn handle_people_confirm(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_confirm(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleConfirmBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleConfirmBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let aid = resolve_one_asset_id(cat_state, &body.asset_id)?;
@@ -6676,8 +6402,7 @@ fn handle_people_confirm(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6690,9 +6415,10 @@ struct PeopleRejectBody {
     reason: Option<String>,
 }
 
-fn handle_people_reject(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_reject(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleRejectBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleRejectBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let aid = resolve_one_asset_id(cat_state, &body.asset_id)?;
@@ -6744,8 +6470,7 @@ fn handle_people_reject(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6757,9 +6482,13 @@ struct PeopleNameClusterBody {
     display_name: String,
 }
 
-fn handle_people_name_cluster(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_name_cluster(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleNameClusterBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleNameClusterBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let cid = mudroom_catalog::ClusterId::parse(body.cluster_id.trim())
@@ -6792,8 +6521,7 @@ fn handle_people_name_cluster(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6803,9 +6531,13 @@ struct PeopleDismissClusterBody {
     cluster_id: String,
 }
 
-fn handle_people_dismiss_cluster(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_dismiss_cluster(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleDismissClusterBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleDismissClusterBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let cid = mudroom_catalog::ClusterId::parse(body.cluster_id.trim())
@@ -6837,8 +6569,7 @@ fn handle_people_dismiss_cluster(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6849,9 +6580,10 @@ struct PeopleMergeBody {
     target_person_id: String,
 }
 
-fn handle_people_merge(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_merge(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleMergeBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleMergeBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let src =
@@ -6885,8 +6617,7 @@ fn handle_people_merge(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6897,9 +6628,10 @@ struct PeopleRenameBody {
     display_name: String,
 }
 
-fn handle_people_rename(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_rename(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleRenameBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleRenameBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let display_name = body.display_name.trim();
@@ -6951,8 +6683,7 @@ fn handle_people_rename(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -6971,9 +6702,10 @@ struct PeopleSplitBody {
     regions: Vec<SplitRegionRef>,
 }
 
-fn handle_people_split(mut req: Request, state: &Arc<ServerState>) {
+fn handle_people_split(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<PeopleSplitBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<PeopleSplitBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             match run_catalog_mutation(state, body.path.as_deref(), |cat_state, clock, ms| {
                 let src =
@@ -7024,13 +6756,13 @@ fn handle_people_split(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_host_rpc(mut req: Request, state: &Arc<ServerState>) {
+fn handle_host_rpc(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<serde_json::Value>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<serde_json::Value>(body, MAX_JSON_BODY_BYTES) {
         Ok(val) => {
             let is_mutating = matches!(
                 val.get("method").and_then(serde_json::Value::as_str),
@@ -7061,7 +6793,7 @@ fn handle_host_rpc(mut req: Request, state: &Arc<ServerState>) {
                     }
                     json_response(200, &out)
                 }
-                None => Response::from_data(Vec::<u8>::new()).with_status_code(StatusCode(204)),
+                None => ApiResponse::empty(204),
             }
         }
         Err((code, msg)) => json_response(
@@ -7076,8 +6808,7 @@ fn handle_host_rpc(mut req: Request, state: &Arc<ServerState>) {
                 }
             }),
         ),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn extract_proposal_id_segment(path: &str, suffix: &str) -> Option<String> {
@@ -7088,10 +6819,11 @@ fn extract_proposal_id_segment(path: &str, suffix: &str) -> Option<String> {
     Some(decode_url_segment(rest))
 }
 
-fn handle_proposals_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_proposals_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
-    let resp = match open_active_library(state, params.get("path").map(String::as_str)) {
+
+    match open_active_library(state, params.get("path").map(String::as_str)) {
         Ok((_, lib)) => {
             let status_filter = params
                 .get("status")
@@ -7107,11 +6839,7 @@ fn handle_proposals_list(req: Request, state: &Arc<ServerState>, raw_url: &str) 
                         match lib.load_state() {
                             Ok(s) => Some(s),
                             Err(e) => {
-                                let _ = req.respond(api_error_response(
-                                    ApiErr::from_catalog(e),
-                                    &redactor,
-                                ));
-                                return;
+                                return api_error_response(ApiErr::from_catalog(e), &redactor);
                             }
                         }
                     } else {
@@ -7146,8 +6874,7 @@ fn handle_proposals_list(req: Request, state: &Arc<ServerState>, raw_url: &str) 
             }
         }
         Err(e) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize)]
@@ -7166,9 +6893,10 @@ struct StageProposalHttpBody {
     notes: Vec<String>,
 }
 
-fn handle_proposals_stage(mut req: Request, state: &Arc<ServerState>) {
+fn handle_proposals_stage(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<StageProposalHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<StageProposalHttpBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             if body.title.trim().is_empty() || body.ops.is_empty() {
                 error_json(400, "proposal title and ops must not be empty")
@@ -7266,8 +6994,7 @@ fn handle_proposals_stage(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 fn resolve_proposal_workflow_meta(
@@ -7347,14 +7074,14 @@ fn resolve_proposal_workflow_meta(
     }
 }
 
-fn handle_proposal_get(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+fn handle_proposal_get(state: &Arc<ServerState>, path: &str, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let Some(raw_id) = extract_proposal_id_segment(path, "") else {
-        let _ = req.respond(error_json(400, "invalid proposal id path"));
-        return;
+        return error_json(400, "invalid proposal id path");
     };
-    let resp = match (
+
+    match (
         mudroom_catalog::ProposalId::parse(raw_id.trim()),
         open_active_library(state, params.get("path").map(String::as_str)),
     ) {
@@ -7376,18 +7103,17 @@ fn handle_proposal_get(req: Request, state: &Arc<ServerState>, path: &str, raw_u
         },
         (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_proposal_diff(req: Request, state: &Arc<ServerState>, path: &str, raw_url: &str) {
+fn handle_proposal_diff(state: &Arc<ServerState>, path: &str, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let Some(raw_id) = extract_proposal_id_segment(path, "/diff") else {
-        let _ = req.respond(error_json(400, "invalid proposal id path"));
-        return;
+        return error_json(400, "invalid proposal id path");
     };
-    let resp = match (
+
+    match (
         mudroom_catalog::ProposalId::parse(raw_id.trim()),
         open_active_library(state, params.get("path").map(String::as_str)),
     ) {
@@ -7413,8 +7139,7 @@ fn handle_proposal_diff(req: Request, state: &Arc<ServerState>, path: &str, raw_
         },
         (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
         (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -7427,16 +7152,17 @@ struct AcceptProposalHttpBody {
     overrides: Option<BTreeMap<String, String>>,
 }
 
-fn handle_proposal_accept(mut req: Request, state: &Arc<ServerState>, path: &str) {
+fn handle_proposal_accept(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+    path: &str,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
     let Some(raw_id) = extract_proposal_id_segment(path, "/accept") else {
-        let _ = req.respond(error_json(400, "invalid proposal accept path"));
-        return;
+        return error_json(400, "invalid proposal accept path");
     };
-    let resp = match read_optional_json_body::<AcceptProposalHttpBody>(
-        &mut req,
-        MAX_JSON_BODY_BYTES,
-    ) {
+
+    match read_optional_json_body::<AcceptProposalHttpBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -7567,8 +7293,7 @@ fn handle_proposal_accept(mut req: Request, state: &Arc<ServerState>, path: &str
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -7577,52 +7302,54 @@ struct DiscardProposalHttpBody {
     path: Option<String>,
 }
 
-fn handle_proposal_discard(mut req: Request, state: &Arc<ServerState>, path: &str) {
+fn handle_proposal_discard(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+    path: &str,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
     let Some(raw_id) = extract_proposal_id_segment(path, "/discard") else {
-        let _ = req.respond(error_json(400, "invalid proposal discard path"));
-        return;
+        return error_json(400, "invalid proposal discard path");
     };
-    let resp =
-        match read_optional_json_body::<DiscardProposalHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
-            Ok(body) => {
-                let _write_guard = state
-                    .catalog_write_lock
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                match (
-                    mudroom_catalog::ProposalId::parse(raw_id.trim()),
-                    open_active_library(state, body.path.as_deref()),
-                ) {
-                    (Ok(pid), Ok((_, lib))) => match lib.discard_proposal(&pid) {
-                        Ok(prop) => {
-                            let summary = crate::host_rpc::proposal_summary_from_staged(&prop);
-                            broadcast_raw_sse_json(
-                                state,
-                                &serde_json::json!({
-                                    "ProposalDiscarded": {
-                                        "proposal_id": prop.proposal_id.as_str(),
-                                    }
-                                }),
-                                &redactor,
-                            );
-                            json_response(
-                                200,
-                                &serde_json::json!({
-                                    "proposal": prop,
-                                    "summary": summary,
-                                }),
-                            )
-                        }
-                        Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
-                    },
-                    (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
-                    (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
-                }
+
+    match read_optional_json_body::<DiscardProposalHttpBody>(body, MAX_JSON_BODY_BYTES) {
+        Ok(body) => {
+            let _write_guard = state
+                .catalog_write_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match (
+                mudroom_catalog::ProposalId::parse(raw_id.trim()),
+                open_active_library(state, body.path.as_deref()),
+            ) {
+                (Ok(pid), Ok((_, lib))) => match lib.discard_proposal(&pid) {
+                    Ok(prop) => {
+                        let summary = crate::host_rpc::proposal_summary_from_staged(&prop);
+                        broadcast_raw_sse_json(
+                            state,
+                            &serde_json::json!({
+                                "ProposalDiscarded": {
+                                    "proposal_id": prop.proposal_id.as_str(),
+                                }
+                            }),
+                            &redactor,
+                        );
+                        json_response(
+                            200,
+                            &serde_json::json!({
+                                "proposal": prop,
+                                "summary": summary,
+                            }),
+                        )
+                    }
+                    Err(e) => api_error_response(ApiErr::from_catalog(e), &redactor),
+                },
+                (Err(e), _) => error_json(400, scrub_catalog_str(&redactor, &e.to_string())),
+                (_, Err(e)) => error_json(400, scrub_catalog_str(&redactor, &e)),
             }
-            Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-        };
-    let _ = req.respond(resp);
+        }
+        Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
+    }
 }
 
 #[derive(Debug)]
@@ -7757,7 +7484,7 @@ fn parse_capability_level_str(
     }
 }
 
-fn handle_agent_workflows_list(req: Request, state: &Arc<ServerState>, raw_url: &str) {
+fn handle_agent_workflows_list(state: &Arc<ServerState>, raw_url: &str) -> ApiResponse {
     let params = parse_query_params(raw_url);
     let redactor = build_catalog_redactor(state, None, params.get("path").map(String::as_str));
     let opened = open_active_library(state, params.get("path").map(String::as_str)).ok();
@@ -7766,20 +7493,12 @@ fn handle_agent_workflows_list(req: Request, state: &Arc<ServerState>, raw_url: 
     let trust = match crate::ai_workflows::load_trust_store(lib_path_opt) {
         Ok(t) => t,
         Err(e) => {
-            let _ = req.respond(api_error_response(ApiErr::from_anyhow(e), &redactor));
-            return;
+            return api_error_response(ApiErr::from_anyhow(e), &redactor);
         }
     };
     match crate::ai_workflows::list_workflows_with_library(lib_opt, &trust) {
-        Ok(workflows) => {
-            let _ = req.respond(json_response(
-                200,
-                &serde_json::json!({ "workflows": workflows }),
-            ));
-        }
-        Err(e) => {
-            let _ = req.respond(api_error_response(ApiErr::from_anyhow(e), &redactor));
-        }
+        Ok(workflows) => json_response(200, &serde_json::json!({ "workflows": workflows })),
+        Err(e) => api_error_response(ApiErr::from_anyhow(e), &redactor),
     }
 }
 
@@ -7799,9 +7518,13 @@ struct SaveWorkflowHttpBody {
     trust: Option<bool>,
 }
 
-fn handle_agent_workflow_save(mut req: Request, state: &Arc<ServerState>) {
+fn handle_agent_workflow_save(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<SaveWorkflowHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<SaveWorkflowHttpBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let _write_guard = state
                 .catalog_write_lock
@@ -7855,8 +7578,7 @@ fn handle_agent_workflow_save(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -7926,9 +7648,10 @@ impl Drop for AgentRunCleanupGuard {
     }
 }
 
-fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
+fn handle_agent_run(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<AgentRunHttpBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<AgentRunHttpBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let res = (|| -> std::result::Result<serde_json::Value, ApiErr> {
                 let (lib_path, lib) =
@@ -8234,8 +7957,7 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -8248,25 +7970,25 @@ struct OracleAnswerHttpBody {
     reason: Option<String>,
 }
 
-fn handle_agent_run_oracle(mut req: Request, state: &Arc<ServerState>, path: &str) {
+fn handle_agent_run_oracle(
+    body: &mut ApiBodyInput<'_>,
+    state: &Arc<ServerState>,
+    path: &str,
+) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
     let Some(rest) = path.strip_prefix("/api/runs/") else {
-        let _ = req.respond(error_json(400, "invalid oracle path"));
-        return;
+        return error_json(400, "invalid oracle path");
     };
     let Some((raw_run, raw_call)) = rest.split_once("/oracle/") else {
-        let _ = req.respond(error_json(400, "invalid oracle path"));
-        return;
+        return error_json(400, "invalid oracle path");
     };
     let run_id = decode_url_segment(raw_run);
     let call_id = decode_url_segment(raw_call);
     if run_id.is_empty() || run_id.contains('/') || call_id.is_empty() || call_id.contains('/') {
-        let _ = req.respond(error_json(400, "invalid run_id or call_id"));
-        return;
+        return error_json(400, "invalid run_id or call_id");
     }
 
-    let resp = match read_optional_json_body::<OracleAnswerHttpBody>(&mut req, MAX_JSON_BODY_BYTES)
-    {
+    match read_optional_json_body::<OracleAnswerHttpBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(body) => {
             let handle = state
                 .agent_runs
@@ -8275,26 +7997,23 @@ fn handle_agent_run_oracle(mut req: Request, state: &Arc<ServerState>, path: &st
                 .get(&run_id)
                 .cloned();
             let Some(handle) = handle else {
-                let _ = req.respond(error_json(404, format!("agent run '{run_id}' not found")));
-                return;
+                return error_json(404, format!("agent run '{run_id}' not found"));
             };
             let mut guard = handle
                 .oracle_wait
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(ref mut pending) = *guard else {
-                let _ = req.respond(error_json(409, "no active oracle prompt for run"));
-                return;
+                return error_json(409, "no active oracle prompt for run");
             };
             if pending.call_id != call_id {
-                let _ = req.respond(error_json(
+                return error_json(
                     409,
                     format!(
                         "oracle call mismatch (expected '{}', got '{call_id}')",
                         pending.call_id
                     ),
-                ));
-                return;
+                );
             }
             if body.abstain {
                 pending.response = Some(mudroom_ai::HumanEscalationResponse::Abstain(
@@ -8316,22 +8035,19 @@ fn handle_agent_run_oracle(mut req: Request, state: &Arc<ServerState>, path: &st
             }
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
-fn handle_agent_run_cancel(req: Request, state: &Arc<ServerState>, path: &str) {
+fn handle_agent_run_cancel(state: &Arc<ServerState>, path: &str) -> ApiResponse {
     let Some(raw_run) = path
         .strip_prefix("/api/runs/")
         .and_then(|rest| rest.strip_suffix("/cancel"))
     else {
-        let _ = req.respond(error_json(400, "invalid cancel path"));
-        return;
+        return error_json(400, "invalid cancel path");
     };
     let run_id = decode_url_segment(raw_run);
     if run_id.is_empty() || run_id.contains('/') {
-        let _ = req.respond(error_json(400, "invalid run_id"));
-        return;
+        return error_json(400, "invalid run_id");
     }
     let handle = state
         .agent_runs
@@ -8340,17 +8056,16 @@ fn handle_agent_run_cancel(req: Request, state: &Arc<ServerState>, path: &str) {
         .get(&run_id)
         .cloned();
     let Some(handle) = handle else {
-        let _ = req.respond(error_json(404, format!("agent run '{run_id}' not found")));
-        return;
+        return error_json(404, format!("agent run '{run_id}' not found"));
     };
     handle
         .cancel
         .store(true, std::sync::atomic::Ordering::Relaxed);
     handle.oracle_cv.notify_all();
-    let _ = req.respond(json_response(
+    json_response(
         200,
         &serde_json::json!({ "ok": true, "run_id": run_id, "cancelled": true }),
-    ));
+    )
 }
 
 fn scrub_mudroom_config_for_response(redactor: &Redactor, mut cfg: MudroomConfig) -> MudroomConfig {
@@ -8377,7 +8092,7 @@ pub(crate) fn route_defaults_for_state(
     route
 }
 
-fn handle_settings_get(req: Request, state: &Arc<ServerState>) {
+fn handle_settings_get(state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
     let cfg = scrub_mudroom_config_for_response(&redactor, active_config(state));
     let route_defaults = route_defaults_for_state(state, &cfg, &redactor);
@@ -8392,7 +8107,7 @@ fn handle_settings_get(req: Request, state: &Arc<ServerState>) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let _ = req.respond(json_response(
+    json_response(
         200,
         &serde_json::json!({
             "config": cfg,
@@ -8400,7 +8115,7 @@ fn handle_settings_get(req: Request, state: &Arc<ServerState>) {
             "source": source,
             "route_defaults": route_defaults,
         }),
-    ));
+    )
 }
 
 #[derive(Deserialize)]
@@ -8429,31 +8144,23 @@ fn write_config_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
+fn handle_settings_put(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) -> ApiResponse {
     let redactor = build_catalog_redactor(state, None, None);
-    let resp = match read_json_body::<SettingsPutBody>(&mut req, MAX_JSON_BODY_BYTES) {
+
+    match read_json_body::<SettingsPutBody>(body, MAX_JSON_BODY_BYTES) {
         Ok(mut body) => {
             for r in &body.config.library.repo_remotes {
                 if let Err(msg) = validate_no_inline_uri_secrets(&r.redacted_uri) {
-                    let _ = req.respond(error_json(400, scrub_catalog_str(&redactor, &msg)));
-                    return;
+                    return error_json(400, scrub_catalog_str(&redactor, &msg));
                 }
                 if let Some(ref ae) = r.auth_env
                     && let Err(e) = mudroom_core::validate_env_name(ae)
                 {
-                    let _ = req.respond(error_json(
-                        400,
-                        scrub_catalog_str(&redactor, &e.to_string()),
-                    ));
-                    return;
+                    return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
                 }
             }
             if let Err(e) = body.config.validate() {
-                let _ = req.respond(error_json(
-                    400,
-                    scrub_catalog_str(&redactor, &e.to_string()),
-                ));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
             }
             let target_path = if let Some(raw_cp) = body
                 .config_path
@@ -8462,13 +8169,12 @@ fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
                 .filter(|s| !s.is_empty())
             {
                 if state.allow_remote {
-                    let _ = req.respond(api_error_response(
+                    return api_error_response(
                         ApiErr::forbidden(
                             "overriding config_path is disabled when --allow-remote is enabled",
                         ),
                         &redactor,
-                    ));
-                    return;
+                    );
                 }
                 Some(PathBuf::from(raw_cp))
             } else {
@@ -8489,26 +8195,20 @@ fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
                     })
             };
             let Some(path) = target_path else {
-                let _ = req.respond(error_json(400, "cannot resolve target config.toml path"));
-                return;
+                return error_json(400, "cannot resolve target config.toml path");
             };
             body.config = scrub_mudroom_config_for_response(&redactor, body.config);
             let toml_str = match toml::to_string_pretty(&body.config) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = req.respond(error_json(
+                    return error_json(
                         400,
                         scrub_catalog_str(&redactor, &format!("serialize TOML failed: {e}")),
-                    ));
-                    return;
+                    );
                 }
             };
             if let Err(e) = write_config_atomically(&path, &toml_str) {
-                let _ = req.respond(error_json(
-                    400,
-                    scrub_catalog_str(&redactor, &e.to_string()),
-                ));
-                return;
+                return error_json(400, scrub_catalog_str(&redactor, &e.to_string()));
             }
             *state
                 .mudroom_config
@@ -8543,8 +8243,7 @@ fn handle_settings_put(mut req: Request, state: &Arc<ServerState>) {
             )
         }
         Err((code, msg)) => error_json(code, scrub_catalog_str(&redactor, &msg)),
-    };
-    let _ = req.respond(resp);
+    }
 }
 
 #[cfg(test)]

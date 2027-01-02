@@ -143,3 +143,10 @@ PY
     export CARGO_INCREMENTAL=0
   fi
 }
+
+desktop_sys_deps_available() {
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    return 0
+  fi
+  command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1 gtk+-3.0
+}

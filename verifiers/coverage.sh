@@ -130,12 +130,21 @@ COV_BACKEND="skipped"
 if [[ "${RUN_CODE}" -eq 1 ]]; then
   echo "=== [Coverage: Rust] Collecting Library, CLI & UI-Core coverage ==="
   cd "${ROOT}"
+  COV_EXCLUDES=()
+  if ! desktop_sys_deps_available; then
+    if [[ "${REQUIRE_DESKTOP:-0}" == "1" || "${CI:-}" == "true" ]]; then
+      echo "  ✗ Linux desktop WebKitGTK deps (webkit2gtk-4.1, gtk+-3.0) not found (required in CI / REQUIRE_DESKTOP=1)" >&2
+      exit 1
+    fi
+    echo "  ⚠ webkit2gtk-4.1 / gtk+-3.0 dev headers absent; excluding mudroom-desktop from workspace coverage"
+    COV_EXCLUDES=(--exclude mudroom-desktop)
+  fi
   if command -v cargo-llvm-cov >/dev/null 2>&1; then
     COV_BACKEND="cargo-llvm-cov"
     CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" \
     CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}" \
       cargo llvm-cov ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
-        --workspace --no-fail-fast --json --summary-only --output-path "${RAW_COV_JSON}"
+        --workspace ${COV_EXCLUDES[@]+"${COV_EXCLUDES[@]}"} --no-fail-fast --json --summary-only --output-path "${RAW_COV_JSON}"
   else
     SYSROOT="$(rustc --print sysroot)"
     HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
@@ -153,7 +162,7 @@ if [[ "${RUN_CODE}" -eq 1 ]]; then
     export RUSTFLAGS="${RUSTFLAGS:-} -C instrument-coverage"
     export CARGO_INCREMENTAL=0
     cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
-      --workspace --no-fail-fast
+      --workspace ${COV_EXCLUDES[@]+"${COV_EXCLUDES[@]}"} --no-fail-fast
     PROFDATA="${SCRATCH_DIR}/mudroom.profdata"
     "${LLVM_PROFDATA}" merge -sparse "${PROF_DIR}"/*.profraw -o "${PROFDATA}"
     BINS_LIST=()
@@ -161,7 +170,7 @@ if [[ "${RUN_CODE}" -eq 1 ]]; then
       [[ -n "${bin_path}" && -x "${bin_path}" ]] && BINS_LIST+=("--object" "${bin_path}")
     done < <(
       cargo test ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
-        --workspace --no-run --message-format=json \
+        --workspace ${COV_EXCLUDES[@]+"${COV_EXCLUDES[@]}"} --no-run --message-format=json \
       | "${PYTHON3_BIN:-python3}" -c '
 import json, sys
 for line in sys.stdin:
@@ -748,6 +757,7 @@ crates_order = [
     ("mudroom-ui-core", "library_ui"),
     ("mudroom-server", "server"),
     ("mudroom-cli", "cli"),
+    ("mudroom-desktop", "desktop"),
 ]
 
 per_crate = {

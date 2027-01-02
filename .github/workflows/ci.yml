@@ -48,6 +48,16 @@ jobs:
           components: clippy, rust-docs
           targets: wasm32-unknown-unknown
 
+      - name: Install Linux desktop WebKitGTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf
+
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -73,6 +83,9 @@ jobs:
         run: |
           cargo check --locked -p mudroom-ui-core --target wasm32-unknown-unknown
 
+      - name: Check desktop headless fallback (--no-default-features)
+        run: cargo check --locked -p mudroom-desktop --no-default-features --all-targets
+
       - name: Run workspace clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
@@ -80,6 +93,29 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps --workspace
+
+  desktop-macos:
+    name: Desktop macOS check
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-desktop-macos
+
+      - name: Clippy & test mudroom-desktop on macOS
+        run: |
+          cargo clippy --locked -p mudroom-desktop --all-targets -- -D warnings
+          cargo test --locked -p mudroom-desktop --no-fail-fast
 
   test:
     name: Workspace tests
@@ -92,13 +128,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Linux desktop WebKitGTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf
+
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-test
 
       - name: Run workspace tests
-        run: cargo test --locked --workspace --no-fail-fast
+        run: |
+          cargo test --locked --workspace --no-fail-fast
+          cargo test --locked -p mudroom-desktop --no-default-features --no-fail-fast
 
   coverage:
     name: Multi-layer Coverage (Library + CLI + UI CDP)
@@ -112,6 +160,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+
+      - name: Install Linux desktop WebKitGTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
@@ -133,6 +191,7 @@ jobs:
           COVERAGE_MIN_CLI_PCT: "55"
           COVERAGE_MIN_UI_PCT: "65"
           COVERAGE_MIN_CLI_SURFACE_PCT: "100"
+          REQUIRE_DESKTOP: "1"
           REQUIRE_UI_CDP: "1"
         run: |
           bash verifiers/coverage.sh --all \
@@ -180,7 +239,7 @@ jobs:
         env:
           PROPTEST_CASES: "128"
         run: |
-          cargo test --locked --workspace --test 'proptest_*' --no-fail-fast
+          cargo test --locked --workspace --exclude mudroom-desktop --test 'proptest_*' --no-fail-fast
 
       - name: Upload fuzz JSON artifact
         if: always()

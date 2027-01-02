@@ -53,7 +53,7 @@
   <script>
     {
       const sw = navigator.serviceWorker, ic = () => dispatchEvent(new Event('mudroom:install-change'));
-      if (sw && isSecureContext) {
+      if (sw && isSecureContext && !window.__TAURI_INTERNALS__) {
         const had = !!sw.controller;
         let rel = 0;
         sw.addEventListener('controllerchange', () => { if (had && !rel) { rel = 1; location.reload(); } });

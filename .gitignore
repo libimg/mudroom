@@ -1,4 +1,5 @@
 /target
+/crates/mudroom-desktop/gen/
 .cargo/config.toml
 *.db
 *.db-wal

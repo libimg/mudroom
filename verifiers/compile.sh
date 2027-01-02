@@ -271,23 +271,62 @@ run_fmt_check() {
 
 run_clippy_pkgs() {
   local pkg_args=()
+  local has_desktop=0
   local pkg
   for pkg in "$@"; do
-    pkg_args+=(-p "${pkg}")
+    if [[ "${pkg}" == "mudroom-desktop" ]]; then
+      has_desktop=1
+    else
+      pkg_args+=(-p "${pkg}")
+    fi
   done
-  (
-    cd "${ROOT}"
-    cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} "${pkg_args[@]}" --all-targets -- -D warnings
-  )
-  echo "  ✓ cargo clippy ${pkg_args[*]} --all-targets -- -D warnings passed"
+  if [[ "${#pkg_args[@]}" -gt 0 ]]; then
+    (
+      cd "${ROOT}"
+      cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} "${pkg_args[@]}" --all-targets -- -D warnings
+    )
+    echo "  ✓ cargo clippy ${pkg_args[*]} --all-targets -- -D warnings passed"
+  fi
+  if [[ "${has_desktop}" == "1" ]]; then
+    if desktop_sys_deps_available; then
+      (
+        cd "${ROOT}"
+        cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p mudroom-desktop --all-targets -- -D warnings
+      )
+      echo "  ✓ cargo clippy -p mudroom-desktop --all-targets -- -D warnings passed"
+    elif [[ "${REQUIRE_DESKTOP:-0}" == "1" || "${CI:-}" == "true" ]]; then
+      echo "  ✗ Linux desktop WebKitGTK deps (webkit2gtk-4.1, gtk+-3.0) not found (required in CI / REQUIRE_DESKTOP=1)" >&2
+      exit 1
+    else
+      echo "  ⚠ webkit2gtk-4.1 / gtk+-3.0 dev headers absent; checking mudroom-desktop with --no-default-features"
+      (
+        cd "${ROOT}"
+        cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p mudroom-desktop --no-default-features --all-targets -- -D warnings
+      )
+      echo "  ✓ cargo clippy -p mudroom-desktop --no-default-features --all-targets -- -D warnings passed"
+    fi
+  fi
 }
 
 run_clippy_workspace() {
-  (
-    cd "${ROOT}"
-    cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --all-targets -- -D warnings
-  )
-  echo "  ✓ cargo clippy --workspace --all-targets -- -D warnings passed (${RUSTUP_TOOLCHAIN:-default})"
+  if desktop_sys_deps_available; then
+    (
+      cd "${ROOT}"
+      cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --all-targets -- -D warnings
+    )
+    echo "  ✓ cargo clippy --workspace --all-targets -- -D warnings passed (${RUSTUP_TOOLCHAIN:-default})"
+  elif [[ "${REQUIRE_DESKTOP:-0}" == "1" || "${CI:-}" == "true" ]]; then
+    echo "  ✗ Linux desktop WebKitGTK deps (webkit2gtk-4.1, gtk+-3.0) not found (required in CI / REQUIRE_DESKTOP=1)" >&2
+    exit 1
+  else
+    echo "  ⚠ webkit2gtk-4.1 / gtk+-3.0 dev headers absent; linting workspace excluding mudroom-desktop native-webview"
+    (
+      cd "${ROOT}"
+      cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --workspace --exclude mudroom-desktop --all-targets -- -D warnings
+      cargo clippy ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p mudroom-desktop --no-default-features --all-targets -- -D warnings
+    )
+    echo "  ✓ cargo clippy --workspace (desktop --no-default-features) --all-targets -- -D warnings passed (${RUSTUP_TOOLCHAIN:-default})"
+  fi
 }
 
 scope_cargo_target_dir "${ROOT}"
@@ -297,10 +336,18 @@ if [[ "${MODE}" == "full" ]]; then
   run_fmt_check
   run_wasm32_check
   run_clippy_workspace
-  (
-    cd "${ROOT}"
-    RUSTDOCFLAGS="-D warnings" cargo doc ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --no-deps --workspace
-  )
+  if desktop_sys_deps_available; then
+    (
+      cd "${ROOT}"
+      RUSTDOCFLAGS="-D warnings" cargo doc ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --no-deps --workspace
+    )
+  else
+    (
+      cd "${ROOT}"
+      RUSTDOCFLAGS="-D warnings" cargo doc ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --no-deps --workspace --exclude mudroom-desktop
+      RUSTDOCFLAGS="-D warnings" cargo doc ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --no-deps -p mudroom-desktop --no-default-features
+    )
+  fi
   echo "  ✓ cargo doc --no-deps --workspace passed"
 elif [[ "${MODE}" == "targeted" ]]; then
   TARGET_PKGS=(${EXPLICIT_PKGS[@]+"${EXPLICIT_PKGS[@]}"})

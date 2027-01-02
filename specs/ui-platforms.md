@@ -2,14 +2,14 @@
 title: Unified 6-Target Web & Tauri UI Architecture (Native Rust Core + Unified TS/Web UI)
 status: review
 summary: Native Rust Core (mud + libimg, Display-P3/HDR) + Unified TypeScript/JS Web UI (web/, Tauri-ready across Web, PWA, macOS, Linux, iOS, Android) with full REST/SSE APIs and Chrome CDP gates.
-updated: 2026-12-31
+updated: 2027-01-02
 ---
 
 # Unified 6-Target Web & Tauri UI Architecture (Native Rust Core + Unified TS/Web UI)
 
 - **Status:** `review` — Architecture, Native Rust Core vs. Unified TypeScript/JS Web UI (`web/`) split, 6-target Tauri/PWA/Web shell contract, full REST/SSE `/api/*` contract, and Chrome CDP E2E + V8/CSS coverage enforcement.
 - **Companion specs:** [`architecture.md`](architecture.md) (4-stage workflow & `libimg` boundary), [`adapters.md`](adapters.md) (6-ecosystem catalog interoperability), [`io-view.md`](io-view.md) (`I/O` View, Locations CRUD, offline file index, Git-model multi-repo sync, Watchers, `M -> N` Ingest, `I/O -> Cull`, & shared `Loupe`/`Compare` viewport), [`catalog-view.md`](catalog-view.md) (`Catalog` View, shared virtualized `ContactSheetGrid`, Tag Hierarchy Explorer CRUD/DnD, instant `search_dsl` & Smart Collections, People/`LinkSuggestion` triage, & **Publish from `Catalog` View**), [`edit.md`](edit.md) (bulk/Stock Edit View), [`people-search.md`](people-search.md) (face regions & provenance), [`search-and-tags.md`](search-and-tags.md) (typed tags & Query DSL), [`feature-map.toml`](feature-map.toml) (machine-readable parity inventory).
-- **Grounded codebase surfaces:** `crates/mudroom-ui-core/src/{lib,backend,local_backend,remote_backend,state,layout,catalog,doctor,plan,media}.rs`, `crates/mudroom-cli/src/ui.rs`, `web/{index.html,manifest.webmanifest,sw.js,tsconfig.json,src/*}`, `crates/mudroom-cli/tests/ui_web.rs`, `crates/mudroom-ui-core/tests/ui_core.rs`, `verifiers/{doctor.sh,compile.sh,test.sh,test_ui_e2e.sh}`, `.github/workflows/{ci.yml,release.yml}`.
+- **Grounded codebase surfaces:** `crates/mudroom-ui-core/src/{lib,backend,local_backend,remote_backend,state,layout,catalog,doctor,plan,media}.rs`, `crates/mudroom-server/src/{lib,ui,ui_api}.rs`, `crates/mudroom-cli/src/ui.rs`, `crates/mudroom-desktop/{Cargo.toml,tauri.conf.json,src/{lib,main,desktop,app}.rs}`, `web/{index.html,manifest.webmanifest,sw.js,tsconfig.json,src/*}`, `crates/mudroom-cli/tests/ui_web.rs`, `crates/mudroom-ui-core/tests/ui_core.rs`, `verifiers/{doctor.sh,compile.sh,test.sh,test_ui_e2e.sh}`, `.github/workflows/{ci.yml,release.yml}`.
 
 ---
 
@@ -60,8 +60,8 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
                                     | + Tauri IPC / mud:// custom scheme
                                     v
 +------------------------------------------------------------------------+
-| Native Rust Core (mud ui / Tauri Core, #![forbid(unsafe_code)])  |
-|   crates/mudroom-cli/src/ui.rs -> mudroom-ui-core (LocalBackend)       |
+| Native Rust Core (mud ui / mudroom-desktop, #![forbid(unsafe_code)])    |
+|   crates/mudroom-server/src/ui.rs -> mudroom-ui-core (LocalBackend)    |
 |   crates/mudroom-catalog (LibraryStore, CRDT, Edit, Publish, People)   |
 |   crates/mudroom-io + libimg (RAW/Display-P3/HDR decode, cache, sync)  |
 +-----------------------------------+------------------------------------+

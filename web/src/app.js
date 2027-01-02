@@ -81,6 +81,7 @@ function updateBreakpoint(shouldRender = appReady) {
 }
 
 async function ensureAuth() {
+  if (bridge.isTauri) return;
   try {
     const st = await bridge.authStatus();
     if (!st.auth_required || st.authenticated) return;

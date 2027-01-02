@@ -8,6 +8,17 @@ members = [
     "crates/mudroom-ai",
     "crates/mudroom-server",
     "crates/mudroom-cli",
+    "crates/mudroom-desktop",
+    "crates/mudroom-ui-core",
+]
+default-members = [
+    "crates/mudroom-core",
+    "crates/mudroom-catalog",
+    "crates/mudroom-io",
+    "crates/mudroom-api",
+    "crates/mudroom-ai",
+    "crates/mudroom-server",
+    "crates/mudroom-cli",
     "crates/mudroom-ui-core",
 ]
 exclude = ["fuzz"]

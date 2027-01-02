@@ -138,22 +138,15 @@ export async function uploadAndImportFiles(opts) {
         resultEl.classList.remove('err');
         resultEl.textContent = `Uploading ${i + 1}/${mediaFiles.length}: ${file.name}...`;
       }
-      const resp = await fetch(
-        `${bridge.baseUrl}/api/library/import/upload?batch_id=${encodeURIComponent(batchId)}&rel_path=${encodeURIComponent(relPath)}${libQ}`,
-        {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: file,
-        }
-      );
-      if (!resp.ok) {
-        let errText = `HTTP ${resp.status}`;
-        try {
-          const j = await resp.json();
-          if (j && typeof j.error === 'string' && j.error) errText = j.error;
-        } catch {}
-        throw new Error(errText);
+      const upPath = `/api/library/import/upload?batch_id=${encodeURIComponent(batchId)}&rel_path=${encodeURIComponent(relPath)}${libQ}`;
+      if (bridge.isTauri) {
+        bridge.unpackReply(await bridge.tryTauriInvoke('api_upload', await file.arrayBuffer(), { headers: { 'x-mudroom-path': upPath } }));
+      } else {
+        const resp = await fetch(`${bridge.baseUrl}${upPath}`, {
+          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+        });
+        const payload = (resp.headers.get('content-type') || '').includes('application/json') ? await resp.json() : null;
+        if (!resp.ok) bridge.failReply(resp.status, payload);
       }
     }
     if (resultEl) resultEl.textContent = 'Indexing uploaded photos...';
@@ -258,17 +251,23 @@ async function pickBrowserFiles(mode) {
  */
 export async function pickAndImport(opts) {
   const { mode, bridge, store, refreshAll, libraryPath, resultEl, triggerEl, onResult, onSuccess } = opts;
-  const tauriPending = bridge.tryTauriInvoke(mode === 'folder' ? 'pick_import_folder' : 'pick_import_files');
+  const tauriPending = mode === 'folder' ? bridge.pickImportFolder() : bridge.pickImportFiles();
   if (tauriPending) {
+    /** @type {ReturnType<typeof beginWorking> | null} */
+    let w = null;
     try {
-      const tauriPath = await tauriPending;
-      if (typeof tauriPath === 'string' && tauriPath.trim()) {
+      const picked = await tauriPending;
+      const paths = Array.isArray(picked)
+        ? picked.map((p) => (typeof p === 'string' ? p.trim() : '')).filter(Boolean)
+        : (typeof picked === 'string' && picked.trim() ? [picked.trim()] : []);
+      if (!paths.length) return null;
+      if (paths.length === 1) {
         return await runImportFromPath({
           store,
           bridge,
           refreshAll,
-          sourcePath: tauriPath.trim(),
-          format: 'folder',
+          sourcePath: paths[0],
+          format: 'auto',
           dryRun: false,
           libraryPath,
           resultEl,
@@ -277,7 +276,38 @@ export async function pickAndImport(opts) {
           onSuccess,
         });
       }
-      return null;
+      w = beginWorking(`Importing ${paths.length} photos...`, triggerEl || null);
+      let totalCreated = 0;
+      let totalScanned = 0;
+      let lastRes = null;
+      for (let i = 0; i < paths.length; i++) {
+        if (resultEl) {
+          resultEl.classList.remove('err');
+          resultEl.textContent = `Importing ${i + 1}/${paths.length}: ${paths[i].split(/[\\/]/).pop()}...`;
+        }
+        lastRes = await bridge.libraryImport({
+          library_path: libraryPath || store.libraryPath || undefined,
+          source_path: paths[i],
+          format: 'auto',
+          dry_run: false,
+        });
+        store.libraryInitialized = true;
+        const rep = lastRes?.ingest_report;
+        if (rep) {
+          totalCreated += rep.assets_created ?? 0;
+          totalScanned += rep.files_scanned ?? 1;
+        } else {
+          totalCreated += lastRes?.assets_migrated ?? lastRes?.assets_imported ?? 0;
+          totalScanned += 1;
+        }
+      }
+      const summary = `Imported ${totalCreated} new assets (${totalScanned} selected) via native picker`;
+      if (resultEl) resultEl.textContent = summary;
+      if (onResult) onResult(summary, lastRes);
+      await refreshAll();
+      w.done('Import finished', 'ok');
+      if (onSuccess) onSuccess(summary, lastRes);
+      return summary;
     } catch (err) {
       const msg = `Error: ${/** @type {Error} */ (err).message}`;
       if (resultEl) {
@@ -285,7 +315,8 @@ export async function pickAndImport(opts) {
         resultEl.textContent = msg;
       }
       if (onResult) onResult(msg, null);
-      beginWorking('Picking files...', triggerEl || null).fail(err);
+      if (store.libraryInitialized) await refreshAll().catch(() => {});
+      (w || beginWorking('Picking files...', triggerEl || null)).fail(err);
       return null;
     }
   }

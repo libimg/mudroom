@@ -131,6 +131,22 @@ jobs:
               f"mud-{tag}-x86_64-apple-darwin.tar.gz.sha256",
               f"mud-{tag}-aarch64-apple-darwin.tar.gz",
               f"mud-{tag}-aarch64-apple-darwin.tar.gz.sha256",
+              f"mudroom-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+              f"mudroom-desktop-{tag}-x86_64-unknown-linux-gnu.tar.gz.sha256",
+              f"mudroom-desktop-{tag}-x86_64-unknown-linux-gnu.deb",
+              f"mudroom-desktop-{tag}-x86_64-unknown-linux-gnu.deb.sha256",
+              f"mudroom-desktop-{tag}-aarch64-unknown-linux-gnu.tar.gz",
+              f"mudroom-desktop-{tag}-aarch64-unknown-linux-gnu.tar.gz.sha256",
+              f"mudroom-desktop-{tag}-aarch64-unknown-linux-gnu.deb",
+              f"mudroom-desktop-{tag}-aarch64-unknown-linux-gnu.deb.sha256",
+              f"Mudroom-{tag}-x86_64-apple-darwin.dmg",
+              f"Mudroom-{tag}-x86_64-apple-darwin.dmg.sha256",
+              f"mudroom-desktop-{tag}-x86_64-apple-darwin.app.tar.gz",
+              f"mudroom-desktop-{tag}-x86_64-apple-darwin.app.tar.gz.sha256",
+              f"Mudroom-{tag}-aarch64-apple-darwin.dmg",
+              f"Mudroom-{tag}-aarch64-apple-darwin.dmg.sha256",
+              f"mudroom-desktop-{tag}-aarch64-apple-darwin.app.tar.gz",
+              f"mudroom-desktop-{tag}-aarch64-apple-darwin.app.tar.gz.sha256",
               "SHA256SUMS",
               "install.sh",
           }
@@ -265,10 +281,154 @@ jobs:
           name: web-dist
           path: ${{ runner.temp }}/web-dist
 
+      - name: Install Linux desktop WebKitGTK dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf
+
+      - name: Install cargo-tauri v2.13.1
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin_dir="${RUNNER_TEMP}/tauri-bin"
+          mkdir -p "${bin_dir}"
+          case "${TARGET}" in
+            x86_64-unknown-linux-gnu)
+              url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+              sha="a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245"
+              ;;
+            aarch64-unknown-linux-gnu)
+              url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-aarch64-unknown-linux-gnu.tgz"
+              sha="2b90893a29fee1ea98a45220aac18fea5cd3ad3e01250269292942cf86a4e115"
+              ;;
+            x86_64-apple-darwin)
+              url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-x86_64-apple-darwin.zip"
+              sha="e6e9fbb485e76150007e0977da7739195d1ff001b1eb9d0c59449871db4f9bc7"
+              ;;
+            aarch64-apple-darwin)
+              url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.1/cargo-tauri-aarch64-apple-darwin.zip"
+              sha="226c0e0983c7f94df459997f673a8a118c63771b0175f6acf5a21b9307f2f468"
+              ;;
+            *)
+              echo "Unsupported target: ${TARGET}" >&2
+              exit 1
+              ;;
+          esac
+          arc="${RUNNER_TEMP}/cargo-tauri-archive"
+          curl -fsSL -o "${arc}" "${url}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "${sha}" "${arc}" | sha256sum -c -
+          else
+            printf '%s  %s\n' "${sha}" "${arc}" | shasum -a 256 -c -
+          fi
+          if [[ "${url}" == *.zip ]]; then
+            unzip -q -o "${arc}" -d "${bin_dir}"
+          else
+            tar -xzf "${arc}" -C "${bin_dir}"
+          fi
+          chmod +x "${bin_dir}/cargo-tauri"
+          printf '%s\n' "${bin_dir}" >> "${GITHUB_PATH}"
+
       - name: Build mud binary
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: MUDROOM_RELEASE_VERSION="${RELEASE_TAG#v}" cargo build --locked --release --target "${{ matrix.target }}" -p mudroom-cli --bin mud
+
+      - name: Build & package Mudroom Desktop (Tauri 2)
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          dist="${RUNNER_TEMP}/dist"
+          mkdir -p "${dist}"
+          ver="${RELEASE_TAG#v}"
+
+          sha256_file() {
+            local file="$1"
+            (
+              cd "$(dirname "${file}")"
+              local base
+              base="$(basename "${file}")"
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "${base}" > "${base}.sha256"
+                sha256sum -c "${base}.sha256"
+              else
+                shasum -a 256 "${base}" > "${base}.sha256"
+                shasum -a 256 -c "${base}.sha256"
+              fi
+            )
+          }
+
+          if [[ "${TARGET}" == *-apple-darwin ]]; then
+            (
+              cd crates/mudroom-desktop
+              cargo tauri build --target "${TARGET}" --bundles app \
+                --config "{\"version\": \"${ver}\"}" \
+                -- --locked
+            )
+            app_src="target/${TARGET}/release/bundle/macos/Mudroom.app"
+            test -x "${app_src}/Contents/MacOS/mudroom-desktop"
+            codesign --force --deep --sign - --timestamp=none "${app_src}"
+
+            app_tar="${dist}/mudroom-desktop-${RELEASE_TAG}-${TARGET}.app.tar.gz"
+            COPYFILE_DISABLE=1 tar --format=ustar --uid 0 --gid 0 --uname "" --gname "" \
+              -C "$(dirname "${app_src}")" -czf "${app_tar}" "Mudroom.app"
+            sha256_file "${app_tar}"
+
+            dmg_stage="${RUNNER_TEMP}/dmg-stage-${TARGET}"
+            rm -rf "${dmg_stage}"
+            mkdir -p "${dmg_stage}"
+            cp -R "${app_src}" "${dmg_stage}/Mudroom.app"
+            ln -s /Applications "${dmg_stage}/Applications"
+            dmg_out="${dist}/Mudroom-${RELEASE_TAG}-${TARGET}.dmg"
+            rm -f "${dmg_out}"
+            hdiutil create -volname "Mudroom" -srcfolder "${dmg_stage}" -ov -format UDZO "${dmg_out}"
+            sha256_file "${dmg_out}"
+          else
+            (
+              cd crates/mudroom-desktop
+              cargo tauri build --target "${TARGET}" --bundles deb \
+                --config "{\"version\": \"${ver}\"}" \
+                -- --locked
+            )
+            deb_src="$(find "target/${TARGET}/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1)"
+            test -f "${deb_src}"
+            dpkg-deb -c "${deb_src}" | grep -q 'mudroom-desktop'
+            deb_out="${dist}/mudroom-desktop-${RELEASE_TAG}-${TARGET}.deb"
+            cp "${deb_src}" "${deb_out}"
+            sha256_file "${deb_out}"
+
+            desk_pkg="mudroom-desktop-${RELEASE_TAG}-${TARGET}"
+            desk_stage="${RUNNER_TEMP}/desktop-stage/${desk_pkg}"
+            rm -rf "${desk_stage}"
+            mkdir -p "${desk_stage}/bin" \
+              "${desk_stage}/share/applications" "${desk_stage}/share/icons/hicolor/512x512/apps"
+            install -m 0755 "target/${TARGET}/release/mudroom-desktop" "${desk_stage}/bin/mudroom-desktop"
+            strip --strip-all "${desk_stage}/bin/mudroom-desktop"
+            install -m 0644 web/icon-512.png "${desk_stage}/share/icons/hicolor/512x512/apps/mudroom.png"
+            cat > "${desk_stage}/share/applications/mudroom.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Mudroom
+          Comment=Local-first photo intake, catalog, and non-destructive editor
+          Exec=mudroom-desktop %f
+          Icon=mudroom
+          Terminal=false
+          Categories=Graphics;Photography;
+          DESKTOP
+            cp README.md LICENSE "${desk_stage}/"
+            tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \
+              -C "${RUNNER_TEMP}/desktop-stage" -czf "${dist}/${desk_pkg}.tar.gz" "${desk_pkg}"
+            sha256_file "${dist}/${desk_pkg}.tar.gz"
+          fi
 
       - name: Package tarball & SHA-256 checksum
         env:
@@ -280,7 +440,7 @@ jobs:
           stage="${RUNNER_TEMP}/stage/${pkg}"
           dist="${RUNNER_TEMP}/dist"
           src_bin="target/${TARGET}/release/mud"
-          rm -rf "${stage}" "${dist}"
+          rm -rf "${stage}"
           mkdir -p "${stage}/bin" "${stage}/share/mudroom/web" "${dist}"
           install -m 0755 "${src_bin}" "${stage}/bin/mud"
           if [[ "${TARGET}" == *-apple-darwin ]]; then
@@ -348,6 +508,8 @@ jobs:
           path: |
             ${{ runner.temp }}/dist/mud-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz
             ${{ runner.temp }}/dist/mud-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz.sha256
+            ${{ runner.temp }}/dist/mudroom-desktop-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.*
+            ${{ runner.temp }}/dist/Mudroom-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.*
           if-no-files-found: error
           retention-days: 1
 
@@ -395,6 +557,29 @@ jobs:
             fi
             sha256sum -c "${archive}.sha256"
             archives+=("${archive}")
+            if [[ "${target}" == *-apple-darwin ]]; then
+              for extra in \
+                "Mudroom-${RELEASE_TAG}-${target}.dmg" \
+                "mudroom-desktop-${RELEASE_TAG}-${target}.app.tar.gz"; do
+                if [[ ! -f "${extra}" || ! -f "${extra}.sha256" ]]; then
+                  echo "Missing desktop artifact: ${extra}" >&2
+                  exit 1
+                fi
+                sha256sum -c "${extra}.sha256"
+                archives+=("${extra}")
+              done
+            else
+              for extra in \
+                "mudroom-desktop-${RELEASE_TAG}-${target}.deb" \
+                "mudroom-desktop-${RELEASE_TAG}-${target}.tar.gz"; do
+                if [[ ! -f "${extra}" || ! -f "${extra}.sha256" ]]; then
+                  echo "Missing desktop artifact: ${extra}" >&2
+                  exit 1
+                fi
+                sha256sum -c "${extra}.sha256"
+                archives+=("${extra}")
+              done
+            fi
           done
           LC_ALL=C sha256sum "${archives[@]}" install.sh > SHA256SUMS
           sha256sum -c --strict SHA256SUMS
@@ -413,5 +598,11 @@ jobs:
           files: |
             ${{ runner.temp }}/dist/mud-${{ needs.prepare.outputs.tag }}-*.tar.gz
             ${{ runner.temp }}/dist/mud-${{ needs.prepare.outputs.tag }}-*.tar.gz.sha256
+            ${{ runner.temp }}/dist/mudroom-desktop-${{ needs.prepare.outputs.tag }}-*.tar.gz
+            ${{ runner.temp }}/dist/mudroom-desktop-${{ needs.prepare.outputs.tag }}-*.tar.gz.sha256
+            ${{ runner.temp }}/dist/mudroom-desktop-${{ needs.prepare.outputs.tag }}-*.deb
+            ${{ runner.temp }}/dist/mudroom-desktop-${{ needs.prepare.outputs.tag }}-*.deb.sha256
+            ${{ runner.temp }}/dist/Mudroom-${{ needs.prepare.outputs.tag }}-*.dmg
+            ${{ runner.temp }}/dist/Mudroom-${{ needs.prepare.outputs.tag }}-*.dmg.sha256
             ${{ runner.temp }}/dist/SHA256SUMS
             ${{ runner.temp }}/dist/install.sh
