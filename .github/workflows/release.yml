@@ -401,7 +401,8 @@ jobs:
             )
             deb_src="$(find "target/${TARGET}/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1)"
             test -f "${deb_src}"
-            dpkg-deb -c "${deb_src}" | grep -q 'mudroom-desktop'
+            deb_contents="$(dpkg-deb -c "${deb_src}")"
+            grep -q 'mudroom-desktop' <<<"${deb_contents}"
             deb_out="${dist}/mudroom-desktop-${RELEASE_TAG}-${TARGET}.deb"
             cp "${deb_src}" "${deb_out}"
             sha256_file "${deb_out}"
