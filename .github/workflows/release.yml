@@ -383,14 +383,23 @@ jobs:
               -C "$(dirname "${app_src}")" -czf "${app_tar}" "Mudroom.app"
             sha256_file "${app_tar}"
 
-            dmg_stage="${RUNNER_TEMP}/dmg-stage-${TARGET}"
-            rm -rf "${dmg_stage}"
-            mkdir -p "${dmg_stage}"
-            cp -R "${app_src}" "${dmg_stage}/Mudroom.app"
-            ln -s /Applications "${dmg_stage}/Applications"
+            # Free intermediate release build artifacts before creating the DMG (keeps macos-15-intel disk headroom).
+            rm -rf "target/${TARGET}/release/deps" "target/${TARGET}/release/build" "target/${TARGET}/release/incremental"
+
+            dmg_mnt="${RUNNER_TEMP}/dmg-mnt-${TARGET}"
+            dmg_rw="${RUNNER_TEMP}/Mudroom-${TARGET}-rw.dmg"
             dmg_out="${dist}/Mudroom-${RELEASE_TAG}-${TARGET}.dmg"
-            rm -f "${dmg_out}"
-            hdiutil create -volname "Mudroom" -srcfolder "${dmg_stage}" -ov -format UDZO "${dmg_out}"
+            rm -rf "${dmg_mnt}"
+            rm -f "${dmg_rw}" "${dmg_out}"
+            mkdir -p "${dmg_mnt}"
+            hdiutil create -size 256m -fs HFS+ -volname "Mudroom" -ov "${dmg_rw}"
+            hdiutil attach "${dmg_rw}" -mountpoint "${dmg_mnt}" -nobrowse -quiet
+            ditto "${app_src}" "${dmg_mnt}/Mudroom.app"
+            ln -s /Applications "${dmg_mnt}/Applications"
+            hdiutil detach "${dmg_mnt}" -quiet || hdiutil detach "${dmg_mnt}" -force -quiet
+            hdiutil convert "${dmg_rw}" -format UDZO -o "${dmg_out}"
+            rm -f "${dmg_rw}"
+            rmdir "${dmg_mnt}" || true
             sha256_file "${dmg_out}"
           else
             (
