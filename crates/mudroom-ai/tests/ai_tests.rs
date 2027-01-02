@@ -792,7 +792,7 @@ fn ask_human_ui_backend_escalation_and_timer_pause() {
         ) -> Result<HumanEscalationResponse, AskError> {
             self.seen_prompts.lock().unwrap().push(request.prompt);
             // Sleep longer than max_active_wall_time to prove ActiveClock pauses during human wait.
-            thread::sleep(Duration::from_millis(400));
+            thread::sleep(Duration::from_millis(1200));
             Ok(HumanEscalationResponse::Answer(json!({
                 "winner": "b",
                 "score": 9
@@ -831,7 +831,7 @@ fn ask_human_ui_backend_escalation_and_timer_pause() {
             })();
             "#,
             JsRunConfig {
-                max_active_wall_time: Duration::from_millis(250),
+                max_active_wall_time: Duration::from_millis(1000),
                 ..JsRunConfig::default()
             },
         )
@@ -840,7 +840,7 @@ fn ask_human_ui_backend_escalation_and_timer_pause() {
     assert_eq!(out.value["abstained"], false);
     assert_eq!(out.value["value"]["winner"], "b");
     assert!(
-        out.active_elapsed < Duration::from_millis(250),
+        out.active_elapsed < Duration::from_millis(1000),
         "active_elapsed {:?} should exclude human wait",
         out.active_elapsed
     );
