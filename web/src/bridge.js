@@ -121,10 +121,6 @@ export class TransportBridge {
     es.addEventListener('backend_event', handleFrame);
   }
 
-  // Auth & Health
-  authStatus() { return this._get('/api/auth/status'); }
-  authenticate(token) { return this._post('/api/auth', { token }); }
-
   // Onboarding & Library
   libraryStatus(path = '') { return this._get(`/api/library/status${path ? `?path=${encodeURIComponent(path)}` : ''}`); }
   libraryInit(body = {}) { return this._post('/api/library/init', body); }

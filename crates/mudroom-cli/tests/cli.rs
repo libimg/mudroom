@@ -1148,13 +1148,14 @@ fn cli_io_grammar_aliases_global_json_and_flat_removal() {
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .collect();
-    for cmd in ["io", "lib", "edit", "ui", "doctor", "upgrade"] {
+    for cmd in ["io", "lib", "edit", "doctor", "upgrade"] {
         assert!(
             first_tokens.contains(&cmd),
             "top-level --help missing `{cmd}` in:\n{commands_section}"
         );
     }
     for removed in [
+        "ui",
         "catalog",
         "plan",
         "copy",

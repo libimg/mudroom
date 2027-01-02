@@ -23,8 +23,6 @@ impl DesktopBackend {
             config_source: loaded.source.as_str().to_owned(),
             default_route,
             default_catalog: initial_catalog,
-            auth_token: None,
-            auth_token_env: None,
             is_desktop: true,
             event_sink,
         })?;
@@ -150,7 +148,7 @@ mod tests {
         let caps_json: serde_json::Value = serde_json::from_slice(&caps.body).unwrap();
         assert_eq!(caps_json["platform"], "desktop");
         assert_eq!(caps_json["capabilities"]["has_directory_picker"], true);
-        assert_eq!(caps_json["auth_required"], false);
+        assert!(caps_json.get("auth_required").is_none());
 
         // Non-API path returns 404 without opening any TCP server.
         let not_found = backend.dispatch(ApiRequest {
@@ -264,8 +262,10 @@ mod tests {
         assert!(bridge_js.contains("tryTauriInvoke('api_request', {"));
         assert!(bridge_js.contains("mud://localhost"));
         assert!(bridge_js.contains("plugin:event|listen"));
-        let app_js = fs::read_to_string(web_dir.join("src/app.js")).unwrap();
-        assert!(app_js.contains("if (bridge.isTauri) return;"));
+        let index_html = fs::read_to_string(web_dir.join("index.html")).unwrap();
+        assert!(!index_html.contains("sw.js"));
+        assert!(!index_html.contains("manifest.webmanifest"));
+        assert!(!index_html.contains("auth-overlay"));
         let app_rs =
             fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app.rs")).unwrap();
         assert!(app_rs.contains("ACCESS_CONTROL_ALLOW_ORIGIN"));

@@ -413,7 +413,7 @@ Before locking Mudroom's Stock Visual Editor layout, this section surveys the **
 
 ## 7. Stock Mudroom Edit View (`web/` + `mudroom-ui-core` + `/api/edit/*`)
 
-Grounded in `web/` (unified TypeScript/JS UI over `TransportBridge`), `crates/mudroom-cli/src/ui.rs` (`/api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}`), and `crates/mudroom-ui-core/src/layout.rs` (`LayoutClass`, `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`), Mudroom surfaces `Edit` alongside `I/O` and `Catalog` across Web, PWA, macOS, Linux, iOS, and Android:
+Grounded in `web/` (unified TypeScript/JS UI over `TransportBridge`), `crates/mudroom-server/src/ui_api.rs` (`/api/edit/{apply,match-look,auto-level,crop,undo-batch,preview}`), and `crates/mudroom-ui-core/src/layout.rs` (`LayoutClass`, `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`), Mudroom surfaces `Edit` alongside `I/O` and `Catalog` across macOS, Linux, iOS, and Android (Tauri):
 
 ### 7.1 Desktop & Tablet Workspace Layout (`>= 720px`)
 

@@ -179,26 +179,13 @@ def build_tar(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> bytes:
             tf.addfile(info, io.BytesIO(payload) if payload is not None else None)
     return buf.getvalue()
 
-# Good archive (bin/mud + share/mudroom/web bundle)
+# Good archive (bin/mud)
 good_bin = b'#!/bin/sh\nprintf "mud 0.1.0\\n"\n'
 ti = tarfile.TarInfo(f"{pkg}/bin/mud")
 ti.mode = 0o755
 ti.size = len(good_bin)
 
-web_files = {
-    f"{pkg}/share/mudroom/web/index.html": b"<!doctype html><html><body>Mudroom</body></html>\n",
-    f"{pkg}/share/mudroom/web/styles.css": b"body { margin: 0; }\n",
-    f"{pkg}/share/mudroom/web/src/app.js": b"export const boot = () => {};\n",
-    f"{pkg}/share/mudroom/web/manifest.webmanifest": b'{"name":"Mudroom","short_name":"Mudroom"}\n',
-    f"{pkg}/share/mudroom/web/sw.js": b"const CACHE_NAME = 'mudroom-web-shell-0123456789abcdef';\n",
-}
-members = [(ti, good_bin)]
-for rel, payload in web_files.items():
-    p_info = tarfile.TarInfo(rel)
-    p_info.mode = 0o644
-    p_info.size = len(payload)
-    members.append((p_info, payload))
-good_tar = build_tar(members)
+good_tar = build_tar([(ti, good_bin)])
 good_dir = srv_root / "good" / "download" / tag
 (good_dir / asset).write_bytes(good_tar)
 write_sha(good_dir, good_tar)
@@ -286,11 +273,6 @@ cat "${INSTALL_SH}" | env -u MUDROOM_CHANNEL -u MUDROOM_VERSION -u MUDROOM_INSTA
 
 [[ -x "${REL_BIN}/mud" && ! -L "${REL_BIN}/mud" ]] || fail "installed mud binary missing or symlink"
 [[ "$("${REL_BIN}/mud" --version)" == "mud 0.1.0" ]] || fail "unexpected installed mud --version"
-REL_WEB="${REL_HOME}/.local/share/mudroom/web"
-[[ -f "${REL_WEB}/index.html" && ! -L "${REL_WEB}/index.html" ]] || fail "installed Web UI index.html missing or symlink"
-[[ -f "${REL_WEB}/src/app.js" && ! -L "${REL_WEB}/src/app.js" ]] || fail "installed Web UI src/app.js missing or symlink"
-[[ -f "${REL_WEB}/manifest.webmanifest" && ! -L "${REL_WEB}/manifest.webmanifest" ]] || fail "installed Web UI manifest.webmanifest missing or symlink"
-[[ -f "${REL_WEB}/sw.js" && ! -L "${REL_WEB}/sw.js" ]] || fail "installed Web UI sw.js missing or symlink"
 [[ ! -s "${AUTH_LOG}" ]] || fail "GITHUB_TOKEN leaked to non-GitHub --release-base-url: $(cat "${AUTH_LOG}")"
 
 # Re-run to verify PATH block idempotence
@@ -411,25 +393,7 @@ TRAV_RC=$?
 set -e
 [[ "${TRAV_RC}" -ne 0 ]] || fail "path traversal tar must fail"
 assert_contains "traversal tar rejection" "path-traversal" "${TRAV_OUT}"
-
-# Symlinked destination share/mudroom/web must fail closed and roll back bin/mud (P1.2).
-SYM_WEB_HOME="${TMP_ROOT}/sym_web_home"
-SYM_WEB_XDG="${TMP_ROOT}/sym_web_xdg"
-SYM_WEB_BIN="${SYM_WEB_HOME}/.local/bin"
-SYM_WEB_SHARE="${SYM_WEB_HOME}/.local/share/mudroom"
-mkdir -p "${SYM_WEB_BIN}" "${SYM_WEB_XDG}" "${SYM_WEB_SHARE}"
-printf '#!/bin/sh\nprintf "mud 0.0.9-prev\\n"\n' > "${SYM_WEB_BIN}/mud"
-chmod 0755 "${SYM_WEB_BIN}/mud"
-ln -s /tmp "${SYM_WEB_SHARE}/web"
-set +e
-SYM_WEB_OUT="$(HOME="${SYM_WEB_HOME}" XDG_DATA_HOME="${SYM_WEB_XDG}" \
-  sh "${INSTALL_SH}" --release-base-url "http://127.0.0.1:${HTTP_PORT}/good" --dir "${SYM_WEB_BIN}" --no-modify-path --yes 2>&1)"
-SYM_WEB_RC=$?
-set -e
-[[ "${SYM_WEB_RC}" -ne 0 ]] || fail "symlinked share/mudroom/web must fail"
-assert_contains "symlinked web rollback" "rolled back mud binary" "${SYM_WEB_OUT}"
-[[ "$("${SYM_WEB_BIN}/mud" --version)" == "mud 0.0.9-prev" ]] || fail "previous mud binary not rolled back after Web UI failure"
-pass "fail-closed rejection of .sha256 mismatch, symlink tar, path-traversal tar, and Web UI failure rollback"
+pass "fail-closed rejection of .sha256 mismatch, symlink tar, and path-traversal tar"
 
 # 6. Local file:// git --head --dry-run, clone/checkout, fast-forward update, and mud upgrade --status --json
 REMOTE_GIT="${TMP_ROOT}/remote_repo"
@@ -438,11 +402,7 @@ git -C "${REMOTE_GIT}" config user.name "Mudroom Test"
 git -C "${REMOTE_GIT}" config user.email "test@example.com"
 printf '[workspace]\nmembers = []\n' > "${REMOTE_GIT}/Cargo.toml"
 printf 'target/\n' > "${REMOTE_GIT}/.gitignore"
-mkdir -p "${REMOTE_GIT}/web/src"
-printf '<!doctype html><html><body>Mudroom</body></html>\n' > "${REMOTE_GIT}/web/index.html"
-printf 'export const boot = () => {};\n' > "${REMOTE_GIT}/web/src/app.js"
-printf "const CACHE_NAME = 'mudroom-web-shell-dev';\nconst keep = k => k.startsWith('mudroom-web-shell-');\n" > "${REMOTE_GIT}/web/sw.js"
-git -C "${REMOTE_GIT}" add Cargo.toml .gitignore web/index.html web/src/app.js web/sw.js
+git -C "${REMOTE_GIT}" add Cargo.toml .gitignore
 git -C "${REMOTE_GIT}" commit -q -m "commit 1"
 COMMIT_1="$(git -C "${REMOTE_GIT}" rev-parse HEAD)"
 
@@ -534,14 +494,10 @@ env -u CARGO_HOME -u RUSTUP_HOME -u CARGO_TARGET_DIR -u MUDROOM_CHANNEL -u MUDRO
   --no-modify-path --skip-deps
 
 [[ "$(git -C "${HEAD_SRC}" rev-parse HEAD)" == "${COMMIT_2}" ]] || fail "--head did not fast-forward to commit 2"
-python3 - "${HEAD_XDG}/mudroom/install.json" "${COMMIT_2}" "${HEAD_HOME}/.local/share/mudroom/web/sw.js" <<'PY'
-import json, pathlib, re, sys
+python3 - "${HEAD_XDG}/mudroom/install.json" "${COMMIT_2}" <<'PY'
+import json, pathlib, sys
 rcpt = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert rcpt["channel"] == "head" and rcpt["commit"] == sys.argv[2], rcpt
-sw_txt = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
-assert re.search(r"mudroom-web-shell-[0-9a-f]{16}", sw_txt), sw_txt
-assert "mudroom-web-shell-dev" not in sw_txt, sw_txt
-assert "k.startsWith('mudroom-web-shell-')" in sw_txt, sw_txt
 PY
 pass "local file:// git --head --dry-run, checkout, fast-forward update, and mud upgrade --status --json"
 

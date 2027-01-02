@@ -27,7 +27,6 @@ export const SETTINGS_SHORTCUTS = [
  */
 export function renderAppearanceSection(ctx) {
   const { store, rerender } = ctx;
-  const canInstall = Boolean(/** @type {any} */ (window).__mudroomCanInstall?.());
   return el(
     'div',
     { class: 'col', style: { gap: '12px' } },
@@ -46,28 +45,7 @@ export function renderAppearanceSection(ctx) {
           },
         }, icon(store.theme === 'dark' ? 'moon' : 'sun', 14), el('span', null, store.theme === 'dark' ? 'Darkroom' : 'Daylight'))
       )
-    ),
-    canInstall
-      ? EdRow(
-          'Desktop App',
-          el(
-            'div',
-            { class: 'row', style: { gap: '8px' } },
-            el(
-              'button',
-              {
-                id: 'install-btn',
-                type: 'button',
-                class: 'btn btn-sm',
-                'data-testid': 'settings-install-btn',
-                onClick: () => /** @type {any} */ (window).__mudroomTriggerInstall?.(),
-              },
-              icon('download', 14),
-              el('span', null, 'Install Mudroom')
-            )
-          )
-        )
-      : null
+    )
   );
 }
 

@@ -80,40 +80,6 @@ function updateBreakpoint(shouldRender = appReady) {
   }
 }
 
-async function ensureAuth() {
-  if (bridge.isTauri) return;
-  try {
-    const st = await bridge.authStatus();
-    if (!st.auth_required || st.authenticated) return;
-  } catch {
-    return;
-  }
-  const overlay = document.getElementById('auth-overlay');
-  const input = /** @type {HTMLInputElement | null} */ (document.getElementById('auth-token-input'));
-  const errEl = document.getElementById('auth-error');
-  if (!overlay || !input) return;
-  overlay.hidden = false;
-  input.focus();
-  await new Promise((resolve) => {
-    overlay.addEventListener(
-      'submit',
-      async (e) => {
-        e.preventDefault();
-        if (errEl) errEl.textContent = '';
-        try {
-          await bridge.authenticate(input.value);
-          input.value = '';
-          overlay.hidden = true;
-          resolve(undefined);
-        } catch (err) {
-          if (errEl) errEl.textContent = /** @type {Error} */ (err).message || 'Invalid bearer token';
-        }
-      },
-      { once: false }
-    );
-  });
-}
-
 async function refreshLibrary() {
   try {
     const st = await bridge.libraryStatus();
@@ -493,17 +459,12 @@ function bindGlobalEvents() {
     if (store.view === 'edit') viewModules.edit?.setEditHeldKey?.(e.key, false);
   });
 
-  window.addEventListener('mudroom:install-change', () => {
-    if (store.backOfficeOpen) renderBackOffice();
-  });
-
   store.subscribe(() => renderNav());
 }
 
 async function boot() {
   updateBreakpoint(false);
   bindGlobalEvents();
-  await ensureAuth();
   bridge.connectEvents();
   await refreshLibrary();
   if (!store.libraryInitialized) {

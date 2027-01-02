@@ -9,7 +9,6 @@ mod io;
 mod library;
 mod proposal;
 mod style;
-mod ui;
 mod upgrade;
 
 use std::collections::BTreeSet;
@@ -28,7 +27,6 @@ Examples:
   mud lib init
   mud lib query \"rating:>=4 flag:pick\"
   mud edit apply --query \"tag:Wedding\" --ev-rel +0.35 --dry-run
-  mud ui --open
   mud doctor --json
   mud upgrade --release
 
@@ -44,7 +42,7 @@ pub(crate) const CLI_VERSION: &str = match option_env!("MUDROOM_BUILD_VERSION") 
 #[command(
     name = "mud",
     version = CLI_VERSION,
-    about = "Fast, local-first photo ingest, library sync, non-destructive edit, and Web UI over libimg",
+    about = "Fast, local-first photo ingest, library sync, and non-destructive edit over libimg",
     help_template = "{name} {version} - {about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}",
     after_help = ROOT_EXAMPLES
 )]
@@ -79,9 +77,6 @@ enum Cmd {
     /// Run isolated Mudroom JS AI workflows (`burst-cull`, `target-look`, saved or local scripts).
     #[command(display_order = 27)]
     Ai(Box<ai::AiArgs>),
-    /// Launch the Mudroom Web UI (HTTP/SSE server + installable PWA).
-    #[command(display_order = 30)]
-    Ui(ui::UiArgs),
     /// Validate config, audit env-var bindings, and probe endpoint connectivity read-only.
     #[command(display_order = 40)]
     Doctor(doctor::DoctorArgs),
@@ -392,7 +387,6 @@ fn main() -> ExitCode {
         Cmd::Proposal(a) => proposal::cmd_proposal(*a, json),
         Cmd::Rpc(a) => host_rpc::cmd_rpc(*a, json),
         Cmd::Ai(a) => ai::cmd_ai(*a, json),
-        Cmd::Ui(a) => ui::cmd_ui(a, json),
         Cmd::Doctor(a) => doctor::cmd_doctor(a, json),
         Cmd::Upgrade(a) => upgrade::cmd_upgrade(a, json),
     };

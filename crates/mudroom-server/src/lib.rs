@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Shared HTTP/SSE/media server, Host JSON-RPC 2.0 dispatcher, config discovery,
-//! and credential redaction for Mudroom CLI and Desktop hosts.
+//! Shared Mudroom in-process runtime, Host JSON-RPC 2.0 dispatcher, config discovery,
+//! and credential redaction for Desktop and CLI hosts.
 
 pub mod ai_workflows;
 pub mod catalog_target;
@@ -20,5 +20,5 @@ pub use host_rpc::{
 pub use redact::Redactor;
 pub use ui::{
     ApiMethod, ApiRequest, ApiResponse, EventSink, MAX_IMPORT_UPLOAD_BYTES, MudroomRuntime,
-    RuntimeConfig, WebServerConfig, WebUiServer, browsable_url, resolve_pwa_dir,
+    RuntimeConfig,
 };

@@ -38,7 +38,6 @@ MUD_MIN_RUST_MINOR=95
 
 MUD_TMP_DIR=""
 MUD_STAGED_BIN=""
-MUD_STAGED_PWA=""
 MUD_STAGED_META=""
 MUD_STAGED_PROFILE=""
 MUD_ASSUME_YES=0
@@ -68,9 +67,6 @@ die() {
 cleanup() {
   if [ -n "${MUD_STAGED_BIN}" ] && [ -e "${MUD_STAGED_BIN}" ]; then
     rm -f "${MUD_STAGED_BIN}" 2>/dev/null || true
-  fi
-  if [ -n "${MUD_STAGED_PWA}" ] && [ -e "${MUD_STAGED_PWA}" ]; then
-    rm -rf "${MUD_STAGED_PWA}" 2>/dev/null || true
   fi
   if [ -n "${MUD_STAGED_META}" ] && [ -e "${MUD_STAGED_META}" ]; then
     rm -f "${MUD_STAGED_META}" 2>/dev/null || true
@@ -794,207 +790,7 @@ extract_and_install_release() {
 
   [ -n "${eair_cand}" ] || die "release archive did not contain a valid 'mud' binary"
 
-  eair_web_src=""
-  for eair_web_rel in \
-    "${eair_root}/share/mudroom/web" \
-    "${eair_extract}/share/mudroom/web" \
-    "${eair_root}/web" \
-    "${eair_extract}/web"
-  do
-    if [ -L "${eair_web_rel}" ]; then
-      die "refusing symlinked Web UI bundle directory in release archive: ${eair_web_rel}"
-    fi
-    if [ -d "${eair_web_rel}" ]; then
-      validate_web_source_dir "${eair_web_rel}"
-      eair_web_src="${eair_web_rel}"
-      break
-    fi
-    if [ -e "${eair_web_rel}" ]; then
-      die "Web UI bundle path in release archive is not a directory: ${eair_web_rel}"
-    fi
-  done
-
-  eair_pwa_src=""
-  if [ -z "${eair_web_src}" ]; then
-    for eair_pwa_rel in \
-      "${eair_root}/share/mudroom/pwa" \
-      "${eair_extract}/share/mudroom/pwa" \
-      "${eair_root}/pwa/dist" \
-      "${eair_extract}/pwa/dist"
-    do
-      if [ -L "${eair_pwa_rel}" ]; then
-        die "refusing symlinked PWA bundle directory in release archive: ${eair_pwa_rel}"
-      fi
-      if [ -d "${eair_pwa_rel}" ]; then
-        validate_pwa_source_dir "${eair_pwa_rel}"
-        eair_pwa_src="${eair_pwa_rel}"
-        break
-      fi
-      if [ -e "${eair_pwa_rel}" ]; then
-        die "PWA bundle path in release archive is not a directory: ${eair_pwa_rel}"
-      fi
-    done
-  fi
-
-  eair_prev_bin=""
-  eair_had_bin=0
-  if [ -e "${eair_install_dir}/mud" ] && [ ! -L "${eair_install_dir}/mud" ] && [ -f "${eair_install_dir}/mud" ]; then
-    eair_had_bin=1
-    eair_prev_bin="${MUD_TMP_DIR}/mud.prev"
-    cp -p "${eair_install_dir}/mud" "${eair_prev_bin}" || die "failed backing up previous mud binary"
-  fi
-
   stage_and_install_bin "${eair_cand}" "${eair_install_dir}" "downloaded"
-
-  if [ -n "${eair_web_src}" ]; then
-    if ! stage_and_install_bundle "${eair_web_src}" "${eair_install_dir}" "web"; then
-      if [ "${eair_had_bin}" = "1" ] && [ -f "${eair_prev_bin}" ]; then
-        if eair_rb_tmp="$(mktemp "${eair_install_dir}/.mud.rb.XXXXXX" 2>/dev/null)"; then
-          cp -p "${eair_prev_bin}" "${eair_rb_tmp}" 2>/dev/null || true
-          chmod 0755 "${eair_rb_tmp}" 2>/dev/null || true
-          mv -f "${eair_rb_tmp}" "${eair_install_dir}/mud" 2>/dev/null || rm -f "${eair_rb_tmp}" 2>/dev/null || true
-        fi
-      else
-        rm -f "${eair_install_dir}/mud" 2>/dev/null || true
-      fi
-      die "failed installing Web UI bundle; rolled back mud binary"
-    fi
-  elif [ -n "${eair_pwa_src}" ]; then
-    if ! stage_and_install_bundle "${eair_pwa_src}" "${eair_install_dir}" "pwa"; then
-      if [ "${eair_had_bin}" = "1" ] && [ -f "${eair_prev_bin}" ]; then
-        if eair_rb_tmp="$(mktemp "${eair_install_dir}/.mud.rb.XXXXXX" 2>/dev/null)"; then
-          cp -p "${eair_prev_bin}" "${eair_rb_tmp}" 2>/dev/null || true
-          chmod 0755 "${eair_rb_tmp}" 2>/dev/null || true
-          mv -f "${eair_rb_tmp}" "${eair_install_dir}/mud" 2>/dev/null || rm -f "${eair_rb_tmp}" 2>/dev/null || true
-        fi
-      else
-        rm -f "${eair_install_dir}/mud" 2>/dev/null || true
-      fi
-      die "failed installing PWA bundle; rolled back mud binary"
-    fi
-  fi
-}
-
-validate_web_source_dir() {
-  vws_src="$1"
-  if [ -L "${vws_src}" ] || [ ! -d "${vws_src}" ] \
-    || [ -L "${vws_src}/index.html" ] || [ ! -f "${vws_src}/index.html" ] \
-    || [ -L "${vws_src}/src/app.js" ] || [ ! -f "${vws_src}/src/app.js" ]; then
-    die "Web UI bundle directory is invalid or incomplete: ${vws_src}"
-  fi
-  vws_bad="$(find "${vws_src}" \( -type l -o \( ! -type f ! -type d \) \) 2>/dev/null | head -n 1 || true)"
-  if [ -n "${vws_bad}" ]; then
-    die "refusing symlink or special file inside Web UI bundle: ${vws_bad}"
-  fi
-}
-
-validate_pwa_source_dir() {
-  vps_src="$1"
-  if [ -L "${vps_src}" ] || [ ! -d "${vps_src}" ] \
-    || [ -L "${vps_src}/index.html" ] || [ ! -f "${vps_src}/index.html" ] \
-    || [ -L "${vps_src}/mudroom_ui_bg.wasm" ] || [ ! -f "${vps_src}/mudroom_ui_bg.wasm" ]; then
-    die "PWA bundle directory is invalid or incomplete: ${vps_src}"
-  fi
-  vps_bad="$(find "${vps_src}" \( -type l -o \( ! -type f ! -type d \) \) 2>/dev/null | head -n 1 || true)"
-  if [ -n "${vps_bad}" ]; then
-    die "refusing symlink or special file inside PWA bundle: ${vps_bad}"
-  fi
-}
-
-stage_and_install_bundle() {
-  sibd_src="$1"
-  sibd_install_dir="$2"
-  sibd_kind="$3"
-
-  if [ "${sibd_kind}" = "web" ]; then
-    sibd_label="Web UI"
-    if [ -L "${sibd_src}" ] || [ ! -d "${sibd_src}" ] \
-      || [ -L "${sibd_src}/index.html" ] || [ ! -f "${sibd_src}/index.html" ] \
-      || [ -L "${sibd_src}/src/app.js" ] || [ ! -f "${sibd_src}/src/app.js" ]; then
-      warn "${sibd_label} bundle directory is invalid or incomplete: ${sibd_src}"
-      return 1
-    fi
-  else
-    sibd_label="PWA"
-    if [ -L "${sibd_src}" ] || [ ! -d "${sibd_src}" ] \
-      || [ -L "${sibd_src}/index.html" ] || [ ! -f "${sibd_src}/index.html" ] \
-      || [ -L "${sibd_src}/mudroom_ui_bg.wasm" ] || [ ! -f "${sibd_src}/mudroom_ui_bg.wasm" ]; then
-      warn "${sibd_label} bundle directory is invalid or incomplete: ${sibd_src}"
-      return 1
-    fi
-  fi
-  sibd_bad="$(find "${sibd_src}" \( -type l -o \( ! -type f ! -type d \) \) 2>/dev/null | head -n 1 || true)"
-  if [ -n "${sibd_bad}" ]; then
-    warn "refusing symlink or special file inside ${sibd_label} bundle: ${sibd_bad}"
-    return 1
-  fi
-
-  sibd_install_canon="$(canonical_dir "${sibd_install_dir}")"
-  sibd_prefix="$(dirname "${sibd_install_canon}")"
-  sibd_share_dir="${sibd_prefix}/share/mudroom"
-  if ! mkdir -p "${sibd_share_dir}"; then
-    warn "could not create ${sibd_label} share directory ${sibd_share_dir}"
-    return 1
-  fi
-  sibd_share_canon="$(cd "${sibd_share_dir}" && pwd -P)"
-  sibd_dest="${sibd_share_canon}/${sibd_kind}"
-  sibd_backup="${sibd_share_canon}/.${sibd_kind}.old.$$"
-
-  MUD_STAGED_PWA="$(mktemp -d "${sibd_share_canon}/.${sibd_kind}.tmp.XXXXXX" 2>/dev/null || true)"
-  if [ -z "${MUD_STAGED_PWA}" ]; then
-    warn "could not create temporary ${sibd_label} staging directory in ${sibd_share_canon}"
-    return 1
-  fi
-  if ! cp -R "${sibd_src}/." "${MUD_STAGED_PWA}/"; then
-    warn "failed copying ${sibd_label} assets into staging"
-    return 1
-  fi
-  chmod 0755 "${MUD_STAGED_PWA}"
-
-  if [ -L "${sibd_dest}" ]; then
-    warn "refusing to overwrite symlinked ${sibd_label} directory at ${sibd_dest}"
-    return 1
-  fi
-
-  rm -rf "${sibd_backup}"
-  if [ -e "${sibd_dest}" ]; then
-    if ! mv "${sibd_dest}" "${sibd_backup}"; then
-      warn "failed backing up existing ${sibd_label} directory ${sibd_dest}"
-      return 1
-    fi
-  fi
-  if ! mv "${MUD_STAGED_PWA}" "${sibd_dest}"; then
-    if [ -e "${sibd_backup}" ] && [ ! -e "${sibd_dest}" ]; then
-      mv "${sibd_backup}" "${sibd_dest}" 2>/dev/null || true
-    fi
-    warn "failed installing ${sibd_label} directory to ${sibd_dest}"
-    return 1
-  fi
-  MUD_STAGED_PWA=""
-  rm -rf "${sibd_backup}"
-  log "Installed ${sibd_label} bundle to ${sibd_dest}."
-}
-
-stage_web_with_cache_hash() {
-  sww_src="$1"
-  sww_dst="$2"
-  rm -rf "${sww_dst}"
-  mkdir -p "${sww_dst}" || return 1
-  cp -R "${sww_src}/." "${sww_dst}/" || return 1
-  if [ -f "${sww_dst}/sw.js" ]; then
-    sww_hash=""
-    if has_cmd python3; then
-      sww_hash="$(python3 -c 'import hashlib,pathlib,sys; r=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(p.relative_to(r).as_posix().encode("utf-8")+b"\0"+p.read_bytes()) for p in sorted(x for x in r.rglob("*") if x.is_file())]; print(h.hexdigest()[:16])' "${sww_dst}" 2>/dev/null || true)"
-    elif has_cmd sha256sum; then
-      sww_hash="$( (cd "${sww_dst}" && LC_ALL=C find . -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | awk '{print substr($1,1,16)}') 2>/dev/null || true )"
-    elif has_cmd shasum; then
-      sww_hash="$( (cd "${sww_dst}" && LC_ALL=C find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort | shasum -a 256 | awk '{print substr($1,1,16)}') 2>/dev/null || true )"
-    fi
-    if [ -n "${sww_hash}" ]; then
-      sed "s/mudroom-web-shell-[A-Za-z0-9_-][A-Za-z0-9_-]*/mudroom-web-shell-${sww_hash}/g" "${sww_dst}/sw.js" > "${sww_dst}/sw.js.tmp" \
-        && mv "${sww_dst}/sw.js.tmp" "${sww_dst}/sw.js" || rm -f "${sww_dst}/sw.js.tmp"
-    fi
-  fi
 }
 
 stage_and_install_bin() {
@@ -1355,17 +1151,6 @@ install_from_head() {
   [ -f "${ifh_built}" ] || die "cargo build succeeded but binary was not found at ${ifh_built}"
 
   stage_and_install_bin "${ifh_built}" "${ifh_install_dir}" "built"
-  if [ ! -L "${ifh_src_dir}/web" ] \
-    && [ -d "${ifh_src_dir}/web" ] \
-    && [ -f "${ifh_src_dir}/web/index.html" ] \
-    && [ -f "${ifh_src_dir}/web/src/app.js" ]; then
-    ifh_web_stage="${MUD_TMP_DIR}/web-dist"
-    if stage_web_with_cache_hash "${ifh_src_dir}/web" "${ifh_web_stage}"; then
-      stage_and_install_bundle "${ifh_web_stage}" "${ifh_install_dir}" "web" || warn "Web UI bundle install failed"
-    else
-      warn "Web UI bundle staging failed; skipping share/mudroom/web install"
-    fi
-  fi
   MUD_RESOLVED_VERSION="${MUD_INSTALLED_VERSION}"
 }
 

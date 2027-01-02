@@ -54,8 +54,8 @@ use crate::redact::Redactor;
 use crate::ui::{
     ApiBodyInput, ApiMethod, ApiResponse, MAX_IMPORT_UPLOAD_BYTES, MAX_JSON_BODY_BYTES,
     ServerState, broadcast_raw_sse_json, broadcast_sse_event, build_catalog_redactor,
-    decode_url_segment, error_json, input_content_type, json_response, parse_query_params,
-    read_json_body, read_optional_json_body, record_active_catalog_ctx, scrub_catalog_str,
+    decode_url_segment, error_json, json_response, parse_query_params, read_json_body,
+    read_optional_json_body, record_active_catalog_ctx, scrub_catalog_str,
     validate_no_inline_uri_secrets, write_upload_body,
 };
 
@@ -617,7 +617,6 @@ fn handle_capabilities(state: &Arc<ServerState>) -> ApiResponse {
             "active_library_path": active_lib,
             "active_catalog_path": active_cat,
             "active_config_path": cfg_path,
-            "auth_required": state.auth_token.is_some(),
         }),
     )
 }
@@ -1829,21 +1828,6 @@ fn handle_library_import_upload(
         let t = v.trim();
         t == "1" || t.eq_ignore_ascii_case("true")
     });
-    if matches!(body, ApiBodyInput::Http(_)) {
-        let ct = input_content_type(body)
-            .and_then(|v| v.split(';').next())
-            .map(str::trim)
-            .unwrap_or("");
-        if finalize && !ct.eq_ignore_ascii_case("application/json") {
-            return error_json(415, "Content-Type must be application/json for finalize=1");
-        }
-        if !finalize && !ct.eq_ignore_ascii_case("application/octet-stream") {
-            return error_json(
-                415,
-                "Content-Type must be application/octet-stream for file upload",
-            );
-        }
-    }
 
     if finalize {
         let _write_guard = state
@@ -8168,14 +8152,6 @@ fn handle_settings_put(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) ->
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if state.allow_remote {
-                    return api_error_response(
-                        ApiErr::forbidden(
-                            "overriding config_path is disabled when --allow-remote is enabled",
-                        ),
-                        &redactor,
-                    );
-                }
                 Some(PathBuf::from(raw_cp))
             } else {
                 state
@@ -8249,91 +8225,69 @@ fn handle_settings_put(body: &mut ApiBodyInput<'_>, state: &Arc<ServerState>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
-
     use mudroom_catalog::LibraryInitOptions;
     use mudroom_ui_core::encode_rgba8_to_png_with_icc;
     use tempfile::TempDir;
-    use ureq::Agent;
 
-    use crate::ui::{WebServerConfig, WebUiServer};
+    use crate::ui::{ApiRequest, ApiResponse, MudroomRuntime, RuntimeConfig};
 
-    fn make_pwa_dir(root: &Path) -> PathBuf {
-        let pwa = root.join("pwa-dist");
-        fs::create_dir_all(&pwa).unwrap();
-        fs::write(
-            pwa.join("index.html"),
-            "<!doctype html><html><body>Mudroom</body></html>",
-        )
-        .unwrap();
-        fs::write(
-            pwa.join("mudroom_ui.js"),
-            "export default async function() {}",
-        )
-        .unwrap();
-        fs::write(pwa.join("mudroom_ui_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
-        pwa
+    struct TestClient {
+        rt: MudroomRuntime,
     }
 
-    fn make_agent() -> Agent {
-        Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(std::time::Duration::from_secs(5)))
-            .timeout_per_read(Some(std::time::Duration::from_secs(10)))
-            .build()
-            .into()
+    impl TestClient {
+        fn start(default_catalog: Option<String>) -> Self {
+            let rt = MudroomRuntime::start(RuntimeConfig {
+                mudroom_config: MudroomConfig::default(),
+                config_path: None,
+                config_source: "none".to_owned(),
+                default_route: RouteBuilderState::default(),
+                default_catalog,
+                is_desktop: true,
+                event_sink: None,
+            })
+            .unwrap();
+            Self { rt }
+        }
+
+        fn call(&self, method: ApiMethod, path: &str, body: Vec<u8>) -> ApiResponse {
+            self.rt.dispatch(ApiRequest {
+                method,
+                raw_url: path.to_owned(),
+                if_none_match: None,
+                body,
+            })
+        }
+
+        fn get(&self, path: &str) -> ApiResponse {
+            self.call(ApiMethod::Get, path, Vec::new())
+        }
+
+        fn delete(&self, path: &str) -> ApiResponse {
+            self.call(ApiMethod::Delete, path, Vec::new())
+        }
     }
 
-    fn start_test_server(
-        pwa_dir: &Path,
-        default_catalog: Option<String>,
-        allow_remote: bool,
-        auth_token: Option<Arc<str>>,
-    ) -> (WebUiServer, String) {
-        let srv = WebUiServer::start(WebServerConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            allow_remote,
-            pwa_dir: pwa_dir.to_path_buf(),
-            mudroom_config: MudroomConfig::default(),
-            config_path: None,
-            config_source: "none".to_owned(),
-            default_route: RouteBuilderState::default(),
-            default_catalog,
-            auth_token,
-            auth_token_env: None,
-        })
-        .unwrap();
-        let base_url = format!("http://{}", srv.addr());
-        (srv, base_url)
+    impl ApiResponse {
+        fn unwrap_resp(self) -> Self {
+            self
+        }
     }
 
-    fn read_json(mut resp: ureq::http::Response<ureq::Body>) -> (u16, serde_json::Value) {
-        let code = resp.status().as_u16();
-        let body = resp.body_mut().read_to_string().unwrap();
+    fn read_json(resp: ApiResponse) -> (u16, serde_json::Value) {
+        let code = resp.status;
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
         let val = serde_json::from_str(&body)
             .unwrap_or_else(|e| panic!("invalid JSON ({e}) status={code}: {body}"));
         (code, val)
     }
 
-    fn post_json(agent: &Agent, url: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
-        read_json(
-            agent
-                .post(url)
-                .header("Content-Type", "application/json")
-                .send(body.to_string())
-                .unwrap(),
-        )
+    fn post_json(rt: &TestClient, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        read_json(rt.call(ApiMethod::Post, path, serde_json::to_vec(&body).unwrap()))
     }
 
-    fn put_json(agent: &Agent, url: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
-        read_json(
-            agent
-                .put(url)
-                .header("Content-Type", "application/json")
-                .send(body.to_string())
-                .unwrap(),
-        )
+    fn put_json(rt: &TestClient, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        read_json(rt.call(ApiMethod::Put, path, serde_json::to_vec(&body).unwrap()))
     }
 
     fn sample_p3_png(seed: u8) -> Vec<u8> {
@@ -8354,7 +8308,6 @@ mod tests {
     #[test]
     fn ui_api_library_locations_watchers_cull_cache_repo_workflow() {
         let tmp = TempDir::new().unwrap();
-        let pwa = make_pwa_dir(tmp.path());
         let lib_path = tmp.path().join("lib.sqlite");
         let lib_other = tmp.path().join("other.sqlite");
         let lib_split = tmp.path().join("split.sqlite");
@@ -8397,27 +8350,17 @@ mod tests {
         )
         .unwrap();
 
-        let (_srv, base) = start_test_server(&pwa, None, false, None);
-        let agent = make_agent();
+        let agent = TestClient::start(None);
 
         // Capabilities + status before init
-        let (code, caps) = read_json(
-            agent
-                .get(&format!("{base}/api/capabilities"))
-                .call()
-                .unwrap(),
-        );
+        let (code, caps) = read_json(agent.get("/api/capabilities").unwrap_resp());
         assert_eq!(code, 200);
-        assert_eq!(caps["platform"], "web");
+        assert_eq!(caps["platform"], "desktop");
 
         let (code, st) = read_json(
             agent
-                .get(&format!(
-                    "{base}/api/library/status?path={}",
-                    lib_path.display()
-                ))
-                .call()
-                .unwrap(),
+                .get(&format!("/api/library/status?path={}", lib_path.display()))
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert_eq!(st["exists"], false);
@@ -8425,7 +8368,7 @@ mod tests {
         // Library init + open
         let (code, init_v) = post_json(
             &agent,
-            &format!("{base}/api/library/init"),
+            "/api/library/init",
             serde_json::json!({
                 "path": lib_path.display().to_string(),
                 "catalog_id": "ui-api-test-cat",
@@ -8436,18 +8379,13 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(init_v["status"]["catalog_id"], "ui-api-test-cat");
 
-        let (code, st) = read_json(
-            agent
-                .get(&format!("{base}/api/library/status"))
-                .call()
-                .unwrap(),
-        );
+        let (code, st) = read_json(agent.get("/api/library/status").unwrap_resp());
         assert_eq!(code, 200);
         assert_eq!(st["exists"], true);
 
         let (code, open_v) = post_json(
             &agent,
-            &format!("{base}/api/library/open"),
+            "/api/library/open",
             serde_json::json!({ "path": lib_path.display().to_string() }),
         );
         assert_eq!(code, 200);
@@ -8456,7 +8394,7 @@ mod tests {
         // Locations register (source_only, archive, cache_mirror, working_tree), list, probe, scan, rebind, delete
         let (code, reg_src) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "card-a",
                 "uri": format!("file://{}", src_dir.display()),
@@ -8469,7 +8407,7 @@ mod tests {
 
         let (code, reg_dst) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "archive-b",
                 "uri": format!("file://{}", dst_dir.display()),
@@ -8482,7 +8420,7 @@ mod tests {
 
         let (code, reg_tmp) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "location_id": "loc-temp-explicit",
                 "name": "temp-loc",
@@ -8494,32 +8432,27 @@ mod tests {
         assert_eq!(code, 200);
         let tmp_loc_id = reg_tmp["location"]["id"].as_str().unwrap().to_owned();
 
-        let (code, locs) = read_json(
-            agent
-                .get(&format!("{base}/api/library/locations"))
-                .call()
-                .unwrap(),
-        );
+        let (code, locs) = read_json(agent.get("/api/library/locations").unwrap_resp());
         assert_eq!(code, 200);
         assert_eq!(locs["locations"].as_array().unwrap().len(), 3);
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/probe"),
+            "/api/library/locations/probe",
             serde_json::json!({ "location_id": src_loc_id }),
         );
         assert_eq!(code, 200);
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/scan"),
+            "/api/library/locations/scan",
             serde_json::json!({ "location_id": src_loc_id }),
         );
         assert_eq!(code, 200);
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/rebind"),
+            "/api/library/locations/rebind",
             serde_json::json!({
                 "from_prefix": format!("file://{}", src_dir.display()),
                 "to_prefix": format!("file://{}", rebound_dir.display()),
@@ -8530,7 +8463,7 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/rebind"),
+            "/api/library/locations/rebind",
             serde_json::json!({
                 "from_prefix": format!("file://{}", src_dir.display()),
                 "to_prefix": format!("file://{}", rebound_dir.display()),
@@ -8541,35 +8474,27 @@ mod tests {
 
         let (code, idx) = read_json(
             agent
-                .get(&format!("{base}/api/io/index?location_id={src_loc_id}"))
-                .call()
-                .unwrap(),
+                .get(&format!("/api/io/index?location_id={src_loc_id}"))
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert!(!idx["files"].as_array().unwrap().is_empty());
 
         let (code, del_loc) = read_json(
             agent
-                .delete(&format!("{base}/api/library/locations/{tmp_loc_id}"))
-                .header("Content-Type", "application/json")
-                .call()
-                .unwrap(),
+                .delete(&format!("/api/library/locations/{tmp_loc_id}"))
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert_eq!(del_loc["removed"], true);
 
         // Link suggestions list + resolve (expect 404 when empty/unknown)
-        let (code, ls) = read_json(
-            agent
-                .get(&format!("{base}/api/library/link-suggestions"))
-                .call()
-                .unwrap(),
-        );
+        let (code, ls) = read_json(agent.get("/api/library/link-suggestions").unwrap_resp());
         assert_eq!(code, 200);
         assert!(ls["suggestions"].is_array());
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/link-suggestions/nonexistent/confirm"),
+            "/api/library/link-suggestions/nonexistent/confirm",
             serde_json::json!({}),
         );
         assert!(code == 400 || code == 404);
@@ -8577,7 +8502,7 @@ mod tests {
         // Watchers CRUD + enable/disable/run-once + delete
         let (code, w_up) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers"),
+            "/api/io/watchers",
             serde_json::json!({
                 "name": "Watcher 1",
                 "sources": [{ "location_id": src_loc_id }],
@@ -8590,30 +8515,25 @@ mod tests {
         assert_eq!(code, 200);
         let wid = w_up["watcher"]["id"].as_str().unwrap().to_owned();
 
-        let (code, wl) = read_json(
-            agent
-                .get(&format!("{base}/api/io/watchers"))
-                .call()
-                .unwrap(),
-        );
+        let (code, wl) = read_json(agent.get("/api/io/watchers").unwrap_resp());
         assert_eq!(code, 200);
         assert_eq!(wl["watchers"].as_array().unwrap().len(), 1);
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers/{wid}/disable"),
+            &format!("/api/io/watchers/{wid}/disable"),
             serde_json::json!({}),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers/{wid}/enable"),
+            &format!("/api/io/watchers/{wid}/enable"),
             serde_json::json!({}),
         );
         assert_eq!(code, 200);
         let (code, w_run) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers/{wid}/run-once"),
+            &format!("/api/io/watchers/{wid}/run-once"),
             serde_json::json!({}),
         );
         assert_eq!(code, 200);
@@ -8624,18 +8544,17 @@ mod tests {
         let (code, cs) = read_json(
             agent
                 .get(&format!(
-                    "{base}/api/io/cull/sessions?source=file://{}",
+                    "/api/io/cull/sessions?source=file://{}",
                     rebound_dir.display()
                 ))
-                .call()
-                .unwrap(),
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert!(!cs["sessions"].as_array().unwrap().is_empty());
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/cull/decide"),
+            "/api/io/cull/decide",
             serde_json::json!({
                 "session_id": sess_id,
                 "source_uri": format!("file://{}", rebound_dir.display()),
@@ -8650,7 +8569,7 @@ mod tests {
 
         let (code, cc) = post_json(
             &agent,
-            &format!("{base}/api/io/cull/commit"),
+            "/api/io/cull/commit",
             serde_json::json!({
                 "session_id": sess_id,
                 "template": "{stem}.{ext_lower}",
@@ -8662,31 +8581,24 @@ mod tests {
 
         let (code, w_del) = read_json(
             agent
-                .delete(&format!("{base}/api/io/watchers/{wid}"))
-                .header("Content-Type", "application/json")
-                .call()
-                .unwrap(),
+                .delete(&format!("/api/io/watchers/{wid}"))
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert_eq!(w_del["removed"], true);
 
         // Cache status + prune (dry_run & execute)
-        let (code, _) = read_json(
-            agent
-                .get(&format!("{base}/api/io/cache/status"))
-                .call()
-                .unwrap(),
-        );
+        let (code, _) = read_json(agent.get("/api/io/cache/status").unwrap_resp());
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/cache/prune"),
+            "/api/io/cache/prune",
             serde_json::json!({ "dry_run": true, "keep_bytes": 0 }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/cache/prune"),
+            "/api/io/cache/prune",
             serde_json::json!({ "dry_run": false, "keep_bytes": 1024 }),
         );
         assert_eq!(code, 200);
@@ -8694,7 +8606,7 @@ mod tests {
         // Repo remotes upsert + status + sync (file mirror) + delete
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/repo/remotes"),
+            "/api/io/repo/remotes",
             serde_json::json!({
                 "name": "local-mirror",
                 "kind": "sqlite_replica",
@@ -8703,33 +8615,26 @@ mod tests {
             }),
         );
         assert_eq!(code, 200);
-        let (code, repo_st) = read_json(
-            agent
-                .get(&format!("{base}/api/io/repo/status"))
-                .call()
-                .unwrap(),
-        );
+        let (code, repo_st) = read_json(agent.get("/api/io/repo/status").unwrap_resp());
         assert_eq!(code, 200);
         assert_eq!(repo_st["remotes"].as_array().unwrap().len(), 1);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/repo/sync"),
+            "/api/io/repo/sync",
             serde_json::json!({ "remote_name": "local-mirror", "direction": "sync" }),
         );
         assert_eq!(code, 200);
         let (code, _) = read_json(
             agent
-                .delete(&format!("{base}/api/io/repo/remotes/local-mirror"))
-                .header("Content-Type", "application/json")
-                .call()
-                .unwrap(),
+                .delete("/api/io/repo/remotes/local-mirror")
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
 
         // Library import (dry_run + execute), merge (preserve_vc & hlc_lww), split (dry_run & prune_source), migrate (dry_run, target, mirror)
         let (code, imp_dry) = post_json(
             &agent,
-            &format!("{base}/api/library/import"),
+            "/api/library/import",
             serde_json::json!({
                 "source_path": extra_dir.display().to_string(),
                 "dry_run": true,
@@ -8740,7 +8645,7 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/merge"),
+            "/api/library/merge",
             serde_json::json!({
                 "sources": [lib_other.display().to_string()],
                 "policy": "preserve_vc",
@@ -8751,7 +8656,7 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/split"),
+            "/api/library/split",
             serde_json::json!({
                 "target_path": lib_split.display().to_string(),
                 "mode": "checkout_slice",
@@ -8764,7 +8669,7 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/migrate"),
+            "/api/library/migrate",
             serde_json::json!({
                 "target_path": lib_migrated.display().to_string(),
                 "dry_run": true,
@@ -8774,7 +8679,7 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/migrate"),
+            "/api/library/migrate",
             serde_json::json!({
                 "target_path": lib_migrated.display().to_string(),
                 "dry_run": false,
@@ -8784,7 +8689,7 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/migrate"),
+            "/api/library/migrate",
             serde_json::json!({
                 "rebind_prefixes": [[format!("file://{}", src_dir.display()), format!("file://{}", rebound_dir.display())]],
                 "dry_run": false,
@@ -8796,7 +8701,6 @@ mod tests {
     #[test]
     fn ui_api_catalog_tags_collections_variants_edit_publish_people_settings() {
         let tmp = TempDir::new().unwrap();
-        let pwa = make_pwa_dir(tmp.path());
         let lib_path = tmp.path().join("cat_lib.sqlite");
         let media_dir = tmp.path().join("media");
         let publish_dir = tmp.path().join("publish");
@@ -8819,13 +8723,11 @@ mod tests {
         .unwrap();
         store.append_events(&evs).unwrap();
 
-        let (_srv, base) =
-            start_test_server(&pwa, Some(lib_path.display().to_string()), false, None);
-        let agent = make_agent();
+        let agent = TestClient::start(Some(lib_path.display().to_string()));
 
         let (code, search) = post_json(
             &agent,
-            &format!("{base}/api/catalog/search"),
+            "/api/catalog/search",
             serde_json::json!({ "catalog_path": lib_path.display().to_string(), "query": "" }),
         );
         assert_eq!(code, 200);
@@ -8837,7 +8739,7 @@ mod tests {
         // Rate/flag/label + explicit null clear
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/rate-flag-label"),
+            "/api/catalog/rate-flag-label",
             serde_json::json!({
                 "asset_ids": [&aid_a, &aid_b],
                 "rating": 4,
@@ -8848,7 +8750,7 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/rate-flag-label"),
+            "/api/catalog/rate-flag-label",
             serde_json::json!({
                 "asset_ids": [&aid_a],
                 "rating": null,
@@ -8861,7 +8763,7 @@ mod tests {
         // Metadata set + null clear
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/metadata"),
+            "/api/catalog/metadata",
             serde_json::json!({
                 "asset_ids": [&aid_a],
                 "title": "Mountain",
@@ -8873,7 +8775,7 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/metadata"),
+            "/api/catalog/metadata",
             serde_json::json!({
                 "asset_ids": [&aid_a],
                 "title": null,
@@ -8888,27 +8790,22 @@ mod tests {
         for t in ["Place|Japan|Kyoto", "Place|France|Paris", "Place|Spain"] {
             let (code, _) = post_json(
                 &agent,
-                &format!("{base}/api/catalog/tags"),
+                "/api/catalog/tags",
                 serde_json::json!({ "action": "add", "asset_ids": [&aid_a], "tag": t }),
             );
             assert_eq!(code, 200);
         }
-        let (code, _) = read_json(
-            agent
-                .get(&format!("{base}/api/catalog/tag-tree"))
-                .call()
-                .unwrap(),
-        );
+        let (code, _) = read_json(agent.get("/api/catalog/tag-tree").unwrap_resp());
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/tags"),
+            "/api/catalog/tags",
             serde_json::json!({ "action": "rename", "from_tag": "Place|Spain", "to_tag": "Iberia" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/tags"),
+            "/api/catalog/tags",
             serde_json::json!({
                 "action": "reparent",
                 "from_tag": "Place|Japan",
@@ -8918,7 +8815,7 @@ mod tests {
         assert_eq!(code, 409);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/tags"),
+            "/api/catalog/tags",
             serde_json::json!({
                 "action": "merge",
                 "from_tag": "Place|Iberia",
@@ -8928,13 +8825,13 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/tags"),
+            "/api/catalog/tags",
             serde_json::json!({ "action": "remove", "asset_ids": [&aid_a], "tag": "Place|France|Paris" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/tags"),
+            "/api/catalog/tags",
             serde_json::json!({
                 "action": "delete",
                 "tag": "Place|France",
@@ -8946,13 +8843,13 @@ mod tests {
         // Collections: upsert static + smart, add_items, remove_items, rename via upsert, list, delete
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/collections"),
+            "/api/catalog/collections",
             serde_json::json!({ "action": "upsert", "id": "col-1", "name": "Best" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/collections"),
+            "/api/catalog/collections",
             serde_json::json!({
                 "action": "upsert",
                 "id": "smart-1",
@@ -8963,7 +8860,7 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/collections"),
+            "/api/catalog/collections",
             serde_json::json!({
                 "action": "add_items",
                 "id": "col-1",
@@ -8973,27 +8870,22 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/collections"),
+            "/api/catalog/collections",
             serde_json::json!({ "action": "upsert", "id": "col-1", "name": "Top Picks" }),
         );
         assert_eq!(code, 200);
-        let (code, cols) = read_json(
-            agent
-                .get(&format!("{base}/api/catalog/collections"))
-                .call()
-                .unwrap(),
-        );
+        let (code, cols) = read_json(agent.get("/api/catalog/collections").unwrap_resp());
         assert_eq!(code, 200);
         assert!(cols["collections"].as_array().unwrap().len() >= 2);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/collections"),
+            "/api/catalog/collections",
             serde_json::json!({ "action": "remove_items", "id": "col-1", "asset_ids": [&aid_b] }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/collections"),
+            "/api/catalog/collections",
             serde_json::json!({ "action": "delete", "id": "smart-1" }),
         );
         assert_eq!(code, 200);
@@ -9001,36 +8893,34 @@ mod tests {
         // Variants fork + auto-id + delete
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/variants/fork"),
+            "/api/catalog/variants/fork",
             serde_json::json!({ "asset_id": &aid_a, "variant_id": "vc-1", "name": "BW" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/variants/fork"),
+            "/api/catalog/variants/fork",
             serde_json::json!({ "asset_id": &aid_a, "variant_id": "vc-1" }),
         );
         assert_eq!(code, 409);
         let (code, f_auto) = post_json(
             &agent,
-            &format!("{base}/api/catalog/variants/fork"),
+            "/api/catalog/variants/fork",
             serde_json::json!({ "asset_id": &aid_a }),
         );
         assert_eq!(code, 200);
         let auto_vid = f_auto["variant_id"].as_str().unwrap().to_owned();
         let (code, _) = read_json(
             agent
-                .delete(&format!("{base}/api/catalog/variants/{aid_a}/{auto_vid}"))
-                .header("Content-Type", "application/json")
-                .call()
-                .unwrap(),
+                .delete(&format!("/api/catalog/variants/{aid_a}/{auto_vid}"))
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
 
         // Edit: apply, match-look, auto-level, crop + null clear, batches, preview (json/jpeg/png), undo-batch
         let (code, apply_res) = post_json(
             &agent,
-            &format!("{base}/api/edit/apply"),
+            "/api/edit/apply",
             serde_json::json!({
                 "asset_ids": [&aid_a],
                 "patch": {
@@ -9046,19 +8936,19 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/auto-level"),
+            "/api/edit/auto-level",
             serde_json::json!({ "asset_ids": [&aid_a] }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/match-look"),
+            "/api/edit/match-look",
             serde_json::json!({ "hero_asset_id": &aid_a, "asset_ids": [&aid_b] }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/crop"),
+            "/api/edit/crop",
             serde_json::json!({
                 "asset_id": &aid_a,
                 "crop": { "left": 0.1, "top": 0.1, "right": 0.9, "bottom": 0.9 },
@@ -9068,7 +8958,7 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/crop"),
+            "/api/edit/crop",
             serde_json::json!({
                 "asset_id": &aid_a,
                 "crop": null,
@@ -9077,49 +8967,36 @@ mod tests {
         );
         assert_eq!(code, 200);
 
-        let (code, batches) = read_json(
-            agent
-                .get(&format!("{base}/api/edit/batches"))
-                .call()
-                .unwrap(),
-        );
+        let (code, batches) = read_json(agent.get("/api/edit/batches").unwrap_resp());
         assert_eq!(code, 200);
         assert!(!batches["batches"].as_array().unwrap().is_empty());
 
         let (code, prev_json) = post_json(
             &agent,
-            &format!("{base}/api/edit/preview"),
+            "/api/edit/preview",
             serde_json::json!({ "asset_id": &aid_a, "format": "json", "max_edge_px": 48, "proxy_only": false }),
         );
         assert_eq!(code, 200);
         assert_eq!(prev_json["histogram"]["bins"], 64);
 
-        let mut prev_png = agent
-            .post(&format!("{base}/api/edit/preview"))
-            .header("Content-Type", "application/json")
-            .send(
-                serde_json::json!({ "asset_id": &aid_a, "format": "png", "max_edge_px": 48, "proxy_only": false })
-                    .to_string(),
-            )
-            .unwrap();
-        assert_eq!(prev_png.status().as_u16(), 200);
-        let mut png_bytes = Vec::new();
-        prev_png
-            .body_mut()
-            .as_reader()
-            .read_to_end(&mut png_bytes)
-            .unwrap();
+        let prev_png = agent.call(
+            ApiMethod::Post,
+            "/api/edit/preview",
+            serde_json::to_vec(&serde_json::json!({ "asset_id": &aid_a, "format": "png", "max_edge_px": 48, "proxy_only": false })).unwrap(),
+        );
+        assert_eq!(prev_png.status, 200);
+        let png_bytes = prev_png.body;
         assert!(png_bytes.starts_with(b"\x89PNG"));
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/undo-batch"),
+            "/api/edit/undo-batch",
             serde_json::json!({ "batch_id": batch_id }),
         );
         assert_eq!(code, 409);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/undo-batch"),
+            "/api/edit/undo-batch",
             serde_json::json!({ "batch_id": batch_id, "conflict_policy": "force" }),
         );
         assert_eq!(code, 200);
@@ -9127,7 +9004,7 @@ mod tests {
         // Publish dry_run + execute (jpeg + png)
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/publish"),
+            "/api/catalog/publish",
             serde_json::json!({
                 "destination_uri": format!("file://{}", publish_dir.display()),
                 "asset_ids": [&aid_a],
@@ -9137,7 +9014,7 @@ mod tests {
         assert_eq!(code, 200);
         let (code, pub_exec) = post_json(
             &agent,
-            &format!("{base}/api/catalog/publish"),
+            "/api/catalog/publish",
             serde_json::json!({
                 "destination_uri": format!("file://{}", publish_dir.display()),
                 "asset_ids": [&aid_a],
@@ -9151,7 +9028,7 @@ mod tests {
         // People: upsert region + sync_xmp, clusters/name, confirm, reject, split, rename, merge, clusters/dismiss, list
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/regions"),
+            "/api/people/regions",
             serde_json::json!({
                 "asset_id": &aid_a,
                 "region_id": "reg-1",
@@ -9163,7 +9040,7 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/regions"),
+            "/api/people/regions",
             serde_json::json!({
                 "asset_id": &aid_b,
                 "region_id": "reg-2",
@@ -9174,25 +9051,25 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/clusters/name"),
+            "/api/people/clusters/name",
             serde_json::json!({ "cluster_id": "cl-1", "person_id": "alice", "display_name": "Alice" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/clusters/dismiss"),
+            "/api/people/clusters/dismiss",
             serde_json::json!({ "cluster_id": "cl-2" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/confirm"),
+            "/api/people/confirm",
             serde_json::json!({ "asset_id": &aid_b, "region_id": "reg-2", "person_id": "bob", "display_name": "Bob" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/split"),
+            "/api/people/split",
             serde_json::json!({
                 "source_person_id": "alice",
                 "target_person_id": "carol",
@@ -9203,40 +9080,40 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/rename"),
+            "/api/people/rename",
             serde_json::json!({ "person_id": "carol", "display_name": "Carol R." }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/merge"),
+            "/api/people/merge",
             serde_json::json!({ "source_person_id": "carol", "target_person_id": "bob" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/reject"),
+            "/api/people/reject",
             serde_json::json!({ "asset_id": &aid_b, "region_id": "reg-2", "reason": "wrong-person:bob" }),
         );
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/reject"),
+            "/api/people/reject",
             serde_json::json!({ "asset_id": &aid_b, "region_id": "reg-2", "reason": "not_a_face" }),
         );
         assert_eq!(code, 200);
-        let (code, ppl) = read_json(agent.get(&format!("{base}/api/people")).call().unwrap());
+        let (code, ppl) = read_json(agent.get("/api/people").unwrap_resp());
         assert_eq!(code, 200);
         assert!(ppl["people"].is_array());
 
         // Settings GET & PUT
-        let (code, sget) = read_json(agent.get(&format!("{base}/api/settings")).call().unwrap());
+        let (code, sget) = read_json(agent.get("/api/settings").unwrap_resp());
         assert_eq!(code, 200);
         let mut cfg = sget["config"].clone();
         cfg["io"]["max_iops"] = serde_json::json!(222);
         let (code, sput) = put_json(
             &agent,
-            &format!("{base}/api/settings"),
+            "/api/settings",
             serde_json::json!({
                 "config": cfg,
                 "config_path": cfg_path.display().to_string(),
@@ -9249,18 +9126,15 @@ mod tests {
     #[test]
     fn ui_api_error_branches_and_edge_cases() {
         let tmp = TempDir::new().unwrap();
-        let pwa = make_pwa_dir(tmp.path());
         let lib_path = tmp.path().join("err_lib.sqlite");
         let _store = LibraryStore::init(&lib_path, LibraryInitOptions::default()).unwrap();
 
-        let (_srv, base) =
-            start_test_server(&pwa, Some(lib_path.display().to_string()), true, None);
-        let agent = make_agent();
+        let agent = TestClient::start(Some(lib_path.display().to_string()));
 
         // Invalid actor_id on init
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/init"),
+            "/api/library/init",
             serde_json::json!({ "path": tmp.path().join("bad.sqlite").display().to_string(), "actor_id": "bad actor!" }),
         );
         assert_eq!(code, 400);
@@ -9268,7 +9142,7 @@ mod tests {
         // Open nonexistent library
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/open"),
+            "/api/library/open",
             serde_json::json!({ "path": tmp.path().join("missing.sqlite").display().to_string() }),
         );
         assert_eq!(code, 400);
@@ -9276,13 +9150,13 @@ mod tests {
         // Migrate nonexistent source_path & invalid format inference
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/migrate"),
+            "/api/library/migrate",
             serde_json::json!({ "source_path": "/nonexistent/catalog.lrcat" }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/migrate"),
+            "/api/library/migrate",
             serde_json::json!({ "source_path": tmp.path().join("unknown.ext").display().to_string() }),
         );
         assert_eq!(code, 400);
@@ -9290,13 +9164,13 @@ mod tests {
         // Merge unknown policy & split validation errors
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/merge"),
+            "/api/library/merge",
             serde_json::json!({ "sources": [], "policy": "bogus" }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/split"),
+            "/api/library/split",
             serde_json::json!({ "target_path": "", "mode": "bogus", "new_actor_id": "bad actor!" }),
         );
         assert_eq!(code, 400);
@@ -9304,7 +9178,7 @@ mod tests {
         // Register location with inline secret / invalid role
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "secret-loc",
                 "uri": "sftp://user:supersecret@nas.local/photos",
@@ -9314,7 +9188,7 @@ mod tests {
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "bad-role",
                 "uri": format!("file://{}", tmp.path().display()),
@@ -9324,10 +9198,8 @@ mod tests {
         assert_eq!(code, 400);
         let (code, del_missing) = read_json(
             agent
-                .delete(&format!("{base}/api/library/locations/nonexistent-loc"))
-                .header("Content-Type", "application/json")
-                .call()
-                .unwrap(),
+                .delete("/api/library/locations/nonexistent-loc")
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert_eq!(del_missing["removed"], false);
@@ -9335,7 +9207,7 @@ mod tests {
         // Watcher invalid action & invalid cull decision & missing repo remote
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers"),
+            "/api/io/watchers",
             serde_json::json!({
                 "name": "bad-w",
                 "sources": [],
@@ -9346,13 +9218,13 @@ mod tests {
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers/nonexistent/enable"),
+            "/api/io/watchers/nonexistent/enable",
             serde_json::json!({}),
         );
         assert!(code == 400 || code == 404);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/cull/decide"),
+            "/api/io/cull/decide",
             serde_json::json!({
                 "session_id": "s1",
                 "source_uri": "sftp://user:secret@nas/photos",
@@ -9362,13 +9234,13 @@ mod tests {
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/cull/commit"),
+            "/api/io/cull/commit",
             serde_json::json!({ "session_id": "missing-session" }),
         );
         assert!(code == 400 || code == 404);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/io/repo/sync"),
+            "/api/io/repo/sync",
             serde_json::json!({ "remote_name": "does-not-exist" }),
         );
         assert_eq!(code, 400);
@@ -9376,69 +9248,70 @@ mod tests {
         // Catalog / Edit / People / Settings error branches
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/rate-flag-label"),
+            "/api/catalog/rate-flag-label",
             serde_json::json!({ "asset_ids": [], "rating": 9 }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/tags"),
+            "/api/catalog/tags",
             serde_json::json!({ "action": "unknown_op" }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/collections"),
+            "/api/catalog/collections",
             serde_json::json!({ "action": "unknown_op" }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/publish"),
+            "/api/catalog/publish",
             serde_json::json!({ "destination_uri": "", "asset_ids": [] }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/undo-batch"),
+            "/api/edit/undo-batch",
             serde_json::json!({ "batch_id": "nonexistent-batch" }),
         );
         assert!(code == 400 || code == 404);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/edit/preview"),
+            "/api/edit/preview",
             serde_json::json!({ "asset_id": "nonexistent", "format": "bmp" }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/rename"),
+            "/api/people/rename",
             serde_json::json!({ "person_id": "alice", "display_name": "   " }),
         );
         assert_eq!(code, 400);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/people/split"),
+            "/api/people/split",
             serde_json::json!({ "regions": [], "new_person_id": "x" }),
         );
         assert_eq!(code, 400);
 
-        // Settings PUT with allow_remote=true forbids overriding config_path (403)
+        // Settings PUT with explicit config_path writes the requested config file (200)
+        let explicit_cfg = tmp.path().join("explicit_settings.toml");
         let (code, _) = put_json(
             &agent,
-            &format!("{base}/api/settings"),
+            "/api/settings",
             serde_json::json!({
                 "config": MudroomConfig::default(),
-                "config_path": tmp.path().join("forbidden.toml").display().to_string(),
+                "config_path": explicit_cfg.display().to_string(),
             }),
         );
-        assert_eq!(code, 403);
+        assert_eq!(code, 200);
+        assert!(explicit_cfg.exists());
     }
 
     #[test]
     fn ui_api_watcher_offline_to_online_dest_sync() {
         let tmp = TempDir::new().unwrap();
-        let pwa = make_pwa_dir(tmp.path());
         let lib_path = tmp.path().join("lib.sqlite");
         let src_dir = tmp.path().join("card_src");
         let dst_online = tmp.path().join("archive_online");
@@ -9450,12 +9323,11 @@ mod tests {
         let expected_hash = mudroom_io::hash_bytes(&png);
         fs::write(src_dir.join("IMG_SYNC_01.png"), &png).unwrap();
 
-        let (_srv, base) = start_test_server(&pwa, None, false, None);
-        let agent = make_agent();
+        let agent = TestClient::start(None);
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/init"),
+            "/api/library/init",
             serde_json::json!({
                 "path": lib_path.display().to_string(),
                 "catalog_id": "ui-sync-cat",
@@ -9465,7 +9337,7 @@ mod tests {
 
         let (code, src_res) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "CardSrc",
                 "uri": format!("file://{}", src_dir.display()),
@@ -9478,7 +9350,7 @@ mod tests {
 
         let (code, d1_res) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "DestOnline",
                 "uri": format!("file://{}", dst_online.display()),
@@ -9491,7 +9363,7 @@ mod tests {
 
         let (code, d2_res) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "DestOffline",
                 "uri": format!("file://{}", dst_offline.display()),
@@ -9504,7 +9376,7 @@ mod tests {
 
         let (code, w_res) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers"),
+            "/api/io/watchers",
             serde_json::json!({
                 "name": "DestCatchupWatcher",
                 "sources": [{ "location_id": src_id }],
@@ -9520,7 +9392,7 @@ mod tests {
         // Run 1: dst_offline does NOT exist -> dst_online gets file, dst_offline is NOT created
         let (code, r1) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers/{wid}/run-once"),
+            &format!("/api/io/watchers/{wid}/run-once"),
             serde_json::json!({}),
         );
         assert_eq!(code, 200);
@@ -9542,7 +9414,7 @@ mod tests {
         fs::create_dir_all(&dst_offline).unwrap();
         let (code, r2) = post_json(
             &agent,
-            &format!("{base}/api/io/watchers/{wid}/run-once"),
+            &format!("/api/io/watchers/{wid}/run-once"),
             serde_json::json!({}),
         );
         assert_eq!(code, 200);
@@ -9560,7 +9432,6 @@ mod tests {
     #[test]
     fn rpc_and_proposals_http_lifecycle_with_conflict_and_undo_sync() {
         let tmp = TempDir::new().unwrap();
-        let pwa = make_pwa_dir(tmp.path());
         let lib_path = tmp.path().join("lib.sqlite");
         let media_dir = tmp.path().join("media");
         fs::create_dir_all(&media_dir).unwrap();
@@ -9569,12 +9440,11 @@ mod tests {
         let aid_hex = aid.to_hex();
         fs::write(media_dir.join("IMG_PROP.png"), &png).unwrap();
 
-        let (_srv, base) = start_test_server(&pwa, None, false, None);
-        let agent = make_agent();
+        let agent = TestClient::start(None);
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/init"),
+            "/api/library/init",
             serde_json::json!({
                 "path": lib_path.display().to_string(),
                 "catalog_id": "ui-prop-cat",
@@ -9584,7 +9454,7 @@ mod tests {
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "Media",
                 "uri": format!("file://{}", media_dir.display()),
@@ -9635,7 +9505,7 @@ mod tests {
         // 1. POST /api/rpc: connect + query + in-process proxy + stage proposal
         let (code, rpc_conn) = post_json(
             &agent,
-            &format!("{base}/api/rpc"),
+            "/api/rpc",
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -9648,7 +9518,7 @@ mod tests {
 
         let (code, rpc_proxy) = post_json(
             &agent,
-            &format!("{base}/api/rpc"),
+            "/api/rpc",
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -9661,7 +9531,7 @@ mod tests {
 
         let (code, rpc_tel) = post_json(
             &agent,
-            &format!("{base}/api/rpc"),
+            "/api/rpc",
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -9674,7 +9544,7 @@ mod tests {
 
         let (code, rpc_stage) = post_json(
             &agent,
-            &format!("{base}/api/rpc"),
+            "/api/rpc",
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -9699,7 +9569,7 @@ mod tests {
         // 2. Concurrent human edit triggers 409 conflict on Accept(Abort), then resolved with TakeProposal
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/catalog/rate-flag-label"),
+            "/api/catalog/rate-flag-label",
             serde_json::json!({
                 "asset_ids": [aid_hex],
                 "rating": 2
@@ -9709,7 +9579,7 @@ mod tests {
 
         let (code, conflict_resp) = post_json(
             &agent,
-            &format!("{base}/api/proposals/{pid}/accept"),
+            &format!("/api/proposals/{pid}/accept"),
             serde_json::json!({ "conflict_policy": "abort" }),
         );
         assert_eq!(code, 409);
@@ -9719,7 +9589,7 @@ mod tests {
 
         let (code, accept_ok) = post_json(
             &agent,
-            &format!("{base}/api/proposals/{pid}/accept"),
+            &format!("/api/proposals/{pid}/accept"),
             serde_json::json!({
                 "conflict_policy": "abort",
                 "overrides": { conflict_key: "take_proposal" }
@@ -9731,7 +9601,7 @@ mod tests {
         // 3. 1-click Undo syncs ProposalStatus::Reverted
         let (code, undo_rep) = post_json(
             &agent,
-            &format!("{base}/api/edit/undo-batch"),
+            "/api/edit/undo-batch",
             serde_json::json!({
                 "batch_id": batch_id,
                 "conflict_policy": "abort"
@@ -9740,19 +9610,15 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(undo_rep["reverted_proposal_id"], pid);
 
-        let (code, list_reverted) = read_json(
-            agent
-                .get(&format!("{base}/api/proposals?status=reverted"))
-                .call()
-                .unwrap(),
-        );
+        let (code, list_reverted) =
+            read_json(agent.get("/api/proposals?status=reverted").unwrap_resp());
         assert_eq!(code, 200);
         assert_eq!(list_reverted["proposals"].as_array().unwrap().len(), 1);
 
         // 4. POST /api/proposals + discard
         let (code, staged2) = post_json(
             &agent,
-            &format!("{base}/api/proposals"),
+            "/api/proposals",
             serde_json::json!({
                 "title": "Discard Test",
                 "ops": [{ "asset_id": aid_hex, "op_kind": "set_flag", "value": "reject" }]
@@ -9765,7 +9631,7 @@ mod tests {
             .to_owned();
         let (code, disc) = post_json(
             &agent,
-            &format!("{base}/api/proposals/{pid2}/discard"),
+            &format!("/api/proposals/{pid2}/discard"),
             serde_json::json!({}),
         );
         assert_eq!(code, 200);
@@ -9775,7 +9641,6 @@ mod tests {
     #[test]
     fn agent_workflows_run_oracle_cancel_and_proposal_source_metadata() {
         let tmp = TempDir::new().unwrap();
-        let pwa = make_pwa_dir(tmp.path());
         let lib_path = tmp.path().join("lib.sqlite");
         let media_dir = tmp.path().join("media");
         fs::create_dir_all(&media_dir).unwrap();
@@ -9783,12 +9648,11 @@ mod tests {
         let aid = mudroom_core::AssetId::from_bytes(*blake3::hash(&png).as_bytes());
         fs::write(media_dir.join("IMG_AG1.png"), &png).unwrap();
 
-        let (_srv, base) = start_test_server(&pwa, None, false, None);
-        let agent = make_agent();
+        let agent = TestClient::start(None);
 
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/init"),
+            "/api/library/init",
             serde_json::json!({
                 "path": lib_path.display().to_string(),
                 "catalog_id": "ui-agent-cat",
@@ -9797,7 +9661,7 @@ mod tests {
         assert_eq!(code, 200);
         let (code, _) = post_json(
             &agent,
-            &format!("{base}/api/library/locations/register"),
+            "/api/library/locations/register",
             serde_json::json!({
                 "name": "Media",
                 "uri": format!("file://{}", media_dir.display()),
@@ -9844,12 +9708,7 @@ mod tests {
         }
 
         // 1. GET /api/ai/workflows
-        let (code, wf_res) = read_json(
-            agent
-                .get(&format!("{base}/api/ai/workflows"))
-                .call()
-                .unwrap(),
-        );
+        let (code, wf_res) = read_json(agent.get("/api/ai/workflows").unwrap_resp());
         assert_eq!(code, 200);
         let wfs = wf_res["workflows"].as_array().unwrap();
         assert!(wfs.iter().any(|w| w["id"] == "burst-cull"));
@@ -9858,7 +9717,7 @@ mod tests {
         // 2. Run burst-cull asynchronously & wait for staged proposal
         let (code, run_res) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({
                 "workflow_id": "burst-cull",
                 "oracle": "human",
@@ -9870,12 +9729,7 @@ mod tests {
 
         let mut pid = String::new();
         for _ in 0..80 {
-            let (_, plist) = read_json(
-                agent
-                    .get(&format!("{base}/api/proposals?status=staged"))
-                    .call()
-                    .unwrap(),
-            );
+            let (_, plist) = read_json(agent.get("/api/proposals?status=staged").unwrap_resp());
             if let Some(first) = plist["proposals"].as_array().and_then(|a| a.first()) {
                 pid = first["proposal_id"].as_str().unwrap().to_owned();
                 break;
@@ -9885,12 +9739,7 @@ mod tests {
         assert!(!pid.is_empty(), "burst-cull did not stage proposal");
 
         // 3. GET /api/proposals/{id} and /diff expose workflow source metadata for [View Code]
-        let (code, pget) = read_json(
-            agent
-                .get(&format!("{base}/api/proposals/{pid}"))
-                .call()
-                .unwrap(),
-        );
+        let (code, pget) = read_json(agent.get(&format!("/api/proposals/{pid}")).unwrap_resp());
         assert_eq!(code, 200);
         assert_eq!(pget["workflow"]["id"], "burst-cull");
         assert!(
@@ -9902,9 +9751,8 @@ mod tests {
 
         let (code, pdiff) = read_json(
             agent
-                .get(&format!("{base}/api/proposals/{pid}/diff"))
-                .call()
-                .unwrap(),
+                .get(&format!("/api/proposals/{pid}/diff"))
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert_eq!(pdiff["workflow"]["id"], "burst-cull");
@@ -9912,7 +9760,7 @@ mod tests {
         // 4. Save workflow + HumanUiBackend escalation + cancel
         let (code, saved_wf) = post_json(
             &agent,
-            &format!("{base}/api/ai/workflows/save"),
+            "/api/ai/workflows/save",
             serde_json::json!({
                 "id": "human-tie",
                 "title": "Human Tie",
@@ -9931,7 +9779,7 @@ mod tests {
 
         let (code, run2) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({
                 "workflow_id": "human-tie",
                 "oracle": "human",
@@ -9945,7 +9793,7 @@ mod tests {
         for _ in 0..60 {
             let (oc, o_res) = post_json(
                 &agent,
-                &format!("{base}/api/runs/{run2_id}/oracle/call_0001"),
+                &format!("/api/runs/{run2_id}/oracle/call_0001"),
                 serde_json::json!({ "answer": { "ok": true } }),
             );
             if oc == 200 && o_res["ok"] == true {
@@ -9959,14 +9807,14 @@ mod tests {
         // 5. Cancel endpoint works
         let (code, run3) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({ "workflow_id": "human-tie", "oracle": "human" }),
         );
         assert_eq!(code, 200);
         let run3_id = run3["run_id"].as_str().unwrap().to_owned();
         let (code, can_res) = post_json(
             &agent,
-            &format!("{base}/api/runs/{run3_id}/cancel"),
+            &format!("/api/runs/{run3_id}/cancel"),
             serde_json::json!({}),
         );
         assert_eq!(code, 200);
@@ -9976,7 +9824,7 @@ mod tests {
         //     and invalid oracle / model values are rejected with 400.
         let (bad_oracle_code, _) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({
                 "workflow_id": "human-tie",
                 "oracle": "bogus",
@@ -9985,7 +9833,7 @@ mod tests {
         assert_eq!(bad_oracle_code, 400);
         let (bad_model_code, _) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({
                 "workflow_id": "human-tie",
                 "oracle": "auto",
@@ -9999,7 +9847,7 @@ mod tests {
         {
             let (code, run_auto) = post_json(
                 &agent,
-                &format!("{base}/api/ai/run"),
+                "/api/ai/run",
                 serde_json::json!({
                     "workflow_id": "human-tie",
                     "oracle": "auto",
@@ -10012,7 +9860,7 @@ mod tests {
             for _ in 0..60 {
                 let (oc, o_res) = post_json(
                     &agent,
-                    &format!("{base}/api/runs/{run_auto_id}/oracle/call_0001"),
+                    &format!("/api/runs/{run_auto_id}/oracle/call_0001"),
                     serde_json::json!({ "answer": { "ok": true } }),
                 );
                 if oc == 200 && o_res["ok"] == true {
@@ -10035,7 +9883,7 @@ mod tests {
 
         let (code, prop_sec) = post_json(
             &agent,
-            &format!("{base}/api/proposals"),
+            "/api/proposals",
             serde_json::json!({
                 "title": "probe",
                 "source_workflow": secret_str,
@@ -10046,9 +9894,8 @@ mod tests {
         let sec_pid = prop_sec["proposal"]["proposal_id"].as_str().unwrap();
         let (code, sec_get) = read_json(
             agent
-                .get(&format!("{base}/api/proposals/{sec_pid}"))
-                .call()
-                .unwrap(),
+                .get(&format!("/api/proposals/{sec_pid}"))
+                .unwrap_resp(),
         );
         assert_eq!(code, 200);
         assert!(sec_get["workflow"]["source"].is_null());
@@ -10056,7 +9903,7 @@ mod tests {
 
         let (code, sec_run) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({ "workflow_id": secret_file.display().to_string() }),
         );
         assert_ne!(code, 200);
@@ -10065,7 +9912,7 @@ mod tests {
         // P2-3: /api/ai/workflows/save defaults trust=false when omitted.
         let (code, untrusted_wf) = post_json(
             &agent,
-            &format!("{base}/api/ai/workflows/save"),
+            "/api/ai/workflows/save",
             serde_json::json!({
                 "id": "untrusted-default",
                 "source": "(async () => ({ ok: true }))();",
@@ -10078,7 +9925,7 @@ mod tests {
         // P3-4 & P2-1: reject unknown oracle and invalid replay JSON with 400.
         let (code, bad_oracle) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({ "workflow_id": "burst-cull", "oracle": "bogus" }),
         );
         assert_eq!(
@@ -10087,7 +9934,7 @@ mod tests {
         );
         let (code, bad_replay) = post_json(
             &agent,
-            &format!("{base}/api/ai/run"),
+            "/api/ai/run",
             serde_json::json!({ "workflow_id": "burst-cull", "replay": { "entries": [{ "value": 1 }] } }),
         );
         assert_eq!(code, 400, "unexpected status for bad replay: {bad_replay}");
@@ -10117,5 +9964,252 @@ mod tests {
                 .unwrap()
                 .contains("secret-val")
         );
+    }
+
+    #[test]
+    fn ui_api_library_import_edge_cases_and_upload() {
+        let tmp = TempDir::new().unwrap();
+        let lib_path = tmp.path().join("fresh").join("library.sqlite");
+        let media_dir = tmp.path().join("media_folder");
+        let single_dir = tmp.path().join("single_dir");
+        let empty_dir = tmp.path().join("empty_dir");
+        let corrupt_dir = tmp.path().join("corrupt_dir");
+        for d in [&media_dir, &single_dir, &empty_dir, &corrupt_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let png_a =
+            encode_rgba8_to_png_with_icc(32, 24, &vec![210u8; 32 * 24 * 4], false, None).unwrap();
+        let png_b =
+            encode_rgba8_to_png_with_icc(32, 24, &vec![120u8; 32 * 24 * 4], false, None).unwrap();
+        let png_c =
+            encode_rgba8_to_png_with_icc(32, 24, &vec![50u8; 32 * 24 * 4], false, None).unwrap();
+        fs::write(media_dir.join("a.png"), &png_a).unwrap();
+        fs::write(single_dir.join("single.png"), &png_b).unwrap();
+        fs::write(corrupt_dir.join("bad.jpg"), b"not-a-valid-jpeg-payload").unwrap();
+
+        let agent = TestClient::start(Some(lib_path.display().to_string()));
+
+        // 0. Failing imports before library exists MUST NOT create library.sqlite.
+        assert!(!lib_path.exists());
+        let (code, err_empty_pre) = post_json(
+            &agent,
+            "/api/library/import",
+            serde_json::json!({
+                "source_path": empty_dir.display().to_string(),
+                "format": "folder",
+            }),
+        );
+        assert_eq!(code, 400, "empty folder must return 400: {err_empty_pre}");
+        assert!(
+            !lib_path.exists(),
+            "empty folder failure must not auto-create library.sqlite"
+        );
+
+        let (code, err_missing_batch) = post_json(
+            &agent,
+            "/api/library/import/upload?batch_id=missing_batch&finalize=1",
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            code, 400,
+            "missing upload batch must return 400: {err_missing_batch}"
+        );
+        assert!(
+            !lib_path.exists(),
+            "missing upload batch finalize must not auto-create library.sqlite"
+        );
+
+        // 1. Fresh/uninitialized library + explicit format="folder" auto-initializes and imports.
+        let (code, imp_fresh) = post_json(
+            &agent,
+            "/api/library/import",
+            serde_json::json!({
+                "source_path": media_dir.display().to_string(),
+                "format": "folder",
+            }),
+        );
+        assert_eq!(code, 200, "fresh format=folder import failed: {imp_fresh}");
+        assert_eq!(imp_fresh["mode"], "folder_scan");
+        assert!(imp_fresh["events_emitted"].as_u64().unwrap_or(0) >= 1);
+        assert!(lib_path.is_file(), "library should be auto-initialized");
+
+        // 2. Single photo file (including symlinked file) + file:// URI succeed without scanning sibling files.
+        fs::write(single_dir.join("sibling_unwanted.png"), &png_a).unwrap();
+        #[cfg(unix)]
+        let single_target = {
+            let link_path = tmp.path().join("single_link.png");
+            std::os::unix::fs::symlink(single_dir.join("single.png"), &link_path).unwrap();
+            link_path
+        };
+        #[cfg(not(unix))]
+        let single_target = single_dir.join("single.png");
+
+        let (code, imp_single) = post_json(
+            &agent,
+            "/api/library/import",
+            serde_json::json!({
+                "source_path": format!("file://{}", single_target.display()),
+            }),
+        );
+        assert_eq!(code, 200, "single file URI import failed: {imp_single}");
+        assert_eq!(imp_single["mode"], "folder_scan");
+        assert!(
+            imp_single["scan_report"].is_null(),
+            "single-file import must not scan sibling files in parent folder: {imp_single}"
+        );
+        assert_eq!(imp_single["ingest_report"]["files_scanned"], 1);
+        assert!(imp_single["events_emitted"].as_u64().unwrap_or(0) >= 1);
+
+        // 3. Non-existent, empty, and invalid-image folders return actionable 400 errors.
+        let (code, err_missing) = post_json(
+            &agent,
+            "/api/library/import",
+            serde_json::json!({
+                "source_path": tmp.path().join("does_not_exist").display().to_string(),
+            }),
+        );
+        assert_eq!(code, 400);
+        assert!(
+            err_missing["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not exist"),
+            "expected 'does not exist', got: {err_missing}"
+        );
+
+        let (code, err_empty) = post_json(
+            &agent,
+            "/api/library/import",
+            serde_json::json!({
+                "source_path": empty_dir.display().to_string(),
+                "format": "folder",
+            }),
+        );
+        assert_eq!(
+            code, 400,
+            "empty folder must not silently succeed: {err_empty}"
+        );
+
+        let (code, err_corrupt) = post_json(
+            &agent,
+            "/api/library/import",
+            serde_json::json!({
+                "source_path": corrupt_dir.display().to_string(),
+                "format": "folder",
+            }),
+        );
+        assert_eq!(code, 400, "corrupt folder must return 400: {err_corrupt}");
+
+        // 4. Upload endpoint (/api/library/import/upload) security & end-to-end thumbnail check.
+        let (code, _) = read_json(agent.call(
+            ApiMethod::Post,
+            "/api/library/import/upload?batch_id=batch1&rel_path=../escape.png",
+            png_c.clone(),
+        ));
+        assert_eq!(code, 400);
+
+        let (code, _) = read_json(agent.call(
+            ApiMethod::Post,
+            "/api/library/import/upload?batch_id=batch1&rel_path=bad.jpg",
+            b"not-a-jpeg".to_vec(),
+        ));
+        assert_eq!(code, 400);
+
+        let mp4_fake = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        for bad_name in ["clip.heic", "clip.jxl", "clip.dng", "doc.pdf"] {
+            let (code, spoof_err) = read_json(agent.call(
+                ApiMethod::Post,
+                &format!("/api/library/import/upload?batch_id=batch1&rel_path={bad_name}"),
+                mp4_fake.to_vec(),
+            ));
+            assert_eq!(code, 400, "spoofed {bad_name} must fail: {spoof_err}");
+        }
+
+        let (code, up_ok) = read_json(agent.call(
+            ApiMethod::Post,
+            "/api/library/import/upload?batch_id=batch1&rel_path=Sub/up.png",
+            png_c.clone(),
+        ));
+        assert_eq!(code, 200, "upload file failed: {up_ok}");
+        let uploaded_file = lib_path
+            .parent()
+            .unwrap()
+            .join("imports")
+            .join("batch1")
+            .join("Sub")
+            .join("up.png");
+        assert_eq!(fs::read(&uploaded_file).unwrap(), png_c);
+
+        let (code, clobber_err) = read_json(agent.call(
+            ApiMethod::Post,
+            "/api/library/import/upload?batch_id=batch1&rel_path=Sub/up.png",
+            b"corrupt-png-payload".to_vec(),
+        ));
+        assert_eq!(code, 400, "corrupt overwrite must fail: {clobber_err}");
+        assert_eq!(
+            fs::read(&uploaded_file).unwrap(),
+            png_c,
+            "corrupt re-upload must not delete or clobber existing valid file"
+        );
+
+        let (code, raf_ok) = read_json(agent.call(
+            ApiMethod::Post,
+            "/api/library/import/upload?batch_id=batch_raw&rel_path=sample.raf",
+            b"FUJIFILMCCD-RAW 0201".to_vec(),
+        ));
+        assert_eq!(code, 200, "valid RAF header rejected: {raf_ok}");
+        let (code, cr3_ok) = read_json(agent.call(
+            ApiMethod::Post,
+            "/api/library/import/upload?batch_id=batch_raw&rel_path=sample.cr3",
+            b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01crx isom".to_vec(),
+        ));
+        assert_eq!(code, 200, "valid CR3 header rejected: {cr3_ok}");
+        let (code, avif_ok) = read_json(agent.call(
+            ApiMethod::Post,
+            "/api/library/import/upload?batch_id=batch_raw&rel_path=sample.avif",
+            b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1".to_vec(),
+        ));
+        assert_eq!(code, 200, "valid AVIF header rejected: {avif_ok}");
+
+        #[cfg(unix)]
+        {
+            let escape_dir = tmp.path().join("outside_escape");
+            fs::create_dir_all(&escape_dir).unwrap();
+            let sym_batch = lib_path.parent().unwrap().join("imports").join("sym_batch");
+            std::os::unix::fs::symlink(&escape_dir, &sym_batch).unwrap();
+            let (code, sym_err) = read_json(agent.call(
+                ApiMethod::Post,
+                "/api/library/import/upload?batch_id=sym_batch&rel_path=x.png",
+                png_c.clone(),
+            ));
+            assert_eq!(code, 400, "symlink batch dir must be rejected: {sym_err}");
+        }
+
+        let (code, fin_ok) = post_json(
+            &agent,
+            "/api/library/import/upload?batch_id=batch1&finalize=1",
+            serde_json::json!({}),
+        );
+        assert_eq!(code, 200, "upload finalize failed: {fin_ok}");
+        assert_eq!(fin_ok["mode"], "browser_upload");
+        assert!(fin_ok["events_emitted"].as_u64().unwrap_or(0) >= 1);
+
+        let (code, search) = post_json(
+            &agent,
+            "/api/catalog/search",
+            serde_json::json!({
+                "catalog_path": lib_path.display().to_string(),
+                "query": ""
+            }),
+        );
+        assert_eq!(code, 200);
+        let hits = search["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 3, "expected 3 imported photos, got {hits:?}");
+        for hit in hits {
+            let aid = hit["asset_id"].as_str().unwrap();
+            let thumb = agent.get(&format!("/api/media/thumb/{aid}")).unwrap_resp();
+            assert_eq!(thumb.status, 200, "thumb missing for {aid}");
+        }
     }
 }

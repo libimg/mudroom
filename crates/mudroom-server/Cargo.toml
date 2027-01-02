@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version = "1.95"
-description = "Shared Mudroom HTTP/SSE/media server, Host JSON-RPC 2.0 dispatcher, and config/redaction helpers"
+description = "Shared Mudroom in-process runtime, Host JSON-RPC 2.0 dispatcher, config discovery, and credential redaction for Desktop and CLI hosts"
 
 [dependencies]
 anyhow.workspace = true
@@ -23,12 +23,12 @@ percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tiny_http.workspace = true
 toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
+tiny_http.workspace = true
 ureq.workspace = true
 
 [lints]

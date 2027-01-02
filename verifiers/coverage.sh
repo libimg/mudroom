@@ -285,13 +285,35 @@ print(exe)
     echo "  ✗ Failed to locate built mud binary for UI coverage" >&2
     exit 1
   fi
+  if [[ -z "${UI_E2E_HARNESS_BIN:-}" ]]; then
+    UI_E2E_HARNESS_BIN="$(
+      cargo build ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} \
+        -p mudroom-server --example ui_e2e_harness --message-format=json \
+      | "${PYTHON3_BIN:-python3}" -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "ui_e2e_harness":
+        exe = m.get("executable") or ""
+print(exe)
+'
+    )"
+  fi
+  if [[ -z "${UI_E2E_HARNESS_BIN}" || ! -x "${UI_E2E_HARNESS_BIN}" ]]; then
+    echo "  ✗ Failed to locate built ui_e2e_harness binary for UI coverage" >&2
+    exit 1
+  fi
 
   UI_E2E_STATUS="absent"
   if [[ -f "${SCRIPT_DIR}/test_ui_e2e.sh" ]]; then
     echo "  [ui] Found verifiers/test_ui_e2e.sh; running UI E2E suite"
     E2E_JSON="${SCRATCH_DIR}/ui_e2e.json"
     E2E_LOG="${SCRATCH_DIR}/ui_e2e.log"
-    E2E_ARGS=(--mud-bin "${MUD_BIN}" --json "${E2E_JSON}")
+    E2E_ARGS=(--mud-bin "${MUD_BIN}" --harness-bin "${UI_E2E_HARNESS_BIN}" --json "${E2E_JSON}")
     if [[ "${REQUIRE_UI_CDP}" != "1" ]]; then
       E2E_ARGS+=(--skip-if-no-chrome)
     fi
@@ -376,11 +398,11 @@ PY
     done
   fi
 
-  "${PYTHON3_BIN:-python3}" - "${ROOT}" "${MUD_BIN}" "${CHROME_BIN}" "${UI_E2E_STATUS}" "${REQUIRE_UI_CDP}" "${SCRATCH_DIR}" "${UI_CDP_JSON}" <<'PY'
+  "${PYTHON3_BIN:-python3}" - "${ROOT}" "${UI_E2E_HARNESS_BIN}" "${CHROME_BIN}" "${UI_E2E_STATUS}" "${REQUIRE_UI_CDP}" "${SCRATCH_DIR}" "${UI_CDP_JSON}" <<'PY'
 import json, os, pathlib, re, subprocess, sys, time, urllib.parse
 
 root = pathlib.Path(sys.argv[1])
-mud_bin = sys.argv[2]
+harness_bin = sys.argv[2]
 chrome_bin = sys.argv[3]
 ui_e2e_status = sys.argv[4]
 require_cdp = sys.argv[5] == "1"
@@ -539,7 +561,7 @@ class CdpPipe:
                 pass
 
 srv = subprocess.Popen(
-    [mud_bin, "ui", "--no-config", "--port", "0", "--pwa-dir", str(serve_dir)],
+    [harness_bin, "--no-config", "--port", "0", "--web-dir", str(serve_dir)],
     cwd=str(root),
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -553,12 +575,12 @@ try:
         line = srv.stdout.readline()
         if not line:
             break
-        if "Mudroom Web UI listening on " in line:
-            base_url = line.split("Mudroom Web UI listening on ", 1)[1].strip().rstrip("/")
+        if "listening on " in line:
+            base_url = line.split("listening on ", 1)[1].strip().rstrip("/")
             break
     if not base_url:
         err_msg = srv.stderr.read() if srv.stderr is not None else ""
-        raise RuntimeError(f"mud ui did not emit listening URL (stderr: {err_msg.strip()})")
+        raise RuntimeError(f"ui_e2e_harness did not emit listening URL (stderr: {err_msg.strip()})")
 
     cdp = CdpPipe(chrome_bin, scratch / "chrome_profile")
     try:

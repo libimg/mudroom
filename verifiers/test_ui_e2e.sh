@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# End-to-end headless Chrome CDP UI verification + V8 JS/CSS coverage for `mud ui` + `web/`
+# End-to-end headless Chrome CDP UI verification + V8 JS/CSS coverage for `web/` via test-only `ui_e2e_harness`
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
 ROOT=""
 WEB_DIR_OVERRIDE=""
 MUD_BIN="${MUD_TEST_BIN:-}"
+HARNESS_BIN="${UI_E2E_HARNESS_BIN:-}"
 JSON_OUT="${E2E_COVERAGE_JSON:-}"
 SCREENSHOT_DIR=""
 SKIP_IF_NO_CHROME=0
 
 usage() {
   cat <<'EOF'
-Usage: verifiers/test_ui_e2e.sh [--root <DIR>] [--web-dir <DIR>] [--mud-bin <PATH>] [--json <PATH>] [--save-screenshots <DIR>] [--skip-if-no-chrome] [-h|--help]
+Usage: verifiers/test_ui_e2e.sh [--root <DIR>] [--web-dir <DIR>] [--mud-bin <PATH>] [--harness-bin <PATH>] [--json <PATH>] [--save-screenshots <DIR>] [--skip-if-no-chrome] [-h|--help]
 
-Boots `mud ui` over an isolated temporary SQLite Library with PNG fixtures,
+Boots the test-only `mudroom-server` `ui_e2e_harness` over an isolated temporary SQLite Library with PNG fixtures,
 drives headless Chrome via raw CDP WebSockets across all 6 desktop & mobile views,
-verifies PWA installability + < 100 KB initial payload + reload persistence + zero errors,
+verifies < 90 KB initial payload + reload persistence + zero PWA/auth dead code + zero errors,
 and collects V8 JS + CSS coverage metrics.
 EOF
 }
@@ -33,6 +34,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --mud-bin)
       MUD_BIN="${2:-}"
+      shift 2
+      ;;
+    --harness-bin)
+      HARNESS_BIN="${2:-}"
       shift 2
       ;;
     --json)
@@ -83,8 +88,11 @@ if [ -z "$CHROME_BIN" ]; then
   exit 1
 fi
 
-if [ -z "$MUD_BIN" ]; then
+if [ -z "$MUD_BIN" ] || [ -z "$HARNESS_BIN" ]; then
   source "$SCRIPT_DIR/_cargo_env.sh"
+fi
+
+if [ -z "$MUD_BIN" ]; then
   MUD_BIN="$(
     cargo build --manifest-path "$ROOT/Cargo.toml" -p mudroom-cli --bin mud --message-format=json \
     | python3 -c '
@@ -107,9 +115,32 @@ if [ ! -x "$MUD_BIN" ]; then
   exit 1
 fi
 
-echo "=== [UI E2E] Chrome=$CHROME_BIN mud=$MUD_BIN ==="
+if [ -z "$HARNESS_BIN" ]; then
+  HARNESS_BIN="$(
+    cargo build --manifest-path "$ROOT/Cargo.toml" -p mudroom-server --example ui_e2e_harness --message-format=json \
+    | python3 -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "ui_e2e_harness":
+        exe = m.get("executable") or ""
+print(exe)
+'
+  )"
+fi
 
-python3 - "$ROOT" "$MUD_BIN" "$CHROME_BIN" "$JSON_OUT" "${WEB_DIR_OVERRIDE:-$ROOT/web}" "$SCREENSHOT_DIR" <<'PY'
+if [ ! -x "$HARNESS_BIN" ]; then
+  echo "ERROR: ui_e2e_harness binary not executable at $HARNESS_BIN" >&2
+  exit 1
+fi
+
+echo "=== [UI E2E] Chrome=$CHROME_BIN mud=$MUD_BIN harness=$HARNESS_BIN ==="
+
+python3 - "$ROOT" "$MUD_BIN" "$HARNESS_BIN" "$CHROME_BIN" "$JSON_OUT" "${WEB_DIR_OVERRIDE:-$ROOT/web}" "$SCREENSHOT_DIR" <<'PY'
 import base64
 import binascii
 import hashlib
@@ -131,10 +162,11 @@ import zlib
 
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 MUD_BIN = sys.argv[2]
-CHROME_BIN = sys.argv[3]
-JSON_OUT = sys.argv[4] or ""
-WEB_DIR = pathlib.Path(sys.argv[5]).resolve()
-SCREENSHOT_DIR = pathlib.Path(sys.argv[6]).resolve() if sys.argv[6] else None
+HARNESS_BIN = sys.argv[3]
+CHROME_BIN = sys.argv[4]
+JSON_OUT = sys.argv[5] or ""
+WEB_DIR = pathlib.Path(sys.argv[6]).resolve()
+SCREENSHOT_DIR = pathlib.Path(sys.argv[7]).resolve() if sys.argv[7] else None
 if SCREENSHOT_DIR:
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -371,7 +403,7 @@ def compute_v8_coverage(js_scripts: dict[str, int], js_cov: list[dict], css_shee
     js_exec_by_file: dict[str, bytearray] = {}
     for entry in js_cov:
         url = entry.get("url", "")
-        if "/src/" not in url and not url.endswith("/sw.js"):
+        if "/src/" not in url:
             continue
         rel = url.split("://", 1)[-1].split("/", 1)[-1]
         disk_path = WEB_DIR / rel
@@ -515,9 +547,9 @@ def main():
                 encoding="utf-8",
             )
 
-        # Boot `mud ui --port 0`
+        # Boot test-only `ui_e2e_harness --port 0`
         server_proc = subprocess.Popen(
-            [MUD_BIN, "ui", "--bind", "127.0.0.1", "--port", "0", "--pwa-dir", str(WEB_DIR)],
+            [HARNESS_BIN, "--bind", "127.0.0.1", "--port", "0", "--web-dir", str(WEB_DIR), "--no-config"],
             cwd=str(tmp_root),
             env=env,
             stdout=subprocess.PIPE,
@@ -532,7 +564,7 @@ def main():
             line = server_proc.stdout.readline()
             if not line:
                 if server_proc.poll() is not None:
-                    raise RuntimeError(f"mud ui exited early ({server_proc.returncode}): {''.join(server_logs)}")
+                    raise RuntimeError(f"ui_e2e_harness exited early ({server_proc.returncode}): {''.join(server_logs)}")
                 time.sleep(0.05)
                 continue
             server_logs.append(line)
@@ -541,8 +573,8 @@ def main():
                 base_url = m.group(0).rstrip("/")
                 break
         if not base_url:
-            raise RuntimeError(f"Timed out waiting for mud ui URL. Logs:\n{''.join(server_logs)}")
-        print(f"  ✓ mud ui listening at {base_url}")
+            raise RuntimeError(f"Timed out waiting for ui_e2e_harness URL. Logs:\n{''.join(server_logs)}")
+        print(f"  ✓ ui_e2e_harness listening at {base_url}")
 
         # Launch headless Chrome
         chrome_profile = tmp_root / "chrome_profile"
@@ -696,14 +728,7 @@ def main():
             lr_conn.execute("UPDATE AgLibraryRootFolder SET absolutePath = ? WHERE id_local = 1", (str(lr_shoot),))
         offline_dst = tmp_root / "offline_dst"
 
-        # 1. Verify PWA manifest, installability, SW, and initial transfer payload < 100 KB
-        manifest = cdp.call("Page.getAppManifest")
-        install_errs = cdp.call("Page.getInstallabilityErrors").get("installabilityErrors", [])
-        if manifest.get("errors"):
-            raise RuntimeError(f"Manifest errors: {manifest['errors']}")
-        if install_errs:
-            raise RuntimeError(f"Installability errors: {install_errs}")
-
+        # 1. Verify Tauri-only web shell (zero SW/auth/PWA dead code) and initial transfer payload < 90 KB
         sw_and_perf = cdp.eval_js(
             """(async () => {
                 const regs = await navigator.serviceWorker?.getRegistrations?.() || [];
@@ -716,6 +741,8 @@ def main():
                 return {
                     isSecureContext: window.isSecureContext,
                     swCount: regs.length,
+                    hasAuthOverlay: Boolean(document.getElementById('auth-overlay')),
+                    hasManifestLink: Boolean(document.querySelector('link[rel="manifest"]')),
                     appBytes,
                     breakdown,
                 };
@@ -723,15 +750,17 @@ def main():
         )
         if not sw_and_perf.get("isSecureContext"):
             raise RuntimeError("window.isSecureContext is false")
-        if sw_and_perf.get("swCount", 0) < 1:
-            raise RuntimeError("Service Worker did not register")
+        if sw_and_perf.get("swCount", 0) != 0:
+            raise RuntimeError(f"Unexpected Service Worker registrations in Tauri-only web shell: {sw_and_perf.get('swCount')}")
+        if sw_and_perf.get("hasAuthOverlay") or sw_and_perf.get("hasManifestLink"):
+            raise RuntimeError(f"Legacy PWA/auth elements present in web/index.html: {sw_and_perf}")
         init_kb = sw_and_perf.get("appBytes", 0) / 1024.0
         if init_kb > 90.0:
             raise RuntimeError(f"Initial app bundle payload {init_kb:.2f} KB exceeds 90.0 KB budget: {sw_and_perf.get('breakdown')}")
         boot_names = [b["name"] for b in sw_and_perf.get("breakdown", [])]
         if any("photo.css" in n or "edit.css" in n or "catalog.js" in n or "proposals.js" in n or "views/ai.js" in n for n in boot_names):
             raise RuntimeError(f"Lazy photo/edit/proposals/ai assets leaked onto cold Setup boot: {boot_names}")
-        print(f"  ✓ PWA installable (0 errors), SW active, initial app payload={init_kb:.2f} KB (<= 90.0 KB)")
+        print(f"  ✓ Tauri-only web shell clean (0 SW/PWA/auth), initial app payload={init_kb:.2f} KB (<= 90.0 KB)")
 
         # Verify cold narrow/mobile Setup boot does NOT prematurely load catalog.js / photo.css via updateBreakpoint()
         cdp.call("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
@@ -2746,7 +2775,7 @@ def main():
             "initial_payload_kb": round(init_kb, 2),
             "mobile_cold_setup_kb": round(mobile_cold_kb, 2),
             "returning_library_kb": round(returning_lib_kb, 2),
-            "pwa_installable": True,
+            "tauri_only_shell": True,
             "mobile_overflow": False,
             "errors": 0,
             "coverage": cov,
@@ -2762,7 +2791,7 @@ def main():
                 fh.write("\n### Mudroom Web UI E2E & V8 Coverage\n\n")
                 fh.write("| Metric | Value |\n|---|---|\n")
                 fh.write(f"| Initial Web Payload | `{report['initial_payload_kb']} KB` (<= 90 KB) |\n")
-                fh.write(f"| PWA Installability | `PASS` (0 manifest/install errors) |\n")
+                fh.write(f"| Tauri-only Shell | `PASS` (0 SW/PWA/auth) |\n")
                 fh.write(f"| JS Coverage (V8 Precise) | `{cov['js']['pct']}%` ({cov['js']['covered_bytes']}/{cov['js']['total_bytes']} B) |\n")
                 fh.write(f"| CSS Rule Coverage | `{cov['css']['pct']}%` ({cov['css']['covered_bytes']}/{cov['css']['total_bytes']} B) |\n")
 

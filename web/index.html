@@ -6,13 +6,8 @@
   <title>Mudroom</title>
   <meta id="theme-color-meta" name="theme-color" content="#101012">
   <meta name="application-name" content="Mudroom">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Mudroom">
-  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">
   <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="icon" href="./favicon.ico" sizes="any">
-  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -37,42 +32,9 @@
     <div id="toast-root" class="toast-root" aria-live="polite"></div>
   </div>
 
-  <form id="auth-overlay" class="auth-overlay" hidden>
-    <div class="auth-card">
-      <h2 class="auth-title">Mudroom Remote Auth</h2>
-      <p class="auth-sub">Enter the server bearer token from <code>--auth-token-env</code>.</p>
-      <input id="auth-token-input" type="password" autocomplete="current-password" placeholder="Bearer token" required>
-      <div id="auth-error" class="auth-error" role="alert"></div>
-      <button id="auth-submit" type="submit" class="btn btn-primary">Unlock Session</button>
-    </div>
-  </form>
-
   <div id="backoffice-root" class="modal-root bo-root" hidden></div>
   <div id="modal-root" class="modal-root modal-backdrop" hidden></div>
 
-  <script>
-    {
-      const sw = navigator.serviceWorker, ic = () => dispatchEvent(new Event('mudroom:install-change'));
-      if (sw && isSecureContext && !window.__TAURI_INTERNALS__) {
-        const had = !!sw.controller;
-        let rel = 0;
-        sw.addEventListener('controllerchange', () => { if (had && !rel) { rel = 1; location.reload(); } });
-        sw.register('./sw.js', { scope: './', updateViaCache: 'none' }).then((r) => r.update().catch(() => {})).catch(() => {});
-      }
-      let dp = null;
-      window.__mudroomCanInstall = () => !!dp;
-      window.__mudroomTriggerInstall = async () => {
-        if (!dp) return false;
-        dp.prompt();
-        await dp.userChoice;
-        dp = null;
-        ic();
-        return true;
-      };
-      addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); dp = e; ic(); });
-      addEventListener('appinstalled', () => { dp = null; ic(); });
-    }
-  </script>
   <script type="module" src="./src/app.js"></script>
 </body>
 </html>
