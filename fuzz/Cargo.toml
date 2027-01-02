@@ -14,7 +14,7 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1.5", default-features = false }
 libfuzzer-sys = "0.4"
-libimg-core = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
+libimg-core = { git = "https://github.com/libimg/libimg", rev = "55a746a49bfc21267034f7b307013ba9060781d2" }
 mudroom-catalog = { path = "../crates/mudroom-catalog" }
 mudroom-core = { path = "../crates/mudroom-core" }
 mudroom-io = { path = "../crates/mudroom-io" }

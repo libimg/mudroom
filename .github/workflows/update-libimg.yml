@@ -1,0 +1,262 @@
+name: Auto-Update libimg
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: 'Target libimg/libimg commit SHA (defaults to main HEAD)'
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: 'Run verification without pushing or opening a PR'
+        type: boolean
+        required: false
+        default: false
+  repository_dispatch:
+    types: [libimg-updated]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-libimg
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  update:
+    name: Check & Update libimg Pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.AUTO_UPDATE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Resolve target libimg revision
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REV: ${{ inputs.rev }}
+          PAYLOAD_REV: ${{ github.event.client_payload.rev }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          # Ensure existing manifests are self-consistent before comparing.
+          python3 verifiers/update_libimg_pins.py --root . --check-current >/dev/null
+
+          requested_rev=""
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_REV:-}" ]]; then
+            requested_rev="${INPUT_REV}"
+          elif [[ "${EVENT_NAME}" == "repository_dispatch" && -n "${PAYLOAD_REV:-}" ]]; then
+            requested_rev="${PAYLOAD_REV}"
+          fi
+
+          target_rev=""
+          if [[ -n "${requested_rev}" ]]; then
+            if [[ ! "${requested_rev}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              echo "Invalid libimg rev input '${requested_rev}'; expected 7..40 hex chars" >&2
+              exit 1
+            fi
+            target_rev="$(gh api "repos/libimg/libimg/commits/${requested_rev}" --jq .sha)"
+          else
+            target_rev="$(git ls-remote https://github.com/libimg/libimg.git refs/heads/main | awk 'NR==1 {print $1}' || true)"
+            if [[ -z "${target_rev}" ]]; then
+              target_rev="$(gh api repos/libimg/libimg/commits/main --jq .sha)"
+            fi
+          fi
+
+          target_rev="$(printf '%s' "${target_rev}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          if [[ ! "${target_rev}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Failed to resolve valid 40-char libimg SHA (got '${target_rev}')" >&2
+            exit 1
+          fi
+
+          dry_run="false"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${INPUT_DRY_RUN:-false}" == "true" ]]; then
+            dry_run="true"
+          fi
+
+          python3 verifiers/update_libimg_pins.py \
+            --root . \
+            --rev "${target_rev}" \
+            --dry-run \
+            --format github-output | tee -a "${GITHUB_OUTPUT}"
+
+          printf 'dry_run=%s\n' "${dry_run}" >> "${GITHUB_OUTPUT}"
+
+          if grep -q '^changed=false$' "${GITHUB_OUTPUT}"; then
+            {
+              echo "### Auto-Update libimg: No-op"
+              echo ""
+              echo "- Already pinned to \`${target_rev}\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.resolve.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, rust-docs
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies and build artifacts
+        if: steps.resolve.outputs.changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: update-libimg
+          workspaces: |
+            .
+            fuzz
+
+      - name: Update Cargo manifests and lockfiles
+        if: steps.resolve.outputs.changed == 'true'
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OLD_REV: ${{ steps.resolve.outputs.old_rev }}
+          NEW_REV: ${{ steps.resolve.outputs.new_rev }}
+          PACKAGES: ${{ steps.resolve.outputs.packages }}
+        run: |
+          set -euo pipefail
+
+          python3 verifiers/update_libimg_pins.py --root . --rev "${NEW_REV}"
+
+          read -r -a pkg_list <<< "${PACKAGES}"
+          pkg_flags=()
+          for pkg in "${pkg_list[@]}"; do
+            pkg_flags+=(-p "${pkg}")
+          done
+
+          cargo update --manifest-path Cargo.toml "${pkg_flags[@]}"
+          cargo update --manifest-path fuzz/Cargo.toml "${pkg_flags[@]}"
+
+          unexpected="$(git diff --name-only | grep -vE '^(Cargo\.toml|Cargo\.lock|fuzz/Cargo\.toml|fuzz/Cargo\.lock)$' || true)"
+          if [[ -n "${unexpected}" ]]; then
+            echo "Unexpected modified files during libimg update:" >&2
+            echo "${unexpected}" >&2
+            exit 1
+          fi
+
+          summary=""
+          if [[ "${OLD_REV}" =~ ^[0-9a-f]{40}$ ]]; then
+            summary="$(gh api "repos/libimg/libimg/compare/${OLD_REV}...${NEW_REV}" \
+              --jq '.commits[:20] | map("- `" + (.sha[0:7]) + "` " + (.commit.message | gsub("\r"; "") | split("\n")[0])) | join("\n")' 2>/dev/null || true)"
+          fi
+          if [[ -z "${summary}" ]]; then
+            summary="- Updated \`libimg\` pin from \`${OLD_REV:0:7}\` to \`${NEW_REV:0:7}\`."
+          fi
+
+          delim="EOF_$(openssl rand -hex 16)"
+          {
+            printf 'summary<<%s\n' "${delim}"
+            printf '%s\n' "${summary}"
+            printf '%s\n' "${delim}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Run Stage 0 doctor checks
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          REQUIRE_WASM32: "1"
+        run: bash verifiers/doctor.sh --strict
+
+      - name: Run Stage 1 compile checks
+        if: steps.resolve.outputs.changed == 'true'
+        run: bash verifiers/compile.sh --full
+
+      - name: Run Stage 2 workspace tests
+        if: steps.resolve.outputs.changed == 'true'
+        run: bash verifiers/test.sh
+
+      - name: Summarize dry-run result
+        if: steps.resolve.outputs.changed == 'true' && steps.resolve.outputs.dry_run == 'true'
+        env:
+          OLD_REV: ${{ steps.resolve.outputs.old_rev }}
+          NEW_REV: ${{ steps.resolve.outputs.new_rev }}
+        run: |
+          {
+            echo "### Auto-Update libimg: Dry Run Passed"
+            echo ""
+            echo "- Verified update \`${OLD_REV:0:7}\` -> \`${NEW_REV:0:7}\` across \`doctor.sh --strict\`, \`compile.sh --full\`, and \`test.sh\`."
+            echo "- Skipped push / PR creation because \`dry_run=true\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Publish update (push main or open/update rolling PR)
+        if: steps.resolve.outputs.changed == 'true' && steps.resolve.outputs.dry_run != 'true'
+        env:
+          AUTO_UPDATE_TOKEN: ${{ secrets.AUTO_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.AUTO_UPDATE_TOKEN || secrets.GITHUB_TOKEN }}
+          OLD_REV: ${{ steps.resolve.outputs.old_rev }}
+          NEW_REV: ${{ steps.resolve.outputs.new_rev }}
+          COMPARE_SUMMARY: ${{ steps.bump.outputs.summary }}
+        run: |
+          set -euo pipefail
+
+          old_short="${OLD_REV:0:7}"
+          new_short="${NEW_REV:0:7}"
+          pr_branch="chore/auto-update-libimg"
+          title="chore(deps): bump libimg from ${old_short} to ${new_short}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Cargo.toml Cargo.lock fuzz/Cargo.toml fuzz/Cargo.lock
+          if git diff --cached --quiet; then
+            echo "No staged changes after Cargo update; nothing to publish."
+            exit 0
+          fi
+
+          git commit -m "${title}" -m "Upstream commits (${old_short}..${new_short}):" -m "${COMPARE_SUMMARY}"
+
+          body="$(cat <<EOF
+          Automated \`libimg\` dependency update from \`${old_short}\` (\`${OLD_REV}\`) to \`${new_short}\` (\`${NEW_REV}\`).
+
+          ### Upstream \`libimg/libimg\` Changes
+          ${COMPARE_SUMMARY}
+
+          ### Verification
+          - \`verifiers/doctor.sh --strict\`: passed
+          - \`verifiers/compile.sh --full\`: passed
+          - \`verifiers/test.sh\`: passed
+          EOF
+          )"
+
+          if [[ -n "${AUTO_UPDATE_TOKEN:-}" ]]; then
+            git push origin HEAD:main
+            existing_pr="$(gh pr list --head "${pr_branch}" --base main --state open --json number --jq '.[0].number // empty')"
+            if [[ -n "${existing_pr}" ]]; then
+              gh pr close "${existing_pr}" --comment "Superseded by direct push to \`main\` (${new_short})." --delete-branch || true
+            fi
+            {
+              echo "### Auto-Update libimg: Pushed to main"
+              echo ""
+              echo "- Updated \`${old_short}\` -> \`${new_short}\` and pushed to \`main\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            git push --force origin "HEAD:refs/heads/${pr_branch}"
+            existing_pr="$(gh pr list --head "${pr_branch}" --base main --state open --json number --jq '.[0].number // empty')"
+            if [[ -n "${existing_pr}" ]]; then
+              gh pr edit "${existing_pr}" --title "${title}" --body "${body}"
+            else
+              if ! gh pr create --base main --head "${pr_branch}" --title "${title}" --body "${body}"; then
+                echo "::error::Failed to create PR on '${pr_branch}'. Enable 'Allow GitHub Actions to create and approve pull requests' in the libimg org settings or configure secrets.AUTO_UPDATE_TOKEN." >&2
+                exit 1
+              fi
+            fi
+            {
+              echo "### Auto-Update libimg: Rolling PR Updated"
+              echo ""
+              echo "- Updated \`${old_short}\` -> \`${new_short}\` on branch \`${pr_branch}\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi

@@ -3,14 +3,20 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCTOR = ROOT / "verifiers" / "doctor.sh"
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "verifiers"))
+import update_libimg_pins  # noqa: E402
 
 
 def run_doctor(target_root: pathlib.Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
@@ -345,6 +351,118 @@ class VerifierDoctorTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+
+    def test_update_libimg_workflow_yaml_and_shell_syntax(self) -> None:
+        wf_path = ROOT / ".github" / "workflows" / "update-libimg.yml"
+        self.assertTrue(wf_path.is_file(), "missing .github/workflows/update-libimg.yml")
+        raw = wf_path.read_text(encoding="utf-8")
+        try:
+            import yaml  # type: ignore[import-not-found]
+
+            doc = yaml.safe_load(raw)
+        except ModuleNotFoundError:
+            ruby_res = subprocess.run(
+                [
+                    "ruby",
+                    "-ryaml",
+                    "-rjson",
+                    "-e",
+                    "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))",
+                    str(wf_path),
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ruby_res.returncode, 0, msg=ruby_res.stderr)
+            doc = json.loads(ruby_res.stdout)
+
+        self.assertIsInstance(doc, dict)
+        # PyYAML parses unquoted `on:` as boolean True unless using YAML 1.2;
+        # Ruby YAML->JSON emits string key "true". Handle all three cleanly.
+        triggers = doc.get("on", doc.get(True, doc.get("true")))
+        self.assertIsInstance(triggers, dict)
+        self.assertIn("schedule", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertIn("repository_dispatch", triggers)
+        self.assertEqual(triggers["repository_dispatch"].get("types"), ["libimg-updated"])
+        dispatch_inputs = triggers["workflow_dispatch"].get("inputs", {})
+        self.assertIn("rev", dispatch_inputs)
+        self.assertIn("dry_run", dispatch_inputs)
+        self.assertEqual(
+            doc.get("permissions"),
+            {"contents": "write", "pull-requests": "write"},
+        )
+
+        steps = doc["jobs"]["update"]["steps"]
+        for step in steps:
+            run_script = step.get("run")
+            if not run_script:
+                continue
+            self.assertNotIn(
+                "${{",
+                run_script,
+                msg=f"step {step.get('name')!r} must pass expressions via env:, not inline ${{ ... }}",
+            )
+            bash_res = subprocess.run(
+                ["bash", "-n"],
+                input=run_script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                bash_res.returncode,
+                0,
+                msg=f"bash -n failed for step {step.get('name')!r}: {bash_res.stderr}",
+            )
+
+    def test_update_libimg_pins_idempotent_and_consistent(self) -> None:
+        real_pins = update_libimg_pins.read_pins(ROOT)
+        self.assertGreaterEqual(len(real_pins), 7)
+        self.assertEqual(len({p.rev for p in real_pins}), 1)
+
+        with tempfile.TemporaryDirectory(prefix="mudroom_libimg_pins_") as tmp:
+            troot = pathlib.Path(tmp)
+            (troot / "fuzz").mkdir()
+            shutil.copy2(ROOT / "Cargo.toml", troot / "Cargo.toml")
+            shutil.copy2(ROOT / "fuzz" / "Cargo.toml", troot / "fuzz" / "Cargo.toml")
+
+            target_sha = "0123456789abcdef0123456789abcdef01234567"
+            dry = update_libimg_pins.update_pins(troot, target_sha, dry_run=True)
+            self.assertTrue(dry["changed"])
+            self.assertEqual(
+                (troot / "Cargo.toml").read_text(encoding="utf-8"),
+                (ROOT / "Cargo.toml").read_text(encoding="utf-8"),
+            )
+
+            first = update_libimg_pins.update_pins(troot, target_sha)
+            self.assertTrue(first["changed"])
+            updated_root = (troot / "Cargo.toml").read_text(encoding="utf-8")
+            updated_fuzz = (troot / "fuzz" / "Cargo.toml").read_text(encoding="utf-8")
+            self.assertEqual({p.rev for p in update_libimg_pins.read_pins(troot)}, {target_sha})
+
+            second = update_libimg_pins.update_pins(troot, target_sha)
+            self.assertFalse(second["changed"])
+            self.assertEqual((troot / "Cargo.toml").read_text(encoding="utf-8"), updated_root)
+            self.assertEqual((troot / "fuzz" / "Cargo.toml").read_text(encoding="utf-8"), updated_fuzz)
+
+            with self.assertRaises(ValueError):
+                update_libimg_pins.update_pins(troot, "not-a-sha")
+
+            # Partial mismatch must fail --check-current
+            (troot / "fuzz" / "Cargo.toml").write_text(
+                updated_fuzz.replace(target_sha, "fedcba9876543210fedcba9876543210fedcba98"),
+                encoding="utf-8",
+            )
+            chk = subprocess.run(
+                [sys.executable, str(ROOT / "verifiers" / "update_libimg_pins.py"), "--root", str(troot), "--check-current"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(chk.returncode, 0)
+            self.assertIn("inconsistent libimg revs", chk.stderr)
 
 
 if __name__ == "__main__":

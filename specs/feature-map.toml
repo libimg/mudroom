@@ -788,6 +788,7 @@ paths = [
   "verifiers/test.sh",
   "verifiers/test_install.sh",
   "verifiers/test_verifiers.py",
+  "verifiers/update_libimg_pins.py",
   "docs/SPEC.md",
   "docs/ADAPTERS.md",
   "README.md",
@@ -857,6 +858,21 @@ owner_ref = "verifiers"
 l1_unit = ["verifiers/test_install.sh"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/release.yml"]
+
+[[feature]]
+id = "workflow.update_libimg"
+title = "GitHub Actions auto-update workflow for libimg dependency pins across workspace and fuzz manifests"
+surface = "sdk"
+category = "workflow"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/update-libimg.yml", "verifiers/update_libimg_pins.py"]
+owner_ref = "verifiers"
+[feature.test_layers]
+l1_unit = ["verifiers/test_verifiers.py"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/update-libimg.yml"]
 
 # --- Catalog crate (mudroom-catalog) ---
 

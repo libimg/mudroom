@@ -29,12 +29,12 @@ crossbeam-channel = "0.5"
 futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
 hmac = "0.13"
-libimg-codec = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f", default-features = false, features = ["jpeg", "jpeg_encode", "png", "tiff"] }
-libimg-core = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
-libimg-io = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
-libimg-ops = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
-libimg-raw = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
-libimg-store = { git = "https://github.com/libimg/libimg", rev = "e0a7191c46e45986e741ba8bee977020bda5002f" }
+libimg-codec = { git = "https://github.com/libimg/libimg", rev = "55a746a49bfc21267034f7b307013ba9060781d2", default-features = false, features = ["jpeg", "jpeg_encode", "png", "tiff"] }
+libimg-core = { git = "https://github.com/libimg/libimg", rev = "55a746a49bfc21267034f7b307013ba9060781d2" }
+libimg-io = { git = "https://github.com/libimg/libimg", rev = "55a746a49bfc21267034f7b307013ba9060781d2" }
+libimg-ops = { git = "https://github.com/libimg/libimg", rev = "55a746a49bfc21267034f7b307013ba9060781d2" }
+libimg-raw = { git = "https://github.com/libimg/libimg", rev = "55a746a49bfc21267034f7b307013ba9060781d2" }
+libimg-store = { git = "https://github.com/libimg/libimg", rev = "55a746a49bfc21267034f7b307013ba9060781d2" }
 mudroom-api = { version = "0.1.0", path = "crates/mudroom-api", default-features = false }
 mudroom-catalog = { version = "0.1.0", path = "crates/mudroom-catalog" }
 mudroom-core = { version = "0.1.0", path = "crates/mudroom-core" }

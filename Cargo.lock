@@ -2430,7 +2430,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "libimg-codec"
 version = "0.1.0"
-source = "git+https://github.com/libimg/libimg?rev=e0a7191c46e45986e741ba8bee977020bda5002f#e0a7191c46e45986e741ba8bee977020bda5002f"
+source = "git+https://github.com/libimg/libimg?rev=55a746a49bfc21267034f7b307013ba9060781d2#55a746a49bfc21267034f7b307013ba9060781d2"
 dependencies = [
  "libimg-core",
  "libimg-io",
@@ -2441,7 +2441,7 @@ dependencies = [
 [[package]]
 name = "libimg-core"
 version = "0.1.0"
-source = "git+https://github.com/libimg/libimg?rev=e0a7191c46e45986e741ba8bee977020bda5002f#e0a7191c46e45986e741ba8bee977020bda5002f"
+source = "git+https://github.com/libimg/libimg?rev=55a746a49bfc21267034f7b307013ba9060781d2#55a746a49bfc21267034f7b307013ba9060781d2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2451,7 +2451,7 @@ dependencies = [
 [[package]]
 name = "libimg-io"
 version = "0.1.0"
-source = "git+https://github.com/libimg/libimg?rev=e0a7191c46e45986e741ba8bee977020bda5002f#e0a7191c46e45986e741ba8bee977020bda5002f"
+source = "git+https://github.com/libimg/libimg?rev=55a746a49bfc21267034f7b307013ba9060781d2#55a746a49bfc21267034f7b307013ba9060781d2"
 dependencies = [
  "libimg-core",
  "serde",
@@ -2460,7 +2460,7 @@ dependencies = [
 [[package]]
 name = "libimg-ops"
 version = "0.1.0"
-source = "git+https://github.com/libimg/libimg?rev=e0a7191c46e45986e741ba8bee977020bda5002f#e0a7191c46e45986e741ba8bee977020bda5002f"
+source = "git+https://github.com/libimg/libimg?rev=55a746a49bfc21267034f7b307013ba9060781d2#55a746a49bfc21267034f7b307013ba9060781d2"
 dependencies = [
  "libimg-core",
  "serde",
@@ -2469,7 +2469,7 @@ dependencies = [
 [[package]]
 name = "libimg-raw"
 version = "0.1.0"
-source = "git+https://github.com/libimg/libimg?rev=e0a7191c46e45986e741ba8bee977020bda5002f#e0a7191c46e45986e741ba8bee977020bda5002f"
+source = "git+https://github.com/libimg/libimg?rev=55a746a49bfc21267034f7b307013ba9060781d2#55a746a49bfc21267034f7b307013ba9060781d2"
 dependencies = [
  "libimg-core",
  "libimg-io",
@@ -2482,7 +2482,7 @@ dependencies = [
 [[package]]
 name = "libimg-store"
 version = "0.1.0"
-source = "git+https://github.com/libimg/libimg?rev=e0a7191c46e45986e741ba8bee977020bda5002f#e0a7191c46e45986e741ba8bee977020bda5002f"
+source = "git+https://github.com/libimg/libimg?rev=55a746a49bfc21267034f7b307013ba9060781d2#55a746a49bfc21267034f7b307013ba9060781d2"
 dependencies = [
  "libimg-core",
  "serde",
@@ -2981,7 +2981,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 2.0.119",
 ]
 
 [[package]]
