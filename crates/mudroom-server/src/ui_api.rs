@@ -50,9 +50,8 @@ use mudroom_ui_core::{
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
-use crate::doctor::Redactor;
-use crate::edit::CatalogTarget;
-use crate::library::MudroomIoPublishDest;
+use crate::catalog_target::{CatalogTarget, MudroomIoPublishDest};
+use crate::redact::Redactor;
 use crate::ui::{
     MAX_JSON_BODY_BYTES, ServerState, broadcast_raw_sse_json, broadcast_sse_event,
     build_catalog_redactor, decode_url_segment, error_json, header_value, json_response,
@@ -7276,7 +7275,7 @@ fn resolve_proposal_workflow_meta(
     lib: &LibraryStore,
     source: &mudroom_catalog::ProposalSource,
 ) -> serde_json::Value {
-    let trust = crate::ai::load_trust_store(Some(lib_path)).ok();
+    let trust = crate::ai_workflows::load_trust_store(Some(lib_path)).ok();
     match source {
         mudroom_catalog::ProposalSource::SavedWorkflow {
             workflow_id,
@@ -7284,7 +7283,7 @@ fn resolve_proposal_workflow_meta(
             script_blake3,
         } => {
             if let Ok((bundle, saved, is_builtin)) =
-                crate::ai::resolve_workflow_by_id(workflow_id, Some(lib))
+                crate::ai_workflows::resolve_workflow_by_id(workflow_id, Some(lib))
             {
                 serde_json::json!({
                     "id": bundle.id,
@@ -7321,7 +7320,8 @@ fn resolve_proposal_workflow_meta(
             script_blake3,
         } => {
             if let Some(ref trust_store) = trust
-                && let Ok(list) = crate::ai::list_workflows_with_library(Some(lib), trust_store)
+                && let Ok(list) =
+                    crate::ai_workflows::list_workflows_with_library(Some(lib), trust_store)
                 && let Some(matched) = list
                     .into_iter()
                     .find(|w| w.source_blake3 == *script_blake3 || w.id == *path_hint)
@@ -7763,14 +7763,14 @@ fn handle_agent_workflows_list(req: Request, state: &Arc<ServerState>, raw_url: 
     let opened = open_active_library(state, params.get("path").map(String::as_str)).ok();
     let lib_path_opt = opened.as_ref().map(|(p, _)| p.as_path());
     let lib_opt = opened.as_ref().map(|(_, l)| l);
-    let trust = match crate::ai::load_trust_store(lib_path_opt) {
+    let trust = match crate::ai_workflows::load_trust_store(lib_path_opt) {
         Ok(t) => t,
         Err(e) => {
             let _ = req.respond(api_error_response(ApiErr::from_anyhow(e), &redactor));
             return;
         }
     };
-    match crate::ai::list_workflows_with_library(lib_opt, &trust) {
+    match crate::ai_workflows::list_workflows_with_library(lib_opt, &trust) {
         Ok(workflows) => {
             let _ = req.respond(json_response(
                 200,
@@ -7839,14 +7839,14 @@ fn handle_agent_workflow_save(mut req: Request, state: &Arc<ServerState>) {
                 let is_builtin = mudroom_ai::builtin_workflows()
                     .iter()
                     .any(|b| b.id == trimmed_id);
-                let (bundle, trust) = crate::ai::save_workflow_doc_and_trust(
+                let (bundle, trust) = crate::ai_workflows::save_workflow_doc_and_trust(
                     Some(&lib_path),
                     &host,
                     bundle_in,
                     pin_trust,
                 )
                 .map_err(ApiErr::from_anyhow)?;
-                let info = crate::ai::bundle_to_info(&bundle, &trust, true, is_builtin);
+                let info = crate::ai_workflows::bundle_to_info(&bundle, &trust, true, is_builtin);
                 Ok(serde_json::json!({ "workflow": info }))
             })();
             match res {
@@ -7937,8 +7937,8 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                     .rpc_dispatcher
                     .set_default_library_path(Some(lib_path.clone()));
                 let requested_cap = parse_capability_level_str(body.capability.as_deref())?;
-                let trust =
-                    crate::ai::load_trust_store(Some(&lib_path)).map_err(ApiErr::from_anyhow)?;
+                let trust = crate::ai_workflows::load_trust_store(Some(&lib_path))
+                    .map_err(ApiErr::from_anyhow)?;
                 let max_oracle_calls = body.max_oracle_calls.unwrap_or(16).clamp(1, 128);
 
                 enum RunTarget {
@@ -7955,8 +7955,9 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let (mut bundle, _, _) = crate::ai::resolve_workflow_by_id(wf_id, Some(&lib))
-                        .map_err(ApiErr::from_anyhow)?;
+                    let (mut bundle, _, _) =
+                        crate::ai_workflows::resolve_workflow_by_id(wf_id, Some(&lib))
+                            .map_err(ApiErr::from_anyhow)?;
                     if let Some(inline_src) = body
                         .source
                         .as_deref()
@@ -8044,7 +8045,7 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                         .filter(|s| !s.is_empty())
                     {
                         None | Some("auto") => {
-                            let vb = crate::ai::impromptu_backend_from_env(
+                            let vb = crate::ai_workflows::impromptu_backend_from_env(
                                 body.model.as_deref(),
                                 Some(media_resolver),
                             )
@@ -8057,7 +8058,7 @@ fn handle_agent_run(mut req: Request, state: &Arc<ServerState>) {
                         }
                         Some("human") => OracleSelection::Human,
                         Some("vlm") => {
-                            let vb = crate::ai::impromptu_backend_from_env(
+                            let vb = crate::ai_workflows::impromptu_backend_from_env(
                                 body.model.as_deref(),
                                 Some(media_resolver),
                             )

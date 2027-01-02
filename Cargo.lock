@@ -2768,14 +2768,13 @@ dependencies = [
  "libimg-codec",
  "libimg-core",
  "libimg-ops",
- "libimg-raw",
  "mudroom-ai",
  "mudroom-api",
  "mudroom-catalog",
  "mudroom-core",
  "mudroom-io",
+ "mudroom-server",
  "mudroom-ui-core",
- "percent-encoding",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2835,6 +2834,32 @@ dependencies = [
  "ureq",
  "url",
  "walkdir",
+]
+
+[[package]]
+name = "mudroom-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "libimg-codec",
+ "libimg-core",
+ "libimg-ops",
+ "libimg-raw",
+ "mudroom-ai",
+ "mudroom-api",
+ "mudroom-catalog",
+ "mudroom-core",
+ "mudroom-io",
+ "mudroom-ui-core",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tiny_http",
+ "toml 0.8.23",
+ "ureq",
+ "url",
 ]
 
 [[package]]

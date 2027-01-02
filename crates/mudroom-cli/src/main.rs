@@ -10,7 +10,6 @@ mod library;
 mod proposal;
 mod style;
 mod ui;
-mod ui_api;
 mod upgrade;
 
 use std::collections::BTreeSet;

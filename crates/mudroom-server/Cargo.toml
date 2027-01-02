@@ -1,0 +1,35 @@
+[package]
+name = "mudroom-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.95"
+description = "Shared Mudroom HTTP/SSE/media server, Host JSON-RPC 2.0 dispatcher, and config/redaction helpers"
+
+[dependencies]
+anyhow.workspace = true
+libimg-codec.workspace = true
+libimg-core.workspace = true
+libimg-ops.workspace = true
+libimg-raw.workspace = true
+mudroom-ai = { path = "../mudroom-ai" }
+mudroom-api = { path = "../mudroom-api", default-features = false }
+mudroom-catalog.workspace = true
+mudroom-core.workspace = true
+mudroom-io.workspace = true
+mudroom-ui-core.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tiny_http.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

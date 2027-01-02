@@ -16,7 +16,8 @@ use tempfile::{NamedTempFile, TempDir};
 use ureq::Agent;
 use ureq::config::RedirectAuthHeaders;
 
-use crate::doctor::Redactor;
+use mudroom_server::Redactor;
+
 use crate::emit;
 use crate::style::{Spinner, Theme, short_sha};
 

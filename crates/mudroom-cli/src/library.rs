@@ -24,11 +24,10 @@ use mudroom_core::{
     AssetId, CloudConfig, EndpointUri, MudroomConfig, NasConfig, RepoBackendKind, RepoRemote,
     RepoRole, RepoSyncStatus, parse_query, parse_timestamp_utc_ms, redact_uri_credentials,
 };
+use mudroom_server::{CatalogTarget, MudroomIoPublishDest, Redactor, now_utc_ms};
 use serde::Serialize;
 
 use crate::config::{ConfigArgs, load_cfg};
-use crate::doctor::Redactor;
-use crate::edit::{CatalogTarget, now_utc_ms};
 use crate::emit;
 use crate::style::{Spinner, Theme};
 
@@ -1071,70 +1070,6 @@ struct QueryMutateReport {
     events_emitted: usize,
     dry_run: bool,
     asset_ids: Vec<String>,
-}
-
-pub(crate) struct MudroomIoPublishDest {
-    pub(crate) dest: std::sync::Arc<dyn mudroom_io::DestEndpoint>,
-    pub(crate) sanitized_base_uri: String,
-}
-
-impl mudroom_catalog::PublishDestination for MudroomIoPublishDest {
-    fn publish_item(
-        &mut self,
-        rendered: &mudroom_catalog::RenderedPublishAsset,
-        _prior: Option<&mudroom_catalog::PublishRecord>,
-    ) -> mudroom_catalog::Result<mudroom_catalog::PublishUploadReceipt> {
-        let rel = mudroom_core::RelPath::parse(&rendered.rel_filename)
-            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
-        let mut sink = self
-            .dest
-            .open_staged(&rel)
-            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
-        sink.write_chunk(&rendered.image_bytes)
-            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
-        sink.finish()
-            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
-        let expected = u64::try_from(rendered.image_bytes.len()).unwrap_or(u64::MAX);
-        let outcome = sink
-            .commit(
-                &rel,
-                expected,
-                rendered.asset_id,
-                mudroom_core::CollisionPolicy::Overwrite,
-            )
-            .map_err(|e| mudroom_catalog::CatalogError::Io(e.to_string()))?;
-        let committed_rel = match outcome {
-            mudroom_io::CommitOutcome::Committed(r, _)
-            | mudroom_io::CommitOutcome::SkippedSameHash(r) => r,
-        };
-        if let Some(ref xmp) = rendered.sidecar_xmp {
-            let stem = rel
-                .as_str()
-                .rsplit_once('.')
-                .map_or(rel.as_str(), |(s, _)| s);
-            let xmp_name = format!("{stem}.xmp");
-            if let Ok(xmp_rel) = mudroom_core::RelPath::parse(&xmp_name)
-                && let Ok(mut xsink) = self.dest.open_staged(&xmp_rel)
-                && xsink.write_chunk(xmp.as_bytes()).is_ok()
-                && xsink.finish().is_ok()
-            {
-                let x_len = u64::try_from(xmp.len()).unwrap_or(u64::MAX);
-                let _ = xsink.commit(
-                    &xmp_rel,
-                    x_len,
-                    rendered.asset_id,
-                    mudroom_core::CollisionPolicy::Overwrite,
-                );
-            }
-        }
-        let base = self.sanitized_base_uri.trim_end_matches('/');
-        Ok(mudroom_catalog::PublishUploadReceipt {
-            remote_item_id: Some(committed_rel.as_str().to_owned()),
-            remote_url: Some(mudroom_catalog::sanitize_publish_uri(&format!(
-                "{base}/{committed_rel}"
-            ))),
-        })
-    }
 }
 
 pub(crate) fn build_catalog_redactor_with_extra(

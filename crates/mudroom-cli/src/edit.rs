@@ -4,27 +4,25 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use libimg_core::ResourceBudget;
 use mudroom_catalog::{
-    AutoOp, BATCH_PROGRESS_SCHEMA, BatchExecOptions, BatchId, BatchProgressEvent,
-    CanonicalCatalogSnapshot, CatalogEvent, CatalogOp, CatalogState, ConflictPolicy, CropRect,
-    CurvePoint, EditPatch, EditPlan, EditSelector, HlcClock, LibraryStore, PatchValue, ScalarOp,
-    StyleProfileRef, Variant, VariantId, commit_edit_plan, decode_path_to_linear,
-    extract_look_profile_from_path, fit_style_from_file_pairs, hash_blake3_hex, parse_cube_lut_str,
-    parse_style_profile_str, plan_edit_patch, plan_match_look, render_contact_sheet_png,
-    resolve_library_path, resolve_local_asset_path, select_edit_targets,
+    AutoOp, BATCH_PROGRESS_SCHEMA, BatchExecOptions, BatchId, BatchProgressEvent, CatalogEvent,
+    CatalogOp, CatalogState, ConflictPolicy, CropRect, CurvePoint, EditPatch, EditPlan,
+    EditSelector, PatchValue, ScalarOp, StyleProfileRef, Variant, VariantId, commit_edit_plan,
+    decode_path_to_linear, extract_look_profile_from_path, fit_style_from_file_pairs,
+    hash_blake3_hex, parse_cube_lut_str, parse_style_profile_str, plan_edit_patch, plan_match_look,
+    render_contact_sheet_png, resolve_local_asset_path, select_edit_targets,
     serialize_style_profile_toml, undo_batch,
 };
 use mudroom_core::{AssetId, ResourcePreset};
+use mudroom_server::{CatalogTarget, now_utc_ms};
 use serde::Serialize;
 
 use crate::{
-    config::load_cfg,
     emit,
     style::{self, Theme},
 };
@@ -445,101 +443,6 @@ pub(crate) struct TriageArgs {
         value_name = "PATH"
     )]
     pub catalog: Option<PathBuf>,
-}
-
-pub(crate) enum CatalogTarget {
-    Library(LibraryStore),
-    CanonicalFile(PathBuf, Box<CanonicalCatalogSnapshot>),
-}
-
-impl CatalogTarget {
-    pub fn open_existing(path_opt: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
-        let cfg = load_cfg(&crate::config::ConfigArgs::default())?;
-        let mut path = match path_opt {
-            Some(p) => p.to_path_buf(),
-            None => resolve_library_path(None, Some(&cfg.config)),
-        };
-        if path.is_dir() {
-            path = path.join("library.sqlite");
-        }
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        {
-            let snap = CanonicalCatalogSnapshot::read_from_file(&path)
-                .with_context(|| format!("read canonical catalog {}", path.display()))?;
-            let root = path.parent().map(Path::to_path_buf);
-            return Ok((Self::CanonicalFile(path, Box::new(snap)), root));
-        }
-        let lib = LibraryStore::open_existing(&path)
-            .with_context(|| format!("open SQLite library {}", path.display()))?;
-        let root = path.parent().map(Path::to_path_buf);
-        Ok((Self::Library(lib), root))
-    }
-
-    pub fn open(path_opt: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
-        Self::open_existing(path_opt)
-    }
-
-    pub fn load_state_and_events(&self) -> Result<(CatalogState, Vec<CatalogEvent>)> {
-        match self {
-            Self::Library(l) => {
-                let state = l.load_state()?;
-                let events = l.pull_events_since(&BTreeMap::new())?;
-                Ok((state, events))
-            }
-            Self::CanonicalFile(_, snap) => Ok((snap.state.clone(), Vec::new())),
-        }
-    }
-
-    pub fn new_clock(&self, state: &CatalogState, now_ms: i64) -> Result<HlcClock> {
-        match self {
-            Self::Library(l) => {
-                let (mut clock, _) = l.next_clock()?;
-                let actor = clock.last().actor_id.clone();
-                if let Some(wm) = state.actor_watermarks.get(&actor) {
-                    clock.receive(now_ms, wm);
-                }
-                Ok(clock)
-            }
-            Self::CanonicalFile(_, _) => {
-                let actor = mudroom_catalog::ActorId::parse("cli-edit").expect("static actor");
-                let mut clock = HlcClock::new(actor.clone(), now_ms);
-                if let Some(wm) = state.actor_watermarks.get(&actor) {
-                    clock.receive(now_ms, wm);
-                }
-                Ok(clock)
-            }
-        }
-    }
-
-    pub fn commit_events(
-        &mut self,
-        events: &[CatalogEvent],
-        next_state: &CatalogState,
-    ) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        match self {
-            Self::Library(l) => {
-                l.append_events(events)?;
-            }
-            Self::CanonicalFile(path, snap) => {
-                let updated =
-                    CanonicalCatalogSnapshot::new(next_state.clone(), snap.exported_at.clone())?;
-                updated.write_to_file(path)?;
-                **snap = updated;
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn now_utc_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn scalar_from_pair(

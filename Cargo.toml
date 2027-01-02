@@ -6,6 +6,7 @@ members = [
     "crates/mudroom-io",
     "crates/mudroom-api",
     "crates/mudroom-ai",
+    "crates/mudroom-server",
     "crates/mudroom-cli",
     "crates/mudroom-ui-core",
 ]
@@ -39,6 +40,7 @@ mudroom-api = { version = "0.1.0", path = "crates/mudroom-api", default-features
 mudroom-catalog = { version = "0.1.0", path = "crates/mudroom-catalog" }
 mudroom-core = { version = "0.1.0", path = "crates/mudroom-core" }
 mudroom-io = { version = "0.1.0", path = "crates/mudroom-io" }
+mudroom-server = { version = "0.1.0", path = "crates/mudroom-server" }
 mudroom-ui-core = { version = "0.1.0", path = "crates/mudroom-ui-core" }
 flate2 = "1.2"
 wasm-bindgen = "0.2"

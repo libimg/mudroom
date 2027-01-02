@@ -38,7 +38,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
   - `lib.rs`: Enforces `#[cfg(not(target_arch = "wasm32"))]` strictly on `local_backend`; keeps `backend`, `catalog`, `doctor`, `layout`, `plan`, `media`, `remote_backend`, and `state` `wasm32-unknown-unknown`-clean.
   - `local_backend.rs`: Executes `mudroom-io` transfers (`1 -> N` and `M -> N`), `LibraryStore`, `CatalogCheckout`, `SqliteCatalogStore`, `TransportCatalogStore`, Display-P3 preview/edit rendering, and `scrub_uri_query_secrets`.
   - `layout.rs`: Defines `MOBILE_BREAKPOINT_PX = 720.0`, `TOUCH_TARGET_MIN_PX = 44.0`, `LayoutMode`, `LayoutClass`, `SafeAreaInsets`, `KeyboardInset`, `PlatformCapabilities`, `WebView` (`Onboarding`, `Io`, `Catalog`, `Edit`, `People`, `Settings`), and `UiMode::{Io, Catalog}` (preserving transitional compatibility).
-- **`crates/mudroom-cli/src/ui.rs` + `crates/mudroom-cli/src/ui_api.rs`:**
+- **`crates/mudroom-server/src/ui.rs` + `crates/mudroom-server/src/ui_api.rs`:**
   - `resolve_pwa_dir` serves the built Web/PWA dist directory (and Wave 3B switches packaging to `web/`).
   - Exposes the complete mock-free REST + SSE `/api/*` surface (`library/*`, `io/*`, `plan`, `transfers`, `catalog/*`, `edit/*`, `people/*`, `settings` / `settings/config`, `media/*`, `events`, `doctor`, `auth/*`) with `Redactor` scrubbing, `Host`/`Origin` CSRF parity, and `HttpOnly; SameSite=Strict` auth cookies.
 - **`web/` (Unified Web/PWA/Tauri UI):**
@@ -80,7 +80,7 @@ Mudroom solves all three structurally through the **Native Rust Core + Unified T
 
 ### 2.2 Complete REST + SSE Contract & Capability Parity
 
-| Workspace View | CLI Counterpart | HTTP/SSE Endpoints (`crates/mudroom-cli/src/ui.rs` + `ui_api.rs`) |
+| Workspace View | CLI Counterpart | HTTP/SSE Endpoints (`crates/mudroom-server/src/ui.rs` + `ui_api.rs`) |
 |---|---|---|
 | **Onboarding & Library** | `mud lib {init, status, remote, sync, import, export, convert, query}` | `GET /api/capabilities`, `GET /api/library/status`, `POST /api/library/{init,open,migrate,merge,split,import}` |
 | **`I/O`** (`Locations`, `Watchers`, `Ingest`, `Cull`, `Repos & Sync`) | `mud io {locations, watcher, plan, copy, move, cache}`, `mud lib {remote, sync}` | `GET /api/library/locations`, `POST /api/library/locations/{register,probe,rebind,scan}`, `DELETE /api/library/locations/:id`, `GET /api/io/index`, `GET/POST /api/io/watchers`, `POST /api/io/watchers/:id/{enable,disable,run-once}`, `DELETE /api/io/watchers/:id`, `GET /api/io/cull/sessions`, `POST /api/io/cull/{decide,commit}`, `GET /api/io/cache/status`, `POST /api/io/cache/prune`, `GET /api/io/repo/status`, `POST /api/io/repo/{sync,remotes}`, `DELETE /api/io/repo/remotes/:name`, `POST /api/{plan,transfers}` (`M -> N`) |

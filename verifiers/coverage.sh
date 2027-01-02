@@ -746,6 +746,7 @@ crates_order = [
     ("mudroom-io", "library"),
     ("mudroom-catalog", "library"),
     ("mudroom-ui-core", "library_ui"),
+    ("mudroom-server", "server"),
     ("mudroom-cli", "cli"),
 ]
 
